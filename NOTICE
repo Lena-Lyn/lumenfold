@@ -1,0 +1,68 @@
+Lumenfold
+Copyright (c) 2026 Lena-Lyn and contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+===========================================================================
+UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
+===========================================================================
+
+1. Surogate (invergent-ai/surogate)
+   Lumenfold is an independent community derivative of the serving engine
+   and artifact converter from Surogate (https://github.com/invergent-ai/surogate),
+   Copyright (c) 2026 Invergent SA, licensed under the Apache License,
+   Version 2.0 (derived from commit 699d9dc).
+
+   Lumenfold is NOT affiliated with, endorsed by, or an official release of
+   Invergent SA or the Surogate project. Per Apache License 2.0 Section 6,
+   user-facing package names, build targets, CLI binaries, CMake options,
+   and environment variables have been renamed from `surogate` to `lumenfold`
+   to avoid trademark confusion, while retaining original file copyright
+   notices and provenance here and in `csrc/src/serve/NOTICE`.
+
+   Key modifications in Lumenfold (targeting Blackwell SM120 / RTX 5090 and
+   Qwen4 hybrid-attention MoE models):
+     - SM120 Tensor-Core NVFP4 FlashAttention-2 kernel (8:1 GQA sharing,
+       sparse QSA gather, vision support, packed NVFP4 prefill).
+     - Group-32 FP8 E4M3FN QSA indexer (reducing full-attention KV page size
+       from 614,400 B to 491,520 B to fit 1M context in 32 GB VRAM).
+     - CUDA VMM elastic auxiliary state plane isolation (60 MiB granules)
+       and on-demand hybrid-state KV admission for local-only DFlash2.
+     - DDR5 HostTier ActiveSpill and cross-request shared/host prefix caching
+       for local-only DFlash2.
+     - Qwen4-35B-A3B-Dflash2 runtime & converter integration, symmetric
+       block-causal draft fix, exact Top-16 stochastic draft sampling &
+       residual rejection sampling (T > 0), and concurrency-aware adaptive
+       draft routing (B <= 2 locked to k = max, B = 3..8 adaptive {3, max},
+       B > spec_max_lanes target-only).
+     - Qwen4 decode kernel optimizations (fused projections, 0-spill
+       HyperConnection, 2D W8SmallT, non-cooperative GDN gating, TRT-LLM MoE
+       PDL + cached layouts, 16-thread direct HostBank loader, mixed prefill
+       micro-slicing).
+
+2. NInfer (Neroued/ninfer)
+   Portions of csrc/src/serve/ are originally derived from NInfer
+   (https://github.com/Neroued/ninfer), Copyright (c) NInfer contributors,
+   licensed under the Apache License, Version 2.0. See csrc/src/serve/NOTICE
+   and csrc/src/serve/LICENSE.ninfer for full original attribution.
+
+3. SGLang
+   Portions of csrc/src/serve/family/impl/radix_prefix_cache.h are derived
+   from SGLang, Copyright 2023-2024 SGLang Team, licensed under the Apache
+   License, Version 2.0 (see csrc/src/serve/family/impl/sglang-LICENSE).
+
+4. RadixArk DFlash2
+   Runtime integration and converter support target the open-weight draft
+   model RadixArk/Qwen4-35B-A3B-Dflash2 (model weights are NOT bundled and
+   remain subject to their respective model licenses).
+
+5. Other Third-Party Components
+   Third-party libraries included under csrc/src/third_party/ and referenced
+   via CMake retain their respective licenses:
+     - cpp-httplib (MIT)
+     - nlohmann/json (MIT)
+     - utf8proc (MIT-style)
+     - CUTLASS (BSD-3-Clause)
+     - FlashInfer NVFP4 GEMM instantiation recipes (Apache-2.0)
+     - sentencepiece, xgrammar, llguidance, libwebp, libjpeg-turbo
+       (see respective upstream repositories / licenses)

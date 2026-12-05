@@ -1,0 +1,218 @@
+{
+  "architecture": "MuseGlimmerForConditionalGeneration",
+  "date": "2026-09-14",
+  "source": "https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF",
+  "revision": "faa5b025c584459c13febfa5c59883516710ae39",
+  "text_gguf": "Muse-Glimmer-30B-UD-Q4_K_XL.gguf",
+  "projector_gguf": "mmproj-Muse-Glimmer-30B-BF16.gguf",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "pipeline_gpus": [
+      0,
+      1
+    ],
+    "topology": "Both pipeline GPUs on NUMA node 0, PCIe x16; CUDA_DEVICE_ORDER=PCI_BUS_ID",
+    "text_scoring_gpu": 6,
+    "vision_reference_gpu": 2,
+    "llama_reference_gpu": 4
+  },
+  "reference": {
+    "llama_cpp_commit": "163a40796f0ebaae246325f8d2e15028b413fa9d",
+    "transformers": "5.16.1",
+    "llama_sampling": "greedy, cache_prompt=false, id_slot=0"
+  },
+  "text": {
+    "matching_next_tokens": 8,
+    "reference_prompts": 8,
+    "long_prompt_lengths": [
+      2806,
+      2605
+    ],
+    "max_selected_logprob_difference": 0.06292915344238281,
+    "single_gpu_decode_prefill_logprob_tests_passed": 11,
+    "unicode_tokenizer_cases": 3
+  },
+  "vision": {
+    "reference": "Transformers MuseGlimmerVisionModel, original BF16 mmproj GGUF weights, same represented inputs",
+    "grids": [
+      {
+        "height": 6,
+        "width": 10,
+        "merged_tokens": 15,
+        "relative_l2": 0.071252,
+        "cosine": 0.9974564
+      },
+      {
+        "height": 34,
+        "width": 38,
+        "merged_tokens": 323,
+        "relative_l2": 0.035756,
+        "cosine": 0.9994499
+      }
+    ],
+    "repeated_encode_bitwise_identical": true,
+    "notes": "The 50 BF16 blocks accumulate rounding differences, particularly on the tiny random grid. Separate FP64 numerical tests cover attention, rotary calculations and biased projection; pixel shuffle is checked exactly."
+  },
+  "http_checks": [
+    "public launcher automatically discovers the matching mmproj",
+    "warm launch uses the prepared cache and preserves the user-specified model id",
+    "two-GPU text and image chat",
+    "red, blue and green image identification",
+    "four concurrent requests mixing images and text",
+    "auto ATEM tool call and tool-result continuation",
+    "streaming content, reasoning and tool calls without protocol markers",
+    "raw text completions"
+  ],
+  "automated": {
+    "native_suites": [
+      "family_frontend",
+      "output_parsers",
+      "tool_constraints",
+      "vision_attention",
+      "rope",
+      "muse_vision_ops"
+    ],
+    "python_passed": 98,
+    "python_skipped": 6,
+    "real_vision_passed": 2
+  },
+  "not_validated": [
+    "131072-token context",
+    "all text/projector quantization variants",
+    "adapter numerical parity",
+    "performance benchmarks"
+  ],
+  "unsupported": [],
+  "completion_validation": {
+    "date": "2026-09-15",
+    "drafter": {
+      "file": "dflash-kquant.gguf",
+      "source": "https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF",
+      "revision": "faa5b025c584459c13febfa5c59883516710ae39",
+      "layers": 5,
+      "local_layers": 5,
+      "local_window": 2048,
+      "target_layers": [
+        1,
+        13,
+        25,
+        37,
+        49
+      ],
+      "mask_token": 201818,
+      "stored_matrices": "dequantized GGUF re-encoded as W8G32_F16S; target quantization unchanged",
+      "full_context_draft_cache_allocated": false
+    },
+    "temporal_projection": {
+      "source": "meta-models/Muse-Glimmer-30B",
+      "revision": "a4e59da52a7bc87ae7251dd5545c0dd437c44b68",
+      "shape": [
+        1536,
+        1176
+      ],
+      "dtype": "BF16",
+      "sha256": "b00e07d9ccf9be48df03586b0db521dbc8e030600474b52963bc783724b4218a",
+      "bytes": 3612672,
+      "folded_sum_matches_gguf_exactly": true,
+      "download": "bounded HTTP Range; status, range, length and SHA256 verified"
+    },
+    "vision_reference": [
+      {
+        "modality": "image",
+        "grid": [
+          6,
+          10
+        ],
+        "relative_l2": 0.075014,
+        "cosine": 0.9971818
+      },
+      {
+        "modality": "image",
+        "grid": [
+          34,
+          38
+        ],
+        "relative_l2": 0.042924,
+        "cosine": 0.9991627
+      },
+      {
+        "modality": "video_pair",
+        "grid": [
+          6,
+          10
+        ],
+        "relative_l2": 0.066224,
+        "cosine": 0.9978015
+      },
+      {
+        "modality": "video_pair",
+        "grid": [
+          24,
+          24
+        ],
+        "relative_l2": 0.043649,
+        "cosine": 0.9990239
+      }
+    ],
+    "video_sampling": "nine-frame 4 FPS fixture produces [0,2,5,8]; single-frame inputs pad by repeating their frame; temporal-major patch layout checked",
+    "http_configurations": [
+      {
+        "gpus": [
+          6
+        ],
+        "draft_tokens": 3,
+        "kv_dtype": "bf16",
+        "tests_passed": 9
+      },
+      {
+        "gpus": [
+          0,
+          1
+        ],
+        "draft_tokens": 15,
+        "kv_dtype": "bf16",
+        "tests_passed": 9,
+        "topology": "NUMA 0, PCIe x16 on both devices"
+      },
+      {
+        "gpus": [
+          2
+        ],
+        "draft_tokens": 15,
+        "kv_dtype": "fp8",
+        "tests_passed": 8,
+        "tests_skipped": 1,
+        "skip_reason": "no separate FP8 ordinary-decode reference configured"
+      }
+    ],
+    "http_checks": [
+      "required and named ATEM with nested strict arguments",
+      "strict auto permits direct answers and tool calls",
+      "SSE reasoning and tools without protocol leakage",
+      "concurrent image/video/text generation",
+      "greedy token IDs match ordinary target on single and physical two-GPU configurations",
+      "32 generated scores replayed at 64 and 2300-token prompts, with and without sampling",
+      "cached replay after intervening concurrent requests"
+    ],
+    "score_max_absolute_difference": 0.0,
+    "score_reference": "ordinary BF16 server on GPU 4, plus a fresh no-prefix-reuse server on GPU 5; cached and teacher-forced scores compared",
+    "regressions_fixed": [
+      "DFlash prefill checkpoint used stale decode lane instead of the current prefill lane",
+      "rewound dense prefix scored its first changed token from the old final hidden state; reproduced on old binary and passed after fix"
+    ],
+    "native_suites": [
+      "family_frontend",
+      "tool_constraints",
+      "output_parsers",
+      "tool_call_parser",
+      "media_decode",
+      "swa BF16/FP8 2048/4096 windows",
+      "kv_cache_append_prefix BF16/FP8 wrap and graph replay",
+      "bidirectional_gqa_attention"
+    ],
+    "python_unit_tests_passed": 90,
+    "real_vision_tests_passed": 4,
+    "conversion": "real text, BF16 projector and K-quant drafter; cold conversion, warm cache reuse, automatic companion discovery, and public two-GPU launcher tested; text-only and vision conversion without a drafter also checked",
+    "tool_reference": "local study/vllm MuseGlimmerToolParser: recipient scoping and exact registered doubled-name normalization; ATEM-native schema constraints added rather than imposing JSON framing"
+  }
+}

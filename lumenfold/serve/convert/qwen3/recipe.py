@@ -1,0 +1,98 @@
+"""Hugging Face source recipe for the dense Qwen3 inventory."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from lumenfold.serve.convert.common.safetensors import ShardReader
+from lumenfold.serve.convert.common.recipe import (
+    SourcePreflight,
+    TensorRecipe,
+    expression_sources,
+    preflight_source_reader,
+)
+from lumenfold.serve.convert.common.declaration import derive_recipes
+
+from . import inventory
+
+
+# ---------------------------------------------------------------------------
+# checkpoint geometry
+# ---------------------------------------------------------------------------
+
+
+def geometry_from_config(config: Mapping[str, object]) -> inventory.Geometry:
+    """Read the artifact-shaping dimensions straight off `config.json`."""
+
+    from lumenfold.serve.convert.common.checkpoint import resolve_dense
+
+    declared = resolve_dense("Qwen3ForCausalLM", config)
+    resolved = declared.config
+    return inventory.Geometry(
+        layers=int(resolved["n_layers"]), hidden=int(resolved["d_model"]),
+        intermediate=int(resolved["d_ff"]), vocab=int(resolved["vocab_size"]),
+        query_heads=int(resolved["num_query_heads"]), kv_heads=int(resolved["num_kv_heads"]),
+        head_dim=int(resolved["head_size"]), declared=declared,
+    )
+
+
+# ---------------------------------------------------------------------------
+# source recipe
+# ---------------------------------------------------------------------------
+
+
+def build_recipes(
+    geometry: inventory.Geometry,
+    *,
+    tied_output_head: bool | None = None,
+) -> tuple[TensorRecipe, ...]:
+    """Derive recipes from the same resolved declaration as the inventory."""
+    if tied_output_head is None:
+        tied_output_head = bool(geometry.declared.hf_config.get("tie_word_embeddings", False))
+    recipes = derive_recipes(
+        geometry.declared, capabilities={"text"}, tied_output_head=tied_output_head
+    )
+    return recipes
+
+
+def source_requirements(recipes: Sequence[TensorRecipe]) -> dict:
+    requirements: dict = {}
+    for recipe in recipes:
+        for requirement in expression_sources(recipe.expression):
+            requirements.setdefault(requirement.name, requirement)
+    return requirements
+
+
+
+# ---------------------------------------------------------------------------
+# checkpoint access
+# ---------------------------------------------------------------------------
+
+
+def open_reader(model_dir: str | Path) -> ShardReader:
+    """Open a sharded or single-file safetensors checkpoint.
+
+    The hybrid targets in this package are all multi-shard, so their converters
+    open by index. Qwen3-0.6B is one 1.4 GB `model.safetensors` with no index at
+    all, and a converter that only knew how to follow an index could not read it.
+    """
+
+    root = Path(model_dir)
+    index = root / "model.safetensors.index.json"
+    if index.exists():
+        return ShardReader(root)
+    single = root / "model.safetensors"
+    if single.exists():
+        return ShardReader.from_file(single)
+    raise FileNotFoundError(
+        f"{root} holds neither model.safetensors.index.json nor model.safetensors"
+    )
+
+
+def preflight_sources(
+    model_dir: str | Path,
+    recipes: Sequence[TensorRecipe],
+) -> SourcePreflight:
+    with open_reader(model_dir) as reader:
+        return preflight_source_reader(reader, recipes)
