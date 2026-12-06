@@ -72,7 +72,7 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         }
         // Qwen3.8-Flash-Next attention/GDN output projections (2560 x 6144).
         if (n == 2560) {
-            if (t == 1) { return launch_w8_simt_r8_c4; }
+            if (t <= 8) { return launch_w8_simt_r8_c4; }
             if (t <= 16) { return launch_w8_consistent; }
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
@@ -131,8 +131,8 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         // q|k|gate|v (13312 rows) and GDN qkv|z (16384 rows) ride the generic
         // routes; the fused input-projection families are not extended for them.
         if (n == 13312 || n == 16384) {
-            if (t == 1) { return launch_w8_simt_r8_c4; }
-            if (t <= 16) { return launch_w8_consistent; }
+            if (t <= 8) { return launch_w8_simt_r8_c4; }
+            if (t <= 16) { return launch_w8_small_t; }
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
         }

@@ -2,9 +2,13 @@
 
 *Folding 1M-context hybrid MoE serving into a single 32 GB RTX 5090.*
 
-**Lumenfold** is a high-throughput C++/CUDA serving engine focused on **NVIDIA Blackwell (RTX 5090, SM120)** and **Qwen4 (`qwen4exp`) hybrid-attention MoE** models (`Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`, with host-offload groundwork for `Qwen4-120B`).
+**Lumenfold** turns a single consumer **32 GB NVIDIA RTX 5090 (SM120)** into an **elastic, 1M-context concurrent worker pool** built to run beneath a **Cloud SOTA orchestrator** — targeting **Qwen4 (`qwen4exp`) hybrid-attention MoE** models (`Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`).
 
-Built for fun on a single consumer 32 GB RTX 5090 — keeping **vision**, **`<think>` reasoning**, **tool calling**, and **full stochastic sampling (`temperature / top_p / top_k`)** all enabled, with **no static per-lane context slicing**.
+> **Why Lumenfold exists (Beyond Single-Stream Benchmark Toys):**
+> Instead of stripping `<think>`, locking `temperature=0`, slicing context slots with static `-np`, or streaming layers slowly over PCIe just to win a 1-lane micro-benchmark, **Lumenfold** solves real desktop distributed agentic inference:
+> - **Equivalent 1M Pure-VRAM Context Across 1–16 Dynamic Lanes:** Native SM120 Tensor-Core **NVFP4 FA2 + FP8 QSA (`1,046K–1,072K` pure VRAM)** + **60 MiB CUDA VMM elastic state** + **page-locked 24–36 GB DDR5 `ActiveSpill` & Shared Prefix Cache (`44.7 ms` TTFT on repeated 16K context, `23.7×` speedup)** — zero static `-np` slot slicing.
+> - **Full Production Capabilities Intact:** Keep **`--vision`**, **`<think>`**, **tool calling**, and **lossless stochastic sampling (`T=0.6` / `T=1.0`)** enabled simultaneously (`T=0.6` retains **96.4%** of greedy speed across math/code/chat).
+> - **No-Compromise Kernel & Scheduler Speed:** Q4-tile 5-layer DFlash2 drafter (`W8_Q4`), 32-chunk split Top-K, SM120 PTX NVFP4 KV dequantization, shape-split W8 routing (`T<=8` / `T=9..16`), MoE `T>=9` `W4A16 ↔ TRT-LLM W4A4` crossover, `meet_held` BPE boundary prefix anchor, and `overtake_share` (`68.6 ms` p95 ITL / `191 ms` short-turn overtake behind 16K prefills).
 
 - **Architecture & Design Philosophy:** [Why Lumenfold Exists: Beyond Single-Stream Benchmarks (EN)](docs/architecture.md) · [架构思想与设计取舍（中文）](docs/architecture.zh-CN.md)
 
@@ -62,16 +66,18 @@ Built for fun on a single consumer 32 GB RTX 5090 — keeping **vision**, **`<th
 
 ### Kernel & Scheduler Benchmark Snapshot (2026-12-06 Final Build, `cache=0`)
 
-Measured directly on the same RTX 5090 (`Qwen4-35B-A3B-NVFP4`, `--kv-admission ondemand --elastic-kv`):
+Measured directly on the final `sm_120a` release binary on RTX 5090 (`Qwen4-35B-A3B-NVFP4`, `--kv-admission ondemand --elastic-kv`):
 
-| Mode (`cache=0`) | `B=1` Single | `B=4` Concurrent | `B=8` Concurrent | `B=16` Concurrent |
-|---|---:|---:|---:|---:|
-| **DFlash2 `--lm-head-draft` (FP8 KV)** | **8.89 ms/step** (`329.6` tech / **`454.8` Py** / **`464.1` Math** dec) | `690.8–717.4 dec` (`578.9 wall`) | `988.2 dec` (`841.2 wall`) | **`1,912.6 dec`** (`1,314.0 wall`) |
-| **DFlash2 `--lm-head-draft` (1M NVFP4 KV)** | **8.77–9.05 ms/step** (`338.3` `T=0.6` / **`421.0` Py** dec) | `732.2 dec` (`562.3 wall`) | `1,080.7 dec` (`724.7 wall`) | `1,393.6 dec` (`1,135.0 wall`) |
-| **Full Station (`1M` NVFP4 + `--full-head-draft` + `--vision` + `<think>` + `--spec-max-lanes 8`)** | **`309.3` Py / `384.1` Math** (`T=0.6`) | **`972.5 dec` (`843.4 wall`, Py `T=0.6`)** | **`1,169.5 dec`** (`840.6 wall`) | **`1,403.2 dec`** (`1,139.6 wall`) |
-| **Plain Non-Speculative (FP8 / 1M NVFP4 KV)** | `184.4` / `180.7` dec (`5.42` / `5.53 ms`) | `609.6` / `603.2` dec | `1,051.2 dec` (`1,004.4 wall`) | **`1,577.6`** / **`1,520.0`** dec |
+| Mode (`cache=0`) | `B=1` Single | `B=2` Concurrent | `B=4` Concurrent | `B=8` Concurrent | `B=16` Concurrent |
+|---|---:|---:|---:|---:|---:|
+| **Full Station (`1M` NVFP4 + `--full-head-draft` + `--vision` + `<think>` + `24 GB` Host Tier)** | **`349.1` Py (`T=0.6`, `<think>`) / `550.6` Math (`T=0`)** | **`564.8 dec`** (`500.2 wall`) | **`949.2 dec`** (`769.1 wall`, `T=0.6`) | **`1,165.1 dec`** (`870.6 wall`) | **`1,468.8 dec`** (`1,198.1 wall`) |
+| **DFlash2 `--lm-head-draft` (FP8 KV)** | **`391.4` tech / `420.4` Py / `476.9` Math dec** (`T=0`) · `344.2` (`T=0.6`) | **`480.3 dec`** (`435.8 wall`) | **`865.7 dec`** (`713.5 wall`) | **`1,172.9 dec`** (`982.3 wall`) | **`1,991.4 dec`** (`1,530.6 wall`) |
+| **DFlash2 `--lm-head-draft` (1M NVFP4 KV)** | `285.1` tech / `421.0` Py (`T=0`) · **`338.3` (`T=0.6`)** | — | **`732.2 dec`** (`562.3 wall`) | **`1,080.7 dec`** (`724.7 wall`) | `1,393.6 dec` (`1,135.0 wall`) |
+| **Plain Non-Speculative (FP8 / 1M NVFP4 KV)** | `186.6` / `180.7` dec | — | `609.6` / `603.2` dec | `1,051.2` dec | **`1,593.6`** / **`1,520.0`** dec |
 
-- **Mixed-workload responsiveness (`overtake_share`):** `191 ms` end-to-end completion for a short turn submitted behind an active 16K prefill (`1.393 s` total).
+- **Lossless Stochastic Sampling (`--mode dflash_sampling`, 4-domain average):** `T=0` greedy **`367.18 dec tok/s`** (`3.82` tok/round) · `T=0.6` **`354.05 dec tok/s`** (`3.773` tok/round, **96.4% of greedy**) · `T=1.0` **`339.88 dec tok/s`** (`3.604` tok/round, `0.0` repetition ratio).
+- **Mixed Prefill Isolation (`--mode mixed` & `overtake_share`):** Under an active **16K background prefill (`9,311 tok/s`)**, concurrent active decode lanes hold **`68.63 ms` p95 / `68.95 ms` max ITL** (`0` preemptions); short turns submitted behind a 16K prefill complete end-to-end in **`191 ms`**.
+- **Shared Prefix + Host Tier (`--mode host_tier`):** Reuses **`16,320` cached tokens** across requests, dropping 16K TTFT from **`1,059.89 ms → 44.67 ms` (`23.7×` speedup)**.
 
 ---
 

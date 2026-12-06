@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +32,10 @@ struct Copy {
 std::mutex& registry_mutex() {
     static std::mutex m;
     return m;
+}
+std::atomic<bool>& any_q4_flag() noexcept {
+    static std::atomic<bool> f{false};
+    return f;
 }
 std::map<const void*, Copy>& registry() {
     static std::map<const void*, Copy> r;
@@ -324,6 +329,7 @@ bool w8_q4_prepare(const Weight& w, cudaStream_t stream) {
     auto [it, inserted] = registry().emplace(
         w.qdata, Copy{static_cast<const std::uint8_t*>(w.qdata), tiles, w.n, w.k, ebias, bytes});
     if (!inserted) { cudaFree(tiles); }
+    else { any_q4_flag().store(true, std::memory_order_release); }
     return true;
 }
 
@@ -343,6 +349,7 @@ std::size_t w8_q4_bytes() noexcept {
 namespace detail {
 
 bool w8_q4_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    if (!any_q4_flag().load(std::memory_order_acquire)) { return false; }
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || x.ne[1] <= 0 || x.ne[1] > 8 ||
         !x.is_contiguous() || !out.is_contiguous()) {
         return false;
@@ -360,6 +367,7 @@ bool w8_q4_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t st
 }
 
 bool w8_q4_swiglu_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    if (!any_q4_flag().load(std::memory_order_acquire)) { return false; }
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || x.ne[1] <= 0 || x.ne[1] > 8 ||
         !x.is_contiguous() || !out.is_contiguous()) {
         return false;
