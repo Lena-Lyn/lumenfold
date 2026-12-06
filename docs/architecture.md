@@ -2,69 +2,72 @@
 
 *Language: **English** | [中文版 (Chinese)](architecture.zh-CN.md)*
 
-![Cloud SOTA Orchestrator + Local 5090 Worker Pool](assets/distributed-worker-pool.svg)
+![Beyond Single-Stream Benchmarks: Cloud SOTA + Local 5090 Worker Pool](assets/distributed-worker-pool.svg)
 
-Most discussions around running LLMs on a consumer GPU (such as a 32 GB RTX 5090) revolve around **single-stream interactive chat benchmarks**: type one short prompt, turn off `<think>`, set `temperature=0`, measure peak `tok/s`, or offload a 100B+ checkpoint into system RAM so a single conversation feels slightly smarter.
+Most discussions around running LLMs on a consumer GPU (such as a 32 GB RTX 5090) focus on **single-stream interactive chat benchmarks**: disable `<think>`, pin `temperature=0`, fire one short prompt, and measure peak `tok/s`—or offload a 100B+ checkpoint across system RAM so a single conversation feels slightly smarter.
 
-**Lumenfold was built for a different problem entirely:** turning a single 32 GB consumer GPU into an **elastic, multi-lane distributed worker node** driven by a Cloud SOTA orchestrator.
+**Lumenfold was built for a different problem:** turning one 32 GB consumer GPU into an **elastic, 1M-context concurrent worker pool** driven by a Cloud SOTA orchestrator.
 
 ---
 
 ## 1. The Core Thesis: Cloud Frontier Brain + Local Concurrent Worker Pool
 
-When you actually use LLMs for real engineering, research, and agentic pipelines on home hardware, single-stream trophy numbers stop mattering very quickly:
+When you integrate local inference into real software engineering, research, and agentic pipelines, single-stream trophy numbers stop mattering quickly:
 
-1. **The Memory-Bandwidth Wall (Why Single-Stream Leaves Silicon Starving)**
-   - An RTX 5090 has **1,792 GB/s** of GDDR7 bandwidth. During single-request decode (`batch = 1`), the GPU must stream **~20.7 GiB** of resident MoE weights from VRAM just to advance one lane by one verification round.
-   - When an orchestrator dispatches **4 to 8 concurrent subtasks**, the hardware **amortizes that exact same weight read across every active lane**. On uncached `Qwen4-35B-A3B-NVFP4` with full `<think>` and `T=0.6` sampling enabled, single-stream Python coding runs at `~300 tok/s`, whereas 4 concurrent unique coding tasks deliver **`627–759 tok/s` aggregate** (`1,020–1,194 tok/s` on structured math/tables) while every single lane still sustains `~160–325 tok/s`.
+1. **The Memory-Bandwidth Wall (Why Single-Stream Leaves Silicon Idle)**
+   - An RTX 5090 has **1,792 GB/s** of GDDR7 bandwidth. During single-request decode (`B = 1`), the GPU must stream **~20.7 GiB** of resident MoE weights from VRAM just to advance one lane by one verification step.
+   - When an orchestrator fans out **4 to 16 concurrent subtasks**, the hardware **amortizes that exact weight read across active lanes**. On uncached `Qwen4-35B-A3B-NVFP4` with full `<think>`, vision, and `T=0.6` sampling enabled, single-stream Python coding runs at **`349.1 dec tok/s`**, while 4 concurrent tasks reach **`949.2 dec tok/s`** (`769.1` end-to-end wall), 8 concurrent lanes reach **`1,165.1 dec tok/s`**, and 16 lanes reach **`1,468.8 dec tok/s`** (or up to **`1,991.4 dec tok/s`** with `--lm-head-draft`).
 
-2. **Desktop MapReduce: Keeping the Cloud SOTA Context Clean**
-   - **Cloud SOTA (Control Plane / Reduce):** Frontier models are unmatched at planning, hard debugging, and final judgment—but they are expensive, rate-limited, and degrade when flooded with 200 KB of raw logs or source files.
-   - **Local 5090 Worker Pool (Execution Plane / Map):** For essentially the cost of electricity, the orchestrator fans out 2–8 independent workorders in parallel—multi-paper extraction, codebase call-graph audits, screenshot inspection, or unit-test drafting—and pulls back compact, structured outputs in a few seconds.
+2. **Desktop MapReduce: Protecting Cloud SOTA Context**
+   - **Cloud SOTA (Control Plane / Reduce):** Frontier models excel at planning, debugging, and final synthesis, but they are expensive, rate-limited, and degrade when flooded with 200 KB of raw build logs or source trees.
+   - **Local 5090 Worker Pool (Execution Plane / Map):** For essentially the cost of electricity, the orchestrator dispatches 4–16 independent workorders in parallel—repo audits, paper extraction, screenshot checks, or unit-test generation—and pulls back compact, verified diffs and summaries in seconds.
 
 ---
 
-## 2. Two Different Design Philosophies (Apples vs. Oranges)
+## 2. Explicit Design Trade-Offs (Apples vs. Oranges)
 
-Instead of competing on generic "fastest single-shot greedy demo", different 5090 engines optimize for fundamentally different workloads:
+No engine maximizes every axis simultaneously. Performance comes from choosing what to optimize for:
 
-| Design Axis | Single-User / Greedy Peak / Offloaded Large-Model Setups | **Lumenfold (Cloud-Orchestrated Concurrent Worker Pool)** |
+| Design Axis | Single-User / Greedy Peak / Offloaded Large-Model Runners | **Lumenfold (Cloud-Orchestrated 1M Worker Pool)** |
 |---|---|---|
-| **Primary Metric** | Lowest single-request latency (`T=0` greedy, e.g. `Dense8` or 125B streamed from RAM/NVMe) | **Multi-lane aggregate goodput** with `vision + <think> + T>0 sampling` preserved |
-| **Context & Slot Policy** | Static `--batch` / per-slot slicing (`llama.cpp`, `Strata`), or `262K`–`800K` INT8 KV ceiling | **Dynamic 1M pure-VRAM elastic pool (`1,071,936` KV tokens)** shared across `1..16` lanes with **zero static per-lane slicing** |
-| **Multi-Lane Speculation** | Fixed draft `k`, or resident verify width caps that drop to plain decoding at `5+` lanes | **Zero-touch concurrency-aware DFlash2**: locks `k=7` at `B<=2`, adapts `{3,7}` online at `B=3..8`, drops to `k=0` at `B>8` |
-| **Mixed Workload Isolation** | Background long prefills stall active decode lanes for hundreds of milliseconds | **Micro-sliced prefill** bounds active-lane max ITL to **`71 ms`** even while ingesting a 23K prompt (`12.2K tok/s`) |
-| **Model Choice on 32 GB** | Streams 100B+ routed experts from DDR5/SSD (`~170–204 tok/s` single, `~169` 2-way, `262K` ctx) | Keeps `Qwen4-35B-A3B-NVFP4` **100% resident in VRAM** so all lanes share GPU bandwidth at full speed, leaving `8.15 GiB` idle headroom |
+| **Primary Goal** | Lowest single-request latency (`T=0` greedy, e.g. `Dense8` or 125B streamed from RAM/NVMe) | **Multi-lane aggregate goodput** with `vision + <think> + T>0 sampling` preserved |
+| **Context & Slot Policy** | Static `-np` / `--batch` slicing (`llama.cpp`, `Strata`), or `262K`–`800K` INT8 KV ceilings | **Dynamic 1M pure-VRAM elastic pool (`1,072,000` KV tokens)** shared across `1..16` lanes with zero pre-slicing |
+| **Multi-Lane Speculation** | Fixed draft `k`, or small verify caps that drop early under multi-lane load | **Concurrency-aware DFlash2**: `k=7` at `B<=2`, online `{3,7}` bandit at `B=3..8`, `k=0` at `B>8`; Q4 drafter + split Top-K |
+| **Mixed Workload Isolation** | Background long prefills stall active decode lanes for hundreds of milliseconds | **Micro-sliced prefill + `overtake_share`**: `68.6 ms` p95 decode ITL under a 16K prefill; `191 ms` short-turn overtake |
+| **Memory Placement on 32 GB** | Streams 100B+ routed experts from DDR5/SSD (`~170–204 tok/s` single, `262K` ctx) | Keeps `Qwen4-35B-A3B-NVFP4` **100% VRAM-resident**, leaving `7.75 GiB` idle headroom beside 1M KV |
 
-> *Honest credit:* Community engines such as `Wallawalla47/Infernix` achieve impressive single-stream step times (`~3.7–4.7 ms/step`) via Windows bare-metal CUDA, `Dense8` dense quantization, 2-bit head screening, and RAM/NVMe expert streaming. If your goal is single-user Windows desktop chat or running 125B `Qwen3.8-Flash-Next` offloaded to RAM, Infernix is an excellent tool. Lumenfold exists specifically for the opposite corner: **Linux/WSL2 headless API orchestration, 1M pure-VRAM NVFP4 KV, non-degrading 4–8 lane speculation, and DDR5 virtual-memory state spillover.**
-
----
-
-## 3. Making Every Lane Act Like It Has 1M Context (Without Pre-Slicing VRAM)
-
-Physically, 32 GB of GDDR7 cannot hold four independent 1M KV caches simultaneously (~40 GB needed). What makes orchestrated workers *behave* as if each lane has massive effective context without fighting over VRAM is a **three-tier virtual-memory hierarchy**:
-
-1. **Compact 1M Pure-VRAM Pool + Elastic VMM (`8.15 GiB` Idle Headroom)**
-   - **SM120 Tensor-Core NVFP4 FlashAttention-2** paired with a **Group-32 FP8 QSA Indexer** shrinks full-attention KV pages by 20% (`614 KB → 491 KB`), fitting **1,071,936 tokens (exact 1M usable)** inside 32 GB VRAM.
-   - Isolating hybrid linear-attention (GDN) and draft auxiliary buffers into **60 MiB CUDA VMM granules** reduces idle auxiliary allocation from `3,000 MiB` down to `120 MiB`.
-
-2. **Shared-Prefix Deduplication (`~55 ms` TTFT)**
-   - In multi-agent workflows, 4 to 8 workers very frequently analyze the **same** repository, specification, or long context. Cross-request prefix caching stores that shared prefix **once** in KV/GDN state and reuses it across concurrent workers in **~55 ms**—effectively giving every worker access to the entire shared codebase without multiplying VRAM usage by `N`.
-
-3. **Page-Locked DDR5 `ActiveSpill` (OS Swap, Without Thrashing)**
-   - Combined with `--kv-admission ondemand` (no pre-cut slots), bursts that exceed 1M total active tokens asynchronously spill inactive hybrid state (GDN recurrent transitions + sparse KV + local DFlash2 state) into **24–36 GiB of page-locked DDR5** over PCIe 5.0 and restore on demand with zero recomputation.
+> *Credit where due:* Community engines such as `Wallawalla47/Infernix` push single-stream Windows latency (`~3.7–4.7 ms/step`) and RAM/NVMe expert offloading for 100B+ checkpoints remarkably far. For single-user Windows desktop chat or running models larger than VRAM, that is the right tool. Lumenfold exists for the complementary workload: **Linux/WSL2 headless API orchestration, 1M pure-VRAM NVFP4 KV, non-degrading 4–16 lane throughput, and DDR5 state virtualization.**
 
 ---
 
-## 4. Zero-Touch Concurrency-Aware Speculation & Tail-Latency Isolation
+## 3. Giving Every Lane Equivalent 1M Context
 
-An orchestrator should **never** have to guess engine flags per request (`--draft-tokens 3` vs `7`, etc.). Lumenfold handles regime changes inside the runtime:
+Physically, 32 GB of GDDR7 cannot hold four independent 1M KV caches simultaneously (~40 GB required). Lumenfold makes orchestrated agents *behave* as if each lane has massive context through a three-tier memory hierarchy:
 
-- **`B <= 2` (Urgent single or dual stream):** Locked directly to `k = 7` (`--full-head-draft`) with zero calibration probe overhead.
-- **`B = 3..8` (Concurrent worker pool):** Online bandit per `(batch, context_band)` choosing strictly over `{3, 7}`—preventing `k=0/1` probes from dragging throughput down while automatically promoting from `k=3` (`~627–759 tok/s` coding) to `k=7` (`~1,020–1,194 tok/s` structured math).
-- **`B = 9..16` (High fan-out burst):** Drops cleanly to `k = 0` target-only decode.
-- **Exact `T > 0` Stochastic Sampling + Mixed Prefill Slicing:** Exact Top-16 residual rejection sampling preserves temperature/top-p/top-k distributions losslessly, while prefill micro-slicing keeps streaming latency smooth (`71 ms` max ITL vs `1,382 ms` un-sliced) when heavy contexts arrive mid-generation.
+1. **Compact 1M Pure-VRAM Pool + 60 MiB CUDA VMM (`7.75 GiB` Idle Headroom)**
+   - **SM120 Tensor-Core NVFP4 FlashAttention-2** (using hardware `cvt.rn.f16x2.e2m1x2` KV decode) paired with a **Group-32 FP8 QSA Indexer** shrinks full-attention KV pages by 20% (`614 KB → 491 KB`), fitting **1,046,452–1,048,576 tokens** inside 32 GB VRAM.
+   - Isolating GDN linear-attention recurrent state and DFlash2 draft state into **60 MiB CUDA VMM granules** keeps idle auxiliary state around `120 MiB` instead of pre-allocating gigabytes across 16 empty slots.
+
+2. **Cross-Request Shared Prefix Cache (`44.7 ms` TTFT on 16K)**
+   - When 4–16 orchestrated agents analyze the same repository, schema, or codebase, shared KV + GDN prefix chunks are stored once and reused across requests. Measured on a 16,363-token shared prompt, TTFT drops from **`1,059.9 ms` cold to `44.7 ms` warm (`23.7×` speedup)**.
+   - Byte-level BPE boundary anchoring (`meet_held`) recovers retained prefixes even when appended tokens merge across a prior turn's token boundary.
+
+3. **On-Demand Admission + Page-Locked DDR5 `ActiveSpill`**
+   - Under `--kv-admission ondemand`, total active capacity grows page-by-page across whichever lanes need it, and overflows asynchronously over PCIe 5.0 into **24–36 GiB of page-locked DDR5** for zero-recomputation restoration.
 
 ---
 
-*See the root [`README.md`](../README.md) for full uncached benchmarks (`cache=0`), hardware disclosures, build steps, and [`bench/benchmark.py`](../bench/benchmark.py).*
+## 4. SM120 Kernel & Concurrency Design
+
+![RTX 5090 Uncached Decode Scaling](assets/concurrency-scaling.svg)
+
+Lumenfold keeps adaptation inside the engine rather than asking the orchestrator to guess flags per call:
+
+- **Zero-Loss Q4 DFlash2 Drafting + Split Top-K:** The 5-layer DFlash2 drafter executes `W8` projections from quantized `q4_tile` blocks while the full-precision target verifies every draft token, paired with a 32-chunk split Top-K kernel and `uint4` context walk.
+- **Width-Matched Kernel Selection:** Routed NVFP4 MoE switches from `W4A16` (`T <= 8`, keeping `B=1` DFlash2 free of TRT-LLM small-M overhead at `8.7–9.0 ms/step`) to `TRT-LLM W4A4` at `T >= 9` (`B=4..16`), while `W8` projections split across `T <= 8` (`simt_r8_c4`) and `T = 9..16` (`w8_small_t` for wide fused QKV/GDN inputs, `w8_consistent` Split-K for deep-K outputs).
+- **Lossless `T > 0` Stochastic Sampling:** Exact Top-16 residual rejection sampling retains **96.4%** of greedy speed (`367.2 → 354.1 dec tok/s` across 4 domains at `T=0.6`, and `339.9 dec tok/s` with `0.0` repetition at `T=1.0`).
+- **Short-Turn Overtake (`overtake_share`):** Bounded prefill overtake lets short tool calls and conversational turns finish in **`191 ms`** behind an active 16K background prefill, while keeping concurrent decode ITL bounded to **`68.6 ms` p95**.
+
+---
+
+*See the root [`README.md`](../README.md) for full benchmark tables, build instructions, and [`bench/benchmark.py`](../bench/benchmark.py).*
