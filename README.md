@@ -6,6 +6,8 @@
 
 Built for fun on a single consumer 32 GB RTX 5090 — keeping **vision**, **`<think>` reasoning**, **tool calling**, and **full stochastic sampling (`temperature / top_p / top_k`)** all enabled, with **no static per-lane context slicing**.
 
+- **Architecture & Design Philosophy:** [Why Lumenfold Exists: Beyond Single-Stream Benchmarks (EN)](docs/architecture.md) · [架构思想与设计取舍（中文）](docs/architecture.zh-CN.md)
+
 > **Scope & Disclaimer (Please Read First)**
 > - **Independent Apache-2.0 derivative:** Lumenfold is derived from the Apache-2.0 serving engine and artifact converter of [`invergent-ai/surogate`](https://github.com/invergent-ai/surogate) (base commit `699d9dc`, itself built upon Apache-2.0 [`Neroued/ninfer`](https://github.com/Neroued/ninfer)). It is **not** affiliated with or endorsed by Invergent SA. Full attribution is in [`NOTICE`](NOTICE).
 > - **Narrow hardware & model target:** Heavily tuned for **RTX 5090 (SM120) + CUDA 13.0+ + Linux/WSL2 + Qwen4 (`qwen4exp`)**. RTX 4090/3090, CUDA 12.x, and native Windows builds are **not** tested or supported.
