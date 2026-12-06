@@ -8,6 +8,8 @@
 
 #include "targets/registry.h"
 
+#include "api/ops/gqa_attention.h"
+
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
@@ -499,8 +501,9 @@ ConstructedTarget construct_registered(const EngineOptions& raw_options, DeviceC
         if (key == "qwen3_5_moe" || key == "qwen4exp") {
             const auto declared = Target::declared_geometry(reader);
             const auto native = static_cast<std::uint32_t>(std::max<std::int64_t>(declared.max_context, 0));
-            const std::uint32_t pool = native == 0 ? 0
+            const std::uint32_t raw_pool = native == 0 ? 0
                 : automatic_pool_tokens<Target>(device, reader, options, weights_profile, native);
+            const std::uint32_t pool = std::min(raw_pool, ops::kGqaAttentionMaximumVisibleKeys);
             if (pool > native) {
                 EngineOptions stretched = options;
                 stretched.rope_scaling.original_context = native;

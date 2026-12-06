@@ -14,6 +14,7 @@
 #include "ops/kernel/gqa_attention_decode.cuh"
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
 #include "ops/kernel/nvfp4_kv.h"
+#include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
 #include <cstdint>
 
@@ -93,7 +94,19 @@ __device__ __forceinline__ unsigned gqa_nvfp4_load_u32(const std::uint8_t* ptr) 
 }
 
 __device__ __forceinline__ int4 gqa_kv_dequant_nvfp4x8(unsigned packed_codes, std::uint8_t scale) {
-    const float s    = gqa_nvfp4_scale_to_float(scale);
+    const float s = gqa_nvfp4_scale_to_float(scale);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const float2 p0 = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed_codes & 0xffu));
+    const float2 p1 =
+        detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((packed_codes >> 8) & 0xffu));
+    const float2 p2 =
+        detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((packed_codes >> 16) & 0xffu));
+    const float2 p3 = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed_codes >> 24));
+    return make_int4(static_cast<int>(pack_bf16x2(p0.x * s, p0.y * s)),
+                     static_cast<int>(pack_bf16x2(p1.x * s, p1.y * s)),
+                     static_cast<int>(pack_bf16x2(p2.x * s, p2.y * s)),
+                     static_cast<int>(pack_bf16x2(p3.x * s, p3.y * s)));
+#else
     const auto* byte = reinterpret_cast<const std::uint8_t*>(&packed_codes);
     unsigned packed[4];
 #pragma unroll
@@ -105,6 +118,7 @@ __device__ __forceinline__ int4 gqa_kv_dequant_nvfp4x8(unsigned packed_codes, st
     }
     return make_int4(static_cast<int>(packed[0]), static_cast<int>(packed[1]),
                      static_cast<int>(packed[2]), static_cast<int>(packed[3]));
+#endif
 }
 
 template <typename Geometry>

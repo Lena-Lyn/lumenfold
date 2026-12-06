@@ -185,6 +185,127 @@ __global__ void __launch_bounds__(256)
     });
 }
 
+// Two-pass row-split DFlash2 top-k for wide vocabularies across narrow decode/verify batches
+// (adapted from gpillon/ignis & invergent-ai/surogate, Apache-2.0). Splits each column into
+// kTopKChunks chunks to saturate 170-SM Blackwell SMs without per-launch resets or scratch
+// allocations inside CUDA graphs.
+namespace dflash2 {
+constexpr int kTopKChunks     = 32;
+constexpr int kTopKMaxColumns = 256;
+constexpr int kTopKChunkStride = 32;
+__device__ float g_chunk_values[kTopKMaxColumns * kTopKChunks * kTopKChunkStride];
+__device__ int g_chunk_ids[kTopKMaxColumns * kTopKChunks * kTopKChunkStride];
+__device__ unsigned g_chunk_arrivals[kTopKMaxColumns];
+} // namespace dflash2
+
+template <int MaxK>
+__global__ void __launch_bounds__(256)
+    dflash_top_k_split_kernel(const __nv_bfloat16* __restrict__ logits, int rows, int domain, int k,
+                              int* __restrict__ ids_out, float* __restrict__ values_out) {
+    constexpr int kWarps = 8;
+    __shared__ float warp_values[kWarps][MaxK];
+    __shared__ int warp_ids[kWarps][MaxK];
+    __shared__ int is_last;
+    const int chunk  = static_cast<int>(blockIdx.x);
+    const int column = static_cast<int>(blockIdx.y);
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const __nv_bfloat16* source = logits + static_cast<long long>(column) * rows;
+    const int span  = ((domain + dflash2::kTopKChunks - 1) / dflash2::kTopKChunks + 7) / 8 * 8;
+    const int begin = min(domain, chunk * span);
+    const int end   = min(domain, begin + span);
+
+    float values[MaxK];
+    int ids[MaxK];
+#pragma unroll
+    for (int i = 0; i < MaxK; ++i) {
+        values[i] = -INFINITY;
+        ids[i]    = INT_MAX;
+    }
+    const auto offer = [&](float value, int row) {
+        dflash2::insert(values, ids, value != value ? -INFINITY : value, row);
+    };
+    const int vector_end = (rows % 8 == 0) ? begin + ((end - begin) / 8) * 8 : begin;
+    for (int row = begin + static_cast<int>(threadIdx.x) * 8; row < vector_end; row += 256 * 8) {
+        const uint4 packed = *reinterpret_cast<const uint4*>(source + row);
+        const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 pair = __bfloat1622float2(pairs[i]);
+            offer(pair.x, row + 2 * i);
+            offer(pair.y, row + 2 * i + 1);
+        }
+    }
+    for (int row = vector_end + static_cast<int>(threadIdx.x); row < end; row += 256) {
+        offer(__bfloat162float(source[row]), row);
+    }
+
+    dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
+        warp_values[warp][round] = value;
+        warp_ids[warp][round]    = id;
+    });
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int i = 0; i < MaxK; ++i) {
+            const bool mine = lane < kWarps && i < k;
+            values[i] = mine ? warp_values[lane < kWarps ? lane : 0][i] : -INFINITY;
+            ids[i]    = mine ? warp_ids[lane < kWarps ? lane : 0][i] : INT_MAX;
+        }
+        const long long list =
+            (static_cast<long long>(column) * dflash2::kTopKChunks + chunk) *
+            dflash2::kTopKChunkStride;
+        dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
+            dflash2::g_chunk_values[list + round] = value;
+            dflash2::g_chunk_ids[list + round]    = id;
+        });
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const unsigned arrival = atomicAdd(&dflash2::g_chunk_arrivals[column], 1U);
+        is_last = ((arrival % static_cast<unsigned>(dflash2::kTopKChunks)) ==
+                   static_cast<unsigned>(dflash2::kTopKChunks - 1))
+                      ? 1
+                      : 0;
+    }
+    __syncthreads();
+    if (!is_last) { return; }
+
+#pragma unroll
+    for (int i = 0; i < MaxK; ++i) {
+        values[i] = -INFINITY;
+        ids[i]    = INT_MAX;
+    }
+    const long long col_base =
+        static_cast<long long>(column) * dflash2::kTopKChunks * dflash2::kTopKChunkStride;
+    for (int idx = static_cast<int>(threadIdx.x); idx < dflash2::kTopKChunks * k; idx += 256) {
+        const int c = idx / k;
+        const int r = idx - c * k;
+        const long long off = col_base + static_cast<long long>(c) * dflash2::kTopKChunkStride + r;
+        const float v       = __ldcg(&dflash2::g_chunk_values[off]);
+        const int id        = __ldcg(&dflash2::g_chunk_ids[off]);
+        if (id != INT_MAX) { offer(v, id); }
+    }
+    dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
+        warp_values[warp][round] = value;
+        warp_ids[warp][round]    = id;
+    });
+    __syncthreads();
+    if (warp != 0) { return; }
+#pragma unroll
+    for (int i = 0; i < MaxK; ++i) {
+        const bool mine = lane < kWarps && i < k;
+        values[i] = mine ? warp_values[lane < kWarps ? lane : 0][i] : -INFINITY;
+        ids[i]    = mine ? warp_ids[lane < kWarps ? lane : 0][i] : INT_MAX;
+    }
+    dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
+        const long long at = static_cast<long long>(column) * k + round;
+        ids_out[at]        = id == INT_MAX ? 0 : id;
+        values_out[at]     = value;
+    });
+}
+
 inline constexpr int kDFlashSamplePurposeDraft = 5;
 
 template <int StreamsFixed>
@@ -258,8 +379,32 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
             const __nv_bfloat16* mid   = hidden + static_cast<long long>(column) * dims;
             const __nv_bfloat16* right = successor + static_cast<long long>(candidate) * dims;
             float sum = 0.0F;
-            for (int d = lane; d < dims; d += 32) {
-                sum += __bfloat162float(left[d]) * __bfloat162float(mid[d]) * __bfloat162float(right[d]);
+            if ((dims & 7) == 0) {
+                const auto* l4 = reinterpret_cast<const uint4*>(left);
+                const auto* m4 = reinterpret_cast<const uint4*>(mid);
+                const auto* r4 = reinterpret_cast<const uint4*>(right);
+                const int dvec = dims >> 3;
+                for (int dv = lane; dv < dvec; dv += 32) {
+                    const uint4 lv = l4[dv];
+                    const uint4 mv = m4[dv];
+                    const uint4 rv = r4[dv];
+                    const auto* lp = reinterpret_cast<const __nv_bfloat162*>(&lv);
+                    const auto* mp = reinterpret_cast<const __nv_bfloat162*>(&mv);
+                    const auto* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 lf = __bfloat1622float2(lp[i]);
+                        const float2 mf = __bfloat1622float2(mp[i]);
+                        const float2 rf = __bfloat1622float2(rp[i]);
+                        sum = fmaf(lf.x * mf.x, rf.x, sum);
+                        sum = fmaf(lf.y * mf.y, rf.y, sum);
+                    }
+                }
+            } else {
+                for (int d = lane; d < dims; d += 32) {
+                    sum += __bfloat162float(left[d]) * __bfloat162float(mid[d]) *
+                           __bfloat162float(right[d]);
+                }
             }
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, offset); }

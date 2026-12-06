@@ -1637,7 +1637,8 @@ void HttpServer::handle_tokenize(const httplib::Request& req, httplib::Response&
         if (body.value("with_token_strings", false)) {
             out["token_strs"] = svc().token_texts(ids);
         }
-        res.set_content(out.dump(), "application/json");
+        res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                        "application/json");
     } catch (const ApiException& e) {
         write_error(res, e.error());
     } catch (const std::exception& e) {
@@ -2052,6 +2053,13 @@ void HttpServer::handle_completions(const httplib::Request& req, httplib::Respon
                        (req.is_connection_alive && !req.is_connection_alive());
             });
             log_request_done(log_context, outcome);
+            if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                nlohmann::json cancelled = {{"error", {{"type", "lane_cancelled"}, {"code", "cancelled"}}},
+                                            {"usage", usage_json(completion_usage(outcome))}};
+                res.status = 499;
+                set_owned_content(res, cancelled.dump(), prepared.lifetime);
+                return;
+            }
             const CompletionUsage usage = completion_usage(outcome);
             // A completion has no assistant turn and so no reasoning channel to split off:
             // whatever the model continued with is the text.
@@ -2438,6 +2446,15 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                        (req.is_connection_alive && !req.is_connection_alive());
             });
             log_request_done(log_context, outcome);
+            if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                ApiError cancelled;
+                cancelled.status  = 499;
+                cancelled.type    = "lane_cancelled";
+                cancelled.code    = "cancelled";
+                cancelled.message = "inference request was cancelled";
+                write_messages_error(res, cancelled);
+                return;
+            }
             const CompletionUsage usage = completion_usage(outcome);
             const char* stop_reason =
                 messages_stop_reason(outcome.finish_reason, !outcome.tool_calls.empty());

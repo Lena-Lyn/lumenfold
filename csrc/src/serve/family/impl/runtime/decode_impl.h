@@ -11,6 +11,7 @@
 
 #include "api/ops/lora_store.h"
 #include "api/ops/sampled_logprob.h"
+#include "ops/linear/w8/cert_w8_head.h"
 
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS::schedule {
 namespace {
@@ -61,6 +62,9 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         Tensor logits          = ordinary.logits.slice(1, 0, batch_size);
         Tensor sampled         = ordinary.sampled_tokens.slice(0, 0, batch_size);
 
+        ops::ScopedCertW8Head cert_head(
+            ordinary.sampling,
+            state.execution.model.geometry.token_domain, batch_size, 1);
         card.ordinary_decode_batch(tokens, cache_positions, rope_positions, kv_rows, lanes,
                                    envelope, hidden, logits);
         if (lora_round) { ops::lora_clear_round(); }
@@ -136,6 +140,9 @@ auto ordinary_batch_body_chained(OrdinaryBatchContext& state, std::int32_t batch
         Tensor logits          = ordinary.logits.slice(1, 0, batch_size);
         Tensor sampled         = ordinary.sampled_tokens.slice(0, 0, batch_size);
 
+        ops::ScopedCertW8Head cert_head(
+            ordinary.sampling,
+            state.execution.model.geometry.token_domain, batch_size, 1);
         card.ordinary_decode_batch(tokens, cache_positions, rope_positions, kv_rows, lanes,
                                    envelope, hidden, logits);
         if (lora_round) { ops::lora_clear_round(); }

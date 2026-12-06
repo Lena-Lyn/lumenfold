@@ -13,6 +13,8 @@
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
+#include "ops/linear/w8/w8_dispatch.h"
+#include "ops/linear/w8/w8_q4.h"
 #include "ops/linear_swiglu/w8/w8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/w8/w8_linear_swiglu_kernels.h"
 #include "ops/linear_swiglu/w8a8/w8a8_linear_swiglu.h"
@@ -183,6 +185,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
     }
     const std::int32_t t = x.ne[1];
+    if (t <= 8 && gate_up_weight.qtype == QType::W8G32_F16S &&
+        detail::w8_q4_swiglu_launch(x, gate_up_weight, out, stream)) {
+        return;
+    }
     if (gate_up_weight.qtype == QType::W8G32_F16S &&
         !detail::w8_linear_swiglu_admits({gate_up_weight.n, gate_up_weight.n / 2,
                                         gate_up_weight.k, gate_up_weight.padded_shape[1], t})) {

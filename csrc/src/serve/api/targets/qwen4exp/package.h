@@ -10,6 +10,7 @@
 #include <api/family/runtime.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -74,6 +75,7 @@ struct Package {
     /// fit the largest context the device's free memory allows, up to this. A function, not a
     /// constant: `detail::Variant` is only forward-declared here.
     [[nodiscard]] static std::uint32_t maximum_context() noexcept;
+    [[nodiscard]] static std::size_t extra_derived_residency_bytes(const EngineOptions& options);
     /// Every linear of this target runs an A16 profile: nothing is derived from its W8 weights,
     /// and the registry's reservation projection may take that at its word.
     static constexpr ops::LinearPolicy linear_policy = ops::LinearPolicy::A16Only;

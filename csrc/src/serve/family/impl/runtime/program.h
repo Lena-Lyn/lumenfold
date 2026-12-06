@@ -596,6 +596,7 @@ public:
     /// Brings the device's deferred fold counts up to date before a round can read them.
     void flush_deferred_fold_counts();
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::span<const TokenId> retained_prefix_tokens(std::uint32_t lane) const noexcept;
     void evict_retained_lane(std::uint32_t lane) noexcept;
     /// The KV pool needs a retained lane's pages back. With the host tier its conversation goes
     /// to host memory first (when it fits) and the other snapshots stay; without it this is

@@ -809,8 +809,14 @@ void launch_w8_projection(const Weight& w, const Tensor& x, std::int32_t slices,
     const std::int32_t k      = w.k;
     const std::int32_t tokens = x.ne[1];
     const std::int32_t slice  = w8_slice_k(k, slices);
-    // Two passes of rows a block: 16 rows for a warp-per-row projection, 64 for LPR = 8.
-    const std::int32_t rows_per_block = 2 * (kThreads / 32) * (32 / LPR);
+    // Two passes of rows per block (measured faster on RTX 5090 across B=1..4;
+    // LUMENFOLD_HC_PASSES=1 drops to one pass per block).
+    static const std::int32_t passes = [] {
+        const char* raw = std::getenv("LUMENFOLD_HC_PASSES");
+        if (raw != nullptr && std::atoi(raw) == 1) { return 1; }
+        return 2;
+    }();
+    const std::int32_t rows_per_block = passes * (kThreads / 32) * (32 / LPR);
     const dim3 grid(static_cast<unsigned>((n + rows_per_block - 1) / rows_per_block),
                     static_cast<unsigned>((k + slice - 1) / slice),
                     static_cast<unsigned>((tokens + TT - 1) / TT));

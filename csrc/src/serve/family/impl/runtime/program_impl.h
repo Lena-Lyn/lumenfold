@@ -1595,6 +1595,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
             ops::scatter(selected, destinations, tail_hidden_store, device.stream);
         }
 
+        bool appended_dflash_context = false;
         if (speculative_backend == SpeculativeBackend::DFlash) {
             std::array<std::uint32_t, kMaximumBatchColumns> append_lanes{};
             std::array<std::uint32_t, kMaximumBatchColumns> append_starts{};
@@ -1609,6 +1610,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                 }
             }
             if (append_size != 0) {
+                appended_dflash_context = true;
                 enqueue_dflash_context_append(
                     std::span<const std::uint32_t>(append_lanes.data(), append_size),
                     std::span<const std::uint32_t>(append_starts.data(), append_size),
@@ -1616,10 +1618,16 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
             }
         }
 
-        if (anything_to_fold || needs_hidden_correction || speculative_backend == SpeculativeBackend::DFlash) {
+        // Only sync on active DFlash rounds when a host-staged buffer (dflash_host_ingress or
+        // hidden_selectors) was touched or immediate fold ran; steady-state stash/PLE snapshot
+        // commits stay stream-ordered before the next round launch on device.stream.
+        const bool need_resolve_sync =
+            needs_hidden_correction || appended_dflash_context ||
+            (speculative_backend == SpeculativeBackend::DFlash ? anything_now : anything_to_fold);
+        if (need_resolve_sync) {
             device.synchronize();
-            work.reset();
         }
+        work.reset();
     } catch (...) {
         try {
             device.synchronize();
@@ -1719,6 +1727,20 @@ void ProgramImplCore::abort_lane(std::uint32_t lane) noexcept {
 
 bool ProgramImplCore::has_retained_lane(std::uint32_t lane) const noexcept {
     return lane < max_concurrency && sequences[lane].retained;
+}
+
+std::span<const TokenId> ProgramImplCore::retained_prefix_tokens(std::uint32_t lane) const noexcept {
+    if (lane >= max_concurrency || !sequences[lane].retained ||
+        !sequences[lane].prefix_identity.text_only()) {
+        return {};
+    }
+    const std::uint32_t frontier = reusable_append_frontier(sequences[lane]);
+    if (frontier == 0 || frontier > sequences[lane].ledger.size()) { return {}; }
+    if (speculative_backend == SpeculativeBackend::DFlash &&
+        sequences[lane].dflash_context_frontier != sequences[lane].execution_frontier) {
+        return {};
+    }
+    return std::span<const TokenId>(sequences[lane].ledger.data(), frontier);
 }
 
 void ProgramImplCore::evict_archived_prefixes() noexcept {

@@ -1,4 +1,6 @@
 #include "ops/linear/w8/w8_dispatch.h"
+#include "ops/linear/w8/cert_w8_head.h"
+#include "ops/linear/w8/w8_q4.h"
 
 #include "ops/linear/w8/w8_rowsplit_wgmma_sm90.h"
 
@@ -70,7 +72,8 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         }
         // Qwen3.8-Flash-Next attention/GDN output projections (2560 x 6144).
         if (n == 2560) {
-            if (t <= 16) { return launch_w8_simt_r8_c4; }
+            if (t == 1) { return launch_w8_simt_r8_c4; }
+            if (t <= 16) { return launch_w8_consistent; }
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
         }
@@ -443,6 +446,8 @@ W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 
 void w8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+    if (x.ne[1] <= 8 && w8_q4_launch(x, w, out, stream)) { return; }
+    if (x.ne[1] <= kCertW8MaxTokens && cert_w8_head_launch(x, w, out, stream)) { return; }
     W8Launch launch = select_w8_launch(w.n, w.k, x.ne[1], policy);
     // A padded weight keeps SIMT wherever the generic routes would have taken it elsewhere.
     if (w.padded_shape[1] != w.k && measured_w8_a16_launch(w.n, w.k, 1) == nullptr) {

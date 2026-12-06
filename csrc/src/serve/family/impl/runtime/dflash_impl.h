@@ -15,6 +15,7 @@
 #include "api/ops/linear_add.h"
 #include "api/ops/linear_pair.h"
 #include "api/ops/linear_swiglu.h"
+#include "ops/linear/w8/cert_w8_head.h"
 #include "api/ops/prepare_masked_block.h"
 #include "api/ops/prepare_ragged_prefix.h"
 #include "api/ops/rmsnorm.h"
@@ -576,6 +577,9 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             Tensor logits = state.execution.work.alloc(
                 DType::BF16, {state.execution.model.geometry.output_rows,
                               static_cast<std::int32_t>(k) * batch_size});
+            ops::ScopedCertW8Head cert_head(
+                nullptr, state.execution.model.geometry.token_domain, batch_size,
+                static_cast<std::int32_t>(k), true);
             ops::linear(proposal_hidden, state.execution.model.output_head, logits,
                         state.execution.device.stream);
             ops::argmax(logits, flat_drafts, state.execution.model.geometry.token_domain,

@@ -230,7 +230,7 @@ struct SparseMoeWeights {
 /// round is 16 columns wide and fell short of it. At one token the runner's permute-group-reduce
 /// scaffolding is the whole round and costs about half the throughput, so that width stays ours.
 /// `LUMENFOLD_MOE_TRTLLM_MIN` overrides it, so the crossover can be re-measured.
-inline constexpr std::int32_t kSparseMoeTrtllmMinTokens = 2;
+inline constexpr std::int32_t kSparseMoeTrtllmMinTokens = 9;
 
 /// Which kernels the routed NVFP4 experts take (`lumenfold serve --moe-route`). Process-wide, set
 /// once before the first model loads; reading it is a relaxed atomic load.

@@ -10,6 +10,7 @@
 #include "runtime/contract/types.h"
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/kv_admission_policy.h"
+#include "runtime/engine/prefix_anchor.h"
 #include "runtime/engine/request_memory.h"
 #include "runtime/generation/generation_budget.h"
 #include "runtime/generation/readout_policy.h"
@@ -815,6 +816,7 @@ private:
 
         std::optional<BasePlan> base_plan;
         std::vector<std::optional<Plan>> lane_plans;
+        std::vector<std::optional<family::PreparedPrompt>> lane_prompts;
         std::vector<std::uint64_t> lane_plan_versions;
         AdmissionResources admission_resources;
         std::uint64_t remaining_service_work = 0;
@@ -996,6 +998,7 @@ private:
         request->base_plan.reset();
         // Per-lane alternatives are only needed while this request waits for admission.
         std::vector<std::optional<Plan>>{}.swap(request->lane_plans);
+        std::vector<std::optional<family::PreparedPrompt>>{}.swap(request->lane_prompts);
         std::vector<std::uint64_t>{}.swap(request->lane_plan_versions);
     }
 
@@ -1780,6 +1783,7 @@ private:
         if (slots_[lane] != nullptr) { return; }
         if (request->lane_plans.empty()) {
             request->lane_plans.resize(max_concurrency_);
+            request->lane_prompts.resize(max_concurrency_);
             request->lane_plan_versions.resize(max_concurrency_);
         }
         auto version = lane_plan_versions_[lane];
@@ -1793,8 +1797,72 @@ private:
             return;
         }
         request->lane_plans[lane].reset();
-        request->lane_plans[lane].emplace(
-            instance_.program->plan_request_for_lane(lane, request->prompt, *request->base_plan));
+        request->lane_prompts[lane].reset();
+        auto default_plan =
+            instance_.program->plan_request_for_lane(lane, request->prompt, *request->base_plan);
+        if constexpr (requires {
+                          instance_.program->retained_prefix_tokens(lane);
+                          instance_.loaded->frontend.token_texts(std::span<const TokenId>{});
+                      }) {
+            if (respell_prefix_enabled()) {
+                const auto held = instance_.program->retained_prefix_tokens(lane);
+                const auto& view = family::PreparedPromptAccess::view(request->prompt);
+                const std::uint32_t default_reuse = default_plan.summary().reusable_prompt_tokens;
+                if (!held.empty() && default_reuse < held.size() &&
+                    !view.has_media() && view.identity.reusable &&
+                    view.token_ids.size() == view.token_types.size() &&
+                    view.positions.size() == 3 * view.token_ids.size()) {
+                    const auto h = static_cast<std::int64_t>(held.size());
+                    const auto n = static_cast<std::int64_t>(view.token_ids.size());
+                    auto bytes_of = [&](TokenId id) -> std::string {
+                        auto out = instance_.loaded->frontend.token_texts(
+                            std::span<const TokenId>(&id, 1));
+                        return out.empty() ? std::string{} : std::move(out.front());
+                    };
+                    const auto meet = engine::meet_held(
+                        view.token_ids.data(), n, held.data(), h, /*respell=*/true, bytes_of);
+                    if (meet.held == h && meet.resume != meet.held && meet.resume <= n &&
+                        held.size() + static_cast<std::size_t>(n - meet.resume) <= instance_.capacity) {
+                        family::PreparedPromptData spliced = view;
+                        const std::size_t tail = static_cast<std::size_t>(n - meet.resume);
+                        const std::size_t new_len = held.size() + tail;
+                        spliced.token_ids.clear();
+                        spliced.token_ids.reserve(new_len);
+                        spliced.token_ids.insert(spliced.token_ids.end(), held.begin(), held.end());
+                        spliced.token_ids.insert(spliced.token_ids.end(),
+                                                 view.token_ids.begin() + meet.resume,
+                                                 view.token_ids.end());
+                        spliced.token_types.assign(new_len, 0);
+                        spliced.positions.resize(new_len * 3);
+                        for (int axis = 0; axis < 3; ++axis) {
+                            for (std::size_t i = 0; i < new_len; ++i) {
+                                spliced.positions[static_cast<std::size_t>(axis) * new_len + i] =
+                                    static_cast<std::int32_t>(i);
+                            }
+                        }
+                        if (spliced.identity.rewrite_checkpoint) {
+                            const std::int64_t f = spliced.identity.rewrite_checkpoint->frontier;
+                            if (f >= meet.resume) {
+                                spliced.identity.rewrite_checkpoint->frontier =
+                                    static_cast<std::uint32_t>(h + (f - meet.resume));
+                            } else {
+                                spliced.identity.rewrite_checkpoint.reset();
+                            }
+                        }
+                        auto spliced_prompt = family::PreparedPromptAccess::make(std::move(spliced));
+                        auto spliced_plan = instance_.program->plan_request_for_lane(
+                            lane, spliced_prompt, *request->base_plan);
+                        if (spliced_plan.summary().reusable_prompt_tokens > default_reuse) {
+                            request->lane_prompts[lane].emplace(std::move(spliced_prompt));
+                            request->lane_plans[lane].emplace(std::move(spliced_plan));
+                            request->lane_plan_versions[lane] = version;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        request->lane_plans[lane].emplace(std::move(default_plan));
         request->lane_plan_versions[lane] = version;
     }
 
@@ -2016,6 +2084,10 @@ private:
         }
 
         Plan selected_plan = std::move(*request->lane_plans[lane]);
+        std::optional<family::PreparedPrompt> selected_prompt;
+        if (lane < request->lane_prompts.size() && request->lane_prompts[lane]) {
+            selected_prompt = std::move(request->lane_prompts[lane]);
+        }
         request->lane_plans[lane].reset();
         if (!erase_pending(request)) { return AdmissionProgress::None; }
         if (!request->admitted) { request->admitted = Clock::now(); }
@@ -2082,8 +2154,8 @@ private:
             target_started                = true;
             const auto start_started      = Clock::now();
             const PrefillStepResult first = instance_.program->start_prefill_lane(
-                lane, std::move(request->prompt), std::move(selected_plan), transient,
-                /*defer_first_chunk=*/true);
+                lane, selected_prompt ? std::move(*selected_prompt) : std::move(request->prompt),
+                std::move(selected_plan), transient, /*defer_first_chunk=*/true);
             admit_trace_step("start prefill", request->id, start_started);
             if (!first.complete && !prefill_lanes_.contains(lane)) {
                 // A fully cached prompt can still defer its first-token step (DFlash
@@ -2360,6 +2432,9 @@ private:
             if (dropped) {
                 control_progress = true;
                 continue;
+            }
+            if (prefill_lanes_.full()) {
+                return control_progress ? AdmissionProgress::ControlProgress : AdmissionProgress::None;
             }
 
             std::vector<std::uint64_t> arrival;
@@ -3735,18 +3810,27 @@ private:
                                          prefill_lanes_.size(), packable, front);
                         }
                         if (packable >= 2) {
+                            const auto ov = pick_overtake_lane(front, /*match_mixed_kind=*/true, 0);
+                            if (ov) { prefill_lanes_.bring_to_front(*ov); }
                             const auto t_packed = Clock::now();
-                            last_round_ = LastRound{"packed", 0, front, last_round_.index + 1};
+                            last_round_ = LastRound{"packed", 0, ov.value_or(front), last_round_.index + 1};
                             const std::size_t prompts = run_mixed_round(RoundMembership{});
-                            seg_timer_.mixed +=
+                            const double packed_seconds =
                                 std::chrono::duration<double>(Clock::now() - t_packed).count();
+                            seg_timer_.mixed += packed_seconds;
                             seg_timer_.mixed_rounds += 1;
                             if (prompts >= 2) { // a long first prompt can take the whole window
                                 cumulative_stats_.packed_prefill_rounds += 1;
                                 cumulative_stats_.packed_prefill_prompts += prompts;
                             }
+                            account_overtake_step(ov.has_value(), packed_seconds, front);
                         } else {
-                            run_prefill_step(front);
+                            const auto ov = pick_overtake_lane(front, /*match_mixed_kind=*/false, 0);
+                            const auto t_prefill = Clock::now();
+                            run_prefill_step(ov.value_or(front));
+                            const double solo_seconds =
+                                std::chrono::duration<double>(Clock::now() - t_prefill).count();
+                            account_overtake_step(ov.has_value(), solo_seconds, front);
                         }
                         previous_unit_was_decode = false;
                         continue;
@@ -3770,10 +3854,13 @@ private:
                             previous_unit_was_decode = true;
                             continue;
                         }
+                        const std::uint32_t front = prefill_lanes_.front();
+                        const auto ov = pick_overtake_lane(front, /*match_mixed_kind=*/true, membership.size);
+                        if (ov) { prefill_lanes_.bring_to_front(*ov); }
                         const auto t_mixed = Clock::now();
                         last_round_ = LastRound{"mixed",
                                                 static_cast<std::uint32_t>(membership.size),
-                                                prefill_lanes_.front(), last_round_.index + 1};
+                                                ov.value_or(front), last_round_.index + 1};
                         const std::size_t prompts = run_mixed_round(membership);
                         if (prompts >= 2) {
                             cumulative_stats_.packed_prefill_rounds += 1;
@@ -3790,6 +3877,7 @@ private:
                                 decode_share_credit_s_ +
                                     mixed_seconds * decode_share() / (1.0 - decode_share()));
                         }
+                        account_overtake_step(ov.has_value(), mixed_seconds, front);
                         // The mixed round carried the decode batch, so the
                         // admission branch may run next (PATCHES.md #32).
                         previous_unit_was_decode = true;
@@ -3803,16 +3891,21 @@ private:
                         seg_timer_.decode_rounds += 1;
                         previous_unit_was_decode = true;
                     } else {
+                        const std::uint32_t front = prefill_lanes_.front();
+                        const auto ov = pick_overtake_lane(front, /*match_mixed_kind=*/false, 0);
                         const auto t_prefill = Clock::now();
-                        run_prefill_step(prefill_lanes_.front());
-                        seg_timer_.prefill +=
+                        run_prefill_step(ov.value_or(front));
+                        const double prefill_seconds =
                             std::chrono::duration<double>(Clock::now() - t_prefill).count();
+                        seg_timer_.prefill += prefill_seconds;
                         seg_timer_.prefill_steps += 1;
+                        account_overtake_step(ov.has_value(), prefill_seconds, front);
                         previous_unit_was_decode = false;
                     }
                     continue;
                 }
                 decode_share_credit_s_ = 0.0;
+                overtake_credit_s_ = 0.0;
 
                 if (!any_host_kv_spilled() && have_pending && (membership.empty() || previous_unit_was_decode)) {
                     const auto t_admit         = Clock::now();
@@ -3965,14 +4058,78 @@ private:
         return rounds;
     }
 
+    static double overtake_share() {
+        static const double share = [] {
+            const char* raw = std::getenv("LUMENFOLD_OVERTAKE_SHARE");
+            if (raw == nullptr || *raw == '\0') { return 0.25; }
+            return std::clamp(std::strtod(raw, nullptr), 0.0, 0.9);
+        }();
+        return share;
+    }
+
+    static bool respell_prefix_enabled() noexcept {
+        static const bool enabled = [] {
+            const char* raw = std::getenv("LUMENFOLD_RESPELL_PREFIX");
+            return raw == nullptr || std::strcmp(raw, "0") != 0;
+        }();
+        return enabled;
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t>
+    pick_overtake_lane(std::uint32_t front_lane, bool match_mixed_kind,
+                       std::size_t decode_width) const noexcept {
+        if (overtake_credit_s_ <= 0.0 || overtake_share() <= 0.0 || prefill_lanes_.size() < 2) {
+            return std::nullopt;
+        }
+        const auto& front_req = slots_[front_lane];
+        if (!front_req || front_req->decode_ready || front_req->prefill_remaining == 0) {
+            return std::nullopt;
+        }
+        std::optional<std::uint32_t> best;
+        std::uint32_t best_remaining = front_req->prefill_remaining;
+        for (const std::uint32_t candidate : prefill_lanes_.span()) {
+            if (candidate == front_lane) { continue; }
+            const auto& owner = slots_[candidate];
+            if (!owner || owner->decode_ready || owner->prefill_remaining == 0) { continue; }
+            if (owner->prefill_remaining >= best_remaining) { continue; }
+            if (match_mixed_kind &&
+                (is_readout(*owner) != is_readout(*front_req) ||
+                 !instance_.program->mixed_round_supported(candidate, decode_width))) {
+                continue;
+            }
+            best           = candidate;
+            best_remaining = owner->prefill_remaining;
+        }
+        return best;
+    }
+
+    void account_overtake_step(bool did_overtake, double seconds,
+                               std::uint32_t original_front) noexcept {
+        const double share = overtake_share();
+        if (share <= 0.0 || seconds <= 0.0) { return; }
+        if (did_overtake) {
+            overtake_credit_s_ -= seconds;
+            if (overtake_credit_s_ <= 0.0 && prefill_lanes_.contains(original_front)) {
+                prefill_lanes_.bring_to_front(original_front);
+            }
+        } else if (seconds > kOvertakeMinSlowChunk) {
+            overtake_credit_s_ = std::min(
+                kOvertakeCreditCap,
+                overtake_credit_s_ + seconds * share / (1.0 - share));
+        }
+    }
+
     std::uint32_t deferred_mixed_rounds_ = 0;
     /// Seconds of decode-only rounds still owed to the decoding sequences while prompts prefill
     /// (`decode_share`). Negative once a decode round overran it; cleared when nothing prefills.
     double decode_share_credit_s_ = 0.0;
+    double overtake_credit_s_ = 0.0;
     /// Mean tokens the last mixed round licensed per decode lane (1 for an ordinary round).
     double last_mixed_tokens_per_lane_ = 1.0;
     static constexpr double kDecodeShareCreditCap     = 2.0;
     static constexpr double kDecodeShareMinMixedRound = 0.25;
+    static constexpr double kOvertakeCreditCap        = 1.0;
+    static constexpr double kOvertakeMinSlowChunk     = 0.05;
 
     struct SegmentTimer {
         bool enabled = std::getenv("LUMENFOLD_ROUND_TIMING") != nullptr;
@@ -4059,6 +4216,14 @@ private:
                 if (lanes_[i] != lane) { continue; }
                 for (std::size_t j = i + 1; j < size_; ++j) { lanes_[j - 1] = lanes_[j]; }
                 --size_;
+                return;
+            }
+        }
+        void bring_to_front(std::uint32_t lane) noexcept {
+            for (std::size_t i = 1; i < size_; ++i) {
+                if (lanes_[i] != lane) { continue; }
+                for (std::size_t j = i; j > 0; --j) { lanes_[j] = lanes_[j - 1]; }
+                lanes_[0] = lane;
                 return;
             }
         }

@@ -1937,6 +1937,10 @@ PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
     return std::move(*data);
 }
 
+PreparedPrompt PreparedPromptAccess::make(PreparedPromptData data) {
+    return PreparedPrompt(std::make_unique<PreparedPromptData>(std::move(data)));
+}
+
 void FrontendTestAccess::check_tokenizer_config(const FrontendResources& resources) {
     // Qualified: unqualified lookup from a member body finds the declaration in
     // the class before the file-local function, and would recurse.

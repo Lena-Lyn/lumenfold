@@ -8,6 +8,8 @@
 
 #include "artifact/reader.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/w8/cert_w8_head.h"
+#include "ops/linear/w8/w8_q4.h"
 #include "targets/qwen4exp/impl/load/bindings.h"
 #include "targets/qwen4exp/impl/variant.h"
 #include "core/device.h"
@@ -52,6 +54,17 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 }
 
 std::uint32_t Package::maximum_context() noexcept { return detail::Variant::maximum_context; }
+
+std::size_t Package::extra_derived_residency_bytes(const EngineOptions& options) {
+    std::size_t bytes = 0;
+    if (options.speculative.backend == SpeculativeBackend::DFlash && ops::w8_q4_enabled()) {
+        bytes += std::size_t{160} << 20;
+    }
+    if (ops::cert_w8_head_enabled()) {
+        bytes += std::size_t{416} << 20;
+    }
+    return bytes;
+}
 
 Package::WeightsProfile Package::resolve_weights(const artifact::ArtifactIdentity& identity) {
     if (identity.architecture == target_key && identity.weights_id == "w8-hc-v1") {
@@ -201,6 +214,22 @@ Package::create_program(const LoadedModel& model, SequencePlan&& plan, DeviceCon
         return false;
     };
     if (!prepare(model.impl_->data.runtime.gdn_layers)) { prepare(model.impl_->data.runtime.full_layers); }
+    (void)ops::cert_w8_head_prepare(model.impl_->data.runtime.output_head, device.stream);
+    if (model.impl_->data.runtime.dflash.has_value() && ops::w8_q4_enabled()) {
+        const auto& df = *model.impl_->data.runtime.dflash;
+        (void)ops::w8_q4_prepare(df.feature_projection, device.stream);
+        (void)ops::w8_q4_prepare(df.selector_projection, device.stream);
+        for (const auto& layer : df.layers) {
+            (void)ops::w8_q4_prepare(layer.query_key_value, device.stream);
+            (void)ops::w8_q4_prepare(layer.context_key, device.stream);
+            (void)ops::w8_q4_prepare(layer.context_value, device.stream);
+            (void)ops::w8_q4_prepare(layer.attention_output, device.stream);
+            (void)ops::w8_q4_prepare(layer.gate_up, device.stream);
+            (void)ops::w8_q4_prepare(layer.down, device.stream);
+            (void)ops::w8_q4_prepare(layer.attention_conv_projection, device.stream);
+            (void)ops::w8_q4_prepare(layer.mlp_conv_projection, device.stream);
+        }
+    }
     detail::Variant::prepare_expert_split(model.impl_->data.runtime);
     return family::create_program<detail::Variant>(
         model.impl_->data.runtime, model.impl_->weights_profile, std::move(plan), device);

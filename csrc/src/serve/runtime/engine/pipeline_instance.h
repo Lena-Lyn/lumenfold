@@ -345,6 +345,9 @@ public:
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept {
         return stages_.front()->program->has_retained_lane(lane);
     }
+    [[nodiscard]] std::span<const TokenId> retained_prefix_tokens(std::uint32_t lane) const noexcept {
+        return stages_.front()->program->retained_prefix_tokens(lane);
+    }
     void evict_archived_prefixes() noexcept {
         for (auto* stage : stages_) { stage->program->evict_archived_prefixes(); }
     }

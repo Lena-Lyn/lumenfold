@@ -709,6 +709,8 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/linear/marlin/marlin_plane.cu
   ${SERVE_ROOT}/ops/linear/w8/w8_small_t.cu
   ${SERVE_ROOT}/ops/linear/w8/w8_rowsplit_gemm_splitk.cu
+  ${SERVE_ROOT}/ops/linear/w8/w8_q4.cu
+  ${SERVE_ROOT}/ops/linear/w8/cert_w8_head.cu
   ${SERVE_ROOT}/ops/linear/w8/w8_dispatch.cpp
   ${SERVE_ROOT}/ops/linear_pair/w8/w8_pair_decode.cu
   ${SERVE_ROOT}/ops/linear_pair/w8/w8_pair_gemm_concat.cu

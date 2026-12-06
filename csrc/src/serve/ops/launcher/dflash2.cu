@@ -27,7 +27,17 @@ void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tenso
     const auto* source         = static_cast<const __nv_bfloat16*>(logits.data);
     auto* id_out               = static_cast<int*>(ids.data);
     auto* value_out            = static_cast<float*>(values.data);
-    if (k <= 16) {
+    const bool use_split = domain >= 32768 && columns <= dflash2::kTopKMaxColumns;
+    if (use_split) {
+        const dim3 grid(static_cast<unsigned>(dflash2::kTopKChunks), static_cast<unsigned>(columns));
+        if (k <= 16) {
+            dflash_top_k_split_kernel<16><<<grid, 256, 0, stream>>>(source, logits.ne[0], domain, k,
+                                                                      id_out, value_out);
+        } else {
+            dflash_top_k_split_kernel<32><<<grid, 256, 0, stream>>>(source, logits.ne[0], domain, k,
+                                                                      id_out, value_out);
+        }
+    } else if (k <= 16) {
         dflash_top_k_kernel<16><<<columns, 256, 0, stream>>>(source, logits.ne[0], domain, k,
                                                              id_out, value_out);
     } else {

@@ -56,7 +56,15 @@ UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
    model RadixArk/Qwen4-35B-A3B-Dflash2 (model weights are NOT bundled and
    remain subject to their respective model licenses).
 
-5. Other Third-Party Components
+5. Basalt (jesdga95/basalt) & Ignis (gpillon/ignis)
+   Portions of Lumenfold adapt MIT-licensed kernels and scheduling utilities:
+     - gpillon/ignis (MIT): 2-pass split Top-K draft token reduction kernel
+       (`csrc/src/serve/ops/kernel/dflash2.cuh`, `launcher/dflash2.cu`).
+     - jesdga95/basalt (MIT): BPE boundary respelling prefix anchor (`meet_held`
+       in `csrc/src/serve/runtime/engine/prefix_anchor.h`), burst admission
+       guard, and PDL SASS barrier verification workflow.
+
+6. Other Third-Party Components
    Third-party libraries included under csrc/src/third_party/ and referenced
    via CMake retain their respective licenses:
      - cpp-httplib (MIT)

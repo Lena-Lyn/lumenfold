@@ -32,8 +32,11 @@ Built for fun on a single consumer 32 GB RTX 5090 — keeping **vision**, **`<th
      - **3–8 lanes:** online bandit strictly across `{k = 3, k = 7}` per `(batch, context_band)` — stays on `k = 3` for lower-acceptance coding/chat and auto-promotes to `k = 7` on high-acceptance math/structured output.
      - **9–16 lanes:** automatically shifts to `k = 0` target-only decode.
 
-4. **SM120 Decode & Mixed-Workload Optimizations**
-   - Fused Qwen4 projections, 0-spill `HyperConnection` (`T <= 64`), 2D `W8SmallT`, non-cooperative 4-warp `bf16_gdn_gating_proj`, TRT-LLM MoE PDL + cached layouts, 16-thread direct `HostBank` loader, and mixed prefill micro-slicing (`~71 ms` max ITL on active decode lanes during a 23K background prefill).
+4. **SM120 Decode, Drafter & Agentic Scheduler Optimizations**
+   - **Q4 DFlash2 Drafter + Split Top-K:** Quantizes the 5-layer DFlash2 drafter's `W8` projections into 4-bit `q4_tile` blocks (`LUMENFOLD_DFLASH_Q4`, verified by the full-precision target so acceptance stays lossless) paired with a 32-chunk split Top-K reduction and `uint4` context walk.
+   - **Hardware NVFP4 KV Dequant & MoE Crossover (`T = 9`):** Replaces scalar E2M1 lookups in attention decode with SM120 `cvt.rn.f16x2.e2m1x2` intrinsics, routes `T <= 8` (`B=1` DFlash2) through `W4A16` to avoid TRT-LLM small-M launch overhead while keeping `T >= 9` (`B >= 2..16`) on TRT-LLM `W4A4`, and trims speculative resolve to a single stream sync.
+   - **Agentic Multi-Turn Scheduler (`meet_held` + `overtake_share`):** Respelled BPE boundary matching reuses resident KV + GDN + DFlash2 prefixes across token-merge turn seams, while bounded prefill overtake (`LUMENFOLD_OVERTAKE_SHARE=0.25`) delivers ~`191 ms` short-turn TTFT behind long 16K+ background prefills.
+   - **Auto-Resolved `1M` NVFP4 Context + QSA Fix:** Clamps YaRN auto-stretch to native `1,048,576` tokens (booting directly into `1M` NVFP4 without explicit `--max-model-len`) and fixes `unit_offset` on QSA `query_norm`.
 
 ---
 
@@ -56,6 +59,19 @@ Built for fun on a single consumer 32 GB RTX 5090 — keeping **vision**, **`<th
 
 - **GPU footprint during run:** `24,036 MiB used / 8,152 MiB free / 32,607 MiB total` (`42.8°C`, `~202 W`).
 - **Context & throughput notes:** Speculative speed scales with output acceptance length — free-form Chinese reasoning averages ~`200–240 tok/s` single / ~`550–650 tok/s` 4x; clean code & math reach `300–470+ tok/s` single / `750–1,200+ tok/s` 4x. On long-context concurrent runs (`4× 91K`, 365K active tokens in pure VRAM), aggregate decode holds `~550–670 tok/s` with 0 preemptions.
+
+### Kernel & Scheduler Benchmark Snapshot (2026-12-06 Final Build, `cache=0`)
+
+Measured directly on the same RTX 5090 (`Qwen4-35B-A3B-NVFP4`, `--kv-admission ondemand --elastic-kv`):
+
+| Mode (`cache=0`) | `B=1` Single | `B=4` Concurrent | `B=8` Concurrent | `B=16` Concurrent |
+|---|---:|---:|---:|---:|
+| **DFlash2 `--lm-head-draft` (FP8 KV)** | **8.89 ms/step** (`329.6` tech / **`454.8` Py** / **`464.1` Math** dec) | `690.8–717.4 dec` (`578.9 wall`) | `988.2 dec` (`841.2 wall`) | **`1,912.6 dec`** (`1,314.0 wall`) |
+| **DFlash2 `--lm-head-draft` (1M NVFP4 KV)** | **8.77–9.05 ms/step** (`338.3` `T=0.6` / **`421.0` Py** dec) | `732.2 dec` (`562.3 wall`) | `1,080.7 dec` (`724.7 wall`) | `1,393.6 dec` (`1,135.0 wall`) |
+| **Full Station (`1M` NVFP4 + `--full-head-draft` + `--vision` + `<think>` + `--spec-max-lanes 8`)** | **`309.3` Py / `384.1` Math** (`T=0.6`) | **`972.5 dec` (`843.4 wall`, Py `T=0.6`)** | **`1,169.5 dec`** (`840.6 wall`) | **`1,403.2 dec`** (`1,139.6 wall`) |
+| **Plain Non-Speculative (FP8 / 1M NVFP4 KV)** | `184.4` / `180.7` dec (`5.42` / `5.53 ms`) | `609.6` / `603.2` dec | `1,051.2 dec` (`1,004.4 wall`) | **`1,577.6`** / **`1,520.0`** dec |
+
+- **Mixed-workload responsiveness (`overtake_share`):** `191 ms` end-to-end completion for a short turn submitted behind an active 16K prefill (`1.393 s` total).
 
 ---
 
@@ -126,4 +142,5 @@ Licensed under the **Apache License, Version 2.0** — see [`LICENSE`](LICENSE) 
 
 - Base serving engine & artifact tooling: [`invergent-ai/surogate`](https://github.com/invergent-ai/surogate) (Apache-2.0)
 - Original serve core provenance: [`Neroued/ninfer`](https://github.com/Neroued/ninfer) (Apache-2.0) and SGLang radix prefix cache (Apache-2.0)
+- Adapted MIT kernels & scheduler primitives: [`gpillon/ignis`](https://github.com/gpillon/ignis) (2-pass split Top-K) and [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`meet_held` BPE boundary prefix anchor, burst admission guard, PDL SASS audit tooling)
 - Draft model architecture & weights: `RadixArk/Qwen4-35B-A3B-Dflash2`

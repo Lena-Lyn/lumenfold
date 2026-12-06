@@ -127,6 +127,7 @@ class PreparedPromptAccess {
 public:
     [[nodiscard]] static const PreparedPromptData& view(const PreparedPrompt& prompt);
     [[nodiscard]] static PreparedPromptData take(PreparedPrompt&& prompt);
+    [[nodiscard]] static PreparedPrompt make(PreparedPromptData data);
 };
 
 } // namespace sinfer::family

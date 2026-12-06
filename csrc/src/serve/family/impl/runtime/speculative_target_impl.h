@@ -5,6 +5,7 @@
 #include "api/ops/lora_store.h"
 #include "api/ops/speculative_round.h"
 #include "family/impl/runtime/dspark_round.h"
+#include "ops/linear/w8/cert_w8_head.h"
 
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS::schedule {
 
@@ -21,6 +22,9 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
     }
     {
         ops::ScopedLoraColumns adapter(frame.lora_columns);
+        ops::ScopedCertW8Head cert_head(
+            frame.sampling,
+            execution.model.geometry.token_domain, frame.lanes.ne[0], frame.ids.ne[0]);
         if (mixed_target) {
             mixed_target(card, frame, envelope);
         } else if (frame.feature_sink != nullptr) {
