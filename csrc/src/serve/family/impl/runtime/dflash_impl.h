@@ -416,9 +416,9 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
         const auto context_roots =
             workspace_recipe::dflash_context(state.execution.work, columns, config);
         Tensor projected = context_roots.projected;
-        dflash_q4_linear(features.view({config.feature_rows, columns}),
-                         state.execution.model.dflash->feature_projection, projected,
-                         state.execution.device.stream);
+        ops::linear(features.view({config.feature_rows, columns}),
+                    state.execution.model.dflash->feature_projection, projected,
+                    state.execution.device.stream);
         Tensor context = context_roots.normalized;
         ops::rmsnorm(projected, state.execution.model.dflash->context_norm, config.rms_epsilon,
                      false, context, state.execution.device.stream);
@@ -444,19 +444,14 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                 layer_roots.value.view({config.head_dim, config.kv_heads, layer_columns});
             Tensor key_flat   = key_raw.view({config.kv_size(), layer_columns});
             Tensor value_flat = value.view({config.kv_size(), layer_columns});
-            if (ops::lora_active() ||
-                !ops::detail::w8_q4_pair_launch(layer_context, weight.context_key,
-                                                weight.context_value, key_flat, value_flat,
-                                                state.execution.device.stream)) {
-                if (config.kv_size() == 1024 && (config.hidden == 5120 ||
-                    (config.hidden == 2048 && config.query_size() == 4096))) {
-                    ops::linear_pair(layer_context, weight.context_key, weight.context_value, key_flat,
-                                     value_flat, state.execution.device.stream);
-                } else {
-                    ops::linear_projections(layer_context, {{weight.context_key, key_flat},
-                                                            {weight.context_value, value_flat}},
-                                            nullptr, state.execution.device.stream);
-                }
+            if (config.kv_size() == 1024 && (config.hidden == 5120 ||
+                (config.hidden == 2048 && config.query_size() == 4096))) {
+                ops::linear_pair(layer_context, weight.context_key, weight.context_value, key_flat,
+                                 value_flat, state.execution.device.stream);
+            } else {
+                ops::linear_projections(layer_context, {{weight.context_key, key_flat},
+                                                        {weight.context_value, value_flat}},
+                                        nullptr, state.execution.device.stream);
             }
             Tensor key = layer_roots.key.view({config.head_dim, config.kv_heads, layer_columns});
             ops::rmsnorm(key_raw, weight.key_norm, config.rms_epsilon, false, key,
@@ -671,8 +666,8 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                         state.execution.model.optimized_proposal->token_ids.data),
                     state.execution.model.geometry.draft_vocab, state.execution.device.stream);
             }
-            dflash_q4_linear(proposal_hidden, state.execution.model.dflash->selector_projection,
-                             selector.hidden, state.execution.device.stream);
+            ops::linear(proposal_hidden, state.execution.model.dflash->selector_projection,
+                        selector.hidden, state.execution.device.stream);
             DraftDistViews dist{};
             if (dflash_sampled_drafts_enabled() && out_dist_ids != nullptr && out_dist_probs != nullptr &&
                 out_chosen_prob != nullptr && frame.sampling != nullptr) {

@@ -31,6 +31,7 @@
 #include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear/fp8/fp8_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_cublaslt.h"
+#include "ops/linear/w8a8/w4fp4_plane.h"
 #include "api/types.h"
 #include "core/device.h"
 #include "core/device_footprint.h"
@@ -43,6 +44,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <compare>
@@ -138,8 +140,42 @@ public:
     // The startup precapture is done: pin what it captured and budget everything after.
     void finish_startup() noexcept {
         for (auto& [key, entry] : buckets_) { entry.pinned = true; }
-        lazy_bytes_ = 0;
-        startup_    = false;
+        lazy_bytes_          = 0;
+        startup_             = false;
+        startup_dflash_sink_ = nullptr;
+    }
+
+    // DFlash sink staged during startup precapture (`DFlashFeatureSink*` as opaque `void*`
+    // because `PrefillGraphFamily` lives outside per-target `SINFER_FAMILY_RUNTIME_NS`).
+    // Cleared automatically on `finish_startup()`.
+    void set_startup_dflash_sink(void* sink) noexcept { startup_dflash_sink_ = sink; }
+    [[nodiscard]] void* startup_dflash_sink() const noexcept { return startup_dflash_sink_; }
+
+    // Per-capture parameters threaded from try_prefill_graph_chunk / precapture_prefill_graphs
+    // into prefill_graph_window without altering TextContext's header declarations.
+    void set_capture_context(std::uint32_t context_band, void* sink) noexcept {
+        capture_context_band_ = context_band;
+        capture_dflash_sink_  = sink;
+    }
+    [[nodiscard]] std::uint32_t capture_context_band() const noexcept {
+        return capture_context_band_;
+    }
+    [[nodiscard]] void* capture_dflash_sink() const noexcept { return capture_dflash_sink_; }
+
+    // Context-length bands for prefill graphs so short and medium prompts do not inherit
+    // full-kv_capacity QSA tile unrolls. 2048 stays within qsa_selection_is_dense, skipping
+    // QSA select and tile-union completely.
+    [[nodiscard]] static constexpr std::uint32_t
+    prefill_context_band_for(std::uint32_t visible_tokens, std::uint32_t kv_capacity) noexcept {
+        constexpr std::array<std::uint32_t, 4> kBands{2048U, 32768U, 131072U, 262144U};
+        for (const std::uint32_t band : kBands) {
+            if (band <= kv_capacity && visible_tokens <= band) { return band; }
+        }
+        return kv_capacity;
+    }
+
+    [[nodiscard]] std::uint32_t context_band_for(std::uint32_t visible_tokens) const noexcept {
+        return prefill_context_band_for(visible_tokens, kv_capacity_);
     }
 
     // Staging the host fills before every replay (and before capture).
@@ -179,11 +215,15 @@ public:
         // launches the adapter-capable ones. They are different graphs of the same shape, so
         // the flavor is part of the key. Always false on an engine without adapters.
         bool base = false;
+        bool dflash_tap = false;
+        std::uint32_t context_band = 0;
         auto operator<=>(const Key&) const = default;
     };
 
-    [[nodiscard]] static Key prefill_key(std::int32_t chunk_bucket) noexcept {
-        return {false, chunk_bucket, 0, 0, ops::lora_base_round()};
+    [[nodiscard]] static Key prefill_key(std::int32_t chunk_bucket,
+                                         std::uint32_t context_band = 0,
+                                         bool dflash_tap            = false) noexcept {
+        return {false, chunk_bucket, 0, 0, ops::lora_base_round(), dflash_tap, context_band};
     }
 
     [[nodiscard]] static Key mixed_key(std::int32_t chunk_bucket,
@@ -192,7 +232,7 @@ public:
         // The captured chunk width and decode envelope are independent. Keep
         // their full values and the graph kind rather than overlapping bit fields.
         // `band` is the ordinary profile's index, not its shared topology class.
-        return {true, chunk_bucket, batch_bucket, band, ops::lora_base_round()};
+        return {true, chunk_bucket, batch_bucket, band, ops::lora_base_round(), false, 0};
     }
     // Round the decode batch up to the next multiple of 8, never past the
     // concurrency ceiling. The bucket must be >= the real row count: a bucket
@@ -233,8 +273,8 @@ public:
         }
         if (!startup_ && !admit_lazy_capture(key, now)) { return nullptr; }
         if (log_enabled()) {
-            std::fprintf(stderr, "prefill-graph: capturing %s chunk %d batch %d band %d%s\n",
-                         key.mixed ? "mixed" : "prefill", key.chunk, key.batch, key.band,
+            std::fprintf(stderr, "prefill-graph: capturing %s chunk %d batch %d band %d ctx %u%s\n",
+                         key_kind(key), key.chunk, key.batch, key.band, key.context_band,
                          key.base ? " (base round)" : "");
         }
         try {
@@ -247,6 +287,9 @@ public:
             ops::detail::bf16_cublaslt_prewarm();
             ops::detail::fp8_cublaslt_prewarm();
             ops::detail::nvfp4_cublaslt_prewarm();
+            if (ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4) {
+                (void)ops::detail::w4fp4_alpha_one();
+            }
 
             // Sampled after the prewarm, whose workspaces are not this graph's. KV the
             // elastic cache maps or unmaps meanwhile is not either.
@@ -280,9 +323,9 @@ public:
             }
             if (log_enabled()) {
                 std::fprintf(stderr,
-                             "prefill-graph: captured %s chunk %d batch %d band %d: %.1f MiB "
+                             "prefill-graph: captured %s chunk %d batch %d band %d ctx %u: %.1f MiB "
                              "(%zu graphs, %.1f MiB, %.1f of %.1f MiB after startup)\n",
-                             key.mixed ? "mixed" : "prefill", key.chunk, key.batch, key.band,
+                             key_kind(key), key.chunk, key.batch, key.band, key.context_band,
                              mib(bytes), buckets_.size(), mib(graph_bytes_), mib(lazy_bytes_),
                              mib(lazy_budget_bytes_));
             }
@@ -291,9 +334,10 @@ public:
             // An op that refuses to run under a capture (an untuned width, a lazy allocation)
             // is the engine's fault, not the device's: no flag or smaller budget fixes it.
             std::fprintf(stderr,
-                         "prefill-graph: capture of the %s graph for chunk %d batch %d band %d "
+                         "prefill-graph: capture of the %s graph for chunk %d batch %d band %d ctx %u "
                          "failed: %s\nThis is an engine fault, not a memory shortfall.\n",
-                         key.mixed ? "mixed" : "prefill", key.chunk, key.batch, key.band, error.what());
+                         key_kind(key), key.chunk, key.batch, key.band, key.context_band,
+                         error.what());
             std::fflush(stderr);
             std::_Exit(EXIT_FAILURE);
         } catch (const std::exception& error) {
@@ -310,7 +354,7 @@ public:
             // there, so reaching here means something outside that accounting
             // took the memory.
             std::fprintf(stderr,
-                         "prefill-graph: capture of the %s graph for chunk %d batch %d band %d "
+                         "prefill-graph: capture of the %s graph for chunk %d batch %d band %d ctx %u "
                          "failed: %s\n"
                          "Prefill graphs held %.1f MiB in %zu graphs (%.1f MiB of a %.1f MiB "
                          "budget captured after startup; the largest took %.1f MiB) with "
@@ -319,7 +363,7 @@ public:
                          "Re-run with --enforce-eager to serve without them, or lower "
                          "--max-num-seqs / --kv-capacity / LUMENFOLD_PREFILL_GRAPH_BUDGET_MIB "
                          "to leave room.\n",
-                         key.mixed ? "mixed" : "prefill", key.chunk, key.batch, key.band,
+                         key_kind(key), key.chunk, key.batch, key.band, key.context_band,
                          error.what(), mib(graph_bytes_), buckets_.size(), mib(lazy_bytes_),
                          mib(lazy_budget_bytes_), mib(largest_capture_bytes_),
                          mib(device_budget_free_bytes(device_.device)));
@@ -371,9 +415,9 @@ private:
         if (victim == buckets_.end()) { return false; }
         const std::size_t bytes = victim->second.bytes;
         if (log_enabled()) {
-            std::fprintf(stderr, "prefill-graph: evicting %s chunk %d batch %d band %d (%.1f MiB)\n",
-                         victim->first.mixed ? "mixed" : "prefill", victim->first.chunk,
-                         victim->first.batch, victim->first.band, mib(bytes));
+            std::fprintf(stderr, "prefill-graph: evicting %s chunk %d batch %d band %d ctx %u (%.1f MiB)\n",
+                         key_kind(victim->first), victim->first.chunk, victim->first.batch,
+                         victim->first.band, victim->first.context_band, mib(bytes));
         }
         // An executable still in flight is freed when its launch completes.
         buckets_.erase(victim);
@@ -407,12 +451,12 @@ private:
         if (log_enabled() || !refusal_reported_) {
             refusal_reported_ = true;
             std::fprintf(stderr,
-                         "prefill-graph: not capturing the %s graph for chunk %d batch %d band %d: "
+                         "prefill-graph: not capturing the %s graph for chunk %d batch %d band %d ctx %u: "
                          "graphs captured after startup hold %.1f of a %.1f MiB budget, the next "
                          "needs about %.1f MiB, and %.1f MiB of the device is free. Rounds of shapes "
                          "without a graph run eagerly until older graphs go idle; "
                          "LUMENFOLD_PREFILL_GRAPH_BUDGET_MIB sets the budget.\n",
-                         key.mixed ? "mixed" : "prefill", key.chunk, key.batch, key.band,
+                         key_kind(key), key.chunk, key.batch, key.band, key.context_band,
                          mib(lazy_bytes_), mib(lazy_budget_bytes_), mib(estimate),
                          mib(device_available_bytes()));
             std::fflush(stderr);
@@ -420,10 +464,18 @@ private:
         return false;
     }
 
+    [[nodiscard]] static const char* key_kind(const Key& key) noexcept {
+        if (key.mixed) { return "mixed"; }
+        return key.dflash_tap ? "prefill+dflash" : "prefill";
+    }
+
     DeviceContext& device_;
     std::int32_t prefill_chunk_;
     std::uint32_t kv_capacity_;
     std::int32_t scratch_state_slot_;
+    void* startup_dflash_sink_          = nullptr;
+    std::uint32_t capture_context_band_ = 0;
+    void* capture_dflash_sink_          = nullptr;
 
     std::int32_t* ids_staging_          = nullptr;
     PrefillGraphIngress* ingress_staging_ = nullptr;

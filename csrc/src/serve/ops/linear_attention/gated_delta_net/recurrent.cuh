@@ -67,6 +67,7 @@ __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], __
 
 // `static`: a non-template kernel defined in a header has external linkage, so a second
 // translation unit including this file collides with the first at link time -- which is what
+// Here for the same reason `kda_recurrent_kernel` sits in kimi_delta_net/recurrent.cu: `recurrent_fp32_kernel`
 // happened the moment the Kimi delta rule reused these lane helpers. Every other kernel here is
 // a template and already has the linkage a header needs.
 static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
@@ -84,8 +85,6 @@ static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const std::uint32_t dqk_base = static_cast<std::uint32_t>(lane * kQkPerLane);
 
     float* state_h = ssm_state + static_cast<std::int64_t>(h_v) * kStateDim * kStateDim;
-
-    pdl::wait_for_dependencies();
 
     __align__(16) float s_tile[kDvPerWarp][kQkPerLane];
 #pragma unroll
@@ -144,7 +143,6 @@ static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
         }
     }
 
-    pdl::trigger_dependents();
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
         store_qk_lane(s_tile[r], state_h + static_cast<std::int64_t>(dv_base + r) * kStateDim,
@@ -346,14 +344,16 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const GdnStateStorage* read_h =
         state_read + static_cast<std::int64_t>(h_v) * kStateDim * kStateDim;
 
-    pdl::wait_for_dependencies();
-
+    // Prefetch the persistent recurrent state tile before waiting on the preceding
+    // conv/projection producer (`causal_conv1d`), which never touches `state_read`.
     __align__(16) float state[kDvPerWarp][kQkPerLane];
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
         load_qk_lane(state[r], read_h + static_cast<std::int64_t>(dv_base + r) * kStateDim,
                      dqk_base);
     }
+
+    pdl::wait_for_dependencies();
 
     RawQkLane key = load_raw_qk_lane(k + static_cast<std::int64_t>(h_qk) * kStateDim, dqk_base);
     normalize_qk_lane<NormalizeQK>(key.value, lane);
@@ -818,7 +818,7 @@ struct FoldAccess {
     }
 };
 
-template <RecurrentMode Mode, bool NormalizeInputs, class Access>
+template <RecurrentMode Mode, bool NormalizeInputs, bool WaitPdl = false, class Access>
 __device__ __forceinline__ void recurrent_bf16_body(const Access& access,
                                                     const RecurrentCoordinates& coord,
                                                     std::int32_t width, std::int32_t valid) {
@@ -829,6 +829,8 @@ __device__ __forceinline__ void recurrent_bf16_body(const Access& access,
         }
     }
 
+    // Load initial state tile before waiting on the upstream conv/projection producer (`conv1d`
+    // only writes conv_states and q/k/v, never `ssm_states`).
     const GdnStateStorage* initial = access.state_read_base(coord);
     __align__(16) float state[kDvPerWarp][kQkPerLane];
 #pragma unroll
@@ -836,6 +838,7 @@ __device__ __forceinline__ void recurrent_bf16_body(const Access& access,
         load_qk_lane(state[r], initial + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
                      coord.dqk_base);
     }
+    if constexpr (WaitPdl) { pdl::wait_for_dependencies(); }
     if constexpr (Mode == RecurrentMode::Record) { access.fold_pending(coord, state); }
 
     RawQkLane key = load_raw_qk_lane(access.key_ptr(coord, 0), coord.dqk_base);
@@ -885,23 +888,22 @@ __device__ __forceinline__ void recurrent_bf16_body(const Access& access,
     }
 }
 
-template <bool NormalizeInputs, bool Batched, bool Masked, ForgetGate Gate = ForgetGate::Scalar>
+template <bool NormalizeInputs, bool Batched, bool Masked, ForgetGate Gate = ForgetGate::Scalar,
+          bool WaitPdl = true>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     recurrent_snapshot_kernel(SnapshotAccess<Batched, Masked, Gate> access) {
     static_assert(!Masked || Batched);
-    pdl::wait_for_dependencies();
     const RecurrentCoordinates coord = access.coordinates();
-    recurrent_bf16_body<RecurrentMode::Snapshot, NormalizeInputs>(access, coord, access.width,
-                                                                  access.active_columns(coord));
+    recurrent_bf16_body<RecurrentMode::Snapshot, NormalizeInputs, WaitPdl>(
+        access, coord, access.width, access.active_columns(coord));
 }
 
-template <bool Masked, ForgetGate Gate = ForgetGate::Scalar>
+template <bool Masked, ForgetGate Gate = ForgetGate::Scalar, bool WaitPdl = false>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     recurrent_record_kernel(RecordAccess<Masked, Gate> access) {
-    pdl::wait_for_dependencies();
     const RecurrentCoordinates coord = access.coordinates();
-    recurrent_bf16_body<RecurrentMode::Record, true>(access, coord, access.width,
-                                                     access.active_columns(coord));
+    recurrent_bf16_body<RecurrentMode::Record, true, WaitPdl>(access, coord, access.width,
+                                                              access.active_columns(coord));
 }
 
 /// Where a resolved round's accepted transitions wait for the lane's next verify.
@@ -922,8 +924,6 @@ struct StashAccess {
 /// `static` for the reason recurrent_fp32_kernel gives: the Kimi delta rule includes this file.
 static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     replay_stash_kernel(const __grid_constant__ StashAccess access) {
-    pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const FoldAccess<>& records      = access.records;
     const RecurrentCoordinates coord = records.coordinates();
     const std::int32_t commit        = records.active_columns(coord);
@@ -961,10 +961,9 @@ static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 template <ForgetGate Gate = ForgetGate::Scalar>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     recurrent_fold_kernel(const __grid_constant__ FoldAccess<Gate> access) {
-    pdl::wait_for_dependencies();
     const RecurrentCoordinates coord = access.coordinates();
-    recurrent_bf16_body<RecurrentMode::Fold, true>(access, coord, access.width,
-                                                   access.active_columns(coord));
+    recurrent_bf16_body<RecurrentMode::Fold, true, false>(access, coord, access.width,
+                                                          access.active_columns(coord));
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net

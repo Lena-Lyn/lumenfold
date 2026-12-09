@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
         if (!nvfp4_device("sparse_moe nvfp4 small-T")) { return 77; }
         constexpr std::array<std::int32_t, 7> tokens{{1, 2, 4, 15, 16, 17, 31}};
         const CodecProfile profile{"nvfp4 small-T crossover", QType::NVFP4,
-                                   QType::NVFP4, tokens, true, 16};
+                                   QType::NVFP4, tokens, true, sinfer::ops::kSparseMoeTrtllmMinTokens};
         return qwen36::run_profile(profile) ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--prefill-warp-skew") {

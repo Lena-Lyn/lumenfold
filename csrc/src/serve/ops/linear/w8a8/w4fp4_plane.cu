@@ -13,7 +13,10 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 namespace sinfer::ops::detail {
@@ -304,7 +307,9 @@ struct DeviceState {
     std::unique_ptr<DeviceArena> alpha_one;
 };
 struct PlaneState : DevicePlaneStates<DeviceState> {
-    std::atomic<PrefillQuantMode> mode{PrefillQuantMode::Fp8};
+    // -1: unset (defaults to Fp4 on sm_12x when plane derivation is enabled);
+    //  0: explicit PrefillQuantMode::Fp8; 1: explicit PrefillQuantMode::Fp4.
+    std::atomic<int> mode{-1};
 };
 PlaneState& plane_state() { return engine_slot<PlaneState>(); }
 DeviceState& device_state() { return plane_state().current(); }
@@ -319,9 +324,30 @@ constexpr std::size_t align16(std::size_t bytes) noexcept {
 
 } // namespace
 
-void w8_prefill_quant_set_mode(PrefillQuantMode mode) noexcept { g_mode = mode; }
+void w8_prefill_quant_set_mode(PrefillQuantMode mode) noexcept {
+    g_mode.store(static_cast<int>(mode), std::memory_order_release);
+}
 
-PrefillQuantMode w8_prefill_quant_mode() noexcept { return g_mode; }
+PrefillQuantMode w8_prefill_quant_mode() noexcept {
+    const int explicit_mode = g_mode.load(std::memory_order_acquire);
+    if (explicit_mode >= 0) {
+        return static_cast<PrefillQuantMode>(explicit_mode);
+    }
+    if (!w8fp8_plane_enabled()) {
+        return PrefillQuantMode::Fp8;
+    }
+    if (const char* raw_a16 = std::getenv("LUMENFOLD_QWEN4_PREFILL_A16");
+        raw_a16 != nullptr && raw_a16[0] != '\0' && std::strcmp(raw_a16, "0") != 0) {
+        return PrefillQuantMode::Fp8;
+    }
+    if (const char* env_mode = std::getenv("LUMENFOLD_PREFILL_QUANT");
+        env_mode != nullptr && env_mode[0] != '\0') {
+        if (std::string_view(env_mode) != "fp4") { return PrefillQuantMode::Fp8; }
+    }
+    const int cc = w8_device_compute_capability();
+    return (cc / 10 >= 12 && fp4_tensor_cores(cc)) ? PrefillQuantMode::Fp4
+                                                  : PrefillQuantMode::Fp8;
+}
 
 std::size_t w4fp4_plane_bytes() noexcept {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -332,7 +358,7 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     // The fp4 profile needs the sm_12x block-scale mma (and the W4 decode
     // path is gated with it): a device this build carries FP4 cubins for.
     if (!fp4_tensor_cores(w8_device_compute_capability())) { return {nullptr, nullptr, nullptr, nullptr}; }
-    if (!w8fp8_plane_enabled() || g_mode != PrefillQuantMode::Fp4 ||
+    if (!w8fp8_plane_enabled() || w8_prefill_quant_mode() != PrefillQuantMode::Fp4 ||
         weight.qtype != QType::W8G32_F16S || weight.layout != QuantLayout::RowSplit ||
         weight.scale_dtype != DType::FP16 || weight.group != 32 || weight.qdata == nullptr ||
         weight.scales == nullptr || (weight.k % 256) != 0 ||
@@ -365,7 +391,8 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     const std::size_t sf_bytes      = static_cast<std::size_t>(weight.n) * (weight.k / 16);
     const std::size_t sf_atom_bytes = w4fp4_sf_atom_bytes(weight.n, weight.k);
     const std::size_t scale_bytes   = static_cast<std::size_t>(weight.n) * sizeof(float);
-    const std::size_t total         = code_bytes + sf_bytes + sf_atom_bytes + scale_bytes;
+    const std::size_t total         = w4fp4_plane_payload_bytes(weight.n, weight.k);
+    const std::size_t footprint     = w4fp4_plane_footprint_bytes(weight.n, weight.k);
 
     std::size_t free_bytes = 0, total_bytes = 0;
     const auto fail = [&] {
@@ -375,7 +402,7 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     };
     if (!budgeted_mem_get_info(free_bytes, total_bytes) || free_bytes < 2 * total) { return fail(); }
     PlaneEntry entry;
-    entry.storage = try_plane_storage(total + 3 * 256);
+    entry.storage = try_plane_storage(footprint);
     if (!entry.storage) { return fail(); }
     entry.codes = static_cast<std::uint8_t*>(entry.storage->alloc_bytes(code_bytes).data);
     entry.sf = static_cast<std::uint8_t*>(entry.storage->alloc_bytes(sf_bytes).data);

@@ -490,12 +490,22 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
     // LUMENFOLD_ELASTIC_KV_RESERVE=N: granules kept mapped ahead of demand (0 maps on
     // demand only, every emptied granule going straight back) -- a bisection knob.
+    const std::uint32_t elastic_reserve = [] {
+        const char* raw = std::getenv("LUMENFOLD_ELASTIC_KV_RESERVE");
+        return raw != nullptr && *raw != '\0' ? static_cast<std::uint32_t>(std::atoi(raw)) : 1U;
+    }();
     const PagedKVElasticOptions elastic_kv{
         .device           = device.device,
         .fence_stream     = device.stream,
-        .reserve_granules = [] {
-            const char* raw = std::getenv("LUMENFOLD_ELASTIC_KV_RESERVE");
-            return raw != nullptr && *raw != '\0' ? static_cast<std::uint32_t>(std::atoi(raw)) : 1U;
+        .reserve_granules = elastic_reserve,
+        // Retain recently freed granules warm (within cap and headroom) so back-to-back
+        // requests do not trigger cuMemUnmap/cuMemCreate storms on WSL2 /dev/dxg.
+        .warm_granules    = [&] {
+            if (elastic_reserve == 0U) { return 0U; }
+            const char* raw = std::getenv("LUMENFOLD_ELASTIC_KV_WARM_GRANULES");
+            return raw != nullptr && *raw != '\0'
+                       ? static_cast<std::uint32_t>(std::atoi(raw))
+                       : 64U;
         }(),
         // Overcommit gate headroom: what stays free for lazily captured graphs and workspace
         // growth. A capture that cannot instantiate is fatal, so this errs large.
@@ -1232,7 +1242,9 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         // state — the "capital of France in a primes answer" blends, and (through an eager
         // mixed continuation reading the lane slot instead) the invalid-UTF-8 crashes.
         const bool prefill_uses_graph = prefill_graphs.has_value() &&
-                                        (speculative_backend == SpeculativeBackend::None || request_plan.target_only) &&
+                                        (speculative_backend == SpeculativeBackend::None ||
+                                         (speculative_backend == SpeculativeBackend::DFlash && !pipeline_stage()) ||
+                                         request_plan.target_only) &&
                                         !request_plan.gpu_prefix && !request_plan.save_gpu_prefix &&
                                         !request_plan.vision && !request_plan.prepare_mtp && !prompt.has_media() &&
                                         base < prompt_tokens;
@@ -2068,16 +2080,30 @@ void ProgramImplCore::release_ended_sequence(SequenceState& sequence) noexcept {
     sequence.prefix_identity.clear();
     sequence.ledger_frontier    = 0;
     sequence.execution_frontier = 0;
+    // Avoid stalling active concurrent decode rounds with glibc malloc_trim(0) /
+    // cudaMemPoolTrimTo when other lanes are still in flight; trim once the engine goes idle.
+    bool any_other_busy = false;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (lane == sequence.lane) { continue; }
+        const Lifecycle state = requests[lane].lifecycle;
+        if (state == Lifecycle::Prefilling || state == Lifecycle::Active ||
+            state == Lifecycle::Pending) {
+            any_other_busy = true;
+            break;
+        }
+    }
+    if (!any_other_busy) {
 #if defined(__linux__)
-    // glibc keeps the request's freed heap in the arena, so RSS stays high after
-    // the KV and the spill buffers are gone. Give that unused heap back.
-    malloc_trim(0);
+        // glibc keeps the request's freed heap in the arena, so RSS stays high after
+        // the KV and the spill buffers are gone. Give that unused heap back.
+        malloc_trim(0);
 #endif
-    // The caching allocator keeps the request's device-side scratch in the
-    // process as well. Trim the default pool back to the OS.
-    cudaMemPool_t pool = nullptr;
-    if (cudaDeviceGetDefaultMemPool(&pool, device.device) == cudaSuccess && pool != nullptr) {
-        cudaMemPoolTrimTo(pool, 0);
+        // The caching allocator keeps the request's device-side scratch in the
+        // process as well. Trim the default pool back to the OS.
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, device.device) == cudaSuccess && pool != nullptr) {
+            cudaMemPoolTrimTo(pool, 0);
+        }
     }
 }
 
@@ -2782,9 +2808,25 @@ void ProgramImplCore::prepare_graphs() {
                 : batch_capacity;
         const bool dflash_include_zero =
             adaptive_dflash.has_value() || (!dspark && spec_batch_limit < batch_capacity);
+        const auto dflash_pair_reachable = [&](std::uint32_t window, std::uint32_t batch_size) {
+            if (dspark || pipeline_stage()) { return true; }
+            if (window == 0U) { return batch_size > spec_batch_limit; }
+            if (batch_size > spec_batch_limit) { return false; }
+            if (!adaptive_dflash) { return window == draft_window; }
+            if (batch_size <= 2U) { return window == draft_window; }
+            return window >= std::min(3U, draft_window);
+        };
         for (auto window : dflash_draft_windows(draft_window, dflash_include_zero, dspark)) {
-            bind_dflash_window(window);
             const std::uint32_t window_max_batch = window == 0 ? batch_capacity : spec_batch_limit;
+            bool any_batch_reachable = false;
+            for (std::uint32_t b = 1; b <= window_max_batch; ++b) {
+                if (dflash_pair_reachable(window, b)) {
+                    any_batch_reachable = true;
+                    break;
+                }
+            }
+            if (!any_batch_reachable) { continue; }
+            bind_dflash_window(window);
             const auto batch_one_profiles = dflash_graph_profiles(capacity, window, 1);
             validate_graph_profiles(batch_one_profiles, capacity - 1, "DFlash");
             schedule::DFlashBatchContext dflash_state{
@@ -2812,6 +2854,7 @@ void ProgramImplCore::prepare_graphs() {
                 DecodeGraphFamily& graphs = dflash_graphs[window].of(base_round);
                 graphs.profiles.reserve(batch_one_profiles.size() * window_max_batch);
                 for (std::uint32_t batch_size = 1; batch_size <= window_max_batch; ++batch_size) {
+                    if (!dflash_pair_reachable(window, batch_size)) { continue; }
                     const auto planned_profiles =
                         batch_size == 1 ? batch_one_profiles
                                         : dflash_graph_profiles(capacity, window, batch_size);
@@ -2884,11 +2927,22 @@ void ProgramImplCore::prepare_graphs() {
         const bool dflash_include_zero =
             adaptive_dflash.has_value() || (!dspark && spec_batch_limit < batch_capacity);
         for (auto window : dflash_draft_windows(draft_window, dflash_include_zero, dspark)) {
+            bool any_captured = false;
+            for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+                if (!dflash_graphs[window].of(kRoundFlavors[flavor]).profiles.empty()) {
+                    any_captured = true;
+                    break;
+                }
+            }
+            if (!any_captured) { continue; }
             bind_dflash_window(window);
             for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
-                instantiate_graph_family(dflash_graphs[window].of(kRoundFlavors[flavor]),
-                                         flavor == 0 ? "DFlash" : "DFlash base", device,
-                                         prepare_representative);
+                DecodeGraphFamily& graphs = dflash_graphs[window].of(kRoundFlavors[flavor]);
+                if (!graphs.profiles.empty()) {
+                    instantiate_graph_family(graphs,
+                                             flavor == 0 ? "DFlash" : "DFlash base", device,
+                                             prepare_representative);
+                }
             }
         }
         bind_dflash_window(draft_window);
@@ -3037,11 +3091,26 @@ void ProgramImplCore::prepare_graphs() {
                 if (held) { ops::lora_clear_round(); }
             }
         } lora_capture(static_cast<std::int32_t>(effective_chunk), device.stream);
+        const bool use_dflash_startup_sink =
+            speculative_backend == SpeculativeBackend::DFlash && dflash.has_value() && !pipeline_stage();
+        schedule::DFlashFeatureSink startup_sink{};
+        if (use_dflash_startup_sink) {
+            startup_sink.features        = &dflash->prefill_features;
+            startup_sink.positions       = &dflash->prefill_positions;
+            startup_sink.layers          = model.geometry.dflash.target_layers();
+            startup_sink.stage           = stage;
+            startup_sink.stream          = device.stream;
+            startup_sink.consume_prefill = [](const Tensor&, const Tensor&, bool) {};
+        }
         const auto warm_prefill = [&] {
             const std::vector<int> warm_ids(static_cast<std::size_t>(effective_chunk), 0);
-            const schedule::PrefillChunkResult warm = capture_card.prefill_chunk(
-                std::span<const int>(warm_ids), 0,
-                static_cast<std::uint32_t>(effective_chunk), false);
+            const schedule::PrefillChunkResult warm =
+                use_dflash_startup_sink
+                    ? capture_card.prefill_chunk(std::span<const int>(warm_ids), 0,
+                                                 static_cast<std::uint32_t>(effective_chunk), false,
+                                                 startup_sink)
+                    : capture_card.prefill_chunk(std::span<const int>(warm_ids), 0,
+                                                 static_cast<std::uint32_t>(effective_chunk), false);
             if (warm.processed_tokens == 0) {
                 throw std::logic_error("prefill graph warmup chunk made no progress");
             }
@@ -3065,11 +3134,22 @@ void ProgramImplCore::prepare_graphs() {
         // #228 put on graphs captured while serving, so an adapter-serving engine
         // starts with the graph memory it always had and a bucket that does not
         // fit runs the eager base body.
+        if (use_dflash_startup_sink) {
+            prefill_graphs->set_startup_dflash_sink(&startup_sink);
+        }
         capture_card.set_prefill_graph_family(&*prefill_graphs);
         capture_card.precapture_prefill_graphs(effective_chunk);
         device.synchronize();
         work.reset();
+        prefill_graphs->set_startup_dflash_sink(nullptr);
         prefill_graphs->finish_startup();
+        if (use_dflash_startup_sink) {
+            CUDA_CHECK(cudaMemsetAsync(dflash->prefill_features.data, 0,
+                                       dflash->prefill_features.bytes(), device.stream));
+            CUDA_CHECK(cudaMemsetAsync(dflash->prefill_positions.data, 0,
+                                       dflash->prefill_positions.bytes(), device.stream));
+            device.synchronize();
+        }
         trace_memory_phase("prefill graphs captured");
     }
 

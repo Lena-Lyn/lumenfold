@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/kernel/sampling_device.cuh"
 
 #include <cuda_bf16.h>
@@ -150,11 +151,18 @@ __global__ void __launch_bounds__(256)
     const auto offer = [&](float value, int row) {
         dflash2::insert(values, ids, value != value ? -INFINITY : value, row);
     };
+    pdl::wait_for_dependencies();
     // Eight rows a load when a column starts on 16 bytes; the tail and odd heights go one by one.
     const int vector_end = (rows % 8 == 0) ? (domain / 8) * 8 : 0;
     for (int row = static_cast<int>(threadIdx.x) * 8; row < vector_end; row += 256 * 8) {
-        const uint4 packed = *reinterpret_cast<const uint4*>(source + row);
+        const uint4 packed = __ldcg(reinterpret_cast<const uint4*>(source + row));
         const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
+        const float min_v  = values[MaxK - 1];
+        if (min_v > -INFINITY) {
+            const float2 m = __bfloat1622float2(
+                __hmax2(__hmax2(pairs[0], pairs[1]), __hmax2(pairs[2], pairs[3])));
+            if (fmaxf(m.x, m.y) < min_v) { continue; }
+        }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float2 pair = __bfloat1622float2(pairs[i]);
@@ -171,49 +179,53 @@ __global__ void __launch_bounds__(256)
         warp_ids[warp][round]    = id;
     });
     __syncthreads();
-    if (warp != 0) return;
+    if (warp == 0) {
 #pragma unroll
-    for (int i = 0; i < MaxK; ++i) {
-        const bool mine = lane < kWarps && i < k;
-        values[i] = mine ? warp_values[lane < kWarps ? lane : 0][i] : -INFINITY;
-        ids[i]    = mine ? warp_ids[lane < kWarps ? lane : 0][i] : INT_MAX;
+        for (int i = 0; i < MaxK; ++i) {
+            const bool mine = lane < kWarps && i < k;
+            values[i]       = mine ? warp_values[lane < kWarps ? lane : 0][i] : -INFINITY;
+            ids[i]          = mine ? warp_ids[lane < kWarps ? lane : 0][i] : INT_MAX;
+        }
+        dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
+            const long long at = static_cast<long long>(column) * k + round;
+            ids_out[at]        = id == INT_MAX ? 0 : id;
+            values_out[at]     = value;
+        });
     }
-    dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
-        const long long at = static_cast<long long>(column) * k + round;
-        ids_out[at]    = id == INT_MAX ? 0 : id;
-        values_out[at] = value;
-    });
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 // Two-pass row-split DFlash2 top-k for wide vocabularies across narrow decode/verify batches
 // (adapted from gpillon/ignis & invergent-ai/surogate, Apache-2.0). Splits each column into
-// kTopKChunks chunks to saturate 170-SM Blackwell SMs without per-launch resets or scratch
-// allocations inside CUDA graphs.
+// adaptive power-of-2 chunks (up to kTopKMaxChunks = 64) to saturate 170-SM Blackwell SMs without
+// per-launch resets or scratch allocations inside CUDA graphs.
 namespace dflash2 {
-constexpr int kTopKChunks     = 32;
-constexpr int kTopKMaxColumns = 256;
+constexpr int kTopKMaxChunks   = 64;
+constexpr int kTopKMaxColumns  = 256;
 constexpr int kTopKChunkStride = 32;
-__device__ float g_chunk_values[kTopKMaxColumns * kTopKChunks * kTopKChunkStride];
-__device__ int g_chunk_ids[kTopKMaxColumns * kTopKChunks * kTopKChunkStride];
+__device__ float g_chunk_values[kTopKMaxColumns * kTopKMaxChunks * kTopKChunkStride];
+__device__ int g_chunk_ids[kTopKMaxColumns * kTopKMaxChunks * kTopKChunkStride];
 __device__ unsigned g_chunk_arrivals[kTopKMaxColumns];
 } // namespace dflash2
 
 template <int MaxK>
 __global__ void __launch_bounds__(256)
     dflash_top_k_split_kernel(const __nv_bfloat16* __restrict__ logits, int rows, int domain, int k,
-                              int* __restrict__ ids_out, float* __restrict__ values_out) {
+                              int chunks, int* __restrict__ ids_out,
+                              float* __restrict__ values_out) {
     constexpr int kWarps = 8;
     __shared__ float warp_values[kWarps][MaxK];
     __shared__ int warp_ids[kWarps][MaxK];
     __shared__ int is_last;
-    const int chunk  = static_cast<int>(blockIdx.x);
-    const int column = static_cast<int>(blockIdx.y);
-    const int warp   = static_cast<int>(threadIdx.x) >> 5;
-    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int chunk             = static_cast<int>(blockIdx.x);
+    const int column            = static_cast<int>(blockIdx.y);
+    const int warp              = static_cast<int>(threadIdx.x) >> 5;
+    const int lane              = static_cast<int>(threadIdx.x) & 31;
     const __nv_bfloat16* source = logits + static_cast<long long>(column) * rows;
-    const int span  = ((domain + dflash2::kTopKChunks - 1) / dflash2::kTopKChunks + 7) / 8 * 8;
-    const int begin = min(domain, chunk * span);
-    const int end   = min(domain, begin + span);
+    const int span              = ((domain + chunks - 1) / chunks + 7) / 8 * 8;
+    const int begin             = min(domain, chunk * span);
+    const int end               = min(domain, begin + span);
 
     float values[MaxK];
     int ids[MaxK];
@@ -225,10 +237,17 @@ __global__ void __launch_bounds__(256)
     const auto offer = [&](float value, int row) {
         dflash2::insert(values, ids, value != value ? -INFINITY : value, row);
     };
+    pdl::wait_for_dependencies();
     const int vector_end = (rows % 8 == 0) ? begin + ((end - begin) / 8) * 8 : begin;
     for (int row = begin + static_cast<int>(threadIdx.x) * 8; row < vector_end; row += 256 * 8) {
-        const uint4 packed = *reinterpret_cast<const uint4*>(source + row);
+        const uint4 packed = __ldcg(reinterpret_cast<const uint4*>(source + row));
         const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
+        const float min_v  = values[MaxK - 1];
+        if (min_v > -INFINITY) {
+            const float2 m = __bfloat1622float2(
+                __hmax2(__hmax2(pairs[0], pairs[1]), __hmax2(pairs[2], pairs[3])));
+            if (fmaxf(m.x, m.y) < min_v) { continue; }
+        }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float2 pair = __bfloat1622float2(pairs[i]);
@@ -253,7 +272,7 @@ __global__ void __launch_bounds__(256)
             ids[i]    = mine ? warp_ids[lane < kWarps ? lane : 0][i] : INT_MAX;
         }
         const long long list =
-            (static_cast<long long>(column) * dflash2::kTopKChunks + chunk) *
+            (static_cast<long long>(column) * dflash2::kTopKMaxChunks + chunk) *
             dflash2::kTopKChunkStride;
         dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
             dflash2::g_chunk_values[list + round] = value;
@@ -264,10 +283,9 @@ __global__ void __launch_bounds__(256)
     if (threadIdx.x == 0) {
         __threadfence();
         const unsigned arrival = atomicAdd(&dflash2::g_chunk_arrivals[column], 1U);
-        is_last = ((arrival % static_cast<unsigned>(dflash2::kTopKChunks)) ==
-                   static_cast<unsigned>(dflash2::kTopKChunks - 1))
-                      ? 1
-                      : 0;
+        const bool last        = (arrival == static_cast<unsigned>(chunks - 1));
+        if (last) { atomicExch(&dflash2::g_chunk_arrivals[column], 0U); }
+        is_last = last ? 1 : 0;
     }
     __syncthreads();
     if (!is_last) { return; }
@@ -278,10 +296,10 @@ __global__ void __launch_bounds__(256)
         ids[i]    = INT_MAX;
     }
     const long long col_base =
-        static_cast<long long>(column) * dflash2::kTopKChunks * dflash2::kTopKChunkStride;
-    for (int idx = static_cast<int>(threadIdx.x); idx < dflash2::kTopKChunks * k; idx += 256) {
-        const int c = idx / k;
-        const int r = idx - c * k;
+        static_cast<long long>(column) * dflash2::kTopKMaxChunks * dflash2::kTopKChunkStride;
+    for (int idx = static_cast<int>(threadIdx.x); idx < chunks * k; idx += 256) {
+        const int c         = idx / k;
+        const int r         = idx - c * k;
         const long long off = col_base + static_cast<long long>(c) * dflash2::kTopKChunkStride + r;
         const float v       = __ldcg(&dflash2::g_chunk_values[off]);
         const int id        = __ldcg(&dflash2::g_chunk_ids[off]);
@@ -292,18 +310,21 @@ __global__ void __launch_bounds__(256)
         warp_ids[warp][round]    = id;
     });
     __syncthreads();
-    if (warp != 0) { return; }
+    if (warp == 0) {
 #pragma unroll
-    for (int i = 0; i < MaxK; ++i) {
-        const bool mine = lane < kWarps && i < k;
-        values[i] = mine ? warp_values[lane < kWarps ? lane : 0][i] : -INFINITY;
-        ids[i]    = mine ? warp_ids[lane < kWarps ? lane : 0][i] : INT_MAX;
+        for (int i = 0; i < MaxK; ++i) {
+            const bool mine = lane < kWarps && i < k;
+            values[i]       = mine ? warp_values[lane < kWarps ? lane : 0][i] : -INFINITY;
+            ids[i]          = mine ? warp_ids[lane < kWarps ? lane : 0][i] : INT_MAX;
+        }
+        dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
+            const long long at = static_cast<long long>(column) * k + round;
+            ids_out[at]        = id == INT_MAX ? 0 : id;
+            values_out[at]     = value;
+        });
     }
-    dflash2::warp_merge(values, ids, k, [&](int round, float value, int id) {
-        const long long at = static_cast<long long>(column) * k + round;
-        ids_out[at]        = id == INT_MAX ? 0 : id;
-        values_out[at]     = value;
-    });
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 inline constexpr int kDFlashSamplePurposeDraft = 5;

@@ -6,7 +6,7 @@
 
 **Lumenfold** 是专为 **NVIDIA Blackwell（RTX 5090，`sm_120a`，CUDA 13.0+）** 与 **Qwen4（`qwen4exp`）混合注意力 MoE 模型**（`Qwen4-35B-A3B-NVFP4` 搭配 `RadixArk/Qwen4-35B-A3B-Dflash2`）打造的 C++/CUDA 专用推理引擎。
 
-不同于通过关闭 `<think>`、锁死 `temperature=0`、静态 `-np` 切槽，或跨 PCIe 流式搬运权重去刷“单路极速榜”的路线，**Lumenfold 从第一天起围绕“个人桌面分布式生产力”构建**：在云端 SOTA 编排中枢调度下，把单张 32 GB RTX 5090 变成支持 **1–16 路动态并发** 的本地 Worker 节点——完整保留 **805,952 tokens 纯显存 NVFP4 KV 池**（实测打通 **`512K` 单路无缓存长上下文**）、**36 GiB 锁页 DDR5 共享前缀/溢出层**，同时开启 **`--vision --offload-vision` 多模态、`<think>` 长思考、Tool Calling 与无损随机采样（`T > 0`）**。
+不同于通过关闭 `<think>`、锁死 `temperature=0`、静态 `-np` 切槽，或跨 PCIe 流式搬运权重去刷“单路极速榜”的路线，**Lumenfold 从第一天起围绕“个人桌面分布式生产力”构建**：在云端 SOTA 编排中枢调度下，把单张 32 GB RTX 5090 变成支持 **1–16 路动态并发** 的本地 Worker 节点——完整保留 **862K–932K tokens 纯显存 NVFP4 KV 池**（实测打通 **`512K` 单路无缓存长上下文**）、**36 GiB 锁页 DDR5 共享前缀/溢出层**，同时开启 **`--vision --offload-vision` 多模态、`<think>` 长思考、Tool Calling 与无损随机采样（`T > 0`）**。
 
 - **架构深度剖析：** [为什么做 Lumenfold：脱离单路跑分的架构取舍（中文）](docs/architecture.zh-CN.md) · [Why Lumenfold Exists: Beyond Single-Stream Benchmarks (EN)](docs/architecture.md)
 
@@ -21,15 +21,15 @@
 ## 核心技术特性与 SM120 硬件优化
 
 ### 1. 纯显存高容量 NVFP4 KV 池与 DDR5 状态虚拟化
-- **SM120 NVFP4 FlashAttention-2 + FP8 QSA 索引器：** 通过 8:1 GQA 共享、硬件 `e2m1x2` 内联反量化以及两级 Group-32 FP8 QSA 稀疏块筛选，将全注意力 KV 页大小从 `614,400 B` 压至 `491,520 B`（每页 64 tokens）。
-- **精确派生平面显存核算（告别 3.4 GiB 虚高扣减）：** 纠正通用层对 `W8G32_F16S` 按 `1.5×` 盲目预估 `4,605 MiB` 的缺陷，实现 `qwen4exp` 主干预填充平面与 DFlash Context 精确计量（实测派生 W8FP8 仅占 `1,222 MiB`，`marlin = 0 MiB`）。在常驻 `20.23 GiB` 权重外，自动解析出 **`805,952` KV tokens**（`12,593` 页，`max_model_len = 780,281`），启动后仍余 **`6.17 GiB` 显存安全缓冲**（全程 `512K` 与 `8×` 压测 **0 抢占、0 扩容拒绝**）。*（如需以预填充速度换取极限近 1M 纯 KV 容量，可设 `LUMENFOLD_QWEN4_PREFILL_A16=1` 关闭 FP8 预填充派生。）*
-- **60 MiB CUDA VMM 弹性平面 + 零静态割槽：** 将 GDN 线性注意力递推态与 DFlash2 局部缓冲隔离进 `60 MiB` CUDA VMM 按需颗粒；在 `--kv-admission ondemand` 下，`1–16` 路动态共享整个显存池。
+- **SM120 NVFP4 FlashAttention-2（`GPack=8` 紧过滤稀疏 Gather）+ FP8 QSA 索引器：** 全注意力 KV 页压至 `491,520 B`（每页 64 tokens）；在稀疏 Prefill 阶段保持 `GPack=8` 8:1 GQA head 共享并在 CTA 共享内存内流式过滤为 8-token 紧并集，搭配 85-split Blackwell 解码注意力与 `>32K` 两级 FP8 QSA 上界剪枝（`kPruneMinBlocks = 8192` + 剪枝感知基数截断）。
+- **SM120 `W4Fp4` 默认预填充与精确派生平面核算：** 在 `sm_120a` 默认走 `W4Fp4` 预填充派生平面并精确核算显存占用，在常驻 `20.23 GiB` 权重外自动解析出 **`862,464` KV tokens**（`--max-num-batched-tokens 4096`）或 **`932,416` KV tokens**（`--max-num-batched-tokens 2048`），启动后仍余 **`~6.0–6.4 GiB` 显存缓冲**（全程 **0 抢占、0 扩容拒绝**）。
+- **O(1) L1 驻留位图页池 + 温热 VMM 颗粒：** 用 24 KiB L1 驻留位图与增量弹性颗粒追踪取代 `194K+` 长度的空闲页线性扫描/排序，并保留 64 颗温热 VMM 颗粒与仅空闲态 `malloc_trim`，彻底消灭批内分配器与 WSL2 VMM 解除映射抖动。
 - **36 GiB 锁页 DDR5 共享前缀与 `ActiveSpill`：** 同仓库/同系统规范在并发 Worker 间物理零拷贝复用（配合 `meet_held` 字节级 BPE 边界锚定），实测 **16K 共享前缀 TTFT 从 `869.33 ms` 骤降至 `47.06 ms`（提速 `18.5×`，完整命中 `16,320` tokens）**。
 
 ### 2. 榨干 RTX 5090 SM120 带宽与计算的内核栈
-- **`AllowA8` 直写 W8FP8 / W4FP4 预填充（`w8a8_gemm_store` + Capture 安全）：** 对主干 `W8` 投影在 `T >= 32` 时直接走列主序直写 W8A8/FP8/FP4 内核，省去 BF16 中间落盘，无缓存冷预填充实测最高 **`22,318 tok/s`（4K）**、**`19,388 tok/s`（16K）**、**`15,620–15,674 tok/s`（31K–32K）**、**`12,730 tok/s`（64K）**。
-- **MoE 宽度拐点、GDN PDL 与 CausalConv1d 修复：** 路由 NVFP4 MoE 在 `T <= 8`（单路 DFlash2）走 `W4A16` 避开 TRT-LLM 启动开销，在 `T >= 9` 自动切换 `TRT-LLM W4A4 PDL`；在 `causal_conv1d.cu` 改用 32 位无符号块索引数学消除 `sm_120a` 编译隐患，并在 GDN 递推/分块内核注入 CUDA 13 `PDL`（Programmatic Dependent Launch）实现 Graph 内流水重叠。
-- **Q4 DFlash2 草稿核 + 零拷贝别名 + GPU `SuffixBatchTracker`：** 5 层 DFlash2 权重量化为 `q4_tile`（`context_key`/`context_value` 对 `query_key_value` 零拷贝别名复用），结合 32 分片 Split Top-K 与设备端 `SuffixBatchTracker` 周期性续写覆写（`--spec-adaptive --full-head-draft`）。
+- **DFlash 特征抽头分档 `PrefillGraphFamily` + `W4Fp4` 预填充：** 覆盖稠密 `128..2048`、宽块 `4096` 以及 `32K/128K/256K` QSA 分档的全图化预填充，结合主干 `W4Fp4` 与共享专家 `AllowA8`，无缓存冷预填充实测高达 **`30,316 tok/s`（4K 峰值）**、**`26,147 tok/s`（8K）**、**`25,732–26,627 tok/s`（16K）**、**`24,070 tok/s`（32K）**、**`18,449–19,056 tok/s`（64K–71K）**、**`15,685 tok/s`（140K）**，4x 并发聚合预填充达 **`28,964 tok/s`**。
+- **零重建 DFlash Graph 拓扑与全链路 SM120 PDL 融合核：** 将 `split_swa`、`chunked_target`、`qsa_sparse`、`qsa_pruned`、`bidir_wide_block`、`qsa_tile_iters` 编码进拓扑键（`1K..262K` 全程 **0 次 `cudaGraphExecUpdateFailure` 重建**）；组合 `w8_up_finish_small_t_kernel` MMA、`w8_vocab_pipelined_kernel`（`T=2..32` 原地 PDL 词表核）、单 CTA 融合 MoE Router、`kSparseMoeTrtllmMinTokens = 9` 拐点、64 分片 Split Top-K 与全链路 Blackwell PDL 发射重叠。
+- **默认无损 `SuffixBatchTracker` + 自适应 DFlash2：** 设备端有界后缀自动机与 DFlash2 协同提议重复代码/结构化续写，由主模型 100% 无损验证（可设 `LUMENFOLD_SUFFIX_SPEC=0` 关闭；另支持 `LUMENFOLD_DFLASH_Q4=1` 可选 4-bit 草稿权重）。
 - **无损随机采样（`T > 0` 不靠 `T=0` 刷分）：** 精确 Top-K 残差拒绝采样在 3 领域基准下，`T=0` 均值 **`358.75 tok/s`**，`T=0.6` 保持 **`348.77 tok/s`（保留 `97.2%` 贪心速度）**，`T=1.0` 仍稳在 **`338.21 tok/s`**。
 
 ### 3. 端到端全功能门禁验证
@@ -43,38 +43,30 @@
 
 **实测环境：** 单张 **NVIDIA RTX 5090 32 GB**（`sm_120a`，`1,792 GB/s` GDDR7，驱动 `621.40`，**CUDA `13.0.88`**），WSL2 Ubuntu 24.04，78 GiB 系统内存；模型为 `Qwen4-35B-A3B-NVFP4` + `Qwen4-35B-A3B-Dflash2`（显存权重 `20.23 GiB`，锁页主机专家库 `20.50 GiB`）。除专门验证前缀命中外，全部测试均使用随机唯一无缓存请求（`cache=0`）。
 
-### 标准 `bench/benchmark.py` 实测汇总（全功能满配，`cache=0`）
+### 满血生产配置端到端实测（`cache=0`，`1K` 到 `140K` 及 `2x–8x` 连续批处理）
 
-| 测试项 | 输入 / 输出 Tokens | TTFT（冷预填充） | 解码吞吐 / 总耗时 | 备注 |
-|---|---:|---:|---:|---|
-| `1x_ZH_Chat_T0.6` | `90` / `600` | `56.7 ms` | **`240.8 tok/s`** | 中文全思考 + `T=0.6` |
-| `1x_Python_Code_T0.6` | `79` / `1400` | `42.8 ms` | **`348.3 tok/s`** | Python 编码 + `T=0.6` |
-| `1x_Math_Step_T0.6` | `123` / `600` | `41.0 ms` | **`457.5 tok/s`** | 分步数学推理 + `T=0.6` |
-| `1x_Math_Step_T0` | `93` / `600` | `40.9 ms` | **`489.8 tok/s`** | 贪心 `T=0` |
-| `1x_31K_Cold_Prefill` | `31,094` / `200` | `1,990.7 ms`（`15,619.7 tok/s`） | **`481.4 tok/s`** | 31K 无缓存冷启动 |
-| `4x_Python_Code_T0.6` | `232` / `4400` | — | **`679.7 dec`**（e2e `671.7`，`6.55 s`） | 各路：`182.5 / 170.0 / 198.9 / 200.1` |
-| `4x_MathStruct_T0` | `300` / `2800` | — | **`839.1 dec`**（e2e `821.4`，`3.41 s`） | 各路：`232.2 / 228.3 / 229.9 / 209.9` |
+以下全部数据采自线上满配进程（`--kv-capacity auto --elastic-kv --kv-admission ondemand --max-num-batched-tokens 4096 --vision --offload-vision --thinking-retention all --enable-auto-tool-choice --full-head-draft --spec-adaptive --prefix-cache-host-gb 36`，自动解析 **`862,464` 纯显存 KV tokens**，`0` 次 Graph 重建，`0` 次抢占）：
 
-### 多并发扩展、长短混跑与 512K 长上下文阶梯（`cache=0`）
-
-| 压测维度 | 负载规格 | 冷预填充吞吐 | 解码吞吐 | DFlash2 接受率与延迟详情 |
-|---|---|---:|---:|---|
-| **`4x2k_dec1024`**（`T=0.6`） | `~2K × 4`（共生 `4,096`） | — | **`746.0 tok/s`**（`6.18 s`） | `10.08 tok/round`，`avg_batch=3.79` |
-| **`4x8k_dec512`**（`T=0.6`） | `~8K × 4`（共生 `2,048`） | — | **`670.2 tok/s`**（`4.77 s`） | `9.51 tok/round`，`avg_batch=3.84` |
-| **`4x16k_dec512`**（`T=0.6`） | `~16K × 4`（共生 `2,048`） | — | **`641.5 tok/s`**（`7.08 s`） | `9.25 tok/round`，`avg_batch=3.80` |
-| **`4x64k_dec256`**（`261K` 并发 KV） | `~64K × 4`（共生 `1,024`） | — | **`545.6 tok/s`**（`25.05 s`） | `8.95 tok/round`，**`0` 抢占** |
-| **`8x2k_dec512`** | `~2K × 8`（共生 `4,096`） | — | **`1,152.3 tok/s`**（`4.78 s`） | `19.47 tok/round`，`avg_batch=6.87` |
-| **`dflash_sampling`**（3 领域采样） | Math / Code / ZH | — | `T=0`: **`358.75`** · `T=0.6`: **`348.77`** · `T=1.0`: **`338.21`** | `T=0.6` 保持 **`97.2%`**；Math `T=1.0` 达 `471.86` |
-| **`mixed` 长短混跑隔离** | `1×16K` 预填充 + `2×2K` 解码 | `10,774.4 tok/s` | 两路解码 `209.59 / 184.34 tok/s` | 解码 ITL：**p50 `13.4 ms` / p95 `47.72–49.27 ms`** |
-| **`host_tier` 前缀复用** | `16,363` tokens（命中 `16,320`） | 冷 `869.33 ms` → **热 `47.06 ms`** | — | **TTFT 提速 `18.5×`**（跨干扰请求稳定复用） |
-| **单路 `4K` / `16K` / `64K`** | `4,110` / `16,374` / `65,334` | **`22,318` / `19,388` / `12,730 tok/s`** | `254.9` / `266.9` / `218.7 tok/s` | TTFT：`184.2 ms` / `844.6 ms` / `5.13 s` |
-| **单路 `128K` / `256K` / `512K`** | `130,836` / `261,939` / `522,053` | `9,504` / `7,260` / `5,131 tok/s` | `200.8` / `112.7` / **引擎 `180.8`**（客户端 `83.1`） | 512K 满跑时 KV 仅占 `66.8%`，余 **`2,311 MiB` 空闲** |
+| 测试场景 | 输入 / 输出 Tokens | TTFT | 冷预填充吞吐 | 解码吞吐 | 延迟与备注 |
+|---|---:|---:|---:|---:|---|
+| **单路峰值（数学/结构化）** | `76` / `128–192` | `40.3 ms` | — | **`656.3 – 797.2 tok/s`** | `10.0–10.3 ms/rnd`（`6.7–8.0 tok/rnd`） |
+| **单路 `PP 1K`（Python 代码）** | `1,097` / `128` | **`44.5 ms`** | **`24,661 tok/s`** | **`305.5 tok/s`** | `TPOT 3.27 ms`，`E2E 0.464 s` |
+| **单路 `PP 4K`（Python 代码）** | `4,376` / `128` | **`170.7 ms`** | **`25,628 tok/s`** *（峰值 `30,316`）* | **`364.5 tok/s`** | `TPOT 2.74 ms`，`E2E 0.522 s` |
+| **单路 `PP 8K`（Python 代码）** | `8,701` / `128` | **`332.8 ms`** | **`26,147 tok/s`** | **`354.1 tok/s`** | `TPOT 2.82 ms`，`E2E 0.694 s` |
+| **单路 `PP 16K`（Python 代码）** | `17,628` / `128` | **`685.1 ms`** | **`25,732 tok/s`** *（最高 `26,627`）* | **`361.1 tok/s`** | `TPOT 2.77 ms`，`E2E 1.039 s` |
+| **单路 `PP 32K`（Python 代码）** | `35,404` / `128` | **`1,470.9 ms`** | **`24,070 tok/s`** | **`372.2 tok/s`** | `TPOT 2.69 ms`，`E2E 1.815 s` |
+| **单路 `PP 64K`（71K 代码）** | `70,956` / `128` | **`3,846.1 ms`** | **`18,449 tok/s`** *（最高 `19,056`）* | **`315.8 tok/s`** | `TPOT 3.17 ms`，`E2E 4.251 s` |
+| **单路 `PP 128K`（140K 代码）** | `139,683` / `128` | **`8,905.5 ms`** | **`15,685 tok/s`** | **`255.6 tok/s`** | `TPOT 3.91 ms`，`E2E 9.406 s` |
+| **连续批处理 `2x`** | `~1K × 2` / `128` | **`69.8 ms`** | **`25,686 – 27,756 tok/s`** | **`558.5 – 565.7 tok/s`** | `12.0 ms/rnd`，`E2E 0.529 s` |
+| **连续批处理 `4x`** | `~1K × 4` / `128` | **`123.5 ms`** | **`28,964 tok/s`** | **`781.8 – 843.3 tok/s`** *（路和 `885.4`）* | `12.1–12.9 ms/rnd`，`E2E 0.779 s` |
+| **连续批处理 `8x`** | `~1K × 8` / `128` | **`263.8 ms`** | **`27,114 tok/s`** | **`1,176.4 – 1,446.8 tok/s`** *（路和 `1,376.3`）* | `15.1–16.4 ms/rnd`，`E2E 1.136 s`，`0` 抢占 |
+| **`host_tier` 共享前缀复用** | `16,363`（命中 `16,320`） | **热 `47.06 ms`** | 冷 `869.3 ms` → **热 `47.1 ms`** | — | **TTFT 提速 `18.5×`** |
 
 ### 工程定位取舍对照
 
 | 引擎 / 路线 | 核心优势 | 32 GB 显存上的并发与上下文策略 | 适用场景 |
 |---|---|---|---|
-| **Lumenfold** | **1–16 路并发 @ 806K NVFP4 纯显存池**、`T>0` 无损 DFlash2 + 视觉 + `<think>`、8 路并发 **`1,152 tok/s`** | `ondemand` 动态 VMM 弹性池 + `36 GiB` DDR5 共享前缀（16K `47.1 ms` 命中） | Linux / WSL2 无头 API，服务云端 SOTA 编排的多 Agent 本地工作池 |
+| **Lumenfold** | **1–16 路并发 @ 862K–932K NVFP4 纯显存池**、`30.3K` 预填充、日常 `305–372 tok/s`（峰值 `797 tok/s`）、8 路并发 **`1,176–1,447 tok/s`** | `ondemand` 动态 VMM 弹性池 + `36 GiB` DDR5 共享前缀（16K `47.1 ms` 命中） | Linux / WSL2 无头 API，服务云端 SOTA 编排的多 Agent 本地工作池 |
 | **单路极限 / 内存卸载引擎** *（如 `Wallawalla47/Infernix`）* | 单路 Windows 极低步进延迟与内存/SSD 流式加载百 B 级模型 | 单对话优先或依赖内存/NVMe 卸载承载大于 32 GB 权重 | Windows 单人深度对话或单卡尝鲜超显存模型 |
 | **静态多槽位引擎** *（如 `llama.cpp`, `Strata`）* | 模型生态极广，跨平台 CPU/GPU 通用性强 | `-np` 静态切分导致单路可用上下文随并发数线性缩水 | 无 RTX 5090 / Qwen4 深度定制需求的通用本地推理 |
 
@@ -118,6 +110,7 @@ export LD_LIBRARY_PATH="$(pwd)/build:${LD_LIBRARY_PATH}"
   --elastic-kv \
   --kv-admission ondemand \
   --max-model-len auto \
+  --max-num-batched-tokens 4096 \
   --max-num-seqs 16 \
   --spec-max-lanes 8 \
   --spec dflash \

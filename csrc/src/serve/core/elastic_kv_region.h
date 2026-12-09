@@ -39,6 +39,10 @@ struct ElasticKvRegionSpec {
     std::uint32_t page_count   = 0;
     std::uint32_t granule_pages = 0; ///< pages per mapping granule, every plane's span a quantum multiple
     std::uint32_t reserve_granules = 4; ///< mapped-but-free granules kept ahead of demand; trimming starts at twice this
+    /// Emptied granules retained warm for reuse without pre-mapping ahead of demand (0 uses
+    /// reserve_granules + 1 when reserve_granules > 0, else 0). Bounded by the region's granule
+    /// limit and device headroom, and dropped immediately under device pressure or release_reserve.
+    std::uint32_t warm_granules    = 0;
     /// Pages that may be physically mapped at once (0 = all). Its bytes are committed to the
     /// process-wide elastic budget at construction: a later engine on the same device sees
     /// this region's unmapped remainder as spoken for, so co-resident pools that could not

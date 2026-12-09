@@ -923,8 +923,21 @@ void Variant::gdn_norm_control_projection(const Tensor& residual, const Tensor&,
     if (!family::lora_bound(weights.a_b_projection, family::kGdnAPort) &&
         !family::lora_bound(weights.a_b_projection, family::kGdnBPort) &&
         !ops::lora_active() && residual_dump().dir.empty()) {
-        ops::gdn_gating_proj(hidden, weights.a_b_projection, weights.a_log, weights.dt_bias,
-                             workspace, gates, beta, stream);
+        // BF16_CTRL uses the hand-tuned split-K Tensor Core MMA `gdn_gating_proj` dispatch;
+        // W8G32_F16S uses the fused W8 `gdn_control_gating` kernel (LUMENFOLD_GDN_CTRL_FUSED=1
+        // forces the fused kernel for BF16_CTRL).
+        static const bool force_fused_ctrl = [] {
+            const char* raw = std::getenv("LUMENFOLD_GDN_CTRL_FUSED");
+            return raw != nullptr && std::atoi(raw) == 1;
+        }();
+        if (weights.a_b_projection.qtype == QType::W8G32_F16S ||
+            (force_fused_ctrl && hidden.ne[1] <= 127)) {
+            ops::gdn_control_gating(hidden, weights.a_b_projection, weights.a_log, weights.dt_bias,
+                                    gates, beta, stream);
+        } else {
+            ops::gdn_gating_proj(hidden, weights.a_b_projection, weights.a_log, weights.dt_bias,
+                                 workspace, gates, beta, stream);
+        }
         return;
     }
     auto scope                = workspace.scope();

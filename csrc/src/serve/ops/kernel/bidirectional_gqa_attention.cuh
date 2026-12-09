@@ -76,35 +76,49 @@ __device__ __forceinline__ void noncausal_gqa_row_to_qt(int row, int kv_head, in
     q_head            = kv_head * Group + q_local;
 }
 
+template <bool CyclicSwa, int Window, int KVHeads>
+__device__ __forceinline__ std::int64_t
+bidirectional_gqa_context_index(int key0, int row, int d, int kv_head, int context_stride,
+                                std::int64_t paged_base) {
+    if constexpr (CyclicSwa) {
+        const int context_position = (key0 + row) & (Window - 1);
+        return bidirectional_gqa_cyclic_context_index(kv_head, d, context_position, context_stride);
+    } else {
+        (void)key0;
+        (void)context_stride;
+        (void)kv_head;
+        return paged_base + d + static_cast<std::int64_t>(kBidirectionalGqaHeadDim) * row;
+    }
+}
+
+template <int KeyBlock>
+__device__ __forceinline__ std::int64_t bidirectional_gqa_paged_base(int key0, int kv_head,
+                                                                     int context_stride,
+                                                                     int physical_page) {
+    constexpr int Page = 64;
+    return static_cast<std::int64_t>(kBidirectionalGqaHeadDim) *
+           ((key0 & (Page - 1)) + Page * (physical_page + context_stride * kv_head));
+}
+
 template <bool CyclicSwa, int KeyBlock, int Threads, typename CacheT, int Window = kSwaWindow,
           int KVHeads = kBidirectionalGqaKVHeads>
 __device__ __forceinline__ void
 bidirectional_gqa_stage_tile(__nv_bfloat16* dst, const CacheT* context, const __nv_bfloat16* query,
                              int key0, int valid_keys, bool query_tile, int kv_head,
                              int context_stride, int physical_page, int tid) {
-    constexpr int VecsPerRow = kBidirectionalGqaHeadDim / 8;
-    constexpr int Page       = 64;
-    const std::int64_t paged_base =
-        static_cast<std::int64_t>(kBidirectionalGqaHeadDim) *
-        ((key0 & (Page - 1)) + Page * (physical_page + context_stride * kv_head));
+    constexpr int VecsPerRow      = kBidirectionalGqaHeadDim / 8;
+    const std::int64_t paged_base = bidirectional_gqa_paged_base<KeyBlock>(
+        key0, kv_head, context_stride, physical_page);
     for (int chunk = tid; chunk < KeyBlock * VecsPerRow; chunk += Threads) {
         const int row      = chunk / VecsPerRow;
         const int d        = (chunk - row * VecsPerRow) * 8;
         const bool live    = row < valid_keys;
         const int safe_row = live ? row : 0;
-        std::int64_t src_index;
-        if constexpr (CyclicSwa) {
-            const int context_position = (live ? key0 + row : 0) & (Window - 1);
-            src_index =
-                query_tile ? bidirectional_gqa_query_kv_index<KVHeads>(kv_head, d, safe_row)
-                           : bidirectional_gqa_cyclic_context_index(kv_head, d, context_position,
-                                                                    context_stride);
-        } else {
-            src_index = query_tile
-                            ? bidirectional_gqa_query_kv_index<KVHeads>(kv_head, d, safe_row)
-                            : paged_base + d +
-                                  static_cast<std::int64_t>(kBidirectionalGqaHeadDim) * safe_row;
-        }
+        const std::int64_t src_index =
+            query_tile
+                ? bidirectional_gqa_query_kv_index<KVHeads>(kv_head, d, safe_row)
+                : bidirectional_gqa_context_index<CyclicSwa, Window, KVHeads>(
+                      live ? key0 : 0, safe_row, d, kv_head, context_stride, paged_base);
         __nv_bfloat16* smem = &dst[row * kBidirectionalGqaHeadDim + bidirectional_gqa_swz(row, d)];
         if (query_tile) {
             cp_async_zfill<16, Cache::cg>(smem, query + src_index, live ? 16 : 0);
@@ -113,6 +127,61 @@ bidirectional_gqa_stage_tile(__nv_bfloat16* dst, const CacheT* context, const __
                                  : make_int4(0, 0, 0, 0));
         } else {
             cp_async_zfill<16, Cache::cg>(smem, context + src_index, live ? 16 : 0);
+        }
+    }
+}
+
+template <bool CyclicSwa, int KeyBlock, int Threads, int PerThread, typename CacheT,
+          int Window = kSwaWindow, int KVHeads = kBidirectionalGqaKVHeads>
+__device__ __forceinline__ void bidirectional_gqa_load_fp8_tile(
+    uint2 (&raw)[PerThread], const CacheT* context, int key0, int valid_keys, int kv_head,
+    int context_stride, int physical_page, int tid) {
+    static_assert(GqaKvIsFp8<CacheT>::value, "FP8 prefetch requires FP8 cache");
+    constexpr int VecsPerRow      = kBidirectionalGqaHeadDim / 8;
+    constexpr int kChunks         = KeyBlock * VecsPerRow;
+    const std::int64_t paged_base = bidirectional_gqa_paged_base<KeyBlock>(
+        key0, kv_head, context_stride, physical_page);
+#pragma unroll
+    for (int i = 0; i < PerThread; ++i) {
+        const int chunk = tid + i * Threads;
+        if constexpr (kChunks % Threads != 0) {
+            if (chunk >= kChunks) { continue; }
+        }
+        const int row = chunk / VecsPerRow;
+        const int d   = (chunk - row * VecsPerRow) * 8;
+        if (row < valid_keys) {
+            const std::int64_t src_index =
+                bidirectional_gqa_context_index<CyclicSwa, Window, KVHeads>(
+                    key0, row, d, kv_head, context_stride, paged_base);
+            raw[i] = load_ldg<uint2>(context + src_index);
+        } else {
+            raw[i] = make_uint2(0u, 0u);
+        }
+    }
+}
+
+template <int KeyBlock, int Threads, int PerThread>
+__device__ __forceinline__ void bidirectional_gqa_widen_fp8_tile(__nv_bfloat16* dst,
+                                                                 const uint2 (&raw)[PerThread],
+                                                                 int valid_keys, int tid) {
+    constexpr int VecsPerRow = kBidirectionalGqaHeadDim / 8;
+    constexpr int kChunks    = KeyBlock * VecsPerRow;
+#pragma unroll
+    for (int i = 0; i < PerThread; ++i) {
+        const int chunk = tid + i * Threads;
+        if constexpr (kChunks % Threads != 0) {
+            if (chunk >= kChunks) { continue; }
+        }
+        const int row       = chunk / VecsPerRow;
+        const int d         = (chunk - row * VecsPerRow) * 8;
+        __nv_bfloat16* smem = &dst[row * kBidirectionalGqaHeadDim + bidirectional_gqa_swz(row, d)];
+        if (row < valid_keys) {
+            int2 raw_i2;
+            raw_i2.x = static_cast<int>(raw[i].x);
+            raw_i2.y = static_cast<int>(raw[i].y);
+            store_vec(smem, gqa_kv_dequant_fp8x8_raw(raw_i2));
+        } else {
+            store_vec(smem, make_int4(0, 0, 0, 0));
         }
     }
 }
@@ -201,29 +270,29 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     int table_group       = -1;
     int table_lane_page   = 0;
     const auto paged_page = [&](int key0) {
-        const int logical_page = key0 >> 6;
-        if constexpr (Tokens == 4) {
-            const int group = logical_page & ~3;
+        if constexpr (CyclicSwa) {
+            (void)key0;
+            return 0;
+        } else {
+            const int logical_page = key0 >> 6;
+            const int group        = logical_page & ~31;
             if (group != table_group) {
                 const int table_index = group + lane;
-                if (lane < 4 && table_index < logical_pages) {
+                if (table_index < logical_pages) {
                     table_lane_page = __ldg(block_tables + table_index);
                 }
                 table_group = group;
             }
-            return __shfl_sync(FullMask, table_lane_page, logical_page - group);
-        } else {
-            const int physical_page = lane == 0 ? __ldg(block_tables + logical_page) : 0;
-            return __shfl_sync(FullMask, physical_page, 0);
+            return __shfl_sync(FullMask, table_lane_page, logical_page & 31);
         }
     };
-    if constexpr (!CyclicSwa && Tokens == 4) {
+    if constexpr (!CyclicSwa) {
         if (context_tile_count > 0) {
             const int first_logical_page =
                 (context_start + static_cast<int>(tile_begin) * KeyBlock) >> 6;
-            const int first_group = first_logical_page & ~3;
+            const int first_group = first_logical_page & ~31;
             const int table_index = first_group + lane;
-            if (lane < 4 && table_index < logical_pages) {
+            if (table_index < logical_pages) {
                 table_lane_page = __ldg(block_tables + table_index);
             }
             table_group = first_group;
@@ -311,24 +380,59 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
         }
     };
 
+    constexpr bool kFp8Context    = GqaKvIsFp8<CacheT>::value;
+    constexpr int kStageChunks    = KeyBlock * (D / 8);
+    constexpr int kStagePerThread = (kStageChunks + Threads - 1) / Threads;
+    uint2 fp8_pref[kFp8Context ? kStagePerThread : 1];
+
     bool current_is_query = false;
     int current_key0      = 0;
     int current_valid     = 0;
     tile_metadata(0, current_is_query, current_key0, current_valid);
     int current_page = tile_page(current_is_query, current_key0);
-    bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVHeads>(
-        k_s, context_k, query_k, current_key0, current_valid, current_is_query, kv_head,
-        context_stride, current_page, tid);
-    cp_commit();
-
-    for (int iteration = 0; iteration < iterations; ++iteration) {
-        cp_wait<0>();
-        __syncthreads();
-
+    if constexpr (kFp8Context) {
+        if (current_is_query) {
+            bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVHeads>(
+                k_s, context_k, query_k, current_key0, current_valid, true, kv_head,
+                context_stride, current_page, tid);
+            cp_commit();
+        } else {
+            bidirectional_gqa_load_fp8_tile<CyclicSwa, KeyBlock, Threads, kStagePerThread, CacheT,
+                                            Window, KVHeads>(
+                fp8_pref, context_k, current_key0, current_valid, kv_head, context_stride,
+                current_page, tid);
+            bidirectional_gqa_widen_fp8_tile<KeyBlock, Threads, kStagePerThread>(
+                k_s, fp8_pref, current_valid, tid);
+        }
+    } else {
         bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVHeads>(
-            v_s, context_v, query_v, current_key0, current_valid, current_is_query, kv_head,
+            k_s, context_k, query_k, current_key0, current_valid, current_is_query, kv_head,
             context_stride, current_page, tid);
         cp_commit();
+    }
+
+    for (int iteration = 0; iteration < iterations; ++iteration) {
+        if (!kFp8Context || current_is_query) { cp_wait<0>(); }
+        __syncthreads();
+
+        if constexpr (kFp8Context) {
+            if (current_is_query) {
+                bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVHeads>(
+                    v_s, context_v, query_v, current_key0, current_valid, true, kv_head,
+                    context_stride, current_page, tid);
+                cp_commit();
+            } else {
+                bidirectional_gqa_load_fp8_tile<CyclicSwa, KeyBlock, Threads, kStagePerThread,
+                                                CacheT, Window, KVHeads>(
+                    fp8_pref, context_v, current_key0, current_valid, kv_head, context_stride,
+                    current_page, tid);
+            }
+        } else {
+            bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVHeads>(
+                v_s, context_v, query_v, current_key0, current_valid, current_is_query, kv_head,
+                context_stride, current_page, tid);
+            cp_commit();
+        }
 
         float score[QKNt][4];
 #pragma unroll
@@ -346,7 +450,16 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
             }
         }
 
-        cp_wait<0>();
+        if constexpr (kFp8Context) {
+            if (current_is_query) {
+                cp_wait<0>();
+            } else {
+                bidirectional_gqa_widen_fp8_tile<KeyBlock, Threads, kStagePerThread>(
+                    v_s, fp8_pref, current_valid, tid);
+            }
+        } else {
+            cp_wait<0>();
+        }
         __syncthreads();
 
         bool next_is_query = false;
@@ -363,10 +476,25 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
                         ? current_page
                         : tile_page(next_is_query, next_key0);
             }
-            bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVHeads>(
-                k_s, context_k, query_k, next_key0, next_valid, next_is_query, kv_head,
-                context_stride, next_page, tid);
-            cp_commit();
+            if constexpr (kFp8Context) {
+                if (next_is_query) {
+                    bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window,
+                                                 KVHeads>(
+                        k_s, context_k, query_k, next_key0, next_valid, true, kv_head,
+                        context_stride, next_page, tid);
+                    cp_commit();
+                } else {
+                    bidirectional_gqa_load_fp8_tile<CyclicSwa, KeyBlock, Threads, kStagePerThread,
+                                                    CacheT, Window, KVHeads>(
+                        fp8_pref, context_k, next_key0, next_valid, kv_head, context_stride,
+                        next_page, tid);
+                }
+            } else {
+                bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVHeads>(
+                    k_s, context_k, query_k, next_key0, next_valid, next_is_query, kv_head,
+                    context_stride, next_page, tid);
+                cp_commit();
+            }
         }
 
         float block_m0 = -CUDART_INF_F;
@@ -477,6 +605,13 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
                 mma_bf16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
                          p_frag[pk][0], p_frag[pk][1], p_frag[pk][2], p_frag[pk][3], vf[cur][2],
                          vf[cur][3]);
+            }
+        }
+
+        if constexpr (kFp8Context) {
+            if (iteration + 1 < iterations && !next_is_query) {
+                bidirectional_gqa_widen_fp8_tile<KeyBlock, Threads, kStagePerThread>(
+                    k_s, fp8_pref, next_valid, tid);
             }
         }
 

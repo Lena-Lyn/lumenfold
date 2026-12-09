@@ -61,8 +61,9 @@ BidirectionalGqaPlan bidirectional_gqa_resolve_plan(std::int32_t tokens,
         direct || tokens <= 8 || envelope.max_context <= 65536u ? 32 : 64;
     std::int32_t split_limit = 32;
     if (tokens <= 8) {
-        split_limit =
-            envelope.max_context <= 131072u ? 32 : (envelope.max_context <= 196608u ? 48 : 64);
+        split_limit = envelope.max_context <= 4096u
+                          ? 32
+                          : (envelope.max_context <= 12288u ? 64 : kBidirectionalGqaMaxSplit);
     } else if (key_block == 64) {
         split_limit =
             envelope.max_context <= 131072u ? 32 : (envelope.max_context <= 196608u ? 38 : 40);

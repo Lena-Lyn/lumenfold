@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -336,9 +337,12 @@ void validate_weights(const SparseMoeWeights& weights, const SparseMoeGeometry& 
             "caller expects a router this geometry is not");
     }
     if (geometry.has_shared()) {
+        const auto supported_native_shared = [](QType qtype) noexcept {
+            return detail::ggml::is_ggml_qtype(qtype) || qtype == QType::W8G32_F16S;
+        };
         if (detail::native_shared(weights) &&
-            (!detail::ggml::is_ggml_qtype(weights.shared_gate_up.qtype) ||
-             !detail::ggml::is_ggml_qtype(weights.shared_down.qtype) ||
+            (!supported_native_shared(weights.shared_gate_up.qtype) ||
+             !supported_native_shared(weights.shared_down.qtype) ||
              geometry.activation != GatedActivation::Silu || geometry.swiglu_limit != 0)) {
             throw std::invalid_argument("sparse_moe: shared weights require paired W8 or GGML SwiGLU projections");
         }
@@ -444,15 +448,40 @@ void require_registered(const SparseMoeGeometry& geometry) {
         std::to_string(geometry.shared_intermediate) + "} is not registered");
 }
 
+bool prefill_a16_forced() noexcept {
+    const char* raw = std::getenv("LUMENFOLD_QWEN4_PREFILL_A16");
+    return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+}
+
+LinearPolicy native_shared_policy(QType weight_qtype, SparseMoeRouting routing,
+                                  std::int32_t tokens) noexcept {
+    if (routing == SparseMoeRouting::WidthInvariant || tokens < 32 ||
+        weight_qtype != QType::W8G32_F16S || prefill_a16_forced()) {
+        return LinearPolicy::A16Only;
+    }
+    return LinearPolicy::AllowA8;
+}
+
 std::size_t native_shared_capacity(const SparseMoeGeometry& geometry, int first, int last) {
     if (!geometry.has_shared()) { return 0; }
     const auto plane = [last](int rows) { return round_up(std::size_t(rows) * last * 2, std::size_t(256)); };
-    // The single-format GGML SwiGLU query also covers mixed gate/up segments.
-    const auto gate = linear_swiglu_workspace_capacity_bytes(
+    // The single-format GGML SwiGLU query also covers mixed gate/up segments; also cover
+    // AllowA8 W8G32 native shared prefill (W8A8 / W4Fp4) when K is a whole W8 group.
+    std::size_t gate = linear_swiglu_workspace_capacity_bytes(
         QType::Q8_0, geometry.shared_rows(), geometry.hidden, first, last);
-    const auto down = linear_workspace_capacity_bytes(
+    std::size_t down = linear_workspace_capacity_bytes(
         QType::Q8_0, geometry.hidden, geometry.shared_intermediate,
         LinearPolicy::A16Only, first, last);
+    if (geometry.hidden % 32 == 0) {
+        gate = std::max(gate, linear_swiglu_workspace_capacity_bytes(
+            QType::W8G32_F16S, geometry.shared_rows(), geometry.hidden,
+            LinearPolicy::AllowA8, first, last));
+    }
+    if (geometry.shared_intermediate % 32 == 0) {
+        down = std::max(down, linear_workspace_capacity_bytes(
+            QType::W8G32_F16S, geometry.hidden, geometry.shared_intermediate,
+            LinearPolicy::AllowA8, first, last));
+    }
     return plane(geometry.hidden) + plane(geometry.shared_intermediate) + std::max(gate, down);
 }
 
@@ -893,9 +922,13 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
             }, &workspace, stream);
             silu_mul(gate, up, activation, stream);
         } else {
-            linear_swiglu(x, weights.shared_gate_up, activation, LinearPolicy::A16Only, workspace, stream);
+            const LinearPolicy gate_policy =
+                native_shared_policy(weights.shared_gate_up.qtype, routing, tokens);
+            linear_swiglu(x, weights.shared_gate_up, activation, gate_policy, workspace, stream);
         }
-        linear(activation, weights.shared_down, prepared.shared_output, LinearPolicy::A16Only,
+        const LinearPolicy down_policy =
+            native_shared_policy(weights.shared_down.qtype, routing, tokens);
+        linear(activation, weights.shared_down, prepared.shared_output, down_policy,
                workspace, stream);
     }
     if (use_prefill) {

@@ -152,7 +152,7 @@ constexpr int nvfp4_flash_smem_bytes() {
     constexpr int VBytes        = Bc * HeadDim * static_cast<int>(sizeof(__nv_bfloat16));
     constexpr int RawCodeBytes  = 2 * 2 * Bc * (HeadDim / 2);
     constexpr int RawScaleBytes = 2 * 2 * Bc * (HeadDim / kNvfp4KvGroup);
-    constexpr int MetaBytes     = 1024;
+    constexpr int MetaBytes     = (Gather && GPack > 1) ? 1536 : 1024;
     return QBytes + KBytes + VBytes + RawCodeBytes + RawScaleBytes + MetaBytes;
 }
 
@@ -178,7 +178,8 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
 
     static_assert(D >= 64 && (D % 64) == 0);
     static_assert(WidenGroups == GroupsPerThr * Threads);
-    static_assert(!Gather || (Sparse && GPack == 1));
+    static_assert(!Gather || Sparse);
+    constexpr bool SubGather = Gather && (GPack > 1);
 
     constexpr unsigned RowBytes  = static_cast<unsigned>(D) * 2u;
     constexpr unsigned EightRows = RowBytes * 8u;
@@ -197,6 +198,9 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
     std::int32_t* s_q_abs     = meta_i32;                  // [BrTok]
     std::int32_t* s_q_first   = s_q_abs + BrTok;           // [BrTok]
     std::int32_t* s_q_last    = s_q_first + BrTok;         // [BrTok]
+    std::int32_t* s_warp_cnt  = s_q_last + BrTok;          // [4]
+    std::int32_t* s_kb_blocks = s_warp_cnt + 4;            // [4 * 16]
+    std::int32_t* s_filt      = s_kb_blocks + 64;          // [128]
 
     const int t_block   = static_cast<int>(blockIdx.x);
     const int head_pack = static_cast<int>(blockIdx.y);
@@ -276,9 +280,10 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
     const std::int32_t* tile_list   = nullptr;
     int tile_selected               = 0;
     if constexpr (Gather) {
-        tile_list     = args.selection.tile_blocks +
-                        static_cast<std::int64_t>(t_block) * args.selection.tile_stride;
-        tile_selected = args.selection.tile_counts[t_block];
+        const int union_tile = SubGather ? (t_block / GPack) : t_block;
+        tile_list            = args.selection.tile_blocks +
+                               static_cast<std::int64_t>(union_tile) * args.selection.tile_stride;
+        tile_selected        = args.selection.tile_counts[union_tile];
     }
     const int n_block_min = Gather ? 0 : (max(0, key_min) / Bc);
     const int n_block_max = Gather ? ((tile_selected * args.selection.block + Bc - 1) / Bc)
@@ -292,9 +297,71 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
                               args.selection.stride;
         }
     }
+    const std::uint32_t* tile_words =
+        SubGather
+            ? args.selection.words +
+                  (static_cast<std::int64_t>(batch_row) * width + t0) * args.selection.stride
+            : nullptr;
+    int parent_cursor = 0;
+    int filt_head     = 0;
+    int filt_tail     = 0;
 
     const auto next_live_kb = [&](int start_kb) -> int {
-        if constexpr (!Sparse || Gather) {
+        if constexpr (SubGather) {
+            if (start_kb >= n_block_max) { return n_block_max; }
+            const int sb            = args.selection.block;
+            const int blocks_per_kb = Bc / sb;
+            const std::int64_t w_stride = args.selection.stride;
+            while (filt_tail - filt_head < blocks_per_kb && parent_cursor < tile_selected) {
+                const int rem = filt_tail - filt_head;
+                int kept      = 0;
+                if (tid < rem) { kept = s_filt[filt_head + tid]; }
+                __syncthreads();
+                if (tid < rem) { s_filt[tid] = kept; }
+                __syncthreads();
+                const int cap     = 128 - rem;
+                const int batch_n = min(cap, tile_selected - parent_cursor);
+                int cand          = -1;
+                bool live         = false;
+                if (tid < batch_n) {
+                    cand         = tile_list[parent_cursor + tid];
+                    const int b0 = cand * sb;
+                    if (b0 <= max_query_abs && b0 + sb - 1 >= key_min) {
+                        const int w             = cand >> 5;
+                        const std::uint32_t bit = 1u << (cand & 31);
+                        for (int lt = 0; lt < tile_tok_count; ++lt) {
+                            if ((tile_words[lt * w_stride + w] & bit) != 0u) {
+                                live = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const unsigned m = __ballot_sync(FullMask, live);
+                const int loff   = __popc(m & ((1u << lane) - 1u));
+                if (lane == 0) { s_warp_cnt[warp] = __popc(m); }
+                __syncthreads();
+                const int c0 = s_warp_cnt[0];
+                const int c1 = s_warp_cnt[1];
+                const int c2 = s_warp_cnt[2];
+                const int c3 = s_warp_cnt[3];
+                const int wbase =
+                    warp == 0 ? 0 : (warp == 1 ? c0 : (warp == 2 ? c0 + c1 : c0 + c1 + c2));
+                if (live) { s_filt[rem + wbase + loff] = cand; }
+                __syncthreads();
+                parent_cursor += batch_n;
+                filt_head = 0;
+                filt_tail = rem + c0 + c1 + c2 + c3;
+            }
+            const int take      = min(blocks_per_kb, filt_tail - filt_head);
+            const int slot_ring = start_kb & 3;
+            if (tid < blocks_per_kb) {
+                s_kb_blocks[slot_ring * 16 + tid] = (tid < take) ? s_filt[filt_head + tid] : -1;
+            }
+            __syncthreads();
+            filt_head += take;
+            return take > 0 ? start_kb : n_block_max;
+        } else if constexpr (!Sparse || Gather) {
             return start_kb < n_block_max ? start_kb : n_block_max;
         } else {
             const int my_first = (tid < tile_tok_count) ? s_q_first[tid] : INT_MAX;
@@ -371,11 +438,17 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
     }
 
     const auto gathered_key = [&](int kb, int column) -> int {
-        const int sb   = args.selection.block;
-        const int slot = kb * (Bc / sb) + (args.sparse_shift >= 0 ? (column >> args.sparse_shift) : (column / sb));
-        if (slot >= tile_selected) { return -1; }
-        const int rem = args.sparse_shift >= 0 ? (column & (sb - 1)) : (column % sb);
-        return tile_list[slot] * sb + rem;
+        const int sb        = args.selection.block;
+        const int local_blk = args.sparse_shift >= 0 ? (column >> args.sparse_shift) : (column / sb);
+        const int rem       = args.sparse_shift >= 0 ? (column & (sb - 1)) : (column % sb);
+        if constexpr (SubGather) {
+            const int blk = s_kb_blocks[(kb & 3) * 16 + local_blk];
+            return blk >= 0 ? (blk * sb + rem) : -1;
+        } else {
+            const int slot = kb * (Bc / sb) + local_blk;
+            if (slot >= tile_selected) { return -1; }
+            return tile_list[slot] * sb + rem;
+        }
     };
 
     const auto stage_raw_plane = [&](std::uint8_t* dst_codes_base, std::uint8_t* dst_scales_base,
@@ -904,12 +977,8 @@ void launch_nvfp4_flash(const Nvfp4AttendArgs& args, cudaStream_t stream) {
 template <int HeadDim>
 void dispatch_nvfp4_flash_dim(const Nvfp4AttendArgs& args, bool gather, cudaStream_t stream) {
     const bool sparse = args.selection.words != nullptr;
-    if (gather) {
-        launch_nvfp4_flash<HeadDim, 1, true, true>(args, stream);
-        return;
-    }
-    const int group = args.q_heads / args.kv_heads;
-    int gpack       = 1;
+    const int group   = args.q_heads / args.kv_heads;
+    int gpack         = 1;
     if (args.width >= 64) {
         if ((group % 8) == 0) {
             gpack = 8;
@@ -926,6 +995,14 @@ void dispatch_nvfp4_flash_dim(const Nvfp4AttendArgs& args, bool gather, cudaStre
         }
     } else if (args.width >= 16) {
         if ((group % 2) == 0) { gpack = 2; }
+    }
+    if (gather) {
+        switch (gpack) {
+        case 8: launch_nvfp4_flash<HeadDim, 8, true, true>(args, stream); return;
+        case 4: launch_nvfp4_flash<HeadDim, 4, true, true>(args, stream); return;
+        case 2: launch_nvfp4_flash<HeadDim, 2, true, true>(args, stream); return;
+        default: launch_nvfp4_flash<HeadDim, 1, true, true>(args, stream); return;
+        }
     }
     const auto with_sparse = [&]<bool S>() {
         switch (gpack) {

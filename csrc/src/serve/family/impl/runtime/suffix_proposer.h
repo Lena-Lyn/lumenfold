@@ -13,7 +13,7 @@ namespace sinfer::family::detail {
 inline bool dflash_suffix_spec_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_SUFFIX_SPEC");
-        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+        return raw == nullptr || std::strcmp(raw, "0") != 0;
     }();
     return enabled;
 }
@@ -21,7 +21,7 @@ inline bool dflash_suffix_spec_enabled() noexcept {
 inline std::int32_t dflash_suffix_min_match() noexcept {
     static const std::int32_t min_match = [] {
         const char* raw = std::getenv("LUMENFOLD_SUFFIX_MIN_MATCH");
-        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{3}; }
+        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{6}; }
         const long parsed = std::strtol(raw, nullptr, 10);
         if (parsed < 2) { return std::int32_t{2}; }
         if (parsed > 16) { return std::int32_t{16}; }

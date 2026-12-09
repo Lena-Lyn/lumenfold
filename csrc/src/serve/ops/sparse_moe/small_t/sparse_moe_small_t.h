@@ -7,9 +7,10 @@
 
 #include <cuda_runtime.h>
 
-#include <cstddef>
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace sinfer::ops::detail {
 
@@ -47,10 +48,18 @@ struct SparseMoeSmallTWorkspace {
     Tensor groups;
 };
 
-/// Whether small-T rounds take the expert-major gate/up where they qualify (the default;
-/// LUMENFOLD_MOE_EXPERT_MAJOR=0 keeps the per-path kernels), unless a test set the override
-/// (1 on, -1 off). Measured on GB10 (Flash-Next IQ2_XS, 16-token rounds): gate/up 793 -> 537 us
-/// a layer; 4 users 23.8 -> ~25 tok/s each.
+/// Whether small-T rounds fuse the router GEMV, top-k, and expert grouping into one kernel launch
+/// (`LUMENFOLD_MOE_FUSED_ROUTER=0` restores the separate S1, S2, and expert-groups launches).
+[[nodiscard]] inline bool sparse_moe_fused_router_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_MOE_FUSED_ROUTER");
+        return raw == nullptr || raw[0] != '0';
+    }();
+    return enabled;
+}
+
+/// Whether small-T rounds take the expert-major gate/up (and down partials) where they qualify
+/// (LUMENFOLD_MOE_EXPERT_MAJOR=0 keeps the per-path kernels), unless a test set the override.
 [[nodiscard]] bool sparse_moe_expert_major_enabled() noexcept;
 void sparse_moe_set_expert_major_override(int mode) noexcept;
 /// Rounds the expert-major kernels took (host count), so a test can tell it exercised them.
@@ -87,14 +96,16 @@ SparseMoeSmallTWorkspace allocate_sparse_moe_small_t_workspace(Arena& arena,
     out.token_ids                  = arena.alloc(DType::I32, {assignments}, 16);
     out.token_alpha                = arena.alloc(DType::FP32, {assignments}, 16);
     out.shared_scale               = arena.alloc(DType::FP32, {tokens}, 16);
-    // S1 uses [T,router_rows,4] partial router scores. After S2, each token reuses its
-    // [paths,intermediate] region for the routed and shared SwiGLU activations.
+    // Router uses [router_rows, router_partitions] (or [router_rows] fused) scores per token.
+    // D3 then reuses scratch [0 .. paths * intermediate * tokens) for routed/shared SwiGLU
+    // activations, and expert-major D4 stores [paths * hidden * tokens] partials right after it.
     const std::int64_t partials = static_cast<std::int64_t>(geometry.router_rows()) *
                                   sparse_moe_router_partitions(geometry.hidden);
-    const std::int64_t activations =
-        static_cast<std::int64_t>(geometry.paths()) * geometry.intermediate;
-    const std::int32_t per_token = static_cast<std::int32_t>(std::max(partials, activations));
-    out.scratch                  = arena.alloc(DType::FP32, {per_token, tokens}, 256);
+    const std::int64_t activations_and_partials =
+        static_cast<std::int64_t>(geometry.paths()) * (geometry.intermediate + geometry.hidden);
+    const std::int32_t per_token =
+        static_cast<std::int32_t>(std::max(partials, activations_and_partials));
+    out.scratch = arena.alloc(DType::FP32, {per_token, tokens}, 256);
     out.groups                   = arena.alloc(DType::I32, {2 + 3 * assignments}, 16);
     return out;
 }

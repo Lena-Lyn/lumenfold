@@ -8,6 +8,7 @@
 #include "ops/common/warp.cuh"
 #include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear/w8/w8_rowsplit_storage.cuh"
+#include "ops/linear/w8/w8_small_t_mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -60,7 +61,7 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
 // gamma, inject rows) before using any, and the inject shares are reduced together. kStreams
 // fixes the stream count at compile time (0: up to kMaxStreams at run time), which keeps the
 // inject rows in flight within two blocks' worth of registers per SM.
-template <bool kInject, int kStreams = 0, bool kSingleChunk = false>
+template <bool kInject, int kStreams = 0, bool kSingleChunk = false, bool kTriggerDownstream = true>
 __global__ void __launch_bounds__(kThreads, 2)
     stream_norm_kernel(const __nv_bfloat16* __restrict__ residual, const float* __restrict__ gamma,
                        const __nv_bfloat16* __restrict__ inject_weight, int hidden, int streams,
@@ -76,15 +77,37 @@ __global__ void __launch_bounds__(kThreads, 2)
     const int tid    = static_cast<int>(threadIdx.x);
     const std::int64_t base =
         static_cast<std::int64_t>(token) * width + static_cast<std::int64_t>(stream) * hidden;
-    const __nv_bfloat16* x = residual + base;
-
-    pdl::wait_for_dependencies();
+    const __nv_bfloat16* x    = residual + base;
+    const float* stream_gamma = gamma + static_cast<std::int64_t>(stream) * hidden;
 
     float sum_sq = 0.0F;
     uint4 single_packed = make_uint4(0U, 0U, 0U, 0U);
+    float4 single_scale0{};
+    float4 single_scale1{};
+    uint4 single_rows[kInject ? kRows : 1];
     if constexpr (kSingleChunk) {
         if (tid < chunks) {
-            single_packed = *reinterpret_cast<const uint4*>(x + tid * kNormVec);
+            const int d   = tid * kNormVec;
+            // Issue static gamma and inject-row loads before PDL wait so they overlap with the
+            // upstream producer (e.g. combine_vec8_kernel) before reading `residual`.
+            single_scale0 = __ldg(reinterpret_cast<const float4*>(stream_gamma + d));
+            single_scale1 = __ldg(reinterpret_cast<const float4*>(stream_gamma + d + 4));
+            if constexpr (kInject) {
+                const __nv_bfloat16* column =
+                    inject_weight + static_cast<std::int64_t>(stream) * hidden + d;
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    if (kStreams > 0 || r < streams) {
+                        single_rows[r] = __ldg(reinterpret_cast<const uint4*>(
+                            column + static_cast<std::int64_t>(r) * width));
+                    }
+                }
+            }
+        }
+        pdl::wait_for_dependencies();
+        if (tid < chunks) {
+            const int d   = tid * kNormVec;
+            single_packed = *reinterpret_cast<const uint4*>(x + d);
             const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&single_packed);
 #pragma unroll
             for (int i = 0; i < kNormVec / 2; ++i) {
@@ -94,6 +117,7 @@ __global__ void __launch_bounds__(kThreads, 2)
             }
         }
     } else {
+        pdl::wait_for_dependencies();
         for (int first = 0; first < chunks; first += kThreads * kNormChunks) {
             uint4 packed[kNormChunks];
 #pragma unroll
@@ -117,30 +141,15 @@ __global__ void __launch_bounds__(kThreads, 2)
     const float total = block_sum(sum_sq, scratch);
     const float inv   = rsqrtf(total / static_cast<float>(hidden) + eps);
     if (inv_out != nullptr && tid == 0) { inv_out[blockIdx.x] = inv; }
-    pdl::trigger_dependents();
+    if constexpr (kTriggerDownstream) { pdl::trigger_dependents(); }
 
     float dots[kRows] = {};
-    const float* stream_gamma = gamma + static_cast<std::int64_t>(stream) * hidden;
     if constexpr (kSingleChunk) {
         if (tid < chunks) {
             const int d = tid * kNormVec;
-            const float4 scale0 = *reinterpret_cast<const float4*>(stream_gamma + d);
-            const float4 scale1 = *reinterpret_cast<const float4*>(stream_gamma + d + 4);
-            uint4 rows[kInject ? kRows : 1];
-            if constexpr (kInject) {
-                const __nv_bfloat16* column =
-                    inject_weight + static_cast<std::int64_t>(stream) * hidden + d;
-#pragma unroll
-                for (int r = 0; r < kRows; ++r) {
-                    if (kStreams > 0 || r < streams) {
-                        rows[r] = *reinterpret_cast<const uint4*>(
-                            column + static_cast<std::int64_t>(r) * width);
-                    }
-                }
-            }
             const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&single_packed);
-            const float g[kNormVec] = {scale0.x, scale0.y, scale0.z, scale0.w,
-                                       scale1.x, scale1.y, scale1.z, scale1.w};
+            const float g[kNormVec] = {single_scale0.x, single_scale0.y, single_scale0.z, single_scale0.w,
+                                       single_scale1.x, single_scale1.y, single_scale1.z, single_scale1.w};
             float v[kNormVec];
             uint4 out;
             auto* out_pairs = reinterpret_cast<__nv_bfloat162*>(&out);
@@ -156,7 +165,7 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
                 for (int r = 0; r < kRows; ++r) {
                     if (kStreams > 0 || r < streams) {
-                        const auto* weight = reinterpret_cast<const __nv_bfloat162*>(&rows[r]);
+                        const auto* weight = reinterpret_cast<const __nv_bfloat162*>(&single_rows[r]);
 #pragma unroll
                         for (int i = 0; i < kNormVec / 2; ++i) {
                             const float2 w = __bfloat1622float2(weight[i]);
@@ -250,8 +259,6 @@ __global__ void __launch_bounds__(kThreads, 2)
 // lo = silu(lo / streams), in place.
 __global__ void silu_scale_kernel(__nv_bfloat16* __restrict__ values, std::int64_t count,
                                   float scale) {
-    pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     values[i] = __float2bfloat16_rn(silu(__bfloat162float(values[i]) * scale));
@@ -278,7 +285,6 @@ w8_projection_kernel(const std::uint8_t* __restrict__ codes, const std::uint8_t*
     const int t_count = min(TT, tokens - t0);
 
     const int chunks = k_len / 8;
-    pdl::wait_for_dependencies();
     for (int c = static_cast<int>(threadIdx.x); c < TT * chunks; c += kThreads) {
         const int t = c / chunks;
         const int j = c - t * chunks;
@@ -355,7 +361,6 @@ w8_projection_kernel(const std::uint8_t* __restrict__ codes, const std::uint8_t*
             }
         }
     }
-    pdl::trigger_dependents();
 }
 
 // lo = silu(bf16(sum of the slices' dots) / streams): the BF16 route's rounding of the
@@ -363,8 +368,6 @@ w8_projection_kernel(const std::uint8_t* __restrict__ codes, const std::uint8_t*
 __global__ void w8_low_finish_kernel(const float* __restrict__ partial, int slices,
                                      std::int64_t count, float scale,
                                      __nv_bfloat16* __restrict__ low) {
-    pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     float dot = 0.0F;
@@ -377,8 +380,6 @@ __global__ void w8_low_finish_kernel(const float* __restrict__ partial, int slic
 __global__ void w8_dequantize_kernel(const std::uint8_t* __restrict__ codes,
                                      const std::uint8_t* __restrict__ scales, int n, int k,
                                      int padded_k, __nv_bfloat16* __restrict__ out) {
-    pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t i      = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int chunks          = k / 8;
     if (i >= static_cast<std::int64_t>(n) * chunks) { return; }
@@ -415,7 +416,6 @@ __global__ void finish_kernel(const __nv_bfloat16* __restrict__ residual,
     const std::int64_t base = static_cast<std::int64_t>(token) * width;
     const float* token_inv  = inv + static_cast<std::int64_t>(token) * streams;
     const float mean_scale  = 1.0F / static_cast<float>(streams);
-    pdl::wait_for_dependencies();
     if (d < hidden) {
         float acc = 0.0F;
         for (int s = 0; s < streams; ++s) {
@@ -425,7 +425,6 @@ __global__ void finish_kernel(const __nv_bfloat16* __restrict__ residual,
         }
         mixed[static_cast<std::int64_t>(token) * hidden + d] = __float2bfloat16_rn(acc * mean_scale);
     }
-    pdl::trigger_dependents();
     if (inject == nullptr || blockIdx.y != 0 || static_cast<int>(threadIdx.x) >= streams) { return; }
     const int row = static_cast<int>(threadIdx.x);
     float total   = 0.0F;
@@ -451,9 +450,134 @@ constexpr int kUpW8CodeStride = kUpK + 16; // 48B int8 row stride: 16B cp.async 
 constexpr int kUpW8MinTokens  = 49;        // runs immediately above w8_decode_mix (1..48)
 
 __device__ __forceinline__ unsigned w8_pair_to_bf16x2(std::uint16_t raw2, float scale) {
-    const float f0 = static_cast<float>(static_cast<std::int8_t>(raw2 & 0xffu)) * scale;
-    const float f1 = static_cast<float>(static_cast<std::int8_t>(raw2 >> 8)) * scale;
-    return pack_bf16x2(f0, f1);
+    return detail::w8_small_t_bf16_pair_from_s8(raw2, scale);
+}
+
+// Fused W8G32 down projection + silu(bf16(dot) / streams) for prefill (`T > 64`), eliminating
+// the BF16 weight dequantisation pass, 4 MiB temporary weight plane, and standalone `silu_scale`.
+template <int kDownN>
+__global__ __launch_bounds__(128) void w8_down_silu_mma_prefill_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const std::uint8_t* __restrict__ scales, int low_rank, int width, int padded_width,
+    int tokens, float silu_scale, __nv_bfloat16* __restrict__ low) {
+    static_assert(kDownN == 32 || kDownN == 64);
+    constexpr int kDownM        = 16;
+    constexpr int kDownK        = 32;
+    constexpr int kBStride      = kDownK + 8;  // 40 BF16s (80B): conflict-free ldmatrix
+    constexpr int kW8CodeStride = kDownK + 16; // 48B: 16B cp.async + conflict-free reads
+    constexpr int kNt           = kDownN / 32; // 4 warps across N
+
+    __shared__ __align__(16) std::uint8_t Cs[2][kDownM * kW8CodeStride];
+    __shared__ float Ss[2][kDownM];
+    __shared__ __align__(16) __nv_bfloat16 Bs[2][kDownN * kBStride];
+
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int lane         = tid & 31;
+    const int warp         = tid >> 5;
+    const int gid          = lane >> 2;
+    const int lid          = lane & 3;
+    const int row0         = static_cast<int>(blockIdx.x) * kDownM;
+    const int t0           = static_cast<int>(blockIdx.y) * kDownN;
+    const int scale_stride = padded_width / kDownK;
+    const auto* scales_u16 = reinterpret_cast<const std::uint16_t*>(scales);
+
+    auto stage_weights = [&](int buf, int step_idx) {
+        const int k0 = step_idx * kDownK;
+        if (tid < 32) {
+            const int row   = tid >> 1;
+            const int piece = tid & 1;
+            cp_async<16, Cache::cg>(&Cs[buf][row * kW8CodeStride + piece * 16],
+                                    codes + static_cast<std::int64_t>(row0 + row) * padded_width +
+                                        k0 + piece * 16);
+        }
+        if (tid < kDownM) {
+            Ss[buf][tid] = __half2float(__ushort_as_half(
+                __ldg(scales_u16 + static_cast<std::int64_t>(row0 + tid) * scale_stride +
+                      step_idx)));
+        }
+    };
+    auto stage_acts = [&](int buf, int step_idx) {
+        const int k0 = step_idx * kDownK;
+#pragma unroll
+        for (int c = 0; c < kNt; ++c) {
+            const int item   = tid + c * 128;
+            const int t      = item >> 2;
+            const int piece  = item & 3;
+            const bool valid = t0 + t < tokens;
+            cp_async_zfill<16, Cache::cg>(
+                &Bs[buf][t * kBStride + 8 * piece],
+                x + (valid ? static_cast<std::int64_t>(t0 + t) * width + k0 + 8 * piece : 0),
+                valid ? 16 : 0);
+        }
+    };
+
+    float acc[kNt][4] = {};
+    const int steps   = width / kDownK;
+    stage_weights(0, 0);
+    pdl::wait_for_dependencies();
+    stage_acts(0, 0);
+    cp_commit();
+    const int col2 = 2 * lid;
+    for (int step = 0; step < steps; ++step) {
+        const int buf = step & 1;
+        cp_wait<0>();
+        __syncthreads();
+        if (step + 1 < steps) {
+            stage_weights(buf ^ 1, step + 1);
+            stage_acts(buf ^ 1, step + 1);
+        }
+        cp_commit();
+#pragma unroll
+        for (int kk = 0; kk < kDownK; kk += 16) {
+            unsigned b[kNt == 2 ? 4 : 2];
+            if constexpr (kNt == 2) {
+                const int m = lane >> 3;
+                const int t = 16 * warp + (m >> 1) * 8 + (lane & 7);
+                ldmatrix_x4(b[0], b[1], b[2], b[3],
+                            smem_addr(&Bs[buf][t * kBStride + kk + (m & 1) * 8]));
+            } else {
+                const int t = 8 * warp + (lane & 7);
+                ldmatrix_x2(b[0], b[1],
+                            smem_addr(&Bs[buf][t * kBStride + kk + ((lane >> 3) & 1) * 8]));
+            }
+            const int r0    = gid;
+            const int r1    = gid + 8;
+            const float sc0 = Ss[buf][r0];
+            const float sc1 = Ss[buf][r1];
+            const unsigned a0 = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(&Cs[buf][r0 * kW8CodeStride + kk + col2]),
+                sc0);
+            const unsigned a1 = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(&Cs[buf][r1 * kW8CodeStride + kk + col2]),
+                sc1);
+            const unsigned a2 = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(
+                    &Cs[buf][r0 * kW8CodeStride + kk + 8 + col2]),
+                sc0);
+            const unsigned a3 = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(
+                    &Cs[buf][r1 * kW8CodeStride + kk + 8 + col2]),
+                sc1);
+            mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b[0], b[1]);
+            if constexpr (kNt == 2) {
+                mma_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b[2], b[3]);
+            }
+        }
+    }
+    pdl::trigger_dependents();
+
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = row0 + gid + 8 * (e >> 1);
+            const int t   = t0 + warp * (8 * kNt) + 8 * nt + 2 * lid + (e & 1);
+            if (t >= tokens) { continue; }
+            const float dot = __bfloat162float(__float2bfloat16_rn(acc[nt][e]));
+            low[static_cast<std::int64_t>(t) * low_rank + row] =
+                __float2bfloat16_rn(silu(dot * silu_scale));
+        }
+    }
 }
 
 __global__ void __launch_bounds__(256) w8_up_finish_kernel(
@@ -762,8 +886,6 @@ __global__ void combine_vec8_kernel(const float* __restrict__ extra,
 __global__ void broadcast_kernel(const __nv_bfloat16* __restrict__ source, int hidden,
                                  int streams, std::int64_t count,
                                  __nv_bfloat16* __restrict__ residual) {
-    pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const int width        = hidden * streams;
@@ -862,13 +984,11 @@ void launch_w8_projection(const Weight& w, const Tensor& x, std::int32_t slices,
                     static_cast<unsigned>((k + slice - 1) / slice),
                     static_cast<unsigned>((tokens + TT - 1) / TT));
     const std::size_t staged = static_cast<std::size_t>(slice) * TT * sizeof(__nv_bfloat16);
-    CUDA_CHECK(pdl::launch_dependent({grid, dim3(kThreads), staged, stream},
-                                     w8_projection_kernel<LPR, TT>,
-                                     static_cast<const std::uint8_t*>(w.qdata),
-                                     static_cast<const std::uint8_t*>(w.scales), n, k,
-                                     w.padded_shape[1], rows_per_block, slice,
-                                     static_cast<const __nv_bfloat16*>(x.data), tokens, partial,
-                                     out));
+    w8_projection_kernel<LPR, TT><<<grid, kThreads, staged, stream>>>(
+        static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales), n,
+        k, w.padded_shape[1], rows_per_block, slice, static_cast<const __nv_bfloat16*>(x.data),
+        tokens, partial, out);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int LPR>
@@ -902,11 +1022,10 @@ void cublaslt_projection(const Weight& w, const Tensor& x, Tensor& out, Workspac
     auto scope     = workspace.scope();
     Tensor matrix  = workspace.alloc(DType::BF16, {w.k, w.n});
     const std::int64_t chunks = static_cast<std::int64_t>(w.n) * (w.k / 8);
-    CUDA_CHECK(pdl::launch_dependent({dim3(grid_for(chunks)), dim3(kThreads), 0, stream},
-                                     w8_dequantize_kernel,
-                                     static_cast<const std::uint8_t*>(w.qdata),
-                                     static_cast<const std::uint8_t*>(w.scales), w.n, w.k,
-                                     w.padded_shape[1], static_cast<__nv_bfloat16*>(matrix.data)));
+    w8_dequantize_kernel<<<grid_for(chunks), kThreads, 0, stream>>>(
+        static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales), w.n,
+        w.k, w.padded_shape[1], static_cast<__nv_bfloat16*>(matrix.data));
+    CUDA_CHECK(cudaGetLastError());
     Weight dense{};
     dense.qtype           = QType::BF16_CTRL;
     dense.layout          = QuantLayout::Contiguous;
@@ -982,21 +1101,19 @@ void hyper_connection_norm(const Tensor& residual, const Tensor& norm, std::int3
         throw std::invalid_argument("hyper_connection: stream width must be a multiple of 8");
     }
     const std::int32_t stream_hidden = width / streams;
-    const pdl::LaunchConfig norm_launch{dim3(static_cast<unsigned>(tokens) * streams),
-                                        dim3(kThreads), 0, stream};
+    const unsigned norm_blocks       = static_cast<unsigned>(tokens) * streams;
     if (stream_hidden <= kThreads * kNormVec) {
-        CUDA_CHECK(pdl::launch_dependent(
-            norm_launch, stream_norm_kernel<false, 0, true>,
-            static_cast<const __nv_bfloat16*>(residual.data),
-            static_cast<const float*>(norm.data), nullptr, stream_hidden, streams, eps,
-            static_cast<__nv_bfloat16*>(normalized.data), nullptr, nullptr));
+        stream_norm_kernel<false, 0, true, false><<<norm_blocks, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(residual.data), static_cast<const float*>(norm.data),
+            nullptr, stream_hidden, streams, eps, static_cast<__nv_bfloat16*>(normalized.data),
+            nullptr, nullptr);
     } else {
-        CUDA_CHECK(pdl::launch_dependent(
-            norm_launch, stream_norm_kernel<false>,
-            static_cast<const __nv_bfloat16*>(residual.data),
-            static_cast<const float*>(norm.data), nullptr, stream_hidden, streams, eps,
-            static_cast<__nv_bfloat16*>(normalized.data), nullptr, nullptr));
+        stream_norm_kernel<false, 0, false, false><<<norm_blocks, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(residual.data), static_cast<const float*>(norm.data),
+            nullptr, stream_hidden, streams, eps, static_cast<__nv_bfloat16*>(normalized.data),
+            nullptr, nullptr);
     }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // Decode rounds are a handful of tokens, and the W8 mixer otherwise launches a sliced down
@@ -1031,11 +1148,18 @@ __device__ __forceinline__ void load_w8_raw(const std::uint8_t* code_row,
 __device__ __forceinline__ void decode_w8_eight(uint2 packed, std::uint16_t scale_bits,
                                                 float w[8]) {
     const float scale = __half2float(__ushort_as_half(scale_bits));
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const std::uint32_t word = j < 4 ? packed.x : packed.y;
-        w[j] = detail::w8_a16_weight(static_cast<std::int8_t>(word >> ((j & 3) * 8)), scale);
-    }
+    const float2 p0   = bf16x2_bits_to_float2(detail::w8_small_t_bf16_pair_from_s8(packed.x & 0xffffu, scale));
+    const float2 p1   = bf16x2_bits_to_float2(detail::w8_small_t_bf16_pair_from_s8(packed.x >> 16, scale));
+    const float2 p2   = bf16x2_bits_to_float2(detail::w8_small_t_bf16_pair_from_s8(packed.y & 0xffffu, scale));
+    const float2 p3   = bf16x2_bits_to_float2(detail::w8_small_t_bf16_pair_from_s8(packed.y >> 16, scale));
+    w[0]              = p0.x;
+    w[1]              = p0.y;
+    w[2]              = p1.x;
+    w[3]              = p1.y;
+    w[4]              = p2.x;
+    w[5]              = p2.y;
+    w[6]              = p3.x;
+    w[7]              = p3.y;
 }
 
 __device__ __forceinline__ void load_w8_eight(const std::uint8_t* code_row,
@@ -1065,7 +1189,7 @@ __device__ __forceinline__ float dot8(const float w[8], uint4 xv) {
 
 // 2D CTA grid over (low-rank row, token tile): KWarps K-split warps read weights once per
 // token tile of up to Chunk tokens without register pressure or multi-pass loops.
-template <int KWarps, int Chunk>
+template <int KWarps, int Chunk, bool UsePdl = true>
 __global__ void __launch_bounds__(KWarps * 32) w8_down_silu_decode(
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales, int n, int k,
     int padded_k, const __nv_bfloat16* __restrict__ x, int tokens, float silu_scale,
@@ -1074,7 +1198,7 @@ __global__ void __launch_bounds__(KWarps * 32) w8_down_silu_decode(
     const int row = static_cast<int>(blockIdx.x);
     const int t0  = static_cast<int>(blockIdx.y) * Chunk;
     if (row >= n || t0 >= tokens) {
-        pdl::trigger_dependents();
+        if constexpr (UsePdl) { pdl::trigger_dependents(); }
         return;
     }
     const int active = tokens - t0 < Chunk ? tokens - t0 : Chunk;
@@ -1091,24 +1215,21 @@ __global__ void __launch_bounds__(KWarps * 32) w8_down_silu_decode(
     if (first_kk < k) {
         load_w8_raw(code_row, scale_row, first_kk, first_packed, first_scale);
     }
-    pdl::wait_for_dependencies();
+    if constexpr (UsePdl) { pdl::wait_for_dependencies(); }
 
     float acc[Chunk] = {};
-    if (first_kk < k) {
-        float w[8];
-        decode_w8_eight(first_packed, first_scale, w);
-#pragma unroll
-        for (int ti = 0; ti < Chunk; ++ti) {
-            if (ti >= active) { break; }
-            const uint4 xv = *reinterpret_cast<const uint4*>(
-                x + static_cast<std::int64_t>(t0 + ti) * k + first_kk);
-            acc[ti] += dot8(w, xv);
-        }
-    }
+    uint2 cur_packed         = first_packed;
+    std::uint16_t cur_scale  = first_scale;
 #pragma unroll 2
-    for (int kk = first_kk + KWarps * 256; kk < k; kk += KWarps * 256) {
+    for (int kk = first_kk; kk < k; kk += KWarps * 256) {
+        uint2 next_packed{};
+        std::uint16_t next_scale = 0;
+        const int next_kk        = kk + KWarps * 256;
+        if (next_kk < k) {
+            load_w8_raw(code_row, scale_row, next_kk, next_packed, next_scale);
+        }
         float w[8];
-        load_w8_eight(code_row, scale_row, kk, w);
+        decode_w8_eight(cur_packed, cur_scale, w);
 #pragma unroll
         for (int ti = 0; ti < Chunk; ++ti) {
             if (ti >= active) { break; }
@@ -1116,6 +1237,8 @@ __global__ void __launch_bounds__(KWarps * 32) w8_down_silu_decode(
                 x + static_cast<std::int64_t>(t0 + ti) * k + kk);
             acc[ti] += dot8(w, xv);
         }
+        cur_packed = next_packed;
+        cur_scale  = next_scale;
     }
 #pragma unroll
     for (int ti = 0; ti < Chunk; ++ti) {
@@ -1124,7 +1247,7 @@ __global__ void __launch_bounds__(KWarps * 32) w8_down_silu_decode(
         if (lane == 0) { smem[warp][ti] = acc[ti]; }
     }
     __syncthreads();
-    pdl::trigger_dependents();
+    if constexpr (UsePdl) { pdl::trigger_dependents(); }
     if (warp == 0 && lane < active) {
         float total = 0.0F;
 #pragma unroll
@@ -1135,10 +1258,202 @@ __global__ void __launch_bounds__(KWarps * 32) w8_down_silu_decode(
     }
 }
 
+// Tensor Core MMA up-projection + stream mix epilogue for small batches (`T = 2..64`, `S = 4`).
+// One 128-thread CTA covers 16 hidden indices x 4 streams (64 gate rows -> 1 warp per stream),
+// reading `up` once across `TT` tokens (8, 16, or 32) instead of 2..6 scalar passes, while
+// prefetching Stage 0 weights and `gamma` before `pdl::wait_for_dependencies()`.
+template <int TT>
+__global__ void __launch_bounds__(128) w8_up_finish_small_t_kernel(
+    const __nv_bfloat16* __restrict__ low, const std::uint8_t* __restrict__ codes,
+    const std::uint8_t* __restrict__ scales, int rank, int padded_k,
+    const __nv_bfloat16* __restrict__ residual, const float* __restrict__ gamma,
+    const float* __restrict__ inv, const float* __restrict__ inject_partial, int hidden, int tokens,
+    __nv_bfloat16* __restrict__ mixed, float* __restrict__ inject) {
+    static_assert(TT == 8 || TT == 16 || TT == 32);
+    constexpr int S             = 4;
+    constexpr int kHidden       = 16;
+    constexpr int kK            = 32;
+    constexpr int kStride       = kK + 8;
+    constexpr int kW8CodeStride = kK + 16;
+    constexpr int kNt           = TT / 8;
+
+    __shared__ __align__(16) std::uint8_t Cs[2][S * kHidden * kW8CodeStride];
+    __shared__ float Ss[2][S * kHidden];
+    __shared__ __align__(16) __nv_bfloat16 Bs[2][TT * kStride];
+    __shared__ __align__(16) __nv_bfloat16 sh_logits[TT][kHidden][S];
+    __shared__ float sh_gamma[S][kHidden];
+    __shared__ float sh_inv[TT][S];
+
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int lane         = tid & 31;
+    const int warp         = tid >> 5; // 1 warp owns 1 stream s = 0..3
+    const int gid          = lane >> 2;
+    const int lid          = lane & 3;
+    const int d0           = static_cast<int>(blockIdx.x) * kHidden;
+    const int t0           = static_cast<int>(blockIdx.y) * TT;
+    const int active       = tokens - t0 < TT ? tokens - t0 : TT;
+    const int width        = S * hidden;
+    const int scale_stride = padded_k / kK;
+    const auto* scales_u16 = reinterpret_cast<const std::uint16_t*>(scales);
+
+    if (tid < S * kHidden) {
+        const int s        = tid >> 4;
+        const int d_loc    = tid & 15;
+        sh_gamma[s][d_loc] = gamma[static_cast<std::int64_t>(s) * hidden + d0 + d_loc];
+    }
+
+    auto stage_weights = [&](int buf, int step_idx) {
+        const int k0 = step_idx * kK;
+        { // 64 rows x two 16B chunks = 128 chunks = 1 chunk/thread
+            const int row   = tid >> 1;
+            const int piece = tid & 1;
+            const int s     = row >> 4;
+            const int d_loc = row & 15;
+            cp_async<16, Cache::cg>(&Cs[buf][row * kW8CodeStride + piece * 16],
+                                    codes + static_cast<std::int64_t>(s * hidden + d0 + d_loc) *
+                                                padded_k +
+                                        k0 + piece * 16);
+        }
+        if (tid < S * kHidden) {
+            const int s     = tid >> 4;
+            const int d_loc = tid & 15;
+            Ss[buf][tid]    = __half2float(__ushort_as_half(
+                __ldg(scales_u16 + static_cast<std::int64_t>(s * hidden + d0 + d_loc) * scale_stride +
+                      step_idx)));
+        }
+    };
+    auto stage_acts = [&](int buf, int step_idx) {
+        const int k0 = step_idx * kK;
+        if (tid < TT * 4) {
+            const int t      = tid >> 2;
+            const int piece  = tid & 3;
+            const bool valid = t0 + t < tokens;
+            cp_async_zfill<16, Cache::cg>(
+                &Bs[buf][t * kStride + 8 * piece],
+                low + (valid ? static_cast<std::int64_t>(t0 + t) * rank + k0 + 8 * piece : 0),
+                valid ? 16 : 0);
+        }
+    };
+
+    stage_weights(0, 0);
+    pdl::wait_for_dependencies();
+
+    if (tid < active * S) {
+        const int ti  = tid >> 2;
+        const int s   = tid & 3;
+        sh_inv[ti][s] = inv[static_cast<std::int64_t>(t0 + ti) * S + s];
+    }
+    stage_acts(0, 0);
+    cp_commit();
+
+    float acc[kNt][4] = {};
+    const int steps   = rank / kK;
+    const int s       = warp;
+    const int r0      = s * kHidden + gid;
+    const int r1      = r0 + 8;
+    const int col2    = 2 * lid;
+    for (int step = 0; step < steps; ++step) {
+        const int buf = step & 1;
+        cp_wait<0>();
+        __syncthreads();
+        if (step + 1 < steps) {
+            stage_weights(buf ^ 1, step + 1);
+            stage_acts(buf ^ 1, step + 1);
+        }
+        cp_commit();
+#pragma unroll
+        for (int kk = 0; kk < kK; kk += 16) {
+            const float sc0 = Ss[buf][r0];
+            const float sc1 = Ss[buf][r1];
+            const unsigned a0 = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(&Cs[buf][r0 * kW8CodeStride + kk + col2]),
+                sc0);
+            const unsigned a1 = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(&Cs[buf][r1 * kW8CodeStride + kk + col2]),
+                sc1);
+            const unsigned a2 = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(
+                    &Cs[buf][r0 * kW8CodeStride + kk + 8 + col2]),
+                sc0);
+            const unsigned a3 = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(
+                    &Cs[buf][r1 * kW8CodeStride + kk + 8 + col2]),
+                sc1);
+            if constexpr (kNt == 1) {
+                unsigned b0, b1;
+                const int t = lane & 7;
+                ldmatrix_x2(b0, b1,
+                            smem_addr(&Bs[buf][t * kStride + kk + ((lane >> 3) & 1) * 8]));
+                mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b0, b1);
+            } else {
+#pragma unroll
+                for (int nt_pair = 0; nt_pair < kNt / 2; ++nt_pair) {
+                    unsigned b[4];
+                    const int m = lane >> 3;
+                    const int t = 16 * nt_pair + (m >> 1) * 8 + (lane & 7);
+                    ldmatrix_x4(b[0], b[1], b[2], b[3],
+                                smem_addr(&Bs[buf][t * kStride + kk + (m & 1) * 8]));
+                    mma_bf16(acc[2 * nt_pair][0], acc[2 * nt_pair][1], acc[2 * nt_pair][2],
+                             acc[2 * nt_pair][3], a0, a1, a2, a3, b[0], b[1]);
+                    mma_bf16(acc[2 * nt_pair + 1][0], acc[2 * nt_pair + 1][1],
+                             acc[2 * nt_pair + 1][2], acc[2 * nt_pair + 1][3], a0, a1, a2, a3,
+                             b[2], b[3]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int ti = 8 * nt + 2 * lid + (e & 1);
+            if (ti < active) {
+                const int d_loc          = gid + 8 * (e >> 1);
+                sh_logits[ti][d_loc][s] = __float2bfloat16_rn(acc[nt][e]);
+            }
+        }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
+
+    constexpr float mean_scale = 1.0F / static_cast<float>(S);
+    for (int idx = tid; idx < active * kHidden; idx += 128) {
+        const int ti             = idx >> 4;
+        const int d_loc          = idx & 15;
+        const int t              = t0 + ti;
+        const int d              = d0 + d_loc;
+        const auto* res_t        = residual + static_cast<std::int64_t>(t) * width;
+        float sum                = 0.0F;
+#pragma unroll
+        for (int st = 0; st < S; ++st) {
+            const float logit = __bfloat162float(sh_logits[ti][d_loc][st]);
+            const float n_val = __bfloat162float(res_t[static_cast<std::int64_t>(st) * hidden + d]) *
+                                sh_inv[ti][st] * sh_gamma[st][d_loc];
+            sum = fmaf(sigmoid(logit), n_val, sum);
+        }
+        mixed[static_cast<std::int64_t>(t) * hidden + d] = __float2bfloat16_rn(sum * mean_scale);
+    }
+
+    if (blockIdx.x == 0 && inject != nullptr) {
+        for (int idx = tid; idx < active * S; idx += 128) {
+            const int tl  = idx >> 2;
+            const int row = idx & 3;
+            const int t   = t0 + tl;
+            float total   = 0.0F;
+#pragma unroll
+            for (int st = 0; st < S; ++st) {
+                total += inject_partial[(static_cast<std::int64_t>(t) * S + st) * S + row];
+            }
+            inject[static_cast<std::int64_t>(t) * S + row] = 2.0F * sigmoid(total * mean_scale);
+        }
+    }
+}
+
 // 2D CTA grid over (hidden/8, token tile), Chunk <= 8: stages `low`, `inv`, `gamma`, and
 // `residual` coalesced in shared memory, prefetches weight rows across streams concurrently while
 // awaiting PDL, and coalesces `mixed` output stores to 16-byte `uint4` writes.
-template <int Chunk, bool kSingleLowTile>
+template <int Chunk, bool kSingleLowTile, bool UsePdl = true>
 __global__ void __launch_bounds__(256) w8_up_finish_decode(
     const __nv_bfloat16* __restrict__ low, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, int rank, int padded_k,
@@ -1158,7 +1473,7 @@ __global__ void __launch_bounds__(256) w8_up_finish_decode(
     const int d    = d0 + warp;
     const int t0   = static_cast<int>(blockIdx.y) * Chunk;
     if (t0 >= tokens) {
-        pdl::trigger_dependents();
+        if constexpr (UsePdl) { pdl::trigger_dependents(); }
         return;
     }
     const int active       = tokens - t0 < Chunk ? tokens - t0 : Chunk;
@@ -1189,7 +1504,7 @@ __global__ void __launch_bounds__(256) w8_up_finish_decode(
                         first_code[s], first_scale[s]);
         }
     }
-    pdl::wait_for_dependencies();
+    if constexpr (UsePdl) { pdl::wait_for_dependencies(); }
 
     if (tid < active * S) {
         const int ti  = tid / S;
@@ -1386,7 +1701,7 @@ __global__ void __launch_bounds__(256) w8_up_finish_decode(
     }
 
     __syncthreads();
-    pdl::trigger_dependents();
+    if constexpr (UsePdl) { pdl::trigger_dependents(); }
     if (d0 + kRows <= hidden) {
         if (tid < active) {
             *reinterpret_cast<uint4*>(mixed + static_cast<std::int64_t>(t0 + tid) * hidden + d0) =
@@ -1424,34 +1739,93 @@ void launch_w8_decode_mix(const HyperConnectionWeights& weights, const Tensor& n
     const float silu_scale = 1.0F / 4.0F;
     const int up_x         = (hidden + 7) / 8;
     const bool single_tile = low_rank <= 256;
-    const auto launch_pair = [&]<int DownChunk, int UpChunk>() {
+    const bool use_up_mma = tokens >= 2 && (hidden % 16) == 0 && (low_rank % 32) == 0 &&
+                            (weights.up.padded_shape[1] % 32) == 0 &&
+                            (reinterpret_cast<std::uintptr_t>(weights.up.qdata) & 15u) == 0 &&
+                            up_finish_allowed();
+    const auto launch_down = [&]<int DownChunk>() {
         constexpr int kDownWarps = 8;
         const dim3 down_grid(static_cast<unsigned>(low_rank),
                              static_cast<unsigned>((tokens + DownChunk - 1) / DownChunk));
-        CUDA_CHECK(pdl::launch_dependent(
-            {down_grid, dim3(kDownWarps * 32), 0, stream},
-            w8_down_silu_decode<kDownWarps, DownChunk>,
-            static_cast<const std::uint8_t*>(weights.down.qdata),
-            static_cast<const std::uint8_t*>(weights.down.scales), low_rank, weights.down.k,
-            weights.down.padded_shape[1], static_cast<const __nv_bfloat16*>(normalized.data),
-            tokens, silu_scale, static_cast<__nv_bfloat16*>(low.data)));
+        if constexpr (DownChunk == 1) {
+            w8_down_silu_decode<kDownWarps, DownChunk, false>
+                <<<down_grid, dim3(kDownWarps * 32), 0, stream>>>(
+                    static_cast<const std::uint8_t*>(weights.down.qdata),
+                    static_cast<const std::uint8_t*>(weights.down.scales), low_rank, weights.down.k,
+                    weights.down.padded_shape[1], static_cast<const __nv_bfloat16*>(normalized.data),
+                    tokens, silu_scale, static_cast<__nv_bfloat16*>(low.data));
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            CUDA_CHECK(pdl::launch_dependent(
+                {down_grid, dim3(kDownWarps * 32), 0, stream},
+                w8_down_silu_decode<kDownWarps, DownChunk, true>,
+                static_cast<const std::uint8_t*>(weights.down.qdata),
+                static_cast<const std::uint8_t*>(weights.down.scales), low_rank, weights.down.k,
+                weights.down.padded_shape[1], static_cast<const __nv_bfloat16*>(normalized.data),
+                tokens, silu_scale, static_cast<__nv_bfloat16*>(low.data)));
+        }
+    };
+    const auto launch_up_simt = [&]<int UpChunk>() {
         const dim3 up_grid(static_cast<unsigned>(up_x),
                            static_cast<unsigned>((tokens + UpChunk - 1) / UpChunk));
-        auto* up_kernel = single_tile ? w8_up_finish_decode<UpChunk, true>
-                                      : w8_up_finish_decode<UpChunk, false>;
+        if constexpr (UpChunk == 1) {
+            auto* up_kernel = single_tile ? w8_up_finish_decode<UpChunk, true, false>
+                                          : w8_up_finish_decode<UpChunk, false, false>;
+            up_kernel<<<up_grid, dim3(256), 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(low.data),
+                static_cast<const std::uint8_t*>(weights.up.qdata),
+                static_cast<const std::uint8_t*>(weights.up.scales), low_rank,
+                weights.up.padded_shape[1], residual, gamma, inv, shares, hidden, tokens,
+                static_cast<__nv_bfloat16*>(mixed.data), inject);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            auto* up_kernel = single_tile ? w8_up_finish_decode<UpChunk, true, true>
+                                          : w8_up_finish_decode<UpChunk, false, true>;
+            CUDA_CHECK(pdl::launch_dependent(
+                {up_grid, dim3(256), 0, stream}, up_kernel,
+                static_cast<const __nv_bfloat16*>(low.data),
+                static_cast<const std::uint8_t*>(weights.up.qdata),
+                static_cast<const std::uint8_t*>(weights.up.scales), low_rank,
+                weights.up.padded_shape[1], residual, gamma, inv, shares, hidden, tokens,
+                static_cast<__nv_bfloat16*>(mixed.data), inject));
+        }
+    };
+    const auto launch_up_mma = [&]<int UpTT>() {
+        const dim3 up_grid(static_cast<unsigned>(hidden / 16),
+                           static_cast<unsigned>((tokens + UpTT - 1) / UpTT));
         CUDA_CHECK(pdl::launch_dependent(
-            {up_grid, dim3(256), 0, stream}, up_kernel,
+            {up_grid, dim3(128), 0, stream}, w8_up_finish_small_t_kernel<UpTT>,
             static_cast<const __nv_bfloat16*>(low.data),
             static_cast<const std::uint8_t*>(weights.up.qdata),
             static_cast<const std::uint8_t*>(weights.up.scales), low_rank,
             weights.up.padded_shape[1], residual, gamma, inv, shares, hidden, tokens,
             static_cast<__nv_bfloat16*>(mixed.data), inject));
     };
-    if (tokens == 1) { launch_pair.template operator()<1, 1>(); }
-    else if (tokens == 2) { launch_pair.template operator()<2, 2>(); }
-    else if (tokens <= 4) { launch_pair.template operator()<4, 4>(); }
-    else if (tokens <= 16) { launch_pair.template operator()<8, 8>(); }
-    else { launch_pair.template operator()<16, 8>(); }
+
+    if (tokens == 1) {
+        launch_down.template operator()<1>();
+        launch_up_simt.template operator()<1>();
+    } else if (tokens == 2) {
+        launch_down.template operator()<2>();
+        if (use_up_mma) { launch_up_mma.template operator()<8>(); }
+        else { launch_up_simt.template operator()<2>(); }
+    } else if (tokens <= 4) {
+        launch_down.template operator()<4>();
+        if (use_up_mma) { launch_up_mma.template operator()<8>(); }
+        else { launch_up_simt.template operator()<4>(); }
+    } else if (tokens <= 8) {
+        launch_down.template operator()<8>();
+        if (use_up_mma) { launch_up_mma.template operator()<8>(); }
+        else { launch_up_simt.template operator()<8>(); }
+    } else if (tokens <= 16) {
+        launch_down.template operator()<16>();
+        if (use_up_mma) { launch_up_mma.template operator()<16>(); }
+        else { launch_up_simt.template operator()<8>(); }
+    } else {
+        launch_down.template operator()<16>();
+        if (use_up_mma) { launch_up_mma.template operator()<32>(); }
+        else { launch_up_simt.template operator()<8>(); }
+    }
 }
 
 void hyper_connection_mix(const Tensor& residual, const HyperConnectionWeights& weights,
@@ -1490,64 +1864,60 @@ void hyper_connection_mix(const Tensor& residual, const HyperConnectionWeights& 
     Tensor shares{};
     if (inject != nullptr) { shares = workspace.alloc(DType::FP32, {streams * streams, tokens}); }
 
-    const pdl::LaunchConfig norm_launch{dim3(static_cast<unsigned>(tokens) * streams),
-                                        dim3(kThreads), 0, stream};
+    const unsigned norm_blocks = static_cast<unsigned>(tokens) * streams;
     const auto* residual_data  = static_cast<const __nv_bfloat16*>(residual.data);
     const auto* gamma          = static_cast<const float*>(weights.norm.data);
-    const bool single_chunk = hidden <= kThreads * kNormVec;
+    const bool single_chunk    = hidden <= kThreads * kNormVec;
+    const bool trigger_norm_pdl = tokens > 1;
+    const pdl::LaunchConfig norm_launch{dim3(norm_blocks), dim3(kThreads), 0, stream};
+    const auto launch_stream_norm = [&]<bool kInject, int kStreams, bool kSingle>() {
+        const auto* inject_rows =
+            kInject ? static_cast<const __nv_bfloat16*>(weights.inject.qdata) : nullptr;
+        auto* norm_out  = static_cast<__nv_bfloat16*>(normalized.data);
+        auto* inv_out   = static_cast<float*>(inv.data);
+        auto* share_out = kInject ? static_cast<float*>(shares.data) : nullptr;
+        if (trigger_norm_pdl) {
+            CUDA_CHECK(pdl::launch_dependent(
+                norm_launch, stream_norm_kernel<kInject, kStreams, kSingle, true>,
+                residual_data, gamma, inject_rows, hidden, streams, eps, norm_out, inv_out,
+                share_out));
+        } else {
+            CUDA_CHECK(pdl::launch_dependent(
+                norm_launch, stream_norm_kernel<kInject, kStreams, kSingle, false>,
+                residual_data, gamma, inject_rows, hidden, streams, eps, norm_out, inv_out,
+                share_out));
+        }
+    };
     if (inject != nullptr) {
-        const auto* inject_rows = static_cast<const __nv_bfloat16*>(weights.inject.qdata);
-        auto* norm_out          = static_cast<__nv_bfloat16*>(normalized.data);
-        auto* inv_out           = static_cast<float*>(inv.data);
-        auto* share_out         = static_cast<float*>(shares.data);
         if (streams == 4) { // Qwen3.8-Flash-Next
             if (single_chunk) {
-                CUDA_CHECK(pdl::launch_dependent(
-                    norm_launch, stream_norm_kernel<true, 4, true>, residual_data, gamma,
-                    inject_rows, hidden, streams, eps, norm_out, inv_out, share_out));
+                launch_stream_norm.template operator()<true, 4, true>();
             } else {
-                CUDA_CHECK(pdl::launch_dependent(
-                    norm_launch, stream_norm_kernel<true, 4, false>, residual_data, gamma,
-                    inject_rows, hidden, streams, eps, norm_out, inv_out, share_out));
+                launch_stream_norm.template operator()<true, 4, false>();
             }
         } else {
             if (single_chunk) {
-                CUDA_CHECK(pdl::launch_dependent(
-                    norm_launch, stream_norm_kernel<true, 0, true>, residual_data, gamma,
-                    inject_rows, hidden, streams, eps, norm_out, inv_out, share_out));
+                launch_stream_norm.template operator()<true, 0, true>();
             } else {
-                CUDA_CHECK(pdl::launch_dependent(
-                    norm_launch, stream_norm_kernel<true>, residual_data, gamma, inject_rows,
-                    hidden, streams, eps, norm_out, inv_out, share_out));
+                launch_stream_norm.template operator()<true, 0, false>();
             }
         }
     } else {
         if (streams == 4) {
             if (single_chunk) {
-                CUDA_CHECK(pdl::launch_dependent(
-                    norm_launch, stream_norm_kernel<false, 4, true>, residual_data, gamma, nullptr,
-                    hidden, streams, eps, static_cast<__nv_bfloat16*>(normalized.data),
-                    static_cast<float*>(inv.data), nullptr));
+                launch_stream_norm.template operator()<false, 4, true>();
             } else {
-                CUDA_CHECK(pdl::launch_dependent(
-                    norm_launch, stream_norm_kernel<false, 4, false>, residual_data, gamma, nullptr,
-                    hidden, streams, eps, static_cast<__nv_bfloat16*>(normalized.data),
-                    static_cast<float*>(inv.data), nullptr));
+                launch_stream_norm.template operator()<false, 4, false>();
             }
         } else {
             if (single_chunk) {
-                CUDA_CHECK(pdl::launch_dependent(
-                    norm_launch, stream_norm_kernel<false, 0, true>, residual_data, gamma, nullptr,
-                    hidden, streams, eps, static_cast<__nv_bfloat16*>(normalized.data),
-                    static_cast<float*>(inv.data), nullptr));
+                launch_stream_norm.template operator()<false, 0, true>();
             } else {
-                CUDA_CHECK(pdl::launch_dependent(
-                    norm_launch, stream_norm_kernel<false>, residual_data, gamma, nullptr, hidden,
-                    streams, eps, static_cast<__nv_bfloat16*>(normalized.data),
-                    static_cast<float*>(inv.data), nullptr));
+                launch_stream_norm.template operator()<false, 0, false>();
             }
         }
     }
+    CUDA_CHECK(cudaGetLastError());
     if (streams == 4 && tokens > 0 && tokens <= kW8DirectTokens && is_w8(weights.down) &&
         is_w8(weights.up) &&
         (weights.down.k % 8) == 0 && (weights.up.k % 8) == 0 && w8_decode_mix_allowed()) {
@@ -1562,19 +1932,40 @@ void hyper_connection_mix(const Tensor& residual, const HyperConnectionWeights& 
     const std::int64_t low_count = static_cast<std::int64_t>(low_rank) * tokens;
     const float low_scale        = 1.0F / static_cast<float>(streams);
     const std::int32_t slices = w8_slices(width);
+    static const std::int32_t down_mma_max = [] {
+        const char* raw = std::getenv("LUMENFOLD_HC_DOWN_MMA_MAX");
+        if (raw != nullptr && *raw != '\0') { return std::atoi(raw); }
+        return 256;
+    }();
     if (w8_direct(weights.down, tokens, slices)) {
         Tensor dots = workspace.alloc(DType::FP32, {low_rank, tokens * slices});
         w8_projection(weights.down, normalized, slices, static_cast<float*>(dots.data), nullptr,
                       stream);
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(grid_for(low_count)), dim3(kThreads), 0, stream}, w8_low_finish_kernel,
+        w8_low_finish_kernel<<<grid_for(low_count), kThreads, 0, stream>>>(
             static_cast<const float*>(dots.data), slices, low_count, low_scale,
-            static_cast<__nv_bfloat16*>(low.data)));
+            static_cast<__nv_bfloat16*>(low.data));
+        CUDA_CHECK(cudaGetLastError());
+    } else if (tokens <= down_mma_max && is_w8(weights.down) && (low_rank % 16) == 0 &&
+               (width % 32) == 0 && (weights.down.padded_shape[1] % 32) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(weights.down.qdata) & 15u) == 0) {
+        const auto launch_down_mma = [&]<int kDownN>() {
+            const dim3 grid(static_cast<unsigned>(low_rank / 16),
+                            static_cast<unsigned>((tokens + kDownN - 1) / kDownN));
+            CUDA_CHECK(pdl::launch_dependent(
+                {grid, dim3(128), 0, stream}, w8_down_silu_mma_prefill_kernel<kDownN>,
+                static_cast<const __nv_bfloat16*>(normalized.data),
+                static_cast<const std::uint8_t*>(weights.down.qdata),
+                static_cast<const std::uint8_t*>(weights.down.scales), low_rank, width,
+                weights.down.padded_shape[1], tokens, low_scale,
+                static_cast<__nv_bfloat16*>(low.data)));
+        };
+        if (tokens <= 256) { launch_down_mma.template operator()<32>(); }
+        else { launch_down_mma.template operator()<64>(); }
     } else {
         cublaslt_projection(weights.down, normalized, low, workspace, stream);
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(grid_for(low_count)), dim3(kThreads), 0, stream}, silu_scale_kernel,
-            static_cast<__nv_bfloat16*>(low.data), low_count, low_scale));
+        silu_scale_kernel<<<grid_for(low_count), kThreads, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(low.data), low_count, low_scale);
+        CUDA_CHECK(cudaGetLastError());
     }
     const float* share_ptr = inject != nullptr ? static_cast<const float*>(shares.data) : nullptr;
     if (streams == 4 && is_w8(weights.up) && tokens >= kUpW8MinTokens && (hidden % kUpHidden) == 0 &&
@@ -1613,11 +2004,12 @@ void hyper_connection_mix(const Tensor& residual, const HyperConnectionWeights& 
     }
     const dim3 finish_grid(static_cast<unsigned>(tokens),
                            static_cast<unsigned>((hidden + kThreads - 1) / kThreads));
-    CUDA_CHECK(pdl::launch_dependent(
-        {finish_grid, dim3(kThreads), 0, stream}, finish_kernel, residual_data, gamma,
-        static_cast<const __nv_bfloat16*>(gate.data), static_cast<const float*>(inv.data),
-        share_ptr, hidden, streams, static_cast<__nv_bfloat16*>(mixed.data),
-        inject != nullptr ? static_cast<float*>(inject->data) : nullptr));
+    finish_kernel<<<finish_grid, kThreads, 0, stream>>>(
+        residual_data, gamma, static_cast<const __nv_bfloat16*>(gate.data),
+        static_cast<const float*>(inv.data), share_ptr, hidden, streams,
+        static_cast<__nv_bfloat16*>(mixed.data),
+        inject != nullptr ? static_cast<float*>(inject->data) : nullptr);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void hyper_connection_combine(const Tensor& block_output, const Tensor& inject, Tensor& residual,
@@ -1669,10 +2061,10 @@ void broadcast_streams(const Tensor& source, std::int32_t streams, Tensor& resid
     require_contiguous(source, DType::BF16, hidden, tokens, "source");
     require_contiguous(residual, DType::BF16, hidden * streams, tokens, "residual");
     const std::int64_t count = static_cast<std::int64_t>(hidden) * streams * tokens;
-    CUDA_CHECK(pdl::launch_dependent(
-        {dim3(grid_for(count)), dim3(kThreads), 0, stream}, broadcast_kernel,
+    broadcast_kernel<<<grid_for(count), kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(source.data), hidden, streams, count,
-        static_cast<__nv_bfloat16*>(residual.data)));
+        static_cast<__nv_bfloat16*>(residual.data));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace sinfer::ops

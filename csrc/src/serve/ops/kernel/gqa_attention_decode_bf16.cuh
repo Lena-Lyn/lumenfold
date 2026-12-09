@@ -131,8 +131,8 @@ __device__ __forceinline__ void gqa_small_t_stage_nvfp4(
         physical_page, kv_head, page_offset, d / 2);
     const std::int64_t group = paged_kv_element_offset<D / kNvfp4KvGroup, Geometry::KVHeads>(
         physical_page, kv_head, page_offset, d / kNvfp4KvGroup);
-    store_vec(k_dst, gqa_kv_dequant_nvfp4x8(gqa_nvfp4_load_u32(cache_k + code), scale_k[group]));
-    store_vec(v_dst, gqa_kv_dequant_nvfp4x8(gqa_nvfp4_load_u32(cache_v + code), scale_v[group]));
+    store_vec(k_dst, gqa_kv_dequant_nvfp4x8(gqa_nvfp4_load_u32(cache_k + code), __ldg(scale_k + group)));
+    store_vec(v_dst, gqa_kv_dequant_nvfp4x8(gqa_nvfp4_load_u32(cache_v + code), __ldg(scale_v + group)));
 }
 
 template <typename Geometry, int Bc, int Threads, int N>
@@ -156,8 +156,8 @@ __device__ __forceinline__ void gqa_small_t_load_nvfp4_tile(
             physical_page, kv_head, page_offset, d / kNvfp4KvGroup);
         k_raw[i]   = gqa_nvfp4_load_u32(cache_k + code);
         v_raw[i]   = gqa_nvfp4_load_u32(cache_v + code);
-        k_scale[i] = scale_k[group];
-        v_scale[i] = scale_v[group];
+        k_scale[i] = __ldg(scale_k + group);
+        v_scale[i] = __ldg(scale_v + group);
     }
 }
 
@@ -217,8 +217,8 @@ __device__ __forceinline__ void gqa_small_t_load_sparse_nvfp4_tile(
                 physical_page, kv_head, page_offset, d / kNvfp4KvGroup);
             k_raw[i] = gqa_nvfp4_load_u32(cache_k + code);
             v_raw[i] = gqa_nvfp4_load_u32(cache_v + code);
-            k_scale_pk[i >> 2] |= static_cast<unsigned>(scale_k[group]) << ((i & 3) * 8);
-            v_scale_pk[i >> 2] |= static_cast<unsigned>(scale_v[group]) << ((i & 3) * 8);
+            k_scale_pk[i >> 2] |= static_cast<unsigned>(__ldg(scale_k + group)) << ((i & 3) * 8);
+            v_scale_pk[i >> 2] |= static_cast<unsigned>(__ldg(scale_v + group)) << ((i & 3) * 8);
             valid_mask |= (1U << i);
         }
     }
@@ -492,35 +492,118 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     // Below `key_lo` the window excludes every token in the tile, so those keys
     // were staged and scored only to be masked away.
     // Absolute partitions keep each query's arithmetic independent of its batch or tile.
-    const int first_partition = gqa_key_partition(gqa_small_t_key_lo(first_pos, sliding_window));
-    const int key_hi = last_pos + 1;
-    const int active_split_count =
-        min(split_count, gqa_key_partition(last_pos) + 1 - first_partition);
-    if (split >= active_split_count) { return; }
+    const int orig_split         = split;
+    const int first_partition    = gqa_key_partition(gqa_small_t_key_lo(first_pos, sliding_window));
+    const int key_hi             = last_pos + 1;
+    const int total_partitions   = gqa_key_partition(last_pos) + 1 - first_partition;
+    const int active_split_count = min(split_count, total_partitions);
+    if (orig_split >= active_split_count) { return; }
     // Widest partitions first. CTAs start roughly in block order, and past 16K keys the last
     // partitions are the 2048-key ones: started last, they ran on after everything else had
     // finished, a few CTAs streaming alone. Taken first, the short ones fill the end instead.
-    // Each partition still writes its own split's partials, so the reduction is unchanged.
-    split = active_split_count - 1 - split;
+    // When split_count < total_partitions (capped NVFP4 launches at long context), each CTA
+    // handles strided partitions and folds them into the same online-softmax accumulator.
+    split = active_split_count - 1 - orig_split;
 
-    const int split_start = gqa_key_partition_begin(first_partition + split);
-    const int split_end = min(gqa_key_partition_begin(first_partition + split + 1), key_hi);
-    if (split_start >= split_end) {
-        write_neutral();
-        return;
+    const int gid = lane >> 2;
+    const int lid = lane & 3;
+
+    const int a_mat    = lane >> 3;
+    const int a_rin    = lane & 7;
+    const int a_rowoff = a_rin + ((a_mat & 1) << 3);
+    const int a_coloff = (a_mat >> 1) << 3;
+    const int b_rin    = lane & 7;
+    const int b_koff   = ((lane >> 3) & 1) << 3;
+
+    // warp_row0 is this warp's first row of the lane step; local_row0 the same row in qkv_s.
+    const int local_row0   = (warp % RowWarps) * 16;
+    const int warp_row0    = row_base + local_row0;
+    const int output_begin = (warp / RowWarps) * OutputChunk;
+    __nv_bfloat16* p_sw    = &p_s[warp * 16 * Bc];
+
+    // Resident: the fragments are read from qkv_s at each k-step instead (one ldmatrix per
+    // k-step and key tile), so none of the QKKs x 4 registers are held across the key loop.
+    unsigned af_q[QResident ? 1 : QKKs][4];
+    bool q_loaded = false;
+
+    float acc[PVNt][4];
+#pragma unroll
+    for (int n = 0; n < PVNt; ++n) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { acc[n][i] = 0.0f; }
     }
-    const int first_tile = (split_start / Bc) * Bc;
-    const int first_page = first_tile >> kPagedKVPageShift;
-    const int page_count = ((split_end - 1) >> kPagedKVPageShift) - first_page + 1;
-    for (int page = tid; page < page_count; page += Threads) {
-        physical_pages_s[page] = block_table[first_page + page];
+    float m0 = -CUDART_INF_F, m1 = -CUDART_INF_F, l0 = 0.0f, l1 = 0.0f;
+
+    // Resident, e4m3 cache: a tile wholly inside the split and already in the cache (every tile
+    // but the last of a decode call) is loaded one tile ahead. Its codes travel into registers
+    // while the tile before it is scored and accumulated, and are widened into shared memory
+    // when its turn comes.
+    constexpr bool kPrefetch         = QResident && kFp8Cache;
+    constexpr bool kPrefetchNv       = QResident && kNvfp4Cache;
+    constexpr bool kSparsePrefetchNv = !QResident && Sparse && kNvfp4Cache && !CacheInput::writes_cache;
+    constexpr int kPerThread         = (Bc * (D / 8) + Threads - 1) / Threads;
+    constexpr int kSparseScaleWords  = (kPerThread + 3) / 4;
+    static_assert(kPagedKVPageSize % Bc == 0, "a key tile must lie inside one cache page");
+    static_assert(!kSparsePrefetchNv || kPerThread <= 32, "valid_mask must cover all per-thread chunks");
+    int2 next_k[kPrefetch ? kPerThread : 1];
+    int2 next_v[kPrefetch ? kPerThread : 1];
+    unsigned nv_k[kPrefetchNv ? kPerThread : 1];
+    unsigned nv_v[kPrefetchNv ? kPerThread : 1];
+    std::uint8_t nv_ks[kPrefetchNv ? kPerThread : 1];
+    std::uint8_t nv_vs[kPrefetchNv ? kPerThread : 1];
+    unsigned sp_nv_k[kSparsePrefetchNv ? kPerThread : 1];
+    unsigned sp_nv_v[kSparsePrefetchNv ? kPerThread : 1];
+    unsigned sp_nv_ks[kSparsePrefetchNv ? kSparseScaleWords : 1];
+    unsigned sp_nv_vs[kSparsePrefetchNv ? kSparseScaleWords : 1];
+    unsigned sp_nv_valid_mask = 0U;
+
+    for (int part_idx = orig_split; part_idx < total_partitions; part_idx += active_split_count) {
+    const int rel_part    = total_partitions - 1 - part_idx;
+    const int split_start = gqa_key_partition_begin(first_partition + rel_part);
+    const int split_end   = min(gqa_key_partition_begin(first_partition + rel_part + 1), key_hi);
+    if (split_start >= split_end) { continue; }
+
+    if constexpr (CacheInput::writes_cache) {
+        if (last_pos >= split_start && first_pos < split_end) {
+            // The owning split writes each new row. Current attention reads those rows directly
+            // from input below, so no split depends on another split's cache write. Of a head's
+            // row parts the first writes.
+            const int append_chunks = !QResident || row_base == 0 ? valid_tokens * (D / 8) : 0;
+            for (int chunk = tid; chunk < append_chunks; chunk += Threads) {
+                const int token = chunk / (D / 8);
+                const int d     = (chunk - token * (D / 8)) * 8;
+                const int p_tok = pos[token];
+                if (p_tok >= split_start && p_tok < split_end && p_tok >= 0 &&
+                    p_tok < logical_capacity) {
+                    const std::int64_t new_off = gqa_kv_new_index<Geometry>(kv_head, d, token);
+                    // Every lane looks its own page up. The lane0-plus-broadcast form
+                    // this replaced was valid only while a warp was guaranteed to
+                    // share one `p_tok`, which holds exactly when D / 8 == 32, i.e.
+                    // head dim 256: at 128 a warp spans two tokens, so the broadcast
+                    // both hangs (a full-mask shuffle under a predicate the warp no
+                    // longer agrees on) and writes the upper half of the warp to the
+                    // wrong page. The lookup is one L1-resident int load next to the
+                    // int4 K/V traffic either side of it.
+                    const int physical_page = paged_kv_physical_page(block_table, p_tok);
+                    const std::int64_t cache_off = gqa_cache_index<Geometry>(
+                        physical_page, kv_head, d, p_tok & kPagedKVPageMask);
+                    if constexpr (kFp8Cache) {
+                        gqa_kv_store_fp8x8(&cache_k[cache_off], &input.k[new_off]);
+                        gqa_kv_store_fp8x8(&cache_v[cache_off], &input.v[new_off]);
+                    } else {
+                        store_vec(&cache_k[cache_off], load_vec<int4>(&input.k[new_off]));
+                        store_vec(&cache_v[cache_off], load_vec<int4>(&input.v[new_off]));
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
-    // A QSA selection admits a budget of blocks, a few percent of a long history, and the loop
-    // walked every key of the partition only to mask most of them away. It walks the blocks some
-    // query of this tile selected instead, gathered in key order into tiles of Bc keys; each
-    // query still masks the blocks only its neighbours chose. One warp ORs the tile's mask rows
-    // over the partition (word-aligned: partitions start on multiples of 128 keys) and compacts
-    // the set bits.
+
+    // One-warp scan builds the partition's dense block list and its length before the tile
+    // loop starts. Both share the barrier that exposes the page table.
+    // The block_mask has one bit per SparseBlock cells. All valid query tokens share the gather
+    // list (OR across tokens), and the score path below re-checks each query column's own bit.
     int selected_blocks = 0;
     if constexpr (Sparse) {
         // Partitions start on multiples of 128 keys and span at most 2048: a word boundary, and
@@ -540,23 +623,70 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                 const int blocks = div_up(span, SparseBlock) - lane * 32; // inside the partition
                 if (blocks < 32) { bits &= (1U << max(blocks, 0)) - 1U; }
             }
-            const int count = __popc(bits);
-            int offset      = count;
+            if (!__any_sync(FullMask, bits != 0U)) {
+                if (lane == 0) { selected_s = 0; }
+            } else {
+                const int count = __popc(bits);
+                int offset      = count;
 #pragma unroll
-            for (int step = 1; step < 32; step <<= 1) {
-                const int other = __shfl_up_sync(FullMask, offset, step);
-                if (lane >= step) { offset += other; }
-            }
-            if (lane == 31) { selected_s = offset; }
-            offset -= count;
-            while (bits != 0U) {
-                block_ids_s[offset++] = static_cast<std::uint16_t>(lane * 32 + __ffs(bits) - 1);
-                bits &= bits - 1U;
+                for (int step = 1; step < 32; step <<= 1) {
+                    const int other = __shfl_up_sync(FullMask, offset, step);
+                    if (lane >= step) { offset += other; }
+                }
+                if (lane == 31) { selected_s = offset; }
+                offset -= count;
+                while (bits != 0U) {
+                    block_ids_s[offset++] = static_cast<std::uint16_t>(lane * 32 + __ffs(bits) - 1);
+                    bits &= bits - 1U;
+                }
             }
         }
         __syncthreads();
         selected_blocks = selected_s;
+        if (selected_blocks == 0) {
+            // Ensure every warp reads selected_s before warp 0 overwrites it in the next pass.
+            __syncthreads();
+            continue;
+        }
     }
+
+    const int first_tile = (split_start / Bc) * Bc;
+    const int first_page = first_tile >> kPagedKVPageShift;
+    const int page_count = ((split_end - 1) >> kPagedKVPageShift) - first_page + 1;
+    for (int page = tid; page < page_count; page += Threads) {
+        physical_pages_s[page] = block_table[first_page + page];
+    }
+
+    if (!q_loaded) {
+        for (int idx = tid; idx < Br * D; idx += Threads) {
+            const int local = idx / D;
+            const int row   = row_base + local;
+            const int d     = idx - local * D;
+            int q_head      = 0;
+            int token       = 0;
+            gqa_small_t_tc_row_to_qt<Geometry>(row, tokens, kv_head, q_head, token);
+            __nv_bfloat16 value = __float2bfloat16(0.0f);
+            if (row < row_count && gqa_valid_q_head<Geometry>(kv_head, q_head)) {
+                value = q[gqa_q_index<Geometry>(q_head, d, token)];
+            }
+            qkv_s[local * D + gqa_small_t_tc_swz(local, d)] = value;
+        }
+        __syncthreads();
+        if constexpr (!QResident) {
+#pragma unroll
+            for (int k = 0; k < QKKs; ++k) {
+                const int arow = local_row0 + a_rowoff;
+                const int acol = k * 16 + a_coloff;
+                ldmatrix_x4(af_q[k][0], af_q[k][1], af_q[k][2], af_q[k][3],
+                            smem_addr(&qkv_s[arow * D + gqa_small_t_tc_swz(arow, acol)]));
+            }
+            __syncthreads();
+        }
+        q_loaded = true;
+    } else {
+        __syncthreads();
+    }
+
     const int key_blocks =
         Sparse ? div_up(selected_blocks * SparseBlock, Bc) : div_up(split_end - first_tile, Bc);
     // The `column`-th key of gathered tile `kb`, or -1 past the selection.
@@ -568,110 +698,7 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                    : -1;
     };
 
-    if constexpr (CacheInput::writes_cache) {
-        // The owning split writes each new row. Current attention reads those rows directly from
-        // input below, so no split depends on another split's cache write. Of a head's row parts
-        // the first writes.
-        const int append_chunks = !QResident || row_base == 0 ? valid_tokens * (D / 8) : 0;
-        for (int chunk = tid; chunk < append_chunks; chunk += Threads) {
-            const int token = chunk / (D / 8);
-            const int d     = (chunk - token * (D / 8)) * 8;
-            const int p_tok = pos[token];
-            if (p_tok >= split_start && p_tok < split_end && p_tok >= 0 &&
-                p_tok < logical_capacity) {
-                const std::int64_t new_off = gqa_kv_new_index<Geometry>(kv_head, d, token);
-                // Every lane looks its own page up. The lane0-plus-broadcast form
-                // this replaced was valid only while a warp was guaranteed to
-                // share one `p_tok`, which holds exactly when D / 8 == 32, i.e.
-                // head dim 256: at 128 a warp spans two tokens, so the broadcast
-                // both hangs (a full-mask shuffle under a predicate the warp no
-                // longer agrees on) and writes the upper half of the warp to the
-                // wrong page. The lookup is one L1-resident int load next to the
-                // int4 K/V traffic either side of it.
-                const int physical_page = paged_kv_physical_page(block_table, p_tok);
-                const std::int64_t cache_off =
-                    gqa_cache_index<Geometry>(physical_page, kv_head, d, p_tok & kPagedKVPageMask);
-                if constexpr (kFp8Cache) {
-                    gqa_kv_store_fp8x8(&cache_k[cache_off], &input.k[new_off]);
-                    gqa_kv_store_fp8x8(&cache_v[cache_off], &input.v[new_off]);
-                } else {
-                    store_vec(&cache_k[cache_off], load_vec<int4>(&input.k[new_off]));
-                    store_vec(&cache_v[cache_off], load_vec<int4>(&input.v[new_off]));
-                }
-            }
-        }
-        __syncthreads();
-    }
-
-    for (int idx = tid; idx < Br * D; idx += Threads) {
-        const int local = idx / D;
-        const int row   = row_base + local;
-        const int d     = idx - local * D;
-        int q_head      = 0;
-        int token       = 0;
-        gqa_small_t_tc_row_to_qt<Geometry>(row, tokens, kv_head, q_head, token);
-        __nv_bfloat16 value = __float2bfloat16(0.0f);
-        if (row < row_count && gqa_valid_q_head<Geometry>(kv_head, q_head)) {
-            value = q[gqa_q_index<Geometry>(q_head, d, token)];
-        }
-        qkv_s[local * D + gqa_small_t_tc_swz(local, d)] = value;
-    }
-    __syncthreads();
-
-    const int gid = lane >> 2;
-    const int lid = lane & 3;
-
-    const int a_mat    = lane >> 3;
-    const int a_rin    = lane & 7;
-    const int a_rowoff = a_rin + ((a_mat & 1) << 3);
-    const int a_coloff = (a_mat >> 1) << 3;
-    const int b_rin    = lane & 7;
-    const int b_koff   = ((lane >> 3) & 1) << 3;
-
-    // warp_row0 is this warp's first row of the lane step; local_row0 the same row in qkv_s.
-    const int local_row0   = (warp % RowWarps) * 16;
-    const int warp_row0    = row_base + local_row0;
-    const int output_begin = (warp / RowWarps) * OutputChunk;
-    __nv_bfloat16* p_sw = &p_s[warp * 16 * Bc];
-
-    // Resident: the fragments are read from qkv_s at each k-step instead (one ldmatrix per
-    // k-step and key tile), so none of the QKKs x 4 registers are held across the key loop.
-    unsigned af_q[QResident ? 1 : QKKs][4];
-    if constexpr (!QResident) {
-#pragma unroll
-        for (int k = 0; k < QKKs; ++k) {
-            const int arow = local_row0 + a_rowoff;
-            const int acol = k * 16 + a_coloff;
-            ldmatrix_x4(af_q[k][0], af_q[k][1], af_q[k][2], af_q[k][3],
-                        smem_addr(&qkv_s[arow * D + gqa_small_t_tc_swz(arow, acol)]));
-        }
-        __syncthreads();
-    }
     int physical_page = physical_pages_s[0];
-    float acc[PVNt][4];
-#pragma unroll
-    for (int n = 0; n < PVNt; ++n) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) { acc[n][i] = 0.0f; }
-    }
-    float m0 = -CUDART_INF_F, m1 = -CUDART_INF_F, l0 = 0.0f, l1 = 0.0f;
-
-    // Resident, e4m3 cache: a tile wholly inside the split and already in the cache (every tile
-    // but the last of a decode call) is loaded one tile ahead. Its codes travel into registers
-    // while the tile before it is scored and accumulated, and are widened into shared memory
-    // when its turn comes. Loaded only at its turn, in groups of four chunks, a tile kept the
-    // memory idle through every tile's arithmetic: a lone CTA streamed a few GB/s, and a long
-    // context's last wave (2048-key partitions, 1 MB of e4m3 K/V a CTA) added ~220 us to each
-    // decode call on a GB10. The widened values and every operation on them are unchanged.
-    constexpr bool kPrefetch         = QResident && kFp8Cache;
-    constexpr bool kPrefetchNv       = QResident && kNvfp4Cache;
-    constexpr bool kSparsePrefetchNv = !QResident && Sparse && kNvfp4Cache && !CacheInput::writes_cache;
-    constexpr int kPerThread         = (Bc * (D / 8) + Threads - 1) / Threads;
-    constexpr int kSparseScaleWords  = (kPerThread + 3) / 4;
-    static_assert(kPagedKVPageSize % Bc == 0, "a key tile must lie inside one cache page");
-    static_assert(!kSparsePrefetchNv || kPerThread <= 32, "valid_mask must cover all per-thread chunks");
-    int2 next_k[kPrefetch ? kPerThread : 1];
-    int2 next_v[kPrefetch ? kPerThread : 1];
     const auto cached_tile = [&](int tile_k0) {
         bool cached = tile_k0 >= split_start && tile_k0 + Bc <= split_end;
         if constexpr (CacheInput::writes_cache) { cached = cached && tile_k0 + Bc <= first_pos; }
@@ -685,10 +712,6 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
             next_loaded = true;
         }
     }
-    unsigned nv_k[kPrefetchNv ? kPerThread : 1];
-    unsigned nv_v[kPrefetchNv ? kPerThread : 1];
-    std::uint8_t nv_ks[kPrefetchNv ? kPerThread : 1];
-    std::uint8_t nv_vs[kPrefetchNv ? kPerThread : 1];
     bool nv_loaded = false;
     if constexpr (kPrefetchNv) {
         if (key_blocks > 0 && cached_tile(first_tile)) {
@@ -698,12 +721,8 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
             nv_loaded = true;
         }
     }
-    unsigned sp_nv_k[kSparsePrefetchNv ? kPerThread : 1];
-    unsigned sp_nv_v[kSparsePrefetchNv ? kPerThread : 1];
-    unsigned sp_nv_ks[kSparsePrefetchNv ? kSparseScaleWords : 1];
-    unsigned sp_nv_vs[kSparsePrefetchNv ? kSparseScaleWords : 1];
-    unsigned sp_nv_valid_mask = 0U;
-    bool sp_nv_loaded         = false;
+    bool sp_nv_loaded = false;
+    sp_nv_valid_mask  = 0U;
     if constexpr (kSparsePrefetchNv) {
         if (key_blocks > 0) {
             gqa_small_t_load_sparse_nvfp4_tile<Geometry, Bc, SparseBlock, Threads>(
@@ -885,6 +904,9 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                 ? block_mask.words + (mask_base + token1) * block_mask.stride
                 : nullptr;
 
+        const bool row0_valid = row0 < row_count;
+        const bool row1_valid = row1 < row_count;
+        const bool same_mask  = (mask1 == mask0);
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
@@ -893,20 +915,38 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
             // A gathered pair shares its block: col0 is even and a block is four keys.
             const int key0 = Sparse ? gathered_key(kb, col0) : k0 + col0;
             const int key1 = Sparse ? (key0 < 0 ? -1 : key0 + 1) : col1 + k0;
-            score[nt][0] = (row0 < row_count && key0 >= split_start && key0 < split_end &&
-                            key0 <= qabs0 && gqa_within_window(qabs0, key0, sliding_window) && gqa_block_visible<Sparse, SparseBlock>(mask0, key0))
+            const bool key0_in_split = (key0 >= split_start && key0 < split_end);
+            const bool key1_in_split = (key1 >= split_start && key1 < split_end);
+            const bool vis00 = !Sparse || (row0_valid && key0_in_split &&
+                                           gqa_block_visible<Sparse, SparseBlock>(mask0, key0));
+            const bool vis01 = !Sparse || ((SparseBlock % 2 == 0)
+                                               ? vis00
+                                               : (row0_valid && key1_in_split &&
+                                                  gqa_block_visible<Sparse, SparseBlock>(mask0, key1)));
+            const bool vis10 = !Sparse || (same_mask
+                                               ? vis00
+                                               : (row1_valid && key0_in_split &&
+                                                  gqa_block_visible<Sparse, SparseBlock>(mask1, key0)));
+            const bool vis11 = !Sparse || ((SparseBlock % 2 == 0)
+                                               ? vis10
+                                               : (same_mask
+                                                      ? vis01
+                                                      : (row1_valid && key1_in_split &&
+                                                         gqa_block_visible<Sparse, SparseBlock>(mask1, key1))));
+            score[nt][0] = (row0_valid && key0_in_split &&
+                            key0 <= qabs0 && gqa_within_window(qabs0, key0, sliding_window) && vis00)
                                ? score[nt][0] * scale
                                : -CUDART_INF_F;
-            score[nt][1] = (row0 < row_count && key1 >= split_start && key1 < split_end &&
-                            key1 <= qabs0 && gqa_within_window(qabs0, key1, sliding_window) && gqa_block_visible<Sparse, SparseBlock>(mask0, key1))
+            score[nt][1] = (row0_valid && key1_in_split &&
+                            key1 <= qabs0 && gqa_within_window(qabs0, key1, sliding_window) && vis01)
                                ? score[nt][1] * scale
                                : -CUDART_INF_F;
-            score[nt][2] = (row1 < row_count && key0 >= split_start && key0 < split_end &&
-                            key0 <= qabs1 && gqa_within_window(qabs1, key0, sliding_window) && gqa_block_visible<Sparse, SparseBlock>(mask1, key0))
+            score[nt][2] = (row1_valid && key0_in_split &&
+                            key0 <= qabs1 && gqa_within_window(qabs1, key0, sliding_window) && vis10)
                                ? score[nt][2] * scale
                                : -CUDART_INF_F;
-            score[nt][3] = (row1 < row_count && key1 >= split_start && key1 < split_end &&
-                            key1 <= qabs1 && gqa_within_window(qabs1, key1, sliding_window) && gqa_block_visible<Sparse, SparseBlock>(mask1, key1))
+            score[nt][3] = (row1_valid && key1_in_split &&
+                            key1 <= qabs1 && gqa_within_window(qabs1, key1, sliding_window) && vis11)
                                ? score[nt][3] * scale
                                : -CUDART_INF_F;
             bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
@@ -1001,6 +1041,12 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
             }
         }
         __syncthreads();
+    }
+    } // for (int part_idx = orig_split; ...)
+
+    if (!q_loaded) {
+        write_neutral();
+        return;
     }
 
     if (lid == 0 && warp < RowWarps) {

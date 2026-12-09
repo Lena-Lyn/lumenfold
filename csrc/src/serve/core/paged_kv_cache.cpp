@@ -10,6 +10,7 @@
 #include "core/device.h"
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 #include <limits>
 #include <new>
@@ -278,6 +279,7 @@ PagedKVPool::PagedKVPool(DeviceSpan backing, const PagedKVPoolLayout& layout,
             region.page_count       = spec_.page_group_count;
             region.granule_pages    = granule_pgs;
             region.reserve_granules = reserve;
+            region.warm_granules    = elastic->warm_granules;
             region.cap_pages        = spec_.physical_page_cap != 0
                                           ? std::min(spec_.physical_page_cap, spec_.page_group_count)
                                           : spec_.page_group_count;
@@ -372,10 +374,23 @@ PagedKVPool::PagedKVPool(DeviceSpan backing, const PagedKVPoolLayout& layout,
         planes_.push_back(bound);
     }
 
-    free_page_ids_.reserve(spec_.page_group_count);
-    for (std::uint32_t page = 0; page < spec_.page_group_count; ++page) {
-        free_page_ids_.push_back(static_cast<std::int32_t>(page));
+    const std::size_t bit_words = (static_cast<std::size_t>(spec_.page_group_count) + 63U) / 64U;
+    free_bits_.assign(bit_words, ~std::uint64_t{0});
+    if (const std::uint32_t tail = spec_.page_group_count & 63U; tail != 0U) {
+        free_bits_.back() = (std::uint64_t{1} << tail) - 1ULL;
     }
+    free_page_count_ = spec_.page_group_count;
+
+    const auto register_tracker = [&](ElasticKvRegion* region) {
+        if (region == nullptr) { return; }
+        ElasticRegionCounts tracker;
+        tracker.region  = region;
+        tracker.granule = region->granule_pages();
+        tracker.used_in_granule.assign(region->granule_count(), 0U);
+        elastic_trackers_.push_back(std::move(tracker));
+    };
+    register_tracker(elastic_.get());
+    for (const auto& aux : aux_elastic_) { register_tracker(aux.get()); }
 
     // Window class. Without one every plane is a full plane, in order, and nothing below runs.
     plane_windowed_.reserve(planes_.size());
@@ -383,6 +398,33 @@ PagedKVPool::PagedKVPool(DeviceSpan backing, const PagedKVPoolLayout& layout,
         const bool windowed = spec_.planes[index].window > 0;
         plane_windowed_.push_back(windowed);
         (windowed ? window_planes_ : full_planes_).push_back(index);
+    }
+    if (spec_.plane_order == PagedKVPlaneOrder::PageMajor && !full_planes_.empty()) {
+        std::uint32_t granule = 1U;
+        std::size_t bytes     = 0U;
+        bool ok               = true;
+        for (const std::size_t index : full_planes_) {
+            const Tensor& plane       = planes_[index];
+            const std::int64_t stride = plane.nb[3];
+            if (stride <= 0) {
+                ok = false;
+                break;
+            }
+            bytes += static_cast<std::size_t>(stride);
+            const auto pages_per_granule = static_cast<std::uint32_t>(
+                (kElasticKvGranuleBytes + static_cast<std::size_t>(stride) - 1U) /
+                static_cast<std::size_t>(stride));
+            granule = std::max(granule, pages_per_granule);
+        }
+        if (ok) {
+            occ_page_bytes_ = bytes;
+            if (elastic_) { granule = elastic_->granule_pages(); }
+            if (granule > 0U) {
+                occ_granule_ = granule;
+                occ_used_in_granule_.assign(
+                    (spec_.page_group_count + granule - 1U) / granule, 0U);
+            }
+        }
     }
     if ((layout.window_tokens != 0) != !window_planes_.empty()) {
         throw std::logic_error("Paged KV window class layout does not match its planes");
@@ -482,7 +524,7 @@ std::uint32_t PagedKVPool::entitled_pages() const noexcept { return entitled_pag
 std::uint32_t PagedKVPool::mapped_pages() const noexcept { return mapped_pages_; }
 
 std::uint32_t PagedKVPool::free_pages() const noexcept {
-    return static_cast<std::uint32_t>(free_page_ids_.size());
+    return free_page_count_;
 }
 
 std::uint32_t PagedKVPool::ledger_free_pages() const noexcept {
@@ -783,6 +825,14 @@ PagedKVOccupancy PagedKVPool::occupancy(std::size_t granule_bytes) const noexcep
                                             window_elastic_->mapped_granules() * window_elastic_->granule_pages());
     }
 
+    // Fast O(1) path for the default 2 MiB granule quantum (used on every scheduler round).
+    if (granule_bytes == kElasticKvGranuleBytes && occ_granule_ != 0U) {
+        out.page_bytes                = occ_page_bytes_;
+        out.granule_pages             = occ_granule_;
+        out.resident_pages_at_granule = occ_resident_pages_;
+        return out;
+    }
+
     // A page's bytes are contiguous per plane only under PageMajor; a HeadMajor plane scatters
     // one page across its heads, so no page-granular mapping scheme applies to it.
     const bool page_mappable = spec_.plane_order == PagedKVPlaneOrder::PageMajor;
@@ -803,17 +853,24 @@ PagedKVOccupancy PagedKVPool::occupancy(std::size_t granule_bytes) const noexcep
     if (elastic_) { granule = elastic_->granule_pages(); }
     out.granule_pages = granule;
 
-    // free_page_ids_ is kept sorted, so one walk covers every granule window.
-    std::size_t cursor = 0;
+    // Scan the free bitset: any 0-bit in [first, last) means at least one page in the granule is in use.
     for (std::uint32_t first = 0; first < out.page_group_count; first += granule) {
         const std::uint32_t last = std::min(first + granule, out.page_group_count);
-        std::uint32_t free_here  = 0;
-        while (cursor < free_page_ids_.size() &&
-               free_page_ids_[cursor] < static_cast<std::int32_t>(last)) {
-            ++free_here;
-            ++cursor;
+        bool any_used            = false;
+        std::uint32_t cur        = first;
+        while (cur < last) {
+            const std::uint32_t w    = cur >> 6;
+            const std::uint32_t bit  = cur & 63U;
+            const std::uint32_t take = std::min(last - cur, 64U - bit);
+            const std::uint64_t mask =
+                take == 64U ? ~std::uint64_t{0} : (((std::uint64_t{1} << take) - 1ULL) << bit);
+            if ((free_bits_[w] & mask) != mask) {
+                any_used = true;
+                break;
+            }
+            cur += take;
         }
-        if (free_here < last - first) { out.resident_pages_at_granule += last - first; }
+        if (any_used) { out.resident_pages_at_granule += last - first; }
     }
     return out;
 }
@@ -1146,172 +1203,333 @@ PagedKVWindowOccupancy PagedKVPool::window_occupancy() const noexcept {
     return out;
 }
 
+bool PagedKVPool::page_is_free(std::uint32_t page) const noexcept {
+    return ((free_bits_[page >> 6] >> (page & 63U)) & 1ULL) != 0ULL;
+}
+
+void PagedKVPool::mark_page_taken(std::uint32_t page) noexcept {
+    free_bits_[page >> 6] &= ~(std::uint64_t{1} << (page & 63U));
+    --free_page_count_;
+    for (ElasticRegionCounts& tracker : elastic_trackers_) {
+        const std::uint32_t g = page / tracker.granule;
+        if (tracker.used_in_granule[g]++ == 0U) { ++tracker.occupied; }
+    }
+    if (occ_granule_ != 0U) {
+        const std::uint32_t g = page / occ_granule_;
+        if (occ_used_in_granule_[g]++ == 0U) {
+            occ_resident_pages_ += std::min(occ_granule_, spec_.page_group_count - g * occ_granule_);
+        }
+    }
+}
+
+bool PagedKVPool::mark_page_free(std::uint32_t page) noexcept {
+    if (page_is_free(page)) { return true; }
+    free_bits_[page >> 6] |= (std::uint64_t{1} << (page & 63U));
+    ++free_page_count_;
+    for (ElasticRegionCounts& tracker : elastic_trackers_) {
+        const std::uint32_t g = page / tracker.granule;
+        if (--tracker.used_in_granule[g] == 0U) { --tracker.occupied; }
+    }
+    if (occ_granule_ != 0U) {
+        const std::uint32_t g = page / occ_granule_;
+        if (--occ_used_in_granule_[g] == 0U) {
+            occ_resident_pages_ -= std::min(occ_granule_, spec_.page_group_count - g * occ_granule_);
+        }
+    }
+    return false;
+}
+
 std::vector<std::int32_t> PagedKVPool::take_pages(std::uint32_t count,
                                                   std::int32_t preferred_first) {
     if (count == 0) { return {}; }
-    if (count > free_page_ids_.size()) {
+    if (count > free_page_count_) {
         throw std::logic_error("Paged KV entitlement could not be materialized");
     }
+    const std::uint32_t total = spec_.page_group_count;
+    const bool has_elastic    = !elastic_trackers_.empty();
 
-    const auto run_at = [&](std::size_t begin) {
-        if (begin + count > free_page_ids_.size()) { return false; }
-        for (std::uint32_t offset = 1; offset < count; ++offset) {
-            if (free_page_ids_[begin + offset] !=
-                free_page_ids_[begin] + static_cast<std::int32_t>(offset)) {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    // Elastic pool: the granules holding pages must fit the region's granule limit, the cap the
-    // cache was sized for. A contiguous run is a nicety; one that would spread the pages over
-    // more granules than that is passed over, and the pages are then taken from granules
-    // already holding pages first. Taking them that way needs ceil((in use + count) / granule)
-    // granules at most, which fits whenever the pages in use stay within the cap. Before this,
-    // runs placed past the mapped granules made the cache map 1,072 pages for a cap of 1,010
-    // and fill the device (LUMENFOLD-CHANGES #16).
-    struct RegionTracker {
-        ElasticKvRegion* region      = nullptr;
-        std::uint32_t granule        = 1;
-        std::uint32_t occupied       = 0;
-        std::uint32_t granule_limit  = 0;
-        std::vector<std::uint32_t> free_in_granule;
-        std::vector<std::uint8_t> mapped;
-        [[nodiscard]] std::uint32_t granule_size(std::uint32_t g, std::uint32_t total) const noexcept {
-            return std::min(granule, total - g * granule);
-        }
-        [[nodiscard]] bool holds_pages(std::uint32_t g, std::uint32_t total) const noexcept {
-            return free_in_granule[g] < granule_size(g, total);
-        }
-    };
-    std::vector<RegionTracker> trackers;
-    const auto add_tracker = [&](ElasticKvRegion* region) {
-        if (region == nullptr) { return; }
-        RegionTracker t;
-        t.region        = region;
-        t.granule       = region->granule_pages();
-        t.granule_limit = region->granule_limit();
-        t.mapped        = region->mapped_granule_mask();
-        t.free_in_granule.assign(region->granule_count(), 0);
-        for (const std::int32_t page : free_page_ids_) {
-            ++t.free_in_granule[static_cast<std::uint32_t>(page) / t.granule];
-        }
-        for (std::uint32_t g = 0; g < t.free_in_granule.size(); ++g) {
-            if (t.holds_pages(g, spec_.page_group_count)) { ++t.occupied; }
-        }
-        trackers.push_back(std::move(t));
-    };
-    add_tracker(elastic_.get());
-    for (const auto& aux : aux_elastic_) { add_tracker(aux.get()); }
-    const bool has_elastic = !trackers.empty();
-    // A run fits when the granules holding pages stay within every region's limit;
-    // with `mapped_only` it must also need no granule mapped in any region.
-    const auto run_fits = [&](std::size_t begin, bool mapped_only) {
-        if (!has_elastic) { return true; }
-        const std::uint32_t p0 = static_cast<std::uint32_t>(free_page_ids_[begin]);
-        const std::uint32_t p1 = static_cast<std::uint32_t>(free_page_ids_[begin + count - 1]);
-        for (const RegionTracker& t : trackers) {
-            const auto first_g = p0 / t.granule;
-            const auto last_g  = p1 / t.granule;
-            std::uint32_t added = 0;
-            for (std::uint32_t g = first_g; g <= last_g; ++g) {
-                if (mapped_only && t.mapped[g] == 0) { return false; }
-                added += t.holds_pages(g, spec_.page_group_count) ? 0U : 1U;
-            }
-            if (t.occupied + added > t.granule_limit) { return false; }
-        }
-        return true;
-    };
-
-    std::size_t selected = free_page_ids_.size();
-    if (preferred_first >= 0) {
-        const auto it =
-            std::lower_bound(free_page_ids_.begin(), free_page_ids_.end(), preferred_first);
-        if (it != free_page_ids_.end() && *it == preferred_first) {
-            const auto begin = static_cast<std::size_t>(it - free_page_ids_.begin());
-            if (run_at(begin) && run_fits(begin, false)) { selected = begin; }
-        }
+    std::vector<std::uint32_t> limits;
+    limits.reserve(elastic_trackers_.size());
+    for (const ElasticRegionCounts& t : elastic_trackers_) {
+        limits.push_back(t.region->granule_limit());
     }
-    const auto find_run = [&](bool mapped_only) {
-        for (std::size_t first = 0; first < free_page_ids_.size();) {
-            std::size_t last = first + 1;
-            while (last < free_page_ids_.size() &&
-                   free_page_ids_[last] == free_page_ids_[last - 1] + 1) {
-                ++last;
+    std::vector<std::vector<std::uint8_t>> mapped_masks;
+    const auto ensure_mapped_masks = [&] {
+        if (!mapped_masks.empty() || !has_elastic) { return; }
+        mapped_masks.reserve(elastic_trackers_.size());
+        for (const ElasticRegionCounts& t : elastic_trackers_) {
+            mapped_masks.push_back(t.region->mapped_granule_mask());
+        }
+    };
+
+    const auto run_free = [&](std::uint32_t p0) noexcept {
+        if (static_cast<std::uint64_t>(p0) + count > total) { return false; }
+        if (count == 1U) { return page_is_free(p0); }
+        std::uint32_t cur = p0;
+        std::uint32_t rem = count;
+        while (rem > 0U) {
+            const std::uint32_t w    = cur >> 6;
+            const std::uint32_t bit  = cur & 63U;
+            const std::uint32_t take = std::min(rem, 64U - bit);
+            const std::uint64_t mask =
+                take == 64U ? ~std::uint64_t{0} : (((std::uint64_t{1} << take) - 1ULL) << bit);
+            if ((free_bits_[w] & mask) != mask) { return false; }
+            cur += take;
+            rem -= take;
+        }
+        return true;
+    };
+
+    const auto run_fits = [&](std::uint32_t p0, bool mapped_only) {
+        if (!has_elastic) { return true; }
+        if (mapped_only) { ensure_mapped_masks(); }
+        const std::uint32_t p1 = p0 + count - 1U;
+        for (std::size_t r = 0; r < elastic_trackers_.size(); ++r) {
+            const ElasticRegionCounts& t = elastic_trackers_[r];
+            const std::uint32_t first_g  = p0 / t.granule;
+            const std::uint32_t last_g   = p1 / t.granule;
+            std::uint32_t added          = 0U;
+            for (std::uint32_t g = first_g; g <= last_g; ++g) {
+                if (mapped_only && mapped_masks[r][g] == 0U) { return false; }
+                added += t.used_in_granule[g] == 0U ? 1U : 0U;
             }
-            for (std::size_t begin = first; begin + count <= last; ++begin) {
-                bool candidate = (begin == first);
-                if (!candidate && has_elastic) {
-                    const auto page_u = static_cast<std::uint32_t>(free_page_ids_[begin]);
-                    for (const RegionTracker& t : trackers) {
-                        if (page_u % t.granule == 0) { candidate = true; break; }
+            if (t.occupied + added > limits[r]) { return false; }
+        }
+        return true;
+    };
+
+    std::uint32_t selected = total;
+    if (preferred_first >= 0 &&
+        run_free(static_cast<std::uint32_t>(preferred_first)) &&
+        run_fits(static_cast<std::uint32_t>(preferred_first), false)) {
+        selected = static_cast<std::uint32_t>(preferred_first);
+    }
+
+    const auto check_contiguous_run = [&](std::uint32_t run_first, std::uint32_t run_last) -> std::uint32_t {
+        if (run_last - run_first < count) { return total; }
+        const std::uint32_t max_begin = run_last - count;
+        if (run_fits(run_first, /*mapped_only=*/false)) { return run_first; }
+        if (!has_elastic || run_first >= max_begin) { return total; }
+        // Only granule boundaries can change `run_fits` inside a contiguous free run.
+        std::vector<std::uint32_t> next_b(elastic_trackers_.size());
+        for (std::size_t r = 0; r < elastic_trackers_.size(); ++r) {
+            const std::uint32_t g = elastic_trackers_[r].granule;
+            next_b[r]             = (run_first / g + 1U) * g;
+        }
+        for (;;) {
+            std::uint32_t cand = max_begin + 1U;
+            for (const std::uint32_t b : next_b) {
+                if (b < cand) { cand = b; }
+            }
+            if (cand > max_begin) { return total; }
+            if (run_fits(cand, /*mapped_only=*/false)) { return cand; }
+            for (std::size_t r = 0; r < elastic_trackers_.size(); ++r) {
+                if (next_b[r] == cand) { next_b[r] += elastic_trackers_[r].granule; }
+            }
+        }
+    };
+
+    const auto check_contiguous_run_mapped = [&](std::uint32_t run_first, std::uint32_t run_last) -> std::uint32_t {
+        if (run_last - run_first < count) { return total; }
+        const std::uint32_t max_begin = run_last - count;
+        if (run_fits(run_first, /*mapped_only=*/true)) { return run_first; }
+        if (!has_elastic || run_first >= max_begin) { return total; }
+        std::vector<std::uint32_t> next_b(elastic_trackers_.size());
+        for (std::size_t r = 0; r < elastic_trackers_.size(); ++r) {
+            const std::uint32_t g = elastic_trackers_[r].granule;
+            next_b[r]             = (run_first / g + 1U) * g;
+        }
+        for (;;) {
+            std::uint32_t cand = max_begin + 1U;
+            for (const std::uint32_t b : next_b) {
+                if (b < cand) { cand = b; }
+            }
+            if (cand > max_begin) { return total; }
+            if (run_fits(cand, /*mapped_only=*/true)) { return cand; }
+            for (std::size_t r = 0; r < elastic_trackers_.size(); ++r) {
+                if (next_b[r] == cand) { next_b[r] += elastic_trackers_[r].granule; }
+            }
+        }
+    };
+
+    const auto find_run = [&](bool mapped_only) -> std::uint32_t {
+        if (mapped_only && has_elastic && count == 1U) {
+            // Fast path: scan only mapped primary granules via bitset CTZ.
+            ensure_mapped_masks();
+            const ElasticRegionCounts& primary = elastic_trackers_.front();
+            const auto& primary_mapped         = mapped_masks.front();
+            for (std::uint32_t g = 0; g < primary_mapped.size(); ++g) {
+                if (primary_mapped[g] == 0U) { continue; }
+                const std::uint32_t start = g * primary.granule;
+                const std::uint32_t end   = std::min(total, start + primary.granule);
+                std::uint32_t w           = start >> 6;
+                const std::uint32_t w_end = (end + 63U) >> 6;
+                for (; w < w_end; ++w) {
+                    std::uint64_t bits = free_bits_[w];
+                    if (bits == 0ULL) { continue; }
+                    const std::uint32_t base = w << 6;
+                    if (base < start) { bits &= (~std::uint64_t{0} << (start - base)); }
+                    if (base + 64U > end) {
+                        const std::uint32_t keep = end - base;
+                        bits &= (keep == 64U ? ~std::uint64_t{0} : ((std::uint64_t{1} << keep) - 1ULL));
+                    }
+                    while (bits != 0ULL) {
+                        const std::uint32_t p = base + static_cast<std::uint32_t>(std::countr_zero(bits));
+                        if (run_fits(p, true)) { return p; }
+                        bits &= bits - 1ULL;
                     }
                 }
-                if (candidate && run_fits(begin, mapped_only)) { return begin; }
             }
-            first = last;
+            return total;
         }
-        return free_page_ids_.size();
+        // Scan maximal 1-bit runs in free_bits_ (24 KiB in L1 for 194K pages).
+        std::uint32_t run_first = total;
+        std::uint32_t run_last  = total;
+        const auto flush_run = [&]() -> std::uint32_t {
+            if (run_first == total) { return total; }
+            const std::uint32_t hit = mapped_only ? check_contiguous_run_mapped(run_first, run_last)
+                                                  : check_contiguous_run(run_first, run_last);
+            run_first = total;
+            run_last  = total;
+            return hit;
+        };
+        for (std::size_t wi = 0; wi < free_bits_.size(); ++wi) {
+            const std::uint64_t word = free_bits_[wi];
+            const std::uint32_t base = static_cast<std::uint32_t>(wi << 6);
+            if (word == ~std::uint64_t{0}) {
+                if (run_first == total) { run_first = base; }
+                run_last = std::min(total, base + 64U);
+                if (run_last - run_first >= count) {
+                    if (const std::uint32_t hit = mapped_only
+                            ? check_contiguous_run_mapped(run_first, run_last)
+                            : check_contiguous_run(run_first, run_last);
+                        hit != total) {
+                        return hit;
+                    }
+                }
+                continue;
+            }
+            if (word == 0ULL) {
+                if (const std::uint32_t hit = flush_run(); hit != total) { return hit; }
+                continue;
+            }
+            std::uint64_t bits = word;
+            while (bits != 0ULL) {
+                const std::uint32_t lo = static_cast<std::uint32_t>(std::countr_zero(bits));
+                if (run_first != total && base + lo != run_last) {
+                    if (const std::uint32_t hit = flush_run(); hit != total) { return hit; }
+                }
+                if (run_first == total) { run_first = base + lo; }
+                const std::uint64_t shifted = bits >> lo;
+                const std::uint32_t len     = static_cast<std::uint32_t>(std::countr_one(shifted));
+                run_last                    = std::min(total, base + lo + len);
+                const std::uint32_t hi      = lo + len;
+                bits = hi >= 64U ? 0ULL : (bits & (~std::uint64_t{0} << hi));
+                if (hi < 64U) {
+                    if (const std::uint32_t hit = flush_run(); hit != total) { return hit; }
+                }
+            }
+        }
+        return flush_run();
     };
+
     // A run inside mapped granules first, then any run that fits.
-    if (selected == free_page_ids_.size() && has_elastic) { selected = find_run(true); }
-    if (selected == free_page_ids_.size()) { selected = find_run(false); }
+    if (selected == total && has_elastic) { selected = find_run(true); }
+    if (selected == total) { selected = find_run(false); }
 
     std::vector<std::int32_t> out;
     out.reserve(count);
-    if (selected != free_page_ids_.size()) {
-        const auto first = free_page_ids_.begin() + static_cast<std::ptrdiff_t>(selected);
-        const auto last  = first + static_cast<std::ptrdiff_t>(count);
-        out.insert(out.end(), first, last);
-        free_page_ids_.erase(first, last);
+    if (selected != total) {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t p = selected + i;
+            out.push_back(static_cast<std::int32_t>(p));
+            mark_page_taken(p);
+        }
     } else if (has_elastic) {
         // Fragmented at the cap: rank pages across all regions (held > mapped > unmapped).
-        const auto rank = [&](std::int32_t page) {
+        ensure_mapped_masks();
+        const auto rank = [&](std::uint32_t page) {
             int worst = 0;
-            for (const RegionTracker& t : trackers) {
-                const auto g = static_cast<std::uint32_t>(page) / t.granule;
-                const int r = t.holds_pages(g, spec_.page_group_count) ? 0 : (t.mapped[g] != 0 ? 1 : 2);
-                worst = std::max(worst, r);
+            for (std::size_t r = 0; r < elastic_trackers_.size(); ++r) {
+                const ElasticRegionCounts& t = elastic_trackers_[r];
+                const std::uint32_t g        = page / t.granule;
+                const int rk = t.used_in_granule[g] > 0U ? 0 : (mapped_masks[r][g] != 0U ? 1 : 2);
+                worst = std::max(worst, rk);
             }
             return worst;
         };
+        const ElasticRegionCounts& primary = elastic_trackers_.front();
+        const auto scan_span = [&](std::uint32_t start, std::uint32_t end, int wanted) {
+            const std::uint32_t w_end = (end + 63U) >> 6;
+            for (std::uint32_t w = start >> 6; w < w_end && out.size() < count; ++w) {
+                std::uint64_t bits = free_bits_[w];
+                if (bits == 0ULL) { continue; }
+                const std::uint32_t base = w << 6;
+                if (base < start) { bits &= (~std::uint64_t{0} << (start - base)); }
+                if (base + 64U > end) {
+                    const std::uint32_t keep = end - base;
+                    bits &= (keep == 64U ? ~std::uint64_t{0} : ((std::uint64_t{1} << keep) - 1ULL));
+                }
+                while (bits != 0ULL && out.size() < count) {
+                    const std::uint32_t p = base + static_cast<std::uint32_t>(std::countr_zero(bits));
+                    if (rank(p) == wanted) { out.push_back(static_cast<std::int32_t>(p)); }
+                    bits &= bits - 1ULL;
+                }
+            }
+        };
         for (const int wanted : {0, 1, 2}) {
-            for (const std::int32_t page : free_page_ids_) {
-                if (out.size() == count) { break; }
-                if (rank(page) == wanted) { out.push_back(page); }
+            if (out.size() == count) { break; }
+            if (wanted == 0) {
+                for (std::uint32_t g = 0; g < primary.used_in_granule.size() && out.size() < count; ++g) {
+                    if (primary.used_in_granule[g] == 0U) { continue; }
+                    scan_span(g * primary.granule, std::min(total, (g + 1U) * primary.granule), 0);
+                }
+            } else if (wanted == 1) {
+                for (std::uint32_t g = 0; g < mapped_masks[0].size() && out.size() < count; ++g) {
+                    if (mapped_masks[0][g] == 0U) { continue; }
+                    scan_span(g * primary.granule, std::min(total, (g + 1U) * primary.granule), 1);
+                }
+            } else {
+                scan_span(0U, total, 2);
             }
         }
         std::sort(out.begin(), out.end());
-        std::vector<std::int32_t> remaining;
-        remaining.reserve(free_page_ids_.size() - count);
-        std::set_difference(free_page_ids_.begin(), free_page_ids_.end(), out.begin(), out.end(),
-                            std::back_inserter(remaining));
-        free_page_ids_ = std::move(remaining);
+        for (const std::int32_t p : out) { mark_page_taken(static_cast<std::uint32_t>(p)); }
     } else {
-        const auto last = free_page_ids_.begin() + static_cast<std::ptrdiff_t>(count);
-        out.insert(out.end(), free_page_ids_.begin(), last);
-        free_page_ids_.erase(free_page_ids_.begin(), last);
+        for (std::size_t wi = 0; wi < free_bits_.size() && out.size() < count; ++wi) {
+            std::uint64_t bits       = free_bits_[wi];
+            const std::uint32_t base = static_cast<std::uint32_t>(wi << 6);
+            while (bits != 0ULL && out.size() < count) {
+                const std::uint32_t p = base + static_cast<std::uint32_t>(std::countr_zero(bits));
+                out.push_back(static_cast<std::int32_t>(p));
+                mark_page_taken(p);
+                bits &= bits - 1ULL;
+            }
+        }
     }
     mapped_pages_ += count;
     static const bool kTrace = std::getenv("LUMENFOLD_KV_TRACE") != nullptr;
     if (kTrace) {
-        std::fprintf(stderr, "kv-trace: pool %p take %u pages [%d..%d] preferred %d free_left %zu\n",
+        std::fprintf(stderr, "kv-trace: pool %p take %u pages [%d..%d] preferred %d free_left %u\n",
                      static_cast<void*>(this), count, out.front(), out.back(), preferred_first,
-                     free_page_ids_.size());
+                     free_page_count_);
     }
     if (has_elastic) {
         // Physical memory follows the pages just handed out, across primary and aux regions.
         std::vector<std::int32_t> order(out);
-        const RegionTracker& primary = trackers.front();
-        std::stable_partition(order.begin(), order.end(), [&](std::int32_t page) {
-            return primary.mapped[static_cast<std::uint32_t>(page) / primary.granule] != 0;
-        });
+        if (order.size() > 1U) {
+            ensure_mapped_masks();
+            const ElasticRegionCounts& primary = elastic_trackers_.front();
+            const auto& primary_mapped         = mapped_masks.front();
+            std::stable_partition(order.begin(), order.end(), [&](std::int32_t page) {
+                return primary_mapped[static_cast<std::uint32_t>(page) / primary.granule] != 0U;
+            });
+        }
         std::vector<std::pair<ElasticKvRegion*, std::int32_t>> acquired;
-        acquired.reserve(order.size() * trackers.size());
+        acquired.reserve(order.size() * elastic_trackers_.size());
         try {
             for (const std::int32_t page : order) {
-                for (RegionTracker& t : trackers) {
+                for (ElasticRegionCounts& t : elastic_trackers_) {
                     t.region->acquire_page(page);
                     acquired.emplace_back(t.region, page);
                 }
@@ -1320,8 +1538,7 @@ std::vector<std::int32_t> PagedKVPool::take_pages(std::uint32_t count,
             for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
                 it->first->release_page(it->second);
             }
-            free_page_ids_.insert(free_page_ids_.end(), out.begin(), out.end());
-            std::sort(free_page_ids_.begin(), free_page_ids_.end());
+            for (const std::int32_t p : out) { (void)mark_page_free(static_cast<std::uint32_t>(p)); }
             mapped_pages_ -= count;
             throw;
         }
@@ -1331,13 +1548,13 @@ std::vector<std::int32_t> PagedKVPool::take_pages(std::uint32_t count,
 
 void PagedKVPool::return_pages(std::span<const std::int32_t> pages) noexcept {
     if (pages.empty()) { return; }
-    free_page_ids_.insert(free_page_ids_.end(), pages.begin(), pages.end());
-    std::sort(free_page_ids_.begin(), free_page_ids_.end());
+    bool duplicate = false;
+    for (const std::int32_t page : pages) {
+        if (mark_page_free(static_cast<std::uint32_t>(page))) { duplicate = true; }
+    }
     mapped_pages_ -= static_cast<std::uint32_t>(pages.size());
     static const bool kTrace = std::getenv("LUMENFOLD_KV_TRACE") != nullptr;
     if (kTrace) {
-        const bool duplicate =
-            std::adjacent_find(free_page_ids_.begin(), free_page_ids_.end()) != free_page_ids_.end();
         std::fprintf(stderr, "kv-trace: pool %p return %zu pages [%d..%d]%s\n",
                      static_cast<void*>(this), pages.size(), pages.front(), pages.back(),
                      duplicate ? " DUPLICATE IN FREE LIST" : "");

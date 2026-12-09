@@ -1,9 +1,8 @@
 #pragma once
 // Adapted from invergent-ai/surogate (Apache-2.0):
-// 4-bit copy of a W8G32_F16S row-split weight for decode / verify widths (T <= 8), used for the
-// DFlash2 drafter's W8 linears (LUMENFOLD_DFLASH_Q4). The target
-// verifies every draft, so drafter quantization only trades tiny acceptance delta for ~2x
-// weight bandwidth reduction without changing model output.
+// 4-bit copy of a W8G32_F16S row-split weight for narrow decode widths (T <= 8), strictly opt-in
+// via LUMENFOLD_DFLASH_Q4=1 for DFlash2 drafter block linears (never context/feature/selector
+// projections). The target verifies every draft, trading optional VRAM/throughput at T <= 8.
 
 #include "core/tensor.h"
 

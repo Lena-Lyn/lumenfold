@@ -30,11 +30,12 @@ void launch_recurrent_fp32_fixed(const Tensor& q, const Tensor& k, const Tensor&
     const dim3 grid(static_cast<unsigned>(v.ne[1]), 1, static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
 
-    CUDA_CHECK(pdl::launch_dependent(
-        {grid, block, 0, stream}, recurrent_fp32_kernel, static_cast<const float*>(q.data),
-        static_cast<const float*>(k.data), static_cast<const float*>(v.data),
-        static_cast<const float*>(g.data), static_cast<const float*>(beta.data),
-        static_cast<float*>(ssm_state.data), static_cast<float*>(out.data), T, heads, scale));
+    recurrent_fp32_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const float*>(q.data), static_cast<const float*>(k.data),
+        static_cast<const float*>(v.data), static_cast<const float*>(g.data),
+        static_cast<const float*>(beta.data), static_cast<float*>(ssm_state.data),
+        static_cast<float*>(out.data), T, heads, scale);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <bool NormalizeQK>
@@ -91,7 +92,7 @@ void launch_recurrent_snapshot_fixed(const Tensor& q, const Tensor& k, const Ten
     };
     CUDA_CHECK(pdl::launch_dependent(
         {grid, block, 0, stream},
-        recurrent_snapshot_kernel<NormalizeInputs, Batched, Masked, Gate>, access));
+        recurrent_snapshot_kernel<NormalizeInputs, Batched, Masked, Gate, true>, access));
 }
 
 template <bool Masked>
@@ -134,7 +135,8 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
         pending.present() ? pending.key.ne[2] : 0,
     };
     CUDA_CHECK(pdl::launch_dependent(
-        {grid, block, 0, stream}, recurrent_record_kernel<Masked>, access));
+        {grid, block, 0, stream}, recurrent_record_kernel<Masked, ForgetGate::Scalar, true>,
+        access));
 }
 
 FoldAccess<> record_fold_access(const GdnReplayRecords& records,
@@ -171,8 +173,8 @@ void launch_replay_fold_resolved(const GdnReplayRecords& records,
                               cudaStream_t stream) {
     const FoldAccess<> access = record_fold_access(records, states, rows);
     const dim3 block(kWarpSize, kNumWarps, 1);
-    CUDA_CHECK(pdl::launch_dependent(
-        {fold_grid(records, active_rows), block, 0, stream}, recurrent_fold_kernel<>, access));
+    recurrent_fold_kernel<><<<fold_grid(records, active_rows), block, 0, stream>>>(access);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
@@ -302,8 +304,8 @@ void launch_replay_stash(const GdnReplayRecords& records, LinearAttentionStateAl
         records.pending_key.ne[2],
     };
     const dim3 block(kWarpSize, kNumWarps, 1);
-    CUDA_CHECK(pdl::launch_dependent(
-        {fold_grid(records, active_rows), block, 0, stream}, replay_stash_kernel, access));
+    replay_stash_kernel<<<fold_grid(records, active_rows), block, 0, stream>>>(access);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_replay_fold_pending(const GdnReplayRecords& records,
@@ -320,8 +322,8 @@ void launch_replay_fold_pending(const GdnReplayRecords& records,
     access.records_by_slot = true;
     access.publish_conv    = false;
     const dim3 block(kWarpSize, kNumWarps, 1);
-    CUDA_CHECK(pdl::launch_dependent(
-        {fold_grid(records, active_rows), block, 0, stream}, recurrent_fold_kernel<>, access));
+    recurrent_fold_kernel<><<<fold_grid(records, active_rows), block, 0, stream>>>(access);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net

@@ -1,6 +1,7 @@
 #include "ops/launcher/dflash2.h"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/kernel/dflash2.cuh"
 
 namespace sinfer::ops::detail {
@@ -29,20 +30,34 @@ void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tenso
     auto* value_out            = static_cast<float*>(values.data);
     const bool use_split = domain >= 32768 && columns <= dflash2::kTopKMaxColumns;
     if (use_split) {
-        const dim3 grid(static_cast<unsigned>(dflash2::kTopKChunks), static_cast<unsigned>(columns));
-        if (k <= 16) {
-            dflash_top_k_split_kernel<16><<<grid, 256, 0, stream>>>(source, logits.ne[0], domain, k,
-                                                                      id_out, value_out);
+        const int chunks = columns <= 8 ? 64 : (columns <= 20 ? 32 : (columns <= 44 ? 16 : 8));
+        const dim3 grid(static_cast<unsigned>(chunks), static_cast<unsigned>(columns));
+        const auto run_split = [&]<int MaxK>() {
+            CUDA_CHECK(pdl::launch_dependent({grid, dim3(256), 0, stream},
+                                             dflash_top_k_split_kernel<MaxK>, source, logits.ne[0],
+                                             domain, k, chunks, id_out, value_out));
+        };
+        if (k <= 8) {
+            run_split.template operator()<8>();
+        } else if (k <= 16) {
+            run_split.template operator()<16>();
         } else {
-            dflash_top_k_split_kernel<32><<<grid, 256, 0, stream>>>(source, logits.ne[0], domain, k,
-                                                                      id_out, value_out);
+            run_split.template operator()<32>();
         }
-    } else if (k <= 16) {
-        dflash_top_k_kernel<16><<<columns, 256, 0, stream>>>(source, logits.ne[0], domain, k,
-                                                             id_out, value_out);
     } else {
-        dflash_top_k_kernel<32><<<columns, 256, 0, stream>>>(source, logits.ne[0], domain, k,
-                                                             id_out, value_out);
+        const auto run_single = [&]<int MaxK>() {
+            CUDA_CHECK(pdl::launch_dependent({dim3(static_cast<unsigned>(columns)), dim3(256), 0,
+                                              stream},
+                                             dflash_top_k_kernel<MaxK>, source, logits.ne[0],
+                                             domain, k, id_out, value_out));
+        };
+        if (k <= 8) {
+            run_single.template operator()<8>();
+        } else if (k <= 16) {
+            run_single.template operator()<16>();
+        } else {
+            run_single.template operator()<32>();
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

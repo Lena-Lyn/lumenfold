@@ -27,12 +27,32 @@
 namespace sinfer::ops::detail {
 
 enum class PrefillQuantMode : std::uint8_t {
-    Fp8,  // derived e4m3 plane (PATCHES #20) — default
-    Fp4,  // derived NVFP4 plane (this file)
+    Fp8,  // derived e4m3 plane (PATCHES #20)
+    Fp4,  // derived NVFP4 plane (this file; default on sm_12x when plane derivation is enabled)
 };
 
 void w8_prefill_quant_set_mode(PrefillQuantMode mode) noexcept;
 PrefillQuantMode w8_prefill_quant_mode() noexcept;
+
+/// Derived payload bytes before per-subbuffer 256-byte arena padding for an [n, k] W8G32 weight.
+[[nodiscard]] inline std::size_t w4fp4_plane_payload_bytes(std::int32_t n,
+                                                           std::int32_t k) noexcept {
+    if (n <= 0 || k <= 0 || (k % 256) != 0) { return 0; }
+    const std::size_t rows          = static_cast<std::size_t>(n);
+    const std::size_t cols          = static_cast<std::size_t>(k);
+    const std::size_t code_bytes    = rows * (cols / 2);
+    const std::size_t sf_bytes      = rows * (cols / 16);
+    const std::size_t sf_atom_bytes = w4fp4_sf_atom_bytes(n, k);
+    const std::size_t scale_bytes   = rows * sizeof(float);
+    return code_bytes + sf_bytes + sf_atom_bytes + scale_bytes;
+}
+
+/// Total device bytes allocated by `w4fp4_plane_for` for an [n, k] W8G32 weight.
+[[nodiscard]] inline std::size_t w4fp4_plane_footprint_bytes(std::int32_t n,
+                                                             std::int32_t k) noexcept {
+    const std::size_t payload = w4fp4_plane_payload_bytes(n, k);
+    return payload > 0 ? payload + 3 * std::size_t{256} : 0;
+}
 
 struct W4Fp4Plane {
     const std::uint8_t* codes;       // [n, k/2] e2m1 pairs

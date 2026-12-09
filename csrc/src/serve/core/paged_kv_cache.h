@@ -160,6 +160,7 @@ struct PagedKVElasticOptions {
     std::size_t (*free_bytes_probe)() = nullptr; ///< tests: what the overcommit gate reads as free
     cudaStream_t fence_stream      = nullptr;
     std::uint32_t reserve_granules = 1;
+    std::uint32_t warm_granules    = 0;       ///< emptied granules kept warm when headroom allows (0 = reserve + 1)
     std::size_t headroom_bytes     = 0;       ///< overcommit: what the gate leaves free
 };
 
@@ -424,6 +425,9 @@ private:
     [[nodiscard]] std::vector<std::int32_t> take_pages(std::uint32_t count,
                                                        std::int32_t preferred_first);
     void return_pages(std::span<const std::int32_t> pages) noexcept;
+    [[nodiscard]] bool page_is_free(std::uint32_t page) const noexcept;
+    void mark_page_taken(std::uint32_t page) noexcept;
+    bool mark_page_free(std::uint32_t page) noexcept;
     void add_entitlement(std::uint32_t pages) noexcept;
     void replace_entitlement(std::uint32_t old_pages, std::uint32_t new_pages) noexcept;
     /// Window charge plus the media-encode hold, as bytes the elastic plan must not map.
@@ -431,9 +435,17 @@ private:
     void acquire_row(std::int32_t row);
     void release_row(std::int32_t row) noexcept;
 
+    struct ElasticRegionCounts {
+        ElasticKvRegion* region = nullptr;
+        std::uint32_t granule   = 1;
+        std::uint32_t occupied  = 0;
+        std::vector<std::uint32_t> used_in_granule;
+    };
+
     PagedKVPoolSpec spec_;
     std::unique_ptr<ElasticKvRegion> elastic_; ///< owns the primary planes' memory when elastic
     std::vector<std::unique_ptr<ElasticKvRegion>> aux_elastic_; ///< secondary regions for small-stride planes
+    std::vector<ElasticRegionCounts> elastic_trackers_; ///< incremental granule occupancy per elastic region
     std::size_t primary_page_bytes_ = 0;
     std::vector<std::size_t> aux_page_bytes_;
     // Overcommit: the entitlement total the device gate last approved. Admission asks with
@@ -443,7 +455,14 @@ private:
     [[nodiscard]] bool gate_allows(std::uint32_t total_pages) const noexcept;
     std::vector<Tensor> planes_;
     Tensor block_tables_;
-    std::vector<std::int32_t> free_page_ids_;
+    // Free-page bitset (1 = free, 0 = allocated); trailing bits beyond page_group_count are 0.
+    std::vector<std::uint64_t> free_bits_;
+    std::uint32_t free_page_count_      = 0;
+    // Cached O(1) occupancy for the default kElasticKvGranuleBytes quantum (PageMajor pools).
+    std::size_t occ_page_bytes_         = 0;
+    std::uint32_t occ_granule_          = 0;
+    std::uint32_t occ_resident_pages_   = 0;
+    std::vector<std::uint32_t> occ_used_in_granule_;
 
     std::vector<bool> row_in_use_;
     std::uint32_t entitled_pages_ = 0;

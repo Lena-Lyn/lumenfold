@@ -51,7 +51,6 @@ __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x
         if (lane == 0) { partial[warp][token] = sum; }
     }
     __syncthreads();
-    pdl::trigger_dependents();
 
     if (warp == 0) {
         for (int token = lane; token < Tokens; token += 32) {
@@ -65,6 +64,255 @@ __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x
                            partition] = sum;
         }
     }
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+__device__ unsigned g_fused_router_arrival = 0u;
+
+// Single-launch router GEMV + top-k + (optional) expert grouping across all kRouterRows CTAs.
+// Eliminates global partial_scores DRAM round-trips, S2's 1-CTA bottleneck, and serial
+// expert-group construction. The last arriving CTA resets g_fused_router_arrival atomically, reads
+// coherent L2 router logits via __ldcg, runs warp-parallel top-k, and builds expert groups via
+// warp-ballot compaction + prefix scan.
+template <int Tokens>
+__global__ void sparse_moe_small_t_router_fused_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ router,
+    float* __restrict__ global_scores, int* __restrict__ token_ids, float* __restrict__ token_alpha,
+    float* __restrict__ shared_scale, int* __restrict__ groups, const float* __restrict__ router_bias,
+    const float* __restrict__ per_expert_scale) {
+    static_assert(Tokens >= 1 && Tokens <= kSparseMoeSmallTMax);
+    constexpr int kFusedWarps = (kHidden % 256 == 0 && (kHidden / 8) <= 512)
+                                    ? (kHidden / 256)
+                                    : (kRouterWarps * kRouterPartitions);
+    constexpr int kFusedThreads     = kFusedWarps * 32;
+    constexpr int kSelectBudget     = 40 * 1024;
+    constexpr int kPerTokenBytes    = (kRouterRows + kTopK) * 4;
+    constexpr int kSingleMax        = kSelectBudget / kPerTokenBytes;
+    constexpr int kStageMax         = kSingleMax < 32 ? kSingleMax : 32;
+    constexpr int kStageTokens      = Tokens < kStageMax ? Tokens : kStageMax;
+    constexpr int kNumExpertChunks  = kExperts / 32;
+    static_assert(kExperts % 32 == 0 && kNumExpertChunks <= 32);
+
+    union SharedStorage {
+        float partial[kFusedWarps][Tokens];
+        struct {
+            float scores[kStageTokens][kRouterRows];
+            float selected_logits[kStageTokens][kTopK];
+        } select;
+        struct {
+            int count[kExperts];
+            int cursor[kExperts];
+            int chunk_active[kNumExpertChunks];
+            int chunk_paths[kNumExpertChunks];
+            int chunk_active_off[kNumExpertChunks];
+            int chunk_path_off[kNumExpertChunks];
+        } groups;
+    };
+    __shared__ SharedStorage shared;
+    __shared__ int is_last;
+
+    const int row  = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float accumulator[Tokens];
+#pragma unroll
+    for (int token = 0; token < Tokens; ++token) { accumulator[token] = 0.0f; }
+
+    if constexpr (kFusedThreads * 8 == kHidden) {
+        const int k          = tid * 8;
+        const uint4 w_packed = load_vec<uint4>(router + static_cast<std::int64_t>(row) * kHidden + k);
+        const float2 w0      = bf16x2_bits_to_float2(w_packed.x);
+        const float2 w1      = bf16x2_bits_to_float2(w_packed.y);
+        const float2 w2      = bf16x2_bits_to_float2(w_packed.z);
+        const float2 w3      = bf16x2_bits_to_float2(w_packed.w);
+
+        pdl::wait_for_dependencies();
+
+#pragma unroll
+        for (int token = 0; token < Tokens; ++token) {
+            const uint4 x_packed =
+                load_vec<uint4>(x + static_cast<std::int64_t>(token) * kHidden + k);
+            const float2 x0 = bf16x2_bits_to_float2(x_packed.x);
+            const float2 x1 = bf16x2_bits_to_float2(x_packed.y);
+            const float2 x2 = bf16x2_bits_to_float2(x_packed.z);
+            const float2 x3 = bf16x2_bits_to_float2(x_packed.w);
+            float sum       = 0.0f;
+            sum             = fmaf(w0.x, x0.x, sum);
+            sum             = fmaf(w0.y, x0.y, sum);
+            sum             = fmaf(w1.x, x1.x, sum);
+            sum             = fmaf(w1.y, x1.y, sum);
+            sum             = fmaf(w2.x, x2.x, sum);
+            sum             = fmaf(w2.y, x2.y, sum);
+            sum             = fmaf(w3.x, x3.x, sum);
+            accumulator[token] = fmaf(w3.y, x3.y, sum);
+        }
+    } else {
+        pdl::wait_for_dependencies();
+        for (int k = tid * 8; k < kHidden; k += kFusedThreads * 8) {
+            const uint4 w_packed =
+                load_vec<uint4>(router + static_cast<std::int64_t>(row) * kHidden + k);
+            const float2 w0 = bf16x2_bits_to_float2(w_packed.x);
+            const float2 w1 = bf16x2_bits_to_float2(w_packed.y);
+            const float2 w2 = bf16x2_bits_to_float2(w_packed.z);
+            const float2 w3 = bf16x2_bits_to_float2(w_packed.w);
+#pragma unroll
+            for (int token = 0; token < Tokens; ++token) {
+                const uint4 x_packed =
+                    load_vec<uint4>(x + static_cast<std::int64_t>(token) * kHidden + k);
+                const float2 x0 = bf16x2_bits_to_float2(x_packed.x);
+                const float2 x1 = bf16x2_bits_to_float2(x_packed.y);
+                const float2 x2 = bf16x2_bits_to_float2(x_packed.z);
+                const float2 x3 = bf16x2_bits_to_float2(x_packed.w);
+                float sum       = accumulator[token];
+                sum             = fmaf(w0.x, x0.x, sum);
+                sum             = fmaf(w0.y, x0.y, sum);
+                sum             = fmaf(w1.x, x1.x, sum);
+                sum             = fmaf(w1.y, x1.y, sum);
+                sum             = fmaf(w2.x, x2.x, sum);
+                sum             = fmaf(w2.y, x2.y, sum);
+                sum             = fmaf(w3.x, x3.x, sum);
+                accumulator[token] = fmaf(w3.y, x3.y, sum);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int token = 0; token < Tokens; ++token) {
+        const float sum = warp_reduce_sum(accumulator[token]);
+        if (lane == 0) { shared.partial[warp][token] = sum; }
+    }
+    __syncthreads();
+
+    for (int token = tid; token < Tokens; token += kFusedThreads) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int source_warp = 0; source_warp < kFusedWarps; ++source_warp) {
+            sum += shared.partial[source_warp][token];
+        }
+        global_scores[static_cast<std::int64_t>(token) * kRouterRows + row] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence();
+        const unsigned arrival = atomicAdd(&g_fused_router_arrival, 1u);
+        if (arrival == static_cast<unsigned>(kRouterRows - 1)) {
+            atomicExch(&g_fused_router_arrival, 0u);
+            is_last = 1;
+        } else {
+            is_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!is_last) { return; }
+
+    for (int token_begin = 0; token_begin < Tokens; token_begin += kStageTokens) {
+        const int batch_tokens = min(kStageTokens, Tokens - token_begin);
+        for (int index = tid; index < batch_tokens * kRouterRows; index += kFusedThreads) {
+            const int local_t = index / kRouterRows;
+            const int r       = index - local_t * kRouterRows;
+            shared.select.scores[local_t][r] = __ldcg(
+                &global_scores[static_cast<std::int64_t>(token_begin + local_t) * kRouterRows + r]);
+        }
+        __syncthreads();
+        for (int local_t = warp; local_t < batch_tokens; local_t += kFusedWarps) {
+            const int token = token_begin + local_t;
+            sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
+                                         kPerExpertScaled>(
+                shared.select.scores[local_t], token_ids + token * kTopK,
+                token_alpha + token * kTopK, shared_scale + token,
+                shared.select.selected_logits[local_t], router_bias, kRoutedScale,
+                per_expert_scale);
+        }
+        __syncthreads();
+    }
+
+    if (groups != nullptr) {
+        const int paths = Tokens * kTopK;
+        for (int e = tid; e < kExperts; e += kFusedThreads) { shared.groups.count[e] = 0; }
+        __syncthreads();
+        for (int p = tid; p < paths; p += kFusedThreads) {
+            atomicAdd(&shared.groups.count[token_ids[p]], 1);
+        }
+        __syncthreads();
+
+        constexpr int kPasses = (kNumExpertChunks + kFusedWarps - 1) / kFusedWarps;
+        bool pass_active[kPasses];
+        int pass_active_before[kPasses];
+        int pass_path_ex[kPasses];
+#pragma unroll
+        for (int pass = 0; pass < kPasses; ++pass) {
+            pass_active[pass]        = false;
+            pass_active_before[pass] = 0;
+            pass_path_ex[pass]       = 0;
+            const int chunk          = pass * kFusedWarps + warp;
+            if (chunk < kNumExpertChunks) {
+                const int e      = chunk * 32 + lane;
+                const int c      = shared.groups.count[e];
+                const bool act   = c > 0;
+                const unsigned m = __ballot_sync(0xffffffffu, act);
+                pass_active[pass] = act;
+                pass_active_before[pass] =
+                    lane == 0 ? 0 : __popc(m & ((1u << lane) - 1u));
+                int scan = c;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const int n = __shfl_up_sync(0xffffffffu, scan, off);
+                    if (lane >= off) { scan += n; }
+                }
+                pass_path_ex[pass] = scan - c;
+                if (lane == 31) {
+                    shared.groups.chunk_active[chunk] = __popc(m);
+                    shared.groups.chunk_paths[chunk]  = scan;
+                }
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int ca = lane < kNumExpertChunks ? shared.groups.chunk_active[lane] : 0;
+            const int cp = lane < kNumExpertChunks ? shared.groups.chunk_paths[lane] : 0;
+            int sa = ca, sp = cp;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int na = __shfl_up_sync(0xffffffffu, sa, off);
+                const int np = __shfl_up_sync(0xffffffffu, sp, off);
+                if (lane >= off) { sa += na; sp += np; }
+            }
+            if (lane < kNumExpertChunks) {
+                shared.groups.chunk_active_off[lane] = sa - ca;
+                shared.groups.chunk_path_off[lane]   = sp - cp;
+            }
+            if (lane == kNumExpertChunks - 1) {
+                groups[0]              = sa;
+                groups[1 + paths + sa] = paths;
+            }
+        }
+        __syncthreads();
+        int* experts = groups + 1;
+        int* offsets = groups + 1 + paths;
+        int* entries = groups + 2 + 2 * paths;
+#pragma unroll
+        for (int pass = 0; pass < kPasses; ++pass) {
+            const int chunk = pass * kFusedWarps + warp;
+            if (chunk < kNumExpertChunks && pass_active[pass]) {
+                const int e   = chunk * 32 + lane;
+                const int idx = shared.groups.chunk_active_off[chunk] + pass_active_before[pass];
+                const int off = shared.groups.chunk_path_off[chunk] + pass_path_ex[pass];
+                experts[idx]            = e;
+                offsets[idx]            = off;
+                shared.groups.cursor[e] = off;
+            }
+        }
+        __syncthreads();
+        for (int p = tid; p < paths; p += kFusedThreads) {
+            entries[atomicAdd(&shared.groups.cursor[token_ids[p]], 1)] = p;
+        }
+        __syncthreads();
+    }
+    pdl::trigger_dependents();
 }
 
 template <int Tokens>
@@ -171,6 +419,20 @@ void launch_s2(const float* partial_scores, int* token_ids, float* token_alpha,
                                          partial_scores, token_ids, token_alpha, shared_scale,
                                          router_bias, per_expert_scale));
     }
+}
+
+template <int Tokens>
+void launch_fused_router(const __nv_bfloat16* x, const __nv_bfloat16* router, float* scores,
+                         int* token_ids, float* token_alpha, float* shared_scale, int* groups,
+                         const float* router_bias, const float* per_expert_scale,
+                         cudaStream_t stream) {
+    constexpr int kFusedWarps = (kHidden % 256 == 0 && (kHidden / 8) <= 512)
+                                    ? (kHidden / 256)
+                                    : (kRouterWarps * kRouterPartitions);
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(kRouterRows), dim3(kFusedWarps * 32), 0, stream},
+        sparse_moe_small_t_router_fused_kernel<Tokens>, x, router, scores, token_ids, token_alpha,
+        shared_scale, groups, router_bias, per_expert_scale));
 }
 
 void launch_s3_tiled(const Tensor& x, const PreparedSparseMoeWeights& weights,
@@ -347,17 +609,46 @@ void small_t_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
                     Tensor& destination, const SparseMoeSmallTPlan& plan,
                     const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
                     const SparseMoeRoundHook* hook) {
+    static const bool nvfp4_expert_major = [] {
+        const char* raw = std::getenv("LUMENFOLD_MOE_NVFP4_EXPERT_MAJOR");
+        return raw != nullptr && std::atoi(raw) == 1;
+    }();
+    const bool allow_expert_major =
+        sparse_moe_expert_major_enabled() &&
+        (weights.routed_gate_up.qtype != QType::NVFP4 || nvfp4_expert_major);
+    const bool hook_resolves = hook != nullptr && hook->resolve != nullptr;
+    int* const groups_arg =
+        (plan.tokens >= 2 && weights.slot_of_expert == nullptr && !hook_resolves &&
+         allow_expert_major)
+            ? static_cast<int*>(workspace.groups.data)
+            : nullptr;
     dispatch_tokens(plan.tokens, [&]<int Tokens>() {
-        launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(router_x.data),
-                          static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
-                          static_cast<float*>(workspace.scratch.data), stream);
-        launch_s2<Tokens>(static_cast<const float*>(workspace.scratch.data),
-                          static_cast<int*>(workspace.token_ids.data),
-                          static_cast<float*>(workspace.token_alpha.data),
-                          static_cast<float*>(workspace.shared_scale.data), weights.router_bias,
-                          weights.per_expert_scale, stream);
+        if (sparse_moe_fused_router_enabled()) {
+            const bool build_groups =
+                groups_arg != nullptr && weights.routed_gate_up.qtype != QType::Q4G64_F16S &&
+                weights.routed_gate_up.qtype != QType::W8G32_F16S &&
+                weights.routed_gate_up.qtype != QType::FP8_E4M3FN_BLK128_F32S;
+            launch_fused_router<Tokens>(
+                static_cast<const __nv_bfloat16*>(router_x.data),
+                static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
+                static_cast<float*>(workspace.scratch.data),
+                static_cast<int*>(workspace.token_ids.data),
+                static_cast<float*>(workspace.token_alpha.data),
+                static_cast<float*>(workspace.shared_scale.data),
+                build_groups ? groups_arg : nullptr, weights.router_bias, weights.per_expert_scale,
+                stream);
+        } else {
+            launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(router_x.data),
+                              static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
+                              static_cast<float*>(workspace.scratch.data), stream);
+            launch_s2<Tokens>(static_cast<const float*>(workspace.scratch.data),
+                              static_cast<int*>(workspace.token_ids.data),
+                              static_cast<float*>(workspace.token_alpha.data),
+                              static_cast<float*>(workspace.shared_scale.data), weights.router_bias,
+                              weights.per_expert_scale, stream);
+        }
     });
-    if (hook != nullptr && hook->resolve != nullptr) {
+    if (hook_resolves) {
         hook->resolve(hook->context, workspace.token_ids, workspace.token_alpha, x, destination,
                       stream);
     }
@@ -365,13 +656,13 @@ void small_t_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
         hook->capture(hook->capture_context, workspace.token_ids, hook->capture_base,
                       static_cast<std::int32_t>(x.ne[1]), stream);
     }
-    if (sparse_moe_expert_major_enabled() &&
+    if (allow_expert_major &&
         sparse_moe_decode_launch_expert_major(
             kGeometry, x, weights, destination, static_cast<const int*>(workspace.token_ids.data),
             static_cast<const float*>(workspace.token_alpha.data),
             static_cast<const float*>(workspace.shared_scale.data),
-            static_cast<float*>(workspace.scratch.data), static_cast<int*>(workspace.groups.data),
-            plan.tokens, plan.d4_schedule, stream)) {
+            static_cast<float*>(workspace.scratch.data), groups_arg, plan.tokens, plan.d4_schedule,
+            stream)) {
         sparse_moe_count_expert_major_round();
         return;
     }

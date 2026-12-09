@@ -224,11 +224,9 @@ struct SparseMoeWeights {
 [[nodiscard]] SparseMoeGeometry sparse_moe_geometry(const SparseMoeWeights& weights);
 
 /// The narrowest round the routed-NVFP4 profile serves through the vendored TRT-LLM runner;
-/// below it the round stays on our own kernels. Only a single-token round is below it: swept at
-/// 2, 4, 8, 16 and 47 on the 35B, everything from 2 to 16 measured the same (16 users:
-/// 1,413 / 1,410 / 1,413 / 1,408 decode tok/s) and 47 gave up 21 % because a 16-user decode
-/// round is 16 columns wide and fell short of it. At one token the runner's permute-group-reduce
-/// scaffolding is the whole round and costs about half the throughput, so that width stays ours.
+/// below it the round stays on our W4A16 small-T kernels. Measured on RTX 5090 (sm_120a,
+/// Qwen4-35B-A3B-NVFP4): at T=16 (B=4), small_t beat TRT-LLM (13.41 ms vs 14.03 ms); at T=32
+/// (B=8), TRT-LLM won (18.11 ms vs 22.07 ms), placing the SM120 crossover at T=17.
 /// `LUMENFOLD_MOE_TRTLLM_MIN` overrides it, so the crossover can be re-measured.
 inline constexpr std::int32_t kSparseMoeTrtllmMinTokens = 9;
 

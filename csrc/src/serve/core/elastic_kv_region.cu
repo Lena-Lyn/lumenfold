@@ -333,12 +333,15 @@ struct ElasticKvRegion::Impl {
         ledger()[this].mapped = mapped;
     }
 
-    // Trim only well above the reserve: a granule freed by one request and needed by the next
-    // must not go through an unmap and a map (96 driver calls on the 27B) in between.
+    // Trim only well above the reserve/warm pool: a granule freed by one request and needed by the
+    // next must not go through an unmap and a map (96 driver calls on the 27B) in between.
     std::uint32_t trim_threshold() const noexcept {
-        if (spec.reserve_granules == 0) { return 0; } // no reserve: every empty granule goes back
         if (elastic_kv_device_pressure(spec.device)) { return 0; } // the device is short: no reserve
-        return spec.reserve_granules + 1U;
+        const std::uint32_t base = spec.reserve_granules == 0 ? 0U : spec.reserve_granules + 1U;
+        if (spec.warm_granules <= base) { return base; }
+        // Keep freed granules warm only while ample headroom remains for lazy captures and workspaces.
+        if (device_free_bytes() < spec.headroom_bytes + 2 * granule_bytes) { return base; }
+        return spec.warm_granules;
     }
 
     std::uint32_t mapped_free_count() const noexcept {
@@ -401,7 +404,8 @@ struct ElasticKvRegion::Impl {
                 Granule& granule = state[job.granule];
                 if (!asleep && granule.mapped && granule.used_pages == 0 &&
                     granule.generation == job.generation &&
-                    (job.forced || mapped_free_count() > trim_threshold())) {
+                    (job.forced || mapped_granule_count() > mapped_granule_limit() ||
+                     mapped_free_count() > trim_threshold())) {
                     unmap_granule(job.granule);
                 }
             }

@@ -158,6 +158,23 @@ private:
     T previous_;
 };
 
+struct ScopedGraphCaptureContext {
+    detail::PrefillGraphFamily& family;
+    std::uint32_t previous_band;
+    DFlashFeatureSink* previous_sink;
+
+    ScopedGraphCaptureContext(detail::PrefillGraphFamily& f, std::uint32_t context_band,
+                              DFlashFeatureSink* sink) noexcept
+        : family(f), previous_band(f.capture_context_band()),
+          previous_sink(static_cast<DFlashFeatureSink*>(f.capture_dflash_sink())) {
+        family.set_capture_context(context_band, sink);
+    }
+
+    ~ScopedGraphCaptureContext() {
+        family.set_capture_context(previous_band, previous_sink);
+    }
+};
+
 } // namespace
 
 void DFlashFeatureSink::begin(const Tensor& value) {
@@ -284,7 +301,9 @@ void capture_dflash_feature_if_needed(const typename Variant::ModelView& weights
 }
 
 void DFlashFeatureSink::consume_prefill_chunk(std::int32_t tokens, bool rewrite_checkpoint) {
-    if (!consume_prefill || tokens != active_tokens) {
+    if (!consume_prefill || tokens <= 0 || tokens != active_tokens ||
+        features == nullptr || positions == nullptr ||
+        tokens > features->ne[1] || tokens > positions->ne[0]) {
         throw std::logic_error("DFlash prefill feature consumer is unavailable");
     }
     Tensor feature_window  = features->slice(1, 0, tokens);
@@ -3524,7 +3543,13 @@ void TextContext::prefill_graph_window(std::int32_t bucket) {
 
     ScopedPositions scoped_cache(active_cache_positions_, positions);
     ScopedPositions scoped_rope(active_rope_positions_, rope_positions);
-    const ops::GqaExecutionEnvelope envelope{1, family.kv_capacity()};
+    const std::uint32_t captured_band = family.capture_context_band();
+    const std::uint32_t context_band  = captured_band > 0
+                                            ? std::clamp(captured_band,
+                                                         static_cast<std::uint32_t>(bucket),
+                                                         family.kv_capacity())
+                                            : family.kv_capacity();
+    const ops::GqaExecutionEnvelope envelope{1, context_band};
     ScopedEnvelope scoped_envelope(active_gqa_envelope_, envelope);
     ScopedValue<const Tensor*> scoped_pad(graph_pad_valid_, &graph_pad_valid_storage_);
 
@@ -3536,8 +3561,15 @@ void TextContext::prefill_graph_window(std::int32_t bucket) {
     active_ids_ = ids_device;
     if (stage_embeds()) { Hooks::embed(weights_, ids_device, x, work_, s); } else { stage_import(x, s); }
     capture_per_layer_source(x, s);
-    NullTap tap;
-    run_layers(x, Phase::Prefill, tap);
+    if (auto* dflash_tap = static_cast<DFlashFeatureSink*>(family.capture_dflash_sink());
+        dflash_tap != nullptr) {
+        dflash_tap->begin(x);
+        run_layers(x, Phase::Prefill, *dflash_tap);
+        dflash_tap->capture_positions(positions, s);
+    } else {
+        NullTap tap;
+        run_layers(x, Phase::Prefill, tap);
+    }
 
     if (prefill_hidden_.data == nullptr) {
         throw std::logic_error("prefill graph body requires the persistent prefill hidden store");
@@ -3973,16 +4005,60 @@ bool TextContext::try_mixed_graph_chunk(std::span<const int> full_ids, std::uint
 void TextContext::precapture_prefill_graphs(std::int32_t effective_chunk) {
     if (prefill_graph_family_ == nullptr || effective_chunk <= 0) { return; }
     PrefillGraphFamily& family = *prefill_graph_family_;
-    for (std::int32_t step = 128;; step += 128) {
-        const std::int32_t bucket = step < effective_chunk ? step : effective_chunk;
+    const std::int32_t max_bucket =
+        std::min(effective_chunk, static_cast<std::int32_t>(family.kv_capacity()));
+    if (max_bucket <= 0) { return; }
+    auto* dflash_tap = static_cast<DFlashFeatureSink*>(family.startup_dflash_sink());
+    if (dflash_tap != nullptr &&
+        (dflash_tap->features == nullptr || dflash_tap->positions == nullptr ||
+         dflash_tap->batch_features != nullptr || dflash_tap->stage.features != nullptr ||
+         dflash_tap->layers.empty() || dflash_tap->layers.size() > 32)) {
+        dflash_tap = nullptr;
+    }
+
+    const auto capture_pair = [&](std::int32_t bucket, std::uint32_t context_band) -> bool {
+        if (dflash_tap != nullptr &&
+            (bucket > dflash_tap->features->ne[1] || bucket > dflash_tap->positions->ne[0])) {
+            return true;
+        }
         PrefillGraphIngress* ingress = family.ingress_staging();
         ingress->base                = 0;
         ingress->valid               = bucket;
         std::fill_n(family.ids_staging(), bucket, 0);
-        if (family.ensure(bucket, [this, bucket] { prefill_graph_window(bucket); }) == nullptr) {
+        ScopedGraphCaptureContext scoped_capture(family, context_band, dflash_tap);
+        const auto key = PrefillGraphFamily::prefill_key(bucket, context_band,
+                                                         dflash_tap != nullptr);
+        return family.ensure(key, [this, bucket] { prefill_graph_window(bucket); }) != nullptr;
+    };
+
+    // Precapture every 128-token bucket in the dense band (<=2048), coarse 512-token buckets
+    // above 2048 up to max_bucket when running wide prefill chunks (e.g. 4096), plus max_bucket
+    // across the 32K, 128K, and 256K bands so short, medium, and long-context chunked prefills
+    // stay on captured CUDA graphs without bloating VRAM with intermediate 2K..4K buckets.
+    const std::int32_t dense_cap = std::min(max_bucket, std::int32_t{2048});
+    for (std::int32_t step = 128;; step += 128) {
+        const std::int32_t bucket = step < dense_cap ? step : dense_cap;
+        if (!capture_pair(bucket, family.context_band_for(static_cast<std::uint32_t>(bucket)))) {
             return;
         }
-        if (bucket == effective_chunk) { return; }
+        if (bucket == dense_cap) { break; }
+    }
+    if (max_bucket > dense_cap) {
+        for (std::int32_t step = dense_cap + 512;; step += 512) {
+            const std::int32_t bucket = step < max_bucket ? step : max_bucket;
+            if (!capture_pair(bucket, family.context_band_for(static_cast<std::uint32_t>(bucket)))) {
+                return;
+            }
+            if (bucket == max_bucket) { break; }
+        }
+    }
+    std::uint32_t last_band = family.context_band_for(static_cast<std::uint32_t>(max_bucket));
+    for (const std::uint32_t target_ctx : {32768U, 131072U, 262144U}) {
+        const std::uint32_t band = family.context_band_for(target_ctx);
+        if (band > last_band) {
+            if (!capture_pair(max_bucket, band)) { break; }
+            last_band = band;
+        }
     }
 }
 
@@ -4024,10 +4100,24 @@ bool TextContext::try_prefill_graph_chunk(std::span<const int> ids, int t0, int 
     // through block-table rows that are exactly one capacity wide with no bound
     // check in the append. A chunk whose bucket would run past capacity is not
     // replayed: the eager body writes exactly `len`, which admission mapped.
-    if (static_cast<std::uint32_t>(base_i + t0) + static_cast<std::uint32_t>(bucket) >
-        family.kv_capacity()) {
+    const std::uint32_t visible =
+        static_cast<std::uint32_t>(base_i + t0) + static_cast<std::uint32_t>(bucket);
+    if (visible > family.kv_capacity()) {
         return false;
     }
+
+    auto* dflash_tap = static_cast<DFlashFeatureSink*>(family.capture_dflash_sink());
+    if (dflash_tap != nullptr) {
+        if (dflash_tap->features == nullptr || dflash_tap->positions == nullptr ||
+            dflash_tap->batch_features != nullptr || dflash_tap->stage.features != nullptr ||
+            dflash_tap->layers.empty() || dflash_tap->layers.size() > 32 ||
+            bucket > dflash_tap->features->ne[1] || bucket > dflash_tap->positions->ne[0] ||
+            !dflash_tap->consume_prefill) {
+            return false;
+        }
+    }
+
+    const std::uint32_t context_band = family.context_band_for(visible);
 
     std::int32_t* staging = family.ids_staging();
     for (int i = 0; i < len; ++i) { staging[i] = ids[static_cast<std::size_t>(t0 + i)]; }
@@ -4036,17 +4126,21 @@ bool TextContext::try_prefill_graph_chunk(std::span<const int> ids, int t0, int 
     ingress->base                = base_i + t0;
     ingress->valid               = len;
 
+    ScopedGraphCaptureContext scoped_capture(family, context_band, dflash_tap);
+    const auto key =
+        PrefillGraphFamily::prefill_key(bucket, context_band, dflash_tap != nullptr);
     DecodeGraphExecutable* executable =
-        family.ensure(bucket, [this, bucket] { prefill_graph_window(bucket); });
+        family.ensure(key, [this, bucket] { prefill_graph_window(bucket); });
     if (executable == nullptr) { return false; }
     executable->launch(ctx_.stream);
+    if (dflash_tap != nullptr) { dflash_tap->active_tokens = len; }
 
     cudaStream_t s = ctx_.stream;
     const int T    = static_cast<int>(ids.size());
     if (score_prompt && logprob_observer && stage_finishes()) {
         observe_prompt_logits(matrix_window(prefill_hidden_, len), base_i + t0, s);
     }
-    if (is_last) {
+    if (is_last && stage_finishes()) {
         Tensor xf      = matrix_window(prefill_hidden_, len);
         Tensor last_xf = xf.slice(1, len - 1, 1);
         Tensor logits  = matrix_window(io_.logits, 1);
@@ -4161,9 +4255,18 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
 
         bool graph_chunk_ran = false;
         PrefillWindowLaps window_laps(s, len);
-        if constexpr (!Tap::enabled) {
-            if (prefill_graph_family_ != nullptr && multimodal == nullptr &&
-                !prepare_mtp_prompt) {
+        if (prefill_graph_family_ != nullptr && multimodal == nullptr &&
+            !prepare_mtp_prompt) {
+            DFlashFeatureSink* dflash_tap = nullptr;
+            if constexpr (Tap::enabled) {
+                if (tap.features != nullptr && tap.positions != nullptr &&
+                    tap.batch_features == nullptr && tap.stage.features == nullptr &&
+                    !tap.layers.empty() && tap.layers.size() <= 32) {
+                    dflash_tap = &tap;
+                }
+            }
+            if (!Tap::enabled || dflash_tap != nullptr) {
+                ScopedGraphCaptureContext scoped_tap(*prefill_graph_family_, 0U, dflash_tap);
                 graph_chunk_ran =
                     try_prefill_graph_chunk(ids, t0, len, base_i, is_last, checkpoint_rel);
                 window_laps.mark_graph();

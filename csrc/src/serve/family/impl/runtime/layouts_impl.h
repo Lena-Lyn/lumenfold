@@ -1539,11 +1539,14 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 ordinary_graph_allowance_per_lane_bytes<Variant>(impl->weights_profile) / kMiB;
             const std::uint64_t flat_per_lane_mib =
                 std::max<std::uint64_t>(48ULL, ordinary_mib + (include_zero ? 32ULL : 16ULL));
+            const std::uint64_t wide_prefill_mib = impl->prefill_chunk > 2048U ? 64ULL : 0ULL;
             const std::uint64_t sublinear_mib = impl->adaptive_dflash
-                ? (256ULL + ordinary_mib + 14ULL * spec_batch_cap + 6ULL * (batch_cap - spec_batch_cap))
+                ? (384ULL + wide_prefill_mib + ordinary_mib + 14ULL * spec_batch_cap +
+                   6ULL * (batch_cap - spec_batch_cap))
                 : include_zero
-                    ? (192ULL + ordinary_mib + 10ULL * spec_batch_cap + 6ULL * (batch_cap - spec_batch_cap))
-                    : (144ULL + ordinary_mib + 10ULL * spec_batch_cap);
+                    ? (320ULL + wide_prefill_mib + ordinary_mib + 10ULL * spec_batch_cap +
+                       6ULL * (batch_cap - spec_batch_cap))
+                    : (272ULL + wide_prefill_mib + ordinary_mib + 10ULL * spec_batch_cap);
             const std::uint64_t total_mib = std::min(flat_per_lane_mib * batch_cap, sublinear_mib);
             const std::size_t single_flavor =
                 checked_mul(total_mib, kMiB, "DFlash exact-b graph allowance");

@@ -21,6 +21,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -78,7 +79,11 @@ std::size_t Package::projected_derived_residency_bytes(const artifact::Binder& b
     if (!ops::detail::w8fp8_plane_enabled() && !ops::detail::marlin_plane_enabled()) { return 0; }
     const char* raw_a16 = std::getenv("LUMENFOLD_QWEN4_PREFILL_A16");
     if (raw_a16 != nullptr && raw_a16[0] != '\0' && std::strcmp(raw_a16, "0") != 0) { return 0; }
-    std::uint64_t trunk_w8_bytes = 0;
+    const bool fp4_mode =
+        ops::detail::w8fp8_plane_enabled() &&
+        ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4;
+    std::uint64_t trunk_w8_bytes    = 0;
+    std::uint64_t fp4_derived_bytes = 0;
     for (const artifact::DeviceMaterialization& object : plan.device_objects) {
         const auto& descriptor = binder.descriptor(object.object);
         const auto* tensor     = std::get_if<artifact::TensorDescriptor>(&descriptor);
@@ -88,13 +93,27 @@ std::size_t Package::projected_derived_residency_bytes(const artifact::Binder& b
         const bool is_dflash_ctx =
             name.starts_with("dflash/layers/") &&
             (name.ends_with("/context_key") || name.ends_with("/context_value"));
-        if (is_layer_linear || is_dflash_ctx) {
-            trunk_w8_bytes += object.bytes;
+        if (!is_layer_linear && !is_dflash_ctx) { continue; }
+        if (fp4_mode && tensor->shape.size() == 2 && tensor->shape[0] > 0 &&
+            tensor->shape[1] > 0 && (tensor->shape[1] % 256U) == 0U &&
+            tensor->shape[0] <=
+                static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) &&
+            tensor->shape[1] <=
+                static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            const std::size_t footprint = ops::detail::w4fp4_plane_footprint_bytes(
+                static_cast<std::int32_t>(tensor->shape[0]),
+                static_cast<std::int32_t>(tensor->shape[1]));
+            if (footprint > 0) {
+                fp4_derived_bytes += footprint;
+                continue;
+            }
         }
+        trunk_w8_bytes += object.bytes;
     }
-    // Prefill dense layer projections derive 1 byte/weight FP8 planes (~1.0x code bytes plus
-    // minor scale/cache overhead); DFlash W8_Q4 and CertW8 head are booked in extra_derived_residency_bytes.
-    return static_cast<std::size_t>(trunk_w8_bytes + trunk_w8_bytes / 10U);
+    // Under PrefillQuantMode::Fp4, K%256==0 projections derive W4Fp4Plane (codes + sf +
+    // sf_atom + row_scales + alignment padding); fallback/FP8 projections reserve ~1.1x
+    // W8 bytes. DFlash W8_Q4 and CertW8 head are booked in extra_derived_residency_bytes.
+    return static_cast<std::size_t>(fp4_derived_bytes + trunk_w8_bytes + trunk_w8_bytes / 10U);
 }
 
 Package::WeightsProfile Package::resolve_weights(const artifact::ArtifactIdentity& identity) {

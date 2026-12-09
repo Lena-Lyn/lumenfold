@@ -90,6 +90,16 @@ std::int32_t gqa_small_t_split_count(std::int32_t window, std::int32_t tokens, D
     return gqa_small_t_split_upper_bound<Geometry>(window);
 }
 
+inline std::int32_t gqa_attn_target_waves() {
+    // Target CTA count in waves of this device's SMs (170 on RTX 5090, 48 on GB10).
+    static const std::int32_t kWaves = [] {
+        const char* raw = std::getenv("LUMENFOLD_ATTN_WAVES");
+        const int waves = raw != nullptr ? std::atoi(raw) : 2;
+        return static_cast<std::int32_t>(waves > 0 ? waves : 2);
+    }();
+    return kWaves;
+}
+
 template <typename Geometry>
 std::int32_t gqa_small_t_launch_capacity(GqaExecutionEnvelope envelope, std::int32_t tokens,
                                          DType dtype) {
@@ -98,8 +108,16 @@ std::int32_t gqa_small_t_launch_capacity(GqaExecutionEnvelope envelope, std::int
             ? std::min(envelope.max_visible_keys,
                        static_cast<std::uint32_t>(envelope.sliding_window + tokens - 1 + 127))
             : envelope.max_visible_keys;
-        return std::min(gqa_key_partition(envelope.max_visible_keys - 1) + 1,
-                        div_up(static_cast<std::int32_t>(span), 128));
+        auto cap = std::min(gqa_key_partition(envelope.max_visible_keys - 1) + 1,
+                            div_up(static_cast<std::int32_t>(span), 128));
+        if (dtype == DType::NVFP4) {
+            // Keep NVFP4 splits within one SM wave (75 KB sparse SMEM allows 1 CTA/SM); the
+            // partial kernel folds strided partitions per CTA so capacity and reducer match.
+            const std::int32_t sm_cap =
+                std::max<std::int32_t>(64, div_up(current_device_sm_count(170), Geometry::KVHeads));
+            cap = std::min(cap, sm_cap);
+        }
+        return cap;
     }
     std::int32_t capacity = 0;
     const auto include    = [&](std::uint32_t window) {
@@ -433,15 +451,7 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
     // over and no more. The value stays constant per (envelope, batch), which
     // is what a captured decode graph requires.
     if (cache.dtype == DType::I8 && invocation.batch_size > 0) {
-        // Target CTA count for the split policy, in waves of this device's SMs
-        // (170 on the RTX 5090 it was tuned on, 48 on GB10). The wave count is
-        // tunable so it can be swept against a real load rather than argued about.
-        static const std::int32_t kWaves = [] {
-            const char* raw = std::getenv("LUMENFOLD_ATTN_WAVES");
-            const int waves = raw != nullptr ? std::atoi(raw) : 2;
-            return static_cast<std::int32_t>(waves > 0 ? waves : 2);
-        }();
-        const std::int32_t target_ctas     = kWaves * current_device_sm_count(170);
+        const std::int32_t target_ctas     = gqa_attn_target_waves() * current_device_sm_count(170);
         const std::int32_t per_split       = Geometry::KVHeads * invocation.batch_size;
         const std::int32_t wanted          = per_split > 0 ? div_up(target_ctas, per_split) : splits;
         const std::int32_t floored         = wanted < 1 ? 1 : wanted;
@@ -461,6 +471,15 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
             implementation_window > 0 ? div_up(implementation_window, kKeysPerSplitCap) : 1;
         const std::int32_t needed = occupancy_split > page_floor ? occupancy_split : page_floor;
         splits                    = splits < needed ? splits : needed;
+    } else if (cache.dtype == DType::NVFP4 && invocation.batch_size > 1) {
+        // Batched NVFP4 already fans across blockIdx.z; the BF16/NVFP4 partial kernel loops over
+        // strided partitions per CTA, so no 64-page floor is required and splits can clamp cleanly
+        // to target waves without dropping keys.
+        const std::int32_t target_ctas = gqa_attn_target_waves() * current_device_sm_count(170);
+        const std::int32_t per_split   = Geometry::KVHeads * invocation.batch_size;
+        const std::int32_t wanted      = per_split > 0 ? div_up(target_ctas, per_split) : splits;
+        const std::int32_t clamped     = wanted < 1 ? 1 : wanted;
+        splits                         = splits < clamped ? splits : clamped;
     }
 
     // BF16 keeps its row-tile warp count; INT8 selects its producer/consumer

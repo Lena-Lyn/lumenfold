@@ -1,5 +1,6 @@
 // Adapted from invergent-ai/surogate (Apache-2.0):
-// 4-bit q4_tile copies of W8G32_F16S row-split weights for DFlash2 drafter decode/verify widths (T <= 64).
+// 4-bit q4_tile copies of W8G32_F16S row-split weights for narrow DFlash2 drafter widths (T <= 8,
+// opt-in via LUMENFOLD_DFLASH_Q4=1).
 
 #include "ops/linear/w8/w8_q4.h"
 
@@ -100,7 +101,7 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0F + expf(-x));
 }
 
-constexpr std::int32_t kW8Q4MaxTokens = 64;
+constexpr std::int32_t kW8Q4MaxTokens = 8;
 
 template <int Groups>
 __global__ void __launch_bounds__(128)
@@ -397,51 +398,23 @@ bool launch_gemm_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t toke
                         __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
                         std::int32_t split1, std::int32_t split2, bool accumulate,
                         cudaStream_t stream) {
+    if (tokens <= 0 || tokens > kW8Q4MaxTokens) { return false; }
     const unsigned blocks = static_cast<unsigned>(c.n / 16);
-    const int groups      = (tokens + 7) / 8;
-    const auto run        = [&](auto tag) {
-        constexpr int Groups = decltype(tag)::value;
-        CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(128), 0, stream},
-                                         w8_q4_gemm_kernel<Groups>, c.tiles, c.n, c.k, c.ebias, x,
-                                         tokens, out0, out1, out2, split1, split2, accumulate));
-    };
-    switch (groups) {
-    case 1: run(std::integral_constant<int, 1>{}); break;
-    case 2: run(std::integral_constant<int, 2>{}); break;
-    case 3: run(std::integral_constant<int, 3>{}); break;
-    case 4: run(std::integral_constant<int, 4>{}); break;
-    case 5: run(std::integral_constant<int, 5>{}); break;
-    case 6: run(std::integral_constant<int, 6>{}); break;
-    case 7: run(std::integral_constant<int, 7>{}); break;
-    case 8: run(std::integral_constant<int, 8>{}); break;
-    default: return false;
-    }
+    CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(128), 0, stream},
+                                     w8_q4_gemm_kernel<1>, c.tiles, c.n, c.k, c.ebias, x, tokens,
+                                     out0, out1, out2, split1, split2, accumulate));
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
 
 bool launch_swiglu_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t tokens,
                           __nv_bfloat16* out, cudaStream_t stream) {
+    if (tokens <= 0 || tokens > kW8Q4MaxTokens) { return false; }
     const std::int32_t half_rows = c.n / 2;
     const unsigned blocks        = static_cast<unsigned>(half_rows / 16);
-    const int groups             = (tokens + 7) / 8;
-    const auto run               = [&](auto tag) {
-        constexpr int Groups = decltype(tag)::value;
-        CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(256), 0, stream},
-                                         w8_q4_swiglu_kernel<Groups>, c.tiles, half_rows, c.k,
-                                         c.ebias, x, tokens, out));
-    };
-    switch (groups) {
-    case 1: run(std::integral_constant<int, 1>{}); break;
-    case 2: run(std::integral_constant<int, 2>{}); break;
-    case 3: run(std::integral_constant<int, 3>{}); break;
-    case 4: run(std::integral_constant<int, 4>{}); break;
-    case 5: run(std::integral_constant<int, 5>{}); break;
-    case 6: run(std::integral_constant<int, 6>{}); break;
-    case 7: run(std::integral_constant<int, 7>{}); break;
-    case 8: run(std::integral_constant<int, 8>{}); break;
-    default: return false;
-    }
+    CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(256), 0, stream},
+                                     w8_q4_swiglu_kernel<1>, c.tiles, half_rows, c.k, c.ebias, x,
+                                     tokens, out));
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -451,7 +424,7 @@ bool launch_swiglu_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t to
 bool w8_q4_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("LUMENFOLD_DFLASH_Q4");
-        return e == nullptr || std::strcmp(e, "0") != 0;
+        return e != nullptr && std::strcmp(e, "1") == 0;
     }();
     return on;
 }

@@ -22,6 +22,22 @@ void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Ten
                 Tensor& g, Tensor& beta, cudaStream_t stream);
 
 /**
+ * Fuses the GDN control projection (`ab_weight [2*H, K]`, with A in rows [0, H) and B in
+ * [H, 2*H)) with gate preparation using zero workspace:
+ *
+ *   a[h, t]    = sum_k ab_weight[h, k] * x[k, t]
+ *   b[h, t]    = sum_k ab_weight[H + h, k] * x[k, t]
+ *   g[h, t]    = -exp(A_log[h]) * softplus(a[h, t] + dt_bias[h])
+ *   beta[h, t] = sigmoid(b[h, t]).
+ *
+ * `x` is contiguous BF16 [K, T]; `ab_weight` is contiguous BF16_CTRL or rowsplit W8G32_F16S
+ * [2*H, K]; `A_log` and `dt_bias` are contiguous FP32 [H]; `g` and `beta` are distinct
+ * contiguous FP32 [H, T].
+ */
+void gdn_control_gating(const Tensor& x, const Weight& ab_weight, const Tensor& A_log,
+                        const Tensor& dt_bias, Tensor& g, Tensor& beta, cudaStream_t stream);
+
+/**
  * Op: kda_gating
  *
  * Kimi Delta Attention's decay and update gates, which differ from the delta net's above in

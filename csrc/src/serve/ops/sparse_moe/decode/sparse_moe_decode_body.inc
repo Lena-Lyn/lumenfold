@@ -2108,6 +2108,317 @@ void launch_d4_small_t_codec(const PreparedSparseMoeWeights& weights, Tensor& de
     throw std::logic_error("sparse_moe: unknown small-T D4 schedule");
 }
 
+template <class Codec, int Chunk>
+__global__ void __launch_bounds__(256, 2) sparse_moe_d3_routed_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ x, const int* __restrict__ groups, int paths,
+    const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_scales,
+    const float* __restrict__ routed_gate_up_scale, float* __restrict__ token_activations) {
+    using Staging = AdapterStaging<Codec, __nv_bfloat16, kHidden>;
+    __shared__ __align__(16) __nv_bfloat16 x_shared[Chunk][Staging::kSize];
+    const int index = static_cast<int>(blockIdx.y);
+    pdl::wait_for_dependencies();
+    if (index >= groups[0]) {
+        pdl::trigger_dependents();
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int expert   = groups[1 + index];
+    const int begin    = groups[1 + paths + index];
+    const int end      = groups[1 + paths + index + 1];
+    const int* entries = groups + 2 + 2 * paths;
+    const int j        = static_cast<int>(blockIdx.x) * 8 + warp;
+    using Tokens       = WideRowsTokens<Codec, kHidden, 2>;
+    uint4 packed[Tokens::Wide::kLoads];
+    std::uint32_t scale_bits[Tokens::Wide::kLoads];
+    Tokens::Wide::load(routed_codes, routed_scales, expert * (2 * kIntermediate) + j,
+                       kIntermediate, packed, scale_bits);
+    for (int c0 = begin; c0 < end; c0 += Chunk) {
+        const int count = min(Chunk, end - c0);
+        for (int v = tid; v < count * (kHidden / 8); v += 256) {
+            const int c = v / (kHidden / 8), vector = v - c * (kHidden / 8);
+            const int token = entries[c0 + c] / kTopK;
+            store_vec(&x_shared[c][Staging::at(vector * 8)],
+                      load_vec<uint4>(x + static_cast<std::int64_t>(token) * kHidden + vector * 8));
+        }
+        __syncthreads();
+        float rows[Chunk][2];
+        Tokens::template dot<Chunk>(
+            packed, scale_bits,
+            [&](int t, int k, float (&values)[8]) {
+                SharedBf16Input{x_shared[t] + Staging::at(k) - k}(k, values);
+            },
+            count, rows);
+        float first = 0.0f, second = 0.0f;
+#pragma unroll
+        for (int c = 0; c < Chunk; ++c) {
+            const float r0 = __shfl_sync(kFullWarpMask, rows[c][0], 0);
+            const float r1 = __shfl_sync(kFullWarpMask, rows[c][1], 0);
+            if (lane == c) {
+                first  = r0;
+                second = r1;
+            }
+        }
+        if (lane < count) {
+            if (routed_gate_up_scale != nullptr) {
+                first *= routed_gate_up_scale[expert * 2];
+                second *= routed_gate_up_scale[expert * 2 + 1];
+            }
+            const float gate = Codec::kGateRowsFirst ? first : second;
+            const float up   = Codec::kGateRowsFirst ? second : first;
+            const int path   = entries[c0 + lane];
+            const int token  = path / kTopK;
+            const int slot   = path - token * kTopK;
+            token_activations[(static_cast<std::int64_t>(token) * kPaths + slot) * kIntermediate +
+                              j] = gated_clamped(gate, up, kSwigluLimit, kActivation);
+        }
+        __syncthreads();
+    }
+    pdl::trigger_dependents();
+}
+
+template <class Codec, int Warps, int Chunk>
+__global__ void __launch_bounds__(Warps * 32, 2) sparse_moe_d3_shared_w8_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ shared_codes,
+    const std::uint8_t* __restrict__ shared_scales, float* __restrict__ token_activations,
+    int tokens) {
+    using Staging = AdapterStaging<Codec, __nv_bfloat16, kHidden>;
+    __shared__ __align__(16) __nv_bfloat16 x_shared[Chunk][Staging::kSize];
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int j = static_cast<int>(blockIdx.x) * Warps + warp;
+    using Tokens = WideRowsTokens<Codec, kHidden, 2>;
+    uint4 packed[Tokens::Wide::kLoads];
+    std::uint32_t scale_bits[Tokens::Wide::kLoads];
+    Tokens::Wide::load(shared_codes, shared_scales, j, kIntermediate, packed, scale_bits);
+    pdl::wait_for_dependencies();
+    for (int c0 = 0; c0 < tokens; c0 += Chunk) {
+        const int count = min(Chunk, tokens - c0);
+        for (int v = tid; v < count * (kHidden / 8); v += Warps * 32) {
+            const int c = v / (kHidden / 8), vector = v - c * (kHidden / 8);
+            const int token = c0 + c;
+            store_vec(&x_shared[c][Staging::at(vector * 8)],
+                      load_vec<uint4>(x + static_cast<std::int64_t>(token) * kHidden + vector * 8));
+        }
+        __syncthreads();
+        float rows[Chunk][2];
+        Tokens::template dot<Chunk>(
+            packed, scale_bits,
+            [&](int t, int k, float (&values)[8]) {
+                SharedBf16Input{x_shared[t] + Staging::at(k) - k}(k, values);
+            },
+            count, rows);
+        float gate = 0.0f, up = 0.0f;
+#pragma unroll
+        for (int c = 0; c < Chunk; ++c) {
+            const float r0 = __shfl_sync(kFullWarpMask, rows[c][0], 0);
+            const float r1 = __shfl_sync(kFullWarpMask, rows[c][1], 0);
+            if (lane == c) {
+                gate = r0;
+                up   = r1;
+            }
+        }
+        if (lane < count) {
+            const int token = c0 + lane;
+            token_activations[(static_cast<std::int64_t>(token) * kPaths + kTopK) * kIntermediate +
+                              j] = gated_clamped(gate, up, kSwigluLimit, kActivation);
+        }
+        __syncthreads();
+    }
+    pdl::trigger_dependents();
+}
+
+template <class Codec, int Chunk>
+__global__ void __launch_bounds__(256, 2) sparse_moe_d4_routed_nvfp4_kernel(
+    const int* __restrict__ groups, int paths, const float* __restrict__ token_alpha,
+    const float* __restrict__ token_activations, const std::uint8_t* __restrict__ routed_codes,
+    const std::uint8_t* __restrict__ routed_scales, const float* __restrict__ routed_down_scale,
+    float* __restrict__ partials) {
+    using Staging = AdapterStaging<Codec, float, kIntermediate>;
+    __shared__ __align__(16) float act_shared[Chunk][Staging::kSize];
+    const int index = static_cast<int>(blockIdx.y);
+    pdl::wait_for_dependencies();
+    if (index >= groups[0]) {
+        pdl::trigger_dependents();
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int expert   = groups[1 + index];
+    const int begin    = groups[1 + paths + index];
+    const int end      = groups[1 + paths + index + 1];
+    const int* entries = groups + 2 + 2 * paths;
+    const int row_base = (static_cast<int>(blockIdx.x) * 8 + warp) * kD4Rows;
+    using Tokens       = WideRowsTokens<Codec, kIntermediate, kD4Rows>;
+    uint4 packed[Tokens::Wide::kLoads];
+    std::uint32_t scale_bits[Tokens::Wide::kLoads];
+    Tokens::Wide::load(routed_codes, routed_scales, expert * kHidden + row_base, 1, packed,
+                       scale_bits);
+    for (int c0 = begin; c0 < end; c0 += Chunk) {
+        const int count = min(Chunk, end - c0);
+        for (int v = tid; v < count * (kIntermediate / 4); v += 256) {
+            const int c = v / (kIntermediate / 4), vector = v - c * (kIntermediate / 4);
+            const int entry = entries[c0 + c];
+            const int token = entry / kTopK;
+            const int slot  = entry - token * kTopK;
+            store_vec(&act_shared[c][Staging::at(vector * 4)],
+                      load_vec<float4>(token_activations +
+                                       (static_cast<std::int64_t>(token) * kPaths + slot) *
+                                           kIntermediate +
+                                       vector * 4));
+        }
+        __syncthreads();
+        float rows[Chunk][kD4Rows];
+        Tokens::template dot<Chunk>(
+            packed, scale_bits,
+            [&](int t, int k, float (&values)[8]) {
+                GlobalF32Input{act_shared[t] + Staging::at(k) - k}(k, values);
+            },
+            count, rows);
+        const int t = lane / kD4Rows, r = lane % kD4Rows;
+        float dot = 0.0f;
+#pragma unroll
+        for (int c = 0; c < Chunk; ++c) {
+#pragma unroll
+            for (int q = 0; q < kD4Rows; ++q) {
+                const float value = __shfl_sync(kFullWarpMask, rows[c][q], 0);
+                if (t == c && r == q) { dot = value; }
+            }
+        }
+        if (t < count) {
+            const int entry = entries[c0 + t];
+            const int token = entry / kTopK;
+            const int slot  = entry - token * kTopK;
+            float weight    = token_alpha[token * kTopK + slot];
+            if (routed_down_scale != nullptr) { weight *= routed_down_scale[expert]; }
+            partials[(static_cast<std::int64_t>(token) * kPaths + slot) * kHidden + row_base + r] =
+                weight * dot;
+        }
+        __syncthreads();
+    }
+    pdl::trigger_dependents();
+}
+
+template <class Codec, int Warps, int Chunk>
+__global__ void __launch_bounds__(Warps * 32, 2) sparse_moe_d4_shared_w8_kernel(
+    const float* __restrict__ shared_scale, const float* __restrict__ token_activations,
+    const std::uint8_t* __restrict__ shared_codes, const std::uint8_t* __restrict__ shared_scales,
+    float* __restrict__ partials, int tokens) {
+    using Staging = AdapterStaging<Codec, float, kIntermediate>;
+    __shared__ __align__(16) float act_shared[Chunk][Staging::kSize];
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int row_base = (static_cast<int>(blockIdx.x) * Warps + warp) * kD4Rows;
+    using Tokens       = WideRowsTokens<Codec, kIntermediate, kD4Rows>;
+    uint4 packed[Tokens::Wide::kLoads];
+    std::uint32_t scale_bits[Tokens::Wide::kLoads];
+    Tokens::Wide::load(shared_codes, shared_scales, row_base, 1, packed, scale_bits);
+    pdl::wait_for_dependencies();
+    for (int c0 = 0; c0 < tokens; c0 += Chunk) {
+        const int count = min(Chunk, tokens - c0);
+        for (int v = tid; v < count * (kIntermediate / 4); v += Warps * 32) {
+            const int c = v / (kIntermediate / 4), vector = v - c * (kIntermediate / 4);
+            const int token = c0 + c;
+            store_vec(&act_shared[c][Staging::at(vector * 4)],
+                      load_vec<float4>(token_activations +
+                                       (static_cast<std::int64_t>(token) * kPaths + kTopK) *
+                                           kIntermediate +
+                                       vector * 4));
+        }
+        __syncthreads();
+        float rows[Chunk][kD4Rows];
+        Tokens::template dot<Chunk>(
+            packed, scale_bits,
+            [&](int t, int k, float (&values)[8]) {
+                GlobalF32Input{act_shared[t] + Staging::at(k) - k}(k, values);
+            },
+            count, rows);
+        const int t = lane / kD4Rows, r = lane % kD4Rows;
+        float dot = 0.0f;
+#pragma unroll
+        for (int c = 0; c < Chunk; ++c) {
+#pragma unroll
+            for (int q = 0; q < kD4Rows; ++q) {
+                const float value = __shfl_sync(kFullWarpMask, rows[c][q], 0);
+                if (t == c && r == q) { dot = value; }
+            }
+        }
+        if (t < count) {
+            const int token = c0 + t;
+            partials[(static_cast<std::int64_t>(token) * kPaths + kTopK) * kHidden + row_base + r] =
+                shared_scale[token] * dot;
+        }
+        __syncthreads();
+    }
+    pdl::trigger_dependents();
+}
+
+__global__ void __launch_bounds__(32) sparse_moe_expert_combine_kernel(
+    const float* __restrict__ partials, const float* __restrict__ shared_scale,
+    const __nv_bfloat16* __restrict__ shared_output, __nv_bfloat16* __restrict__ destination,
+    int tokens) {
+    pdl::wait_for_dependencies();
+    const int token = static_cast<int>(blockIdx.y);
+    const int row   = (static_cast<int>(blockIdx.x) * 32 + static_cast<int>(threadIdx.x)) * 2;
+    if (token < tokens && row + 1 < kHidden) {
+        const std::int64_t at         = static_cast<std::int64_t>(token) * kHidden + row;
+        const float2 dst              = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(destination + at));
+        float v0                      = dst.x;
+        float v1                      = dst.y;
+        const std::int64_t token_base = static_cast<std::int64_t>(token) * kPaths * kHidden + row;
+#pragma unroll
+        for (int path = 0; path < kTopK; ++path) {
+            const float2 p = load_vec<float2>(partials + token_base +
+                                              static_cast<std::int64_t>(path) * kHidden);
+            v0 += p.x;
+            v1 += p.y;
+        }
+        if constexpr (kHasShared) {
+            if (shared_output != nullptr) {
+                const float2 sv = __bfloat1622float2(
+                    *reinterpret_cast<const __nv_bfloat162*>(shared_output + at));
+                const float ss = shared_scale[token];
+                v0 += ss * sv.x;
+                v1 += ss * sv.y;
+            } else {
+                const float2 p = load_vec<float2>(partials + token_base +
+                                                  static_cast<std::int64_t>(kTopK) * kHidden);
+                v0 += p.x;
+                v1 += p.y;
+            }
+        }
+        *reinterpret_cast<__nv_bfloat162*>(destination + at) = __floats2bfloat162_rn(v0, v1);
+    }
+    pdl::trigger_dependents();
+}
+
+using Nvfp4SmallTD3Codec             = Nvfp4CodecFor<kHidden / 16>;
+using Nvfp4SmallTD4Codec             = Nvfp4CodecFor<kIntermediate / 16>;
+constexpr int kSmallTD3Nvfp4Chunk    = kHidden <= 2048 ? 8 : 4;
+constexpr int kSmallTD3SharedW8Chunk = kHidden <= 2048 ? 4 : 2;
+constexpr int kSmallTD3SharedW8Warps = (kIntermediate / 2 <= 512) ? 2 : 4;
+constexpr bool kNvfp4D3ExpertMajorSupported =
+    (kHidden % 16 == 0) && (kIntermediate % 8 == 0) &&
+    kWideRows<Nvfp4SmallTD3Codec, kHidden, 2> &&
+    (kSmallTD3Nvfp4Chunk * AdapterStaging<Nvfp4SmallTD3Codec, __nv_bfloat16, kHidden>::kSize * 2 <=
+     48 * 1024) &&
+    (!kHasShared ||
+     (kWideRows<W8Codec, kHidden, 2> && (kIntermediate % kSmallTD3SharedW8Warps == 0) &&
+      (kSmallTD3SharedW8Chunk * AdapterStaging<W8Codec, __nv_bfloat16, kHidden>::kSize * 2 <=
+       48 * 1024)));
+
+constexpr int kSmallTD4Nvfp4Chunk    = kIntermediate <= 1024 ? 8 : 4;
+constexpr int kSmallTD4SharedW8Chunk = kIntermediate <= 512 ? 8 : (kIntermediate <= 1024 ? 4 : 2);
+constexpr int kSmallTD4SharedW8Warps =
+    ((kHidden / kD4Rows) <= 512 && ((kHidden / kD4Rows) % 2) == 0) ? 2 : 4;
+constexpr bool kNvfp4D4ExpertMajorSupported =
+    (kHidden % 64 == 0) && (kIntermediate % 16 == 0) && (kHidden % (8 * kD4Rows) == 0) &&
+    kWideRows<Nvfp4SmallTD4Codec, kIntermediate, kD4Rows> &&
+    (kSmallTD4Nvfp4Chunk * kD4Rows <= 32) &&
+    (kSmallTD4Nvfp4Chunk * AdapterStaging<Nvfp4SmallTD4Codec, float, kIntermediate>::kSize * 4 <=
+     48 * 1024) &&
+    (!kHasShared ||
+     (kWideRows<W8Codec, kIntermediate, kD4Rows> && (kHidden % (kSmallTD4SharedW8Warps * kD4Rows) == 0) &&
+      (kSmallTD4SharedW8Chunk * kD4Rows <= 32) &&
+      (kSmallTD4SharedW8Chunk * AdapterStaging<W8Codec, float, kIntermediate>::kSize * 4 <=
+       48 * 1024)));
+
 template <class Codec, int Rows>
 void launch_d3_expert(const Tensor& x, const PreparedSparseMoeWeights& weights, const int* groups,
                       std::int32_t paths, float* token_activations, cudaStream_t stream) {
@@ -2129,16 +2440,94 @@ void decode_launch_d4_small_t(const PreparedSparseMoeWeights& weights, Tensor& d
                               std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                               cudaStream_t stream, const int* adaptive_route_jobs);
 
-// The expert-major small-T round (see sparse_moe_expert_groups_kernel) for a GGML routed pair with
-// no expert slot pool and the shared expert, where there is one, already computed; false when the
-// round does not qualify and the per-path kernels must run.
+// The expert-major small-T round (see sparse_moe_expert_groups_kernel / fused router): serves both
+// GGML routed pairs (shared output precomputed) and NVFP4 routed + W8-shared pairs (shared gate/up
+// & down decoded once for the whole small-T batch); false when the round falls back per-path.
 bool decode_launch_expert_major(const Tensor& x, const PreparedSparseMoeWeights& weights,
                                 Tensor& destination, const int* token_ids, const float* token_alpha,
                                 const float* shared_scale, float* token_activations, int* groups,
                                 std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                                 cudaStream_t stream) {
-    if (tokens < 2 || weights.slot_of_expert != nullptr || groups == nullptr ||
-        !ggml::is_ggml_qtype(weights.routed_gate_up.qtype) ||
+    if (tokens < 2 || weights.slot_of_expert != nullptr || groups == nullptr) {
+        return false;
+    }
+    if (weights.routed_gate_up.qtype == QType::NVFP4 && weights.routed_down.qtype == QType::NVFP4) {
+        if constexpr (!kNvfp4D3ExpertMajorSupported) {
+            return false;
+        } else {
+            const bool need_shared_w8 = kHasShared && weights.shared_output.data == nullptr;
+            if (need_shared_w8 &&
+                (weights.shared_gate_up.qdata == nullptr ||
+                 weights.shared_gate_up.qtype != QType::W8G32_F16S)) {
+                return false;
+            }
+            const std::int32_t paths = tokens * kTopK;
+            if (!sparse_moe_fused_router_enabled()) {
+                CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(512), 0, stream},
+                                                 sparse_moe_expert_groups_kernel, token_ids, paths,
+                                                 groups));
+            }
+            if (need_shared_w8) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(kIntermediate / kSmallTD3SharedW8Warps),
+                     dim3(kSmallTD3SharedW8Warps * 32), 0, stream},
+                    sparse_moe_d3_shared_w8_kernel<W8Codec, kSmallTD3SharedW8Warps,
+                                                   kSmallTD3SharedW8Chunk>,
+                    static_cast<const __nv_bfloat16*>(x.data),
+                    static_cast<const std::uint8_t*>(weights.shared_gate_up.qdata),
+                    static_cast<const std::uint8_t*>(weights.shared_gate_up.scales),
+                    token_activations, tokens));
+            }
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(kIntermediate / 8, std::min<std::int32_t>(paths, kExperts)), dim3(256), 0,
+                 stream},
+                sparse_moe_d3_routed_nvfp4_kernel<Nvfp4SmallTD3Codec, kSmallTD3Nvfp4Chunk>,
+                static_cast<const __nv_bfloat16*>(x.data), groups, paths,
+                static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
+                static_cast<const std::uint8_t*>(weights.routed_gate_up.scales),
+                weights.routed_gate_up_scale, token_activations));
+
+            const bool shared_d4_ok =
+                !need_shared_w8 ||
+                (weights.shared_down.qdata != nullptr &&
+                 weights.shared_down.qtype == QType::W8G32_F16S);
+            if constexpr (kNvfp4D4ExpertMajorSupported) {
+                if (tokens >= 4 && shared_d4_ok) {
+                    float* partials = token_activations +
+                                      static_cast<std::int64_t>(tokens) * kPaths * kIntermediate;
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {dim3(kHidden / (8 * kD4Rows), std::min<std::int32_t>(paths, kExperts)),
+                         dim3(256), 0, stream},
+                        sparse_moe_d4_routed_nvfp4_kernel<Nvfp4SmallTD4Codec, kSmallTD4Nvfp4Chunk>,
+                        groups, paths, token_alpha, token_activations,
+                        static_cast<const std::uint8_t*>(weights.routed_down.qdata),
+                        static_cast<const std::uint8_t*>(weights.routed_down.scales),
+                        weights.routed_down_scale, partials));
+                    if (need_shared_w8) {
+                        CUDA_CHECK(pdl::launch_dependent(
+                            {dim3(kHidden / (kSmallTD4SharedW8Warps * kD4Rows)),
+                             dim3(kSmallTD4SharedW8Warps * 32), 0, stream},
+                            sparse_moe_d4_shared_w8_kernel<W8Codec, kSmallTD4SharedW8Warps,
+                                                           kSmallTD4SharedW8Chunk>,
+                            shared_scale, token_activations,
+                            static_cast<const std::uint8_t*>(weights.shared_down.qdata),
+                            static_cast<const std::uint8_t*>(weights.shared_down.scales), partials,
+                            tokens));
+                    }
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {dim3(kHidden / 64, tokens), dim3(32), 0, stream},
+                        sparse_moe_expert_combine_kernel, partials, shared_scale,
+                        static_cast<const __nv_bfloat16*>(weights.shared_output.data),
+                        static_cast<__nv_bfloat16*>(destination.data), tokens));
+                    return true;
+                }
+            }
+            decode_launch_d4_small_t(weights, destination, token_ids, token_alpha, shared_scale,
+                                     token_activations, tokens, schedule, stream, nullptr);
+            return true;
+        }
+    }
+    if (!ggml::is_ggml_qtype(weights.routed_gate_up.qtype) ||
         !ggml::is_ggml_qtype(weights.routed_down.qtype)) {
         return false;
     }
@@ -2149,8 +2538,10 @@ bool decode_launch_expert_major(const Tensor& x, const PreparedSparseMoeWeights&
         return false;
     } else {
     const std::int32_t paths = tokens * kTopK;
-    CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(512), 0, stream},
-                                     sparse_moe_expert_groups_kernel, token_ids, paths, groups));
+    if (!sparse_moe_fused_router_enabled()) {
+        CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(512), 0, stream},
+                                         sparse_moe_expert_groups_kernel, token_ids, paths, groups));
+    }
     bool launched = false;
     switch (weights.routed_gate_up.qtype) {
 #define SINFER_D3_EXPERT(NAME)                                                                      \
@@ -2164,10 +2555,6 @@ bool decode_launch_expert_major(const Tensor& x, const PreparedSparseMoeWeights&
     default: break;
     }
     if (!launched) { throw std::logic_error("sparse_moe: expert-major gate/up codec mismatch"); }
-    // The down projection stays per (token, path) (sparse_moe_d4_token_kernel): S25 measured the
-    // expert-major down kernel slower than it (468 against 426 us a layer at 16 tokens), while
-    // the expert-major gate/up took the per-path one's 793 to 537. It reads the activations the
-    // gate/up wrote, in the per-path kernels' layout, and sums the paths in the same order.
     decode_launch_d4_small_t(weights, destination, token_ids, token_alpha, shared_scale,
                              token_activations, tokens, schedule, stream, nullptr);
     return true;

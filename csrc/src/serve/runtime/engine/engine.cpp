@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -247,22 +248,34 @@ public:
         ops::detail::w8fp8_plane_set_enabled(true);
         ops::detail::marlin_plane_set_enabled(true);
         ops::detail::marlin_set_fixed_m(static_cast<int>(decode_batch_capacity(options.max_concurrency)));
-        // lumenfold vendor patch (PATCHES.md #21): NVFP4 prefill profile is
-        // an explicit opt-in (quality class change).
-        if (const char* mode = std::getenv("LUMENFOLD_PREFILL_QUANT");
-            mode != nullptr && std::string_view(mode) == "fp4") {
-            if (fp4_tensor_cores(ops::detail::w8_device_compute_capability())) {
-                ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp4);
+        const int cc = ops::detail::w8_device_compute_capability();
+        const bool sm120_fp4 = (cc / 10 >= 12) && fp4_tensor_cores(cc);
+        const char* raw_a16  = std::getenv("LUMENFOLD_QWEN4_PREFILL_A16");
+        const bool force_a16 =
+            raw_a16 != nullptr && raw_a16[0] != '\0' && std::strcmp(raw_a16, "0") != 0;
+        const char* mode = std::getenv("LUMENFOLD_PREFILL_QUANT");
+        if (force_a16) {
+            ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp8);
+        } else if (mode != nullptr && mode[0] != '\0') {
+            if (std::string_view(mode) == "fp4") {
+                if (sm120_fp4) {
+                    ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp4);
+                } else {
+                    // NVFP4 needs the sm_120a block-scale tensor cores; explicit
+                    // requests degrade loudly, never silently.
+                    std::fprintf(stderr,
+                                 "lumenfold-serve: LUMENFOLD_PREFILL_QUANT=fp4 requires an "
+                                 "sm_120 or sm_121 GPU (found CC %d.%d); falling back to the "
+                                 "default quant profile.\n",
+                                 cc / 10, cc % 10);
+                    ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp8);
+                }
             } else {
-                // NVFP4 needs the sm_120a block-scale tensor cores; explicit
-                // requests degrade loudly, never silently.
-                std::fprintf(stderr,
-                             "lumenfold-serve: LUMENFOLD_PREFILL_QUANT=fp4 requires an "
-                             "sm_120 or sm_121 GPU (found CC %d.%d); falling back to the default "
-                             "quant profile.\n",
-                             ops::detail::w8_device_compute_capability() / 10,
-                             ops::detail::w8_device_compute_capability() % 10);
+                ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp8);
             }
+        } else {
+            ops::detail::w8_prefill_quant_set_mode(sm120_fp4 ? ops::detail::PrefillQuantMode::Fp4
+                                                             : ops::detail::PrefillQuantMode::Fp8);
         }
         auto constructed = options.devices.size() > 1 ? targets::construct_pipeline_target(options)
                                                       : targets::construct_target(options, device);

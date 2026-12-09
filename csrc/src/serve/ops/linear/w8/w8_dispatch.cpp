@@ -1,6 +1,5 @@
 #include "ops/linear/w8/w8_dispatch.h"
 #include "ops/linear/w8/cert_w8_head.h"
-#include "ops/linear/w8/w8_q4.h"
 
 #include "ops/linear/w8/w8_rowsplit_wgmma_sm90.h"
 #include "ops/linear/w8a8/w8a8_dispatch.h"
@@ -428,6 +427,10 @@ W8Launch select_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
 }
 
 bool w8_marlin_eligible(std::int32_t n, std::int32_t k) {
+    // Exclude 2048-hidden vocabulary/draft heads (248320x2048, 131072x2048): the pipelined
+    // RowSplit small-T kernel with PDL runs in-place without Marlin's 540+ MiB duplicate plane,
+    // M=64 pad waste at B=8, or D2D a_pad / gemm_out copies.
+    if (k == 2048 && (n == 248320 || n == 131072)) { return false; }
     // The Marlin band serves measured shapes only, whole 128s both ways: a generic shape keeps
     // the routes above, whose numerics through decode widths do not depend on the batch.
     return k % kW8MmaScaleRowAlignmentK == 0 && n % kW8MmaRowAlignmentN == 0 &&
@@ -447,7 +450,6 @@ W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 
 void w8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  WorkspaceArena* workspace, cudaStream_t stream) {
-    if (x.ne[1] <= 8 && w8_q4_launch(x, w, out, stream)) { return; }
     if (x.ne[1] <= kCertW8MaxTokens && cert_w8_head_launch(x, w, out, stream)) { return; }
     if (policy == LinearPolicy::AllowA8 && workspace != nullptr &&
         w8a8_gemm_store(x, w, out, *workspace, stream)) {

@@ -79,9 +79,10 @@ SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(const SparseMoeGeometry& geo
     }
     SparseMoeSmallTPlan plan{tokens, sparse_moe_small_t_workspace_bytes(geometry, tokens)};
     if (nvfp4_profile) {
-        // NVFP4 has no three-path split kernel (that schedule is Q4/Q5-specific), so it takes
-        // the same generic schedules W8 uses: one CTA per path when the round is narrow, all
-        // paths in one CTA once there are enough tokens to fill it.
+        // When expert-major is enabled without an expert cache pool, D3 (>=2 tokens) and D4
+        // (>=4 tokens) ride the expert-major NVFP4 + W8-shared kernels inside
+        // decode_launch_expert_major. Below 4 tokens (D4) or when falling back per-path, these
+        // schedules drive the per-path kernels.
         plan.d3_schedule = tokens <= 5 ? SparseMoeSmallTD3Schedule::Paths1
                                        : SparseMoeSmallTD3Schedule::PathsAll;
         plan.d4_schedule =
