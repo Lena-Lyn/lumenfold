@@ -98,18 +98,25 @@ void launch_w8_simt_r8_c4(const Tensor& x, const Weight& w, Tensor& out, cudaStr
                 }
                 CUDA_CHECK(cudaGetLastError());
             };
-            using I = std::integral_constant<std::int32_t, 2560>;
-            if (out.ne[0] == 2560 && x.ne[0] == 4096) {
-                launch(I{}, std::integral_constant<std::int32_t, 4096>{});
-                return;
-            }
-            if (out.ne[0] == 2560 && x.ne[0] == 9216) {
-                launch(I{}, std::integral_constant<std::int32_t, 9216>{});
-                return;
-            }
-            if (out.ne[0] == 248320 && x.ne[0] == 2560) {
-                launch(std::integral_constant<std::int32_t, 248320>{},
-                       std::integral_constant<std::int32_t, 2560>{});
+            const auto try_shape = [&](auto rows_c, auto k_c) -> bool {
+                if (out.ne[0] == decltype(rows_c)::value && x.ne[0] == decltype(k_c)::value) {
+                    launch(rows_c, k_c);
+                    return true;
+                }
+                return false;
+            };
+            using I2048 = std::integral_constant<std::int32_t, 2048>;
+            using I2560 = std::integral_constant<std::int32_t, 2560>;
+            if (try_shape(I2560{}, std::integral_constant<std::int32_t, 4096>{}) ||
+                try_shape(I2560{}, std::integral_constant<std::int32_t, 9216>{}) ||
+                try_shape(std::integral_constant<std::int32_t, 248320>{}, I2560{}) ||
+                // Qwen4-35B (H=2048) projections and vocab heads.
+                try_shape(I2048{}, std::integral_constant<std::int32_t, 4096>{}) ||
+                try_shape(I2048{}, std::integral_constant<std::int32_t, 512>{}) ||
+                try_shape(std::integral_constant<std::int32_t, 9216>{}, I2048{}) ||
+                try_shape(std::integral_constant<std::int32_t, 12288>{}, I2048{}) ||
+                try_shape(std::integral_constant<std::int32_t, 248320>{}, I2048{}) ||
+                try_shape(std::integral_constant<std::int32_t, 131072>{}, I2048{})) {
                 return;
             }
         }

@@ -30,6 +30,9 @@ namespace sinfer::ops {
 //   [ 8704, 10752): 16 pooled block keys x 128 FP8 E4M3 elements
 //   [10752, 10880): 16 pooled block keys x 4 group-32 BF16 scales
 //   [10880, 11136): 16 aligned int32[4] mRoPE block positions
+//   [11136, 11392): 128 BF16 per-dim page lower bounds (min over the 16 pooled block keys)
+//   [11392, 11648): 128 BF16 per-dim page upper bounds (max over the 16 pooled block keys)
+//   [11648, 11656): uint64 page-bounds validity tag (0 on open/un-folded partial pages)
 // Padding to 192 bytes/token keeps page stride 12,288 B (2^12 x 3) -> 512 pages/granule
 // isolated inside an aux elastic region, halving QSA KV memory vs BF16.
 inline constexpr std::int32_t kQsaIndexerStorageHeadDim = 192;
@@ -69,10 +72,13 @@ struct QsaIndexerGeometry {
 ///                       `columns_per_row` is the column count, one column each when it is 1)
 ///   rope_positions optional I32 [T] or axis-strided [T,3], defaults to cache positions;
 ///                  the first member's coordinates are retained with each pooled block.
+///   valid_columns  optional I32 [S] count of valid leading columns per sequence (tail columns
+///                  `[valid_columns[s], columns_per_row)` are skipped so padded batches stay race-free).
 void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tensor& table_rows,
                         std::int32_t columns_per_row, const Tensor& key_norm,
                         const QsaIndexerGeometry& geometry, PagedKVBatchLayerView cache,
-                        cudaStream_t stream, const Tensor& rope_positions = {});
+                        cudaStream_t stream, const Tensor& rope_positions = {},
+                        const Tensor& valid_columns = {});
 
 /// Selects the visible blocks of every query row and writes its bitmask.
 ///   q          BF16 [head_dim, heads, rows]  normalised and roped indexer queries

@@ -18,6 +18,7 @@
 // Shared memory is dynamic: Stages x (codes, activations, scales) of one group; after the K loop
 // it holds the split partial sums.
 
+#include "core/pdl.cuh"
 #include "ops/linear/w8/w8_rowsplit_output.cuh"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
 
@@ -95,9 +96,9 @@ void w8_rowsplit_pipelined_kernel(
     const int cta_row0   = static_cast<int>(blockIdx.x) * kRowsPerCta;
     const int warp_koff  = k_split * kTileK;
 
-    // One group into stage `buf`: the CTA's codes, scales and activations (a column's 256 K as
-    // one K slice a split). A group past the end commits an empty group, so the wait counts hold.
-    const auto stage = [&](int group_index, int buf) {
+    // One group into stage `buf`: weights (codes + scales) and activations separated so the
+    // initial weights cp.async can overlap with preceding kernel teardown before PDL wait.
+    const auto stage_weights = [&](int group_index, int buf) {
         if (group_index < kGroups) {
             const int group_k0    = group_index * kGroupK;
             constexpr int kChunks = kGroupK / 16;
@@ -115,6 +116,11 @@ void w8_rowsplit_pipelined_kernel(
                     scale_stages + buf * Layout::kScaleStage + tid * Layout::kScaleBytes,
                     scales + (static_cast<std::int64_t>(cta_row0 + tid) * (hidden / 32) + group_k0 / 32) * 2);
             }
+        }
+    };
+    const auto stage_acts = [&](int group_index, int buf) {
+        if (group_index < kGroups) {
+            const int group_k0       = group_index * kGroupK;
             constexpr int kActChunks = kGroupK / 8;
             for (int item = tid; item < local_cols * kActChunks; item += kThreads) {
                 const int col   = item / kActChunks;
@@ -125,6 +131,10 @@ void w8_rowsplit_pipelined_kernel(
                 cp_async<16, Cache::cg>(dst, &x[static_cast<std::int64_t>(col) * hidden + group_k0 + chunk * 8]);
             }
         }
+    };
+    const auto stage = [&](int group_index, int buf) {
+        stage_weights(group_index, buf);
+        stage_acts(group_index, buf);
         cp_commit();
     };
 
@@ -139,8 +149,12 @@ void w8_rowsplit_pipelined_kernel(
         acc[ni][3] = 0.0f;
     }
 
+    stage_weights(0, 0);
+    pdl::wait_for_dependencies();
+    stage_acts(0, 0);
+    cp_commit();
 #pragma unroll
-    for (int s = 0; s < Stages - 1; ++s) { stage(s, s); }
+    for (int s = 1; s < Stages - 1; ++s) { stage(s, s); }
 
     for (int group_index = 0; group_index < kGroups; ++group_index) {
         const int buf = group_index % Stages;
@@ -245,6 +259,7 @@ void w8_rowsplit_pipelined_kernel(
     }
 
     __syncthreads();
+    pdl::trigger_dependents();
     if (k_split == 0) {
 #pragma unroll
         for (int ni = 0; ni < kFragments; ++ni) {

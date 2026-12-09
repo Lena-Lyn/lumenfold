@@ -23,6 +23,11 @@ bool w8_q4_prepare(const Weight& w, cudaStream_t stream);
 
 namespace detail {
 bool w8_q4_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+bool w8_q4_add_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+bool w8_q4_qkv_launch(const Tensor& x, const Weight& qkv_w, Tensor& q_out, Tensor& k_out,
+                      Tensor& v_out, cudaStream_t stream);
+bool w8_q4_pair_launch(const Tensor& x, const Weight& w0, const Weight& w1, Tensor& out0,
+                       Tensor& out1, cudaStream_t stream);
 bool w8_q4_swiglu_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 } // namespace detail
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/common.cuh"
 
@@ -252,6 +253,7 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
     const std::int64_t H_v  = qk_map.H_v;
 
     // === Phase 0: load state_in (AR-transposed) -> per-warp h_frag ===
+    pdl::wait_for_dependencies();
     float h_frag[M_TILES_H_PW][4];
     {
         const int64_t st_base = static_cast<int64_t>(h_v) * kStateDim * kStateDim;
@@ -530,6 +532,7 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
     }
 
     // === Phase Z: store h_frag -> state_out (AR-transposed) ===
+    pdl::trigger_dependents();
     const int64_t st_base = static_cast<int64_t>(h_v) * kStateDim * kStateDim;
 
 #pragma unroll

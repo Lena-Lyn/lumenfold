@@ -19,6 +19,15 @@
 namespace sinfer::ops::detail {
 namespace {
 
+struct StoreColumnMajor {
+    __nv_bfloat16* out;
+    int rows;
+
+    __device__ __forceinline__ void operator()(int row, int token, float value) const {
+        out[static_cast<std::int64_t>(token) * rows + row] = __float2bfloat16_rn(value);
+    }
+};
+
 struct Split2ColumnMajor {
     __nv_bfloat16* first;
     __nv_bfloat16* second;
@@ -116,6 +125,7 @@ struct W4Fp4CutlassEntry {
     W4Fp4AtomActivations acts;
     const W4Fp4Plane* plane;
     __nv_bfloat16* stage;  // null for the residual family
+    const float* alpha_one;
 };
 
 // Quantizes activations and (optionally) claims the stage buffer. Returns
@@ -123,15 +133,20 @@ struct W4Fp4CutlassEntry {
 bool w4fp4_cutlass_begin(const Tensor& x, const W4Fp4Plane& plane, bool with_stage,
                          std::int32_t parent_rows, WorkspaceArena& workspace,
                          cudaStream_t stream, W4Fp4CutlassEntry& out) {
-    if (plane.sf_atom == nullptr || w4fp4_alpha_one() == nullptr) { return false; }
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    (void)cudaStreamIsCapturing(stream, &capture_status);
+    const bool capturing   = capture_status != cudaStreamCaptureStatusNone;
+    const float* alpha_one = capturing ? w4fp4_alpha_one_cached() : w4fp4_alpha_one();
+    if (plane.sf_atom == nullptr || alpha_one == nullptr) { return false; }
     const std::int32_t k      = x.ne[0];
     const std::int32_t tokens = x.ne[1];
     const std::size_t quant_bytes =
         w4fp4_cutlass_workspace_bytes(parent_rows, k, tokens, false);
-    auto* base = workspace.alloc_bytes(quant_bytes, 16).data;
-    out.acts   = w4fp4_act_quant_atom(x, base, stream);
-    out.plane  = &plane;
-    out.stage  = nullptr;
+    auto* base    = workspace.alloc_bytes(quant_bytes, 16).data;
+    out.acts      = w4fp4_act_quant_atom(x, base, stream);
+    out.plane     = &plane;
+    out.stage     = nullptr;
+    out.alpha_one = alpha_one;
     if (with_stage) {
         out.stage = static_cast<__nv_bfloat16*>(
             workspace
@@ -141,6 +156,60 @@ bool w4fp4_cutlass_begin(const Tensor& x, const W4Fp4Plane& plane, bool with_sta
                 .data);
     }
     return true;
+}
+
+template <class Epilogue>
+void launch_fp4_kernel(const Tensor& x, const Weight& weight, const W4Fp4Plane& fp4_plane,
+                       const W4Fp4QuantizedActivations& fp4, Epilogue epilogue,
+                       cudaStream_t stream) {
+    const std::int32_t k      = x.ne[0];
+    const std::int32_t tokens = x.ne[1];
+    if (tokens >= kW8A8WideMinTokens && weight.n >= 2560 &&
+        (weight.n % W4Fp4WideConfig::BM) == 0) {
+        using Cfg = W4Fp4WideConfig;
+        const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
+                        static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
+        w4fp4_gemm_kernel<W8A8IdentityRowMap, Epilogue, Cfg>
+            <<<grid, Cfg::THREADS, 0, stream>>>(
+                fp4_plane.codes, fp4_plane.sf, fp4_plane.row_scales, fp4.codes, fp4.sf,
+                fp4.scales, weight.n, k, tokens, W8A8IdentityRowMap{}, epilogue);
+    } else {
+        using Cfg = W4Fp4Config;
+        const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
+                        static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
+        w4fp4_gemm_kernel<W8A8IdentityRowMap, Epilogue, Cfg>
+            <<<grid, Cfg::THREADS, 0, stream>>>(
+                fp4_plane.codes, fp4_plane.sf, fp4_plane.row_scales, fp4.codes, fp4.sf,
+                fp4.scales, weight.n, k, tokens, W8A8IdentityRowMap{}, epilogue);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class Epilogue>
+void launch_fp8_kernel(const Tensor& x, const Weight& weight, const W8Fp8Plane& plane,
+                       const W8Fp8QuantizedActivations& fp8, Epilogue epilogue,
+                       cudaStream_t stream) {
+    const std::int32_t k      = x.ne[0];
+    const std::int32_t tokens = x.ne[1];
+    if (tokens >= kW8A8WideMinTokens && weight.n >= 2560 &&
+        (weight.n % W8A8ImmaWideConfig::BM) == 0) {
+        using Cfg = W8A8ImmaWideConfig;
+        const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
+                        static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
+        w8fp8_gemm_kernel<W8A8IdentityRowMap, Epilogue, Cfg>
+            <<<grid, Cfg::THREADS, 0, stream>>>(plane.codes, plane.row_scales, fp8.codes,
+                                                fp8.scales, weight.n, k, tokens,
+                                                W8A8IdentityRowMap{}, epilogue);
+    } else {
+        using Cfg = W8A8ImmaConfig;
+        const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
+                        static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
+        w8fp8_gemm_kernel<W8A8IdentityRowMap, Epilogue, Cfg>
+            <<<grid, Cfg::THREADS, 0, stream>>>(plane.codes, plane.row_scales, fp8.codes,
+                                                fp8.scales, weight.n, k, tokens,
+                                                W8A8IdentityRowMap{}, epilogue);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <class Epilogue>
@@ -157,24 +226,7 @@ void launch(const Tensor& x, const Weight& weight, Epilogue epilogue, WorkspaceA
         const W4Fp4Plane fp4_plane = w4fp4_plane_for(weight, stream);
         if (fp4_plane.codes != nullptr) {
             const W4Fp4QuantizedActivations fp4 = w4fp4_act_quant(x, quant_base, stream);
-            if (tokens >= kW8A8WideMinTokens && weight.n >= 2560) {
-                using Cfg = W4Fp4WideConfig;
-                const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
-                                static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
-                w4fp4_gemm_kernel<W8A8IdentityRowMap, Epilogue, Cfg>
-                    <<<grid, Cfg::THREADS, 0, stream>>>(
-                        fp4_plane.codes, fp4_plane.sf, fp4_plane.row_scales, fp4.codes, fp4.sf,
-                        fp4.scales, weight.n, k, tokens, W8A8IdentityRowMap{}, epilogue);
-            } else {
-                using Cfg = W4Fp4Config;
-                const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
-                                static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
-                w4fp4_gemm_kernel<W8A8IdentityRowMap, Epilogue, Cfg>
-                    <<<grid, Cfg::THREADS, 0, stream>>>(
-                        fp4_plane.codes, fp4_plane.sf, fp4_plane.row_scales, fp4.codes, fp4.sf,
-                        fp4.scales, weight.n, k, tokens, W8A8IdentityRowMap{}, epilogue);
-            }
-            CUDA_CHECK(cudaGetLastError());
+            launch_fp4_kernel(x, weight, fp4_plane, fp4, epilogue, stream);
             return;
         }
     }
@@ -184,24 +236,7 @@ void launch(const Tensor& x, const Weight& weight, Epilogue epilogue, WorkspaceA
     const W8Fp8Plane plane = w8fp8_plane_for(weight, stream);
     if (plane.codes != nullptr) {
         const W8Fp8QuantizedActivations fp8 = w8fp8_act_quant(x, quant_base, stream);
-        if (tokens >= kW8A8WideMinTokens && weight.n >= 2560) {
-            using Cfg = W8A8ImmaWideConfig;
-            const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
-                            static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
-            w8fp8_gemm_kernel<W8A8IdentityRowMap, Epilogue, Cfg>
-                <<<grid, Cfg::THREADS, 0, stream>>>(plane.codes, plane.row_scales, fp8.codes,
-                                                    fp8.scales, weight.n, k, tokens,
-                                                    W8A8IdentityRowMap{}, epilogue);
-        } else {
-            using Cfg = W8A8ImmaConfig;
-            const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
-                            static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
-            w8fp8_gemm_kernel<W8A8IdentityRowMap, Epilogue, Cfg>
-                <<<grid, Cfg::THREADS, 0, stream>>>(plane.codes, plane.row_scales, fp8.codes,
-                                                    fp8.scales, weight.n, k, tokens,
-                                                    W8A8IdentityRowMap{}, epilogue);
-        }
-        CUDA_CHECK(cudaGetLastError());
+        launch_fp8_kernel(x, weight, plane, fp8, epilogue, stream);
         return;
     }
 
@@ -211,7 +246,8 @@ void launch(const Tensor& x, const Weight& weight, Epilogue epilogue, WorkspaceA
     // underfilled (measured: the residual projections ran at half rate).
     // lumenfold vendor patch (PATCHES.md #18): 2560 rows fill fine (20 row
     // tiles; probe: o_proj 241->214us, down 519->441us vs the base config).
-    if (tokens >= kW8A8WideMinTokens && weight.n >= 2560) {
+    if (tokens >= kW8A8WideMinTokens && weight.n >= 2560 &&
+        (weight.n % W8A8ImmaWideConfig::BM) == 0) {
         using Cfg = W8A8ImmaWideConfig;
         const dim3 grid(static_cast<unsigned>(div_up(weight.n, Cfg::BM)),
                         static_cast<unsigned>(div_up(tokens, Cfg::BN)), 1u);
@@ -235,6 +271,61 @@ void launch(const Tensor& x, const Weight& weight, Epilogue epilogue, WorkspaceA
 
 } // namespace
 
+std::size_t w8a8_gemm_store_workspace_capacity_bytes(std::int32_t output_rows,
+                                                     std::int32_t input_rows,
+                                                     std::int32_t max_tokens) noexcept {
+    if (!w8a8_gemm_store_admits(output_rows, input_rows, max_tokens)) { return 0; }
+    const std::size_t a8 = w8a8_act_quant_bytes(input_rows, max_tokens);
+    if (w8_prefill_quant_mode() != PrefillQuantMode::Fp4) { return a8; }
+    const std::size_t fp4 =
+        w4fp4_cutlass_workspace_bytes(output_rows, input_rows, max_tokens, false);
+    return a8 > fp4 ? a8 : fp4;
+}
+
+bool w8a8_gemm_store(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& workspace,
+                     cudaStream_t stream) {
+    if (weight.qtype != QType::W8G32_F16S || weight.layout != QuantLayout::RowSplit ||
+        weight.scale_dtype != DType::FP16 || weight.group != 32 || weight.qdata == nullptr ||
+        weight.scales == nullptr || weight.padded_shape[1] != weight.k ||
+        !w8a8_gemm_store_admits(weight.n, weight.k, x.ne[1]) || x.ne[0] != weight.k ||
+        out.ne[0] != weight.n || out.ne[1] != x.ne[1] || x.dtype != DType::BF16 ||
+        out.dtype != DType::BF16 || !x.is_contiguous() || !out.is_contiguous() ||
+        (reinterpret_cast<std::uintptr_t>(x.data) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(out.data) & 15u) != 0) {
+        return false;
+    }
+
+    const StoreColumnMajor epilogue{static_cast<__nv_bfloat16*>(out.data), out.ne[0]};
+    if (w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
+        const W4Fp4Plane fp4_plane = w4fp4_plane_for(weight, stream);
+        if (fp4_plane.codes != nullptr) {
+            {
+                auto scope = workspace.scope();
+                W4Fp4CutlassEntry entry;
+                if (w4fp4_cutlass_begin(x, fp4_plane, false, weight.n, workspace, stream, entry) &&
+                    w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, fp4_plane.codes,
+                                             fp4_plane.sf_atom, entry.alpha_one, out.data,
+                                             x.ne[1], weight.n, weight.k, stream)) {
+                    return true;
+                }
+            }
+            auto scope       = workspace.scope();
+            auto* quant_base = workspace.alloc_bytes(w8a8_act_quant_bytes(weight.k, x.ne[1]), 16).data;
+            const W4Fp4QuantizedActivations fp4 = w4fp4_act_quant(x, quant_base, stream);
+            launch_fp4_kernel(x, weight, fp4_plane, fp4, epilogue, stream);
+            return true;
+        }
+    }
+
+    const W8Fp8Plane plane = w8fp8_plane_for(weight, stream);
+    if (plane.codes == nullptr) { return false; }
+    auto scope       = workspace.scope();
+    auto* quant_base = workspace.alloc_bytes(w8a8_act_quant_bytes(weight.k, x.ne[1]), 16).data;
+    const W8Fp8QuantizedActivations fp8 = w8fp8_act_quant(x, quant_base, stream);
+    launch_fp8_kernel(x, weight, plane, fp8, epilogue, stream);
+    return true;
+}
+
 void w8a8_gemm_split2(const Tensor& x, const Weight& weight, Tensor& first, Tensor& second,
                       WorkspaceArena& workspace, cudaStream_t stream) {
     // lumenfold patch (PATCHES.md #25): cutlass NVFP4 path (fp4 profile).
@@ -245,7 +336,7 @@ void w8a8_gemm_split2(const Tensor& x, const Weight& weight, Tensor& first, Tens
         if (plane.codes != nullptr &&
             w4fp4_cutlass_begin(x, plane, true, weight.n, workspace, stream, entry) &&
             w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
-                                     plane.sf_atom, w4fp4_alpha_one(), entry.stage, x.ne[1],
+                                     plane.sf_atom, entry.alpha_one, entry.stage, x.ne[1],
                                      weight.n, x.ne[0], stream)) {
             const std::int64_t total = static_cast<std::int64_t>(weight.n) * x.ne[1];
             w4fp4_split2_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
@@ -272,7 +363,7 @@ void w8a8_gemm_split4(const Tensor& x, const Weight& weight, Tensor& query, Tens
         if (plane.codes != nullptr &&
             w4fp4_cutlass_begin(x, plane, true, weight.n, workspace, stream, entry) &&
             w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
-                                     plane.sf_atom, w4fp4_alpha_one(), entry.stage, x.ne[1],
+                                     plane.sf_atom, entry.alpha_one, entry.stage, x.ne[1],
                                      weight.n, x.ne[0], stream)) {
             const std::int64_t total = static_cast<std::int64_t>(weight.n) * x.ne[1];
             w4fp4_split4_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
@@ -302,7 +393,7 @@ void w8a8_gemm_residual(const Tensor& x, const Weight& weight, Tensor& residual_
         if (plane.codes != nullptr &&
             w4fp4_cutlass_begin(x, plane, false, weight.n, workspace, stream, entry) &&
             w4fp4_cutlass_gemm_residual(entry.acts.codes, entry.acts.sf_atom, plane.codes,
-                                        plane.sf_atom, w4fp4_alpha_one(), residual_out.data,
+                                        plane.sf_atom, entry.alpha_one, residual_out.data,
                                         x.ne[1], weight.n, x.ne[0], stream)) {
             return;
         }

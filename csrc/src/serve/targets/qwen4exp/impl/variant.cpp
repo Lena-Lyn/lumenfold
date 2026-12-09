@@ -23,6 +23,7 @@
 #include "core/device.h"
 #include "core/engine_context.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/w8a8/w4fp4_plane.h"
 
 #include <algorithm>
 #include <cmath>
@@ -52,7 +53,58 @@ ops::SparseMoeGeometry moe_geometry(const family::TextGeometry& g) {
 
 namespace {
 
-constexpr auto kPolicy           = ops::LinearPolicy::A16Only;
+[[nodiscard]] bool prefill_a16_forced() noexcept {
+    static const bool forced = [] {
+        const char* raw = std::getenv("LUMENFOLD_QWEN4_PREFILL_A16");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+    }();
+    return forced;
+}
+
+[[nodiscard]] bool decode_a8_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_QWEN4_DECODE_A8");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+[[nodiscard]] ops::LinearPolicy w8_policy(family::TextPhase phase) noexcept {
+    if (phase == family::TextPhase::Prefill) {
+        return prefill_a16_forced() ? ops::LinearPolicy::A16Only : ops::LinearPolicy::AllowA8;
+    }
+    if (decode_a8_enabled() ||
+        ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4) {
+        return ops::LinearPolicy::AllowA8;
+    }
+    return ops::LinearPolicy::A16Only;
+}
+
+[[nodiscard]] ops::LinearPolicy linear_policy(QType format, family::TextPhase phase) noexcept {
+    switch (format) {
+    case QType::W8G32_F16S:
+        return w8_policy(phase);
+    case QType::FP8_E4M3FN_ROW_BF16S:
+    case QType::FP8_E4M3FN_BLK128_F32S:
+    case QType::FP8_E4M3FN_ROW_F32S:
+        return phase == family::TextPhase::Prefill ? ops::LinearPolicy::AllowA8
+                                                   : ops::LinearPolicy::A16Only;
+    case QType::NVFP4:
+        return ops::LinearPolicy::AllowA4;
+    default:
+        return ops::LinearPolicy::A16Only;
+    }
+}
+
+template <class Fn>
+std::size_t w8_safe_capacity(QType format, family::TextPhase phase, Fn&& fn) {
+    const ops::LinearPolicy runtime = linear_policy(format, phase);
+    std::size_t bytes               = fn(runtime);
+    if (format == QType::W8G32_F16S && runtime != ops::LinearPolicy::AllowA8) {
+        bytes = std::max(bytes, fn(ops::LinearPolicy::AllowA8));
+    }
+    return bytes;
+}
 
 // The mix hook of a block computes the inject gates its output projection scatters with. The
 // family plans the hooks' scratch as transient, so the gates cannot live in the arena between
@@ -272,10 +324,13 @@ std::size_t mix_capacity(const family::TextGeometry& g, std::int32_t first, std:
 }
 
 std::size_t projection_capacity(const family::TextGeometry& g, const std::string& name,
-                                std::int32_t first, std::int32_t last) {
+                                family::TextPhase phase, std::int32_t first,
+                                std::int32_t last) {
     const auto& matrix = family::require_linear_storage(g, name);
     std::size_t peak = family::matrix_workspace(g, name, [&](QType format, int rows, int columns) {
-        return ops::linear_workspace_capacity_bytes(format, rows, columns, kPolicy, first, last);
+        return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
+            return ops::linear_workspace_capacity_bytes(format, rows, columns, policy, first, last);
+        });
     });
     // GGUF's GDN output columns are un-tiled by permuting the input on device.
     if (name.ends_with("gdn/output") && matrix.formats.front() != QType::W8G32_F16S) {
@@ -285,13 +340,14 @@ std::size_t projection_capacity(const family::TextGeometry& g, const std::string
 }
 
 std::size_t layer_projection_capacity(const family::TextGeometry& g, const char* suffix,
-                                      family::WorkspaceLayers layers, int first, int last, bool fused = false) {
+                                      family::WorkspaceLayers layers, family::TextPhase phase,
+                                      int first, int last, bool fused = false) {
     const auto capacity = [&](const std::string& prefix) {
         const auto name = prefix + suffix;
         const auto& matrix = family::require_linear_storage(g, name);
         const auto temporary = fused && matrix.formats.front() == QType::W8G32_F16S
             ? plane_bytes(matrix.rows, last, DType::BF16) : 0;
-        return temporary + projection_capacity(g, name, first, last);
+        return temporary + projection_capacity(g, name, phase, first, last);
     };
     auto peak = family::text_layers_workspace(g, layers, capacity);
     if (g.mtp_layers && layers == family::WorkspaceLayers::Attention) {
@@ -627,20 +683,22 @@ std::size_t Variant::layer_prologue_workspace_capacity_bytes(const family::TextG
 
 void Variant::attention_projection(const Tensor& hidden,
                                    const FullAttentionProjectionWeights& weights, Tensor& query,
-                                   Tensor& gate, Tensor& key, Tensor& value, family::TextPhase,
-                                   WorkspaceArena& workspace, cudaStream_t stream) {
-    ops::attn_input_proj(hidden, weights.query_key_gate_value, query, gate, key, value, kPolicy,
-                         workspace, stream);
+                                   Tensor& gate, Tensor& key, Tensor& value,
+                                   family::TextPhase phase, WorkspaceArena& workspace,
+                                   cudaStream_t stream) {
+    ops::attn_input_proj(hidden, weights.query_key_gate_value, query, gate, key, value,
+                         linear_policy(weights.query_key_gate_value.qtype, phase), workspace,
+                         stream);
     family::apply_lora_qkv(weights.query_key_gate_value, hidden, query, key, value, stream);
     family::apply_lora(weights.query_key_gate_value, family::kAttentionGatePort, hidden, gate, stream);
 }
 
 void Variant::attention_output_projection(const Tensor& attention, const Weight& weight,
-                                          Tensor& residual, family::TextPhase,
+                                          Tensor& residual, family::TextPhase phase,
                                           WorkspaceArena& workspace, cudaStream_t stream) {
     auto scope     = workspace.scope();
     Tensor output  = workspace.alloc(DType::BF16, {weight.n, attention.ne[1]});
-    ops::linear(attention, weight, output, kPolicy, workspace, stream);
+    ops::linear(attention, weight, output, linear_policy(weight.qtype, phase), workspace, stream);
     // Before the hyper-connection combine: the delta belongs to o_proj's output,
     // and the combine is what distributes it across the residual streams.
     family::apply_lora(weight, 3, attention, output, stream);
@@ -683,7 +741,10 @@ void Variant::mtp_fold(const ModelView& model, const Tensor& embedding, const Te
     Tensor packed = workspace.alloc(DType::BF16, {2 * g.hidden, g.hc_streams * tokens});
     ops::mtp_pack_fc_input_streams(e, h, g.hc_streams, packed, stream);
     Tensor folded = residual.view({g.hidden, g.hc_streams * tokens});
-    ops::linear(packed, head.input_projection, folded, kPolicy, workspace, stream);
+    const auto fold_phase =
+        tokens >= 32 ? family::TextPhase::Prefill : family::TextPhase::Verify;
+    ops::linear(packed, head.input_projection, folded,
+                linear_policy(head.input_projection.qtype, fold_phase), workspace, stream);
 }
 
 void Variant::mtp_collapse(const ModelView& model, const Tensor& residual, Tensor& hidden,
@@ -708,7 +769,8 @@ std::size_t Variant::mtp_fold_workspace_capacity_bytes(const family::TextGeometr
         return plane_bytes(rows, columns, DType::BF16);
     };
     return plane(g.hidden, last) + plane(g.residual, last) + plane(2 * g.hidden, g.hc_streams * last) +
-           projection_capacity(g, "mtp/input_projection", g.hc_streams * first, g.hc_streams * last);
+           projection_capacity(g, "mtp/input_projection", family::TextPhase::Prefill,
+                               g.hc_streams * first, g.hc_streams * last);
 }
 
 std::size_t Variant::mtp_collapse_workspace_capacity_bytes(const family::TextGeometry& g,
@@ -735,26 +797,27 @@ void Variant::mtp_q_gate_projection(const Tensor&, const MtpAttentionProjectionW
 }
 
 void Variant::gdn_input_projection(const Tensor& hidden, const GdnProjectionWeights& weights,
-                                   Tensor& qkv, Tensor& output_gate, family::TextPhase,
+                                   Tensor& qkv, Tensor& output_gate, family::TextPhase phase,
                                    WorkspaceArena& workspace, cudaStream_t stream) {
     const auto& g = weights.geometry;
     const std::int32_t tokens = static_cast<std::int32_t>(hidden.ne[1] * hidden.ne[2]);
     Tensor flat_hidden        = hidden.view({g.hidden, tokens});
     Tensor qkv_flat           = qkv.view({g.convolution_dim(), tokens});
     Tensor gate_flat          = output_gate.view({g.value_dim(), tokens});
+    const ops::LinearPolicy policy = linear_policy(weights.query_key_value_z.qtype, phase);
     if (residual_dump().dir.empty()) {
-        ops::gdn_input_proj(flat_hidden, weights.query_key_value_z, qkv_flat, gate_flat, kPolicy,
+        ops::gdn_input_proj(flat_hidden, weights.query_key_value_z, qkv_flat, gate_flat, policy,
                             workspace, stream);
     } else if (weights.query_key_value_z.layout == QuantLayout::GgmlBlocks) {
         auto scope = workspace.scope();
         ops::linear_projections(flat_hidden, {
-            {weights.query_key_value_z, qkv_flat, kPolicy, 0},
-            {weights.query_key_value_z, gate_flat, kPolicy, g.convolution_dim()},
+            {weights.query_key_value_z, qkv_flat, policy, 0},
+            {weights.query_key_value_z, gate_flat, policy, g.convolution_dim()},
         }, &workspace, stream);
     } else {
         auto scope = workspace.scope();
         Tensor fused = workspace.alloc(DType::BF16, {(g.convolution_dim() + g.value_dim()), tokens});
-        ops::linear(flat_hidden, weights.query_key_value_z, fused, kPolicy, workspace, stream);
+        ops::linear(flat_hidden, weights.query_key_value_z, fused, policy, workspace, stream);
         maybe_dump_block("gdn_fused", fused, stream);
         ops::extract_bf16_columns(fused, 0, qkv_flat, stream);
         ops::extract_bf16_columns(fused, g.convolution_dim(), gate_flat, stream);
@@ -773,15 +836,16 @@ void Variant::gdn_input_projection_snapshot(
     const std::int32_t batch = hidden.ne[2];
     if (!family::gdn_lora_input_bound(weights) && residual_dump().dir.empty() && batch > 0 &&
         batch <= kMaximumBatchColumns && (batch == 1 || width <= 16)) {
+        const ops::LinearPolicy policy = linear_policy(weights.query_key_value_z.qtype, phase);
         auto leaf_scope = workspace.scope();
         const std::size_t leaf_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
             weights.query_key_value_z.qtype, weights.query_key_value_z.n,
-            weights.query_key_value_z.k, kPolicy, batch, width, width);
+            weights.query_key_value_z.k, policy, batch, width, width);
         WorkspaceArena leaf_workspace(leaf_bytes > 0 ? workspace.alloc_bytes(leaf_bytes) : DeviceSpan{});
         Tensor output_gate_view = output_gate.view({g.value_dim(), width, batch});
         ops::gdn_input_proj_conv_snapshot(
             hidden, weights.query_key_value_z, conv_weight, conv_states, valid_columns,
-            initial_slot, snapshot_base_slot, query, key, value, output_gate_view, kPolicy,
+            initial_slot, snapshot_base_slot, query, key, value, output_gate_view, policy,
             leaf_workspace, stream);
         return;
     }
@@ -815,15 +879,16 @@ void Variant::gdn_input_projection_record(const Tensor& hidden,
     const std::int32_t batch = hidden.ne[2];
     if (!family::gdn_lora_input_bound(weights) && residual_dump().dir.empty() && batch > 0 &&
         batch <= kMaximumBatchColumns && width >= 2 && width <= 16) {
+        const ops::LinearPolicy policy = linear_policy(weights.query_key_value_z.qtype, phase);
         auto leaf_scope = workspace.scope();
         const std::size_t leaf_bytes = ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
             weights.query_key_value_z.qtype, weights.query_key_value_z.n,
-            weights.query_key_value_z.k, kPolicy, batch, width, width);
+            weights.query_key_value_z.k, policy, batch, width, width);
         WorkspaceArena leaf_workspace(leaf_bytes > 0 ? workspace.alloc_bytes(leaf_bytes) : DeviceSpan{});
         Tensor output_gate_view = output_gate.view({g.value_dim(), width, batch});
         ops::gdn_input_proj_conv_record(
             hidden, weights.query_key_value_z, conv_weight, conv_states, valid_columns,
-            initial_slots, conv_record, query, key, value, output_gate_view, kPolicy, leaf_workspace,
+            initial_slots, conv_record, query, key, value, output_gate_view, policy, leaf_workspace,
             stream);
         return;
     }
@@ -838,12 +903,12 @@ void Variant::gdn_input_projection_record(const Tensor& hidden,
 }
 
 void Variant::gdn_output_projection(const Tensor& hidden, const Weight& weight, Tensor& residual,
-                                    family::TextPhase, WorkspaceArena& workspace,
+                                    family::TextPhase phase, WorkspaceArena& workspace,
                                     cudaStream_t stream) {
     auto scope    = workspace.scope();
     Tensor output = workspace.alloc(DType::BF16, {weight.n, hidden.ne[1]});
     maybe_dump_block("gdn_final", hidden, stream);
-    ops::linear(hidden, weight, output, kPolicy, workspace, stream);
+    ops::linear(hidden, weight, output, linear_policy(weight.qtype, phase), workspace, stream);
     maybe_dump_block("gdn_out", output, stream);
     family::apply_lora(weight, family::kGdnOutputPort, hidden, output, stream);
     combine_into(output, residual, stream);
@@ -926,14 +991,16 @@ std::size_t Variant::mtp_q_gate_projection_workspace_capacity_bytes(const family
 }
 
 std::size_t Variant::attention_projection_workspace_capacity_bytes(const family::TextGeometry& g, WeightsProfile,
-                                                                   family::TextPhase,
+                                                                   family::TextPhase phase,
                                                                    std::int32_t first,
                                                                    std::int32_t last) {
     const auto cap = [&](const std::string& prefix) {
         return family::matrix_workspace(
             g, prefix + "attention/query_key_gate_value", [&](QType format, int rows, int columns) {
-                return ops::attn_input_proj_workspace_capacity_bytes(format, rows, columns, kPolicy,
-                                                                     first, last);
+                return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
+                    return ops::attn_input_proj_workspace_capacity_bytes(format, rows, columns,
+                                                                         policy, first, last);
+                });
             });
     };
     std::size_t peak = family::text_layers_workspace(g, family::WorkspaceLayers::Attention, cap);
@@ -943,30 +1010,33 @@ std::size_t Variant::attention_projection_workspace_capacity_bytes(const family:
 }
 
 std::size_t Variant::attention_output_projection_workspace_capacity_bytes(const family::TextGeometry& g, WeightsProfile,
-                                                                          family::TextPhase,
+                                                                          family::TextPhase phase,
                                                                           std::int32_t first,
                                                                           std::int32_t last) {
     return plane_bytes(g.hidden, last, DType::BF16) +
-           layer_projection_capacity(g, "attention/output", family::WorkspaceLayers::Attention, first, last);
+           layer_projection_capacity(g, "attention/output", family::WorkspaceLayers::Attention,
+                                     phase, first, last);
 }
 
 std::size_t Variant::gdn_input_projection_workspace_capacity_bytes(const family::TextGeometry& g, WeightsProfile,
-                                                                   family::TextPhase,
+                                                                   family::TextPhase phase,
                                                                    std::int32_t first,
                                                                    std::int32_t last) {
     const std::size_t fused_peak = family::text_layers_workspace(
         g, family::WorkspaceLayers::Linear, [&](const std::string& prefix) {
             return family::matrix_workspace(
                 g, prefix + "gdn/query_key_value_z", [&](QType format, int rows, int columns) {
-                    return ops::gdn_input_proj_workspace_capacity_bytes(format, rows, columns,
-                                                                        kPolicy, first, last);
+                    return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
+                        return ops::gdn_input_proj_workspace_capacity_bytes(format, rows, columns,
+                                                                            policy, first, last);
+                    });
                 });
         });
     if (residual_dump().dir.empty()) { return fused_peak; }
     return std::max(
         fused_peak,
         layer_projection_capacity(g, "gdn/query_key_value_z", family::WorkspaceLayers::Linear,
-                                  first, last, true));
+                                  phase, first, last, true));
 }
 
 std::size_t Variant::gdn_input_projection_snapshot_workspace_capacity_bytes(const family::TextGeometry& g, WeightsProfile profile, family::TextPhase phase, std::int32_t batch_size,
@@ -981,8 +1051,10 @@ std::size_t Variant::gdn_input_projection_snapshot_workspace_capacity_bytes(cons
             g, family::WorkspaceLayers::Linear, [&](const std::string& prefix) {
                 return family::matrix_workspace(
                     g, prefix + "gdn/query_key_value_z", [&](QType format, int rows, int columns) {
-                        return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                            format, rows, columns, kPolicy, batch_size, min_width, max_width);
+                        return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
+                            return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                                format, rows, columns, policy, batch_size, min_width, max_width);
+                        });
                     });
             });
         peak = std::max(peak, fused);
@@ -1002,8 +1074,10 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(
             g, family::WorkspaceLayers::Linear, [&](const std::string& prefix) {
                 return family::matrix_workspace(
                     g, prefix + "gdn/query_key_value_z", [&](QType format, int rows, int columns) {
-                        return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                            format, rows, columns, kPolicy, batch, rec_first, rec_last);
+                        return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
+                            return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                                format, rows, columns, policy, batch, rec_first, rec_last);
+                        });
                     });
             });
         peak = std::max(peak, fused);
@@ -1012,11 +1086,12 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(
 }
 
 std::size_t Variant::gdn_output_projection_workspace_capacity_bytes(const family::TextGeometry& g, WeightsProfile,
-                                                                    family::TextPhase,
+                                                                    family::TextPhase phase,
                                                                     std::int32_t first,
                                                                     std::int32_t last) {
     return plane_bytes(g.hidden, last, DType::BF16) +
-           layer_projection_capacity(g, "gdn/output", family::WorkspaceLayers::Linear, first, last);
+           layer_projection_capacity(g, "gdn/output", family::WorkspaceLayers::Linear, phase,
+                                     first, last);
 }
 
 std::size_t Variant::gdn_norm_control_projection_workspace_capacity_bytes(const family::TextGeometry& g, std::int32_t first,

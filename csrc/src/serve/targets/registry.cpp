@@ -303,6 +303,16 @@ std::size_t target_extra_derived_bytes(const EngineOptions& options) {
     }
 }
 
+template <class Target>
+std::size_t target_projected_derived_bytes(const artifact::Binder& binder,
+                                         const artifact::MaterializationPlan& plan) {
+    if constexpr (requires { Target::projected_derived_residency_bytes(binder, plan); }) {
+        return Target::projected_derived_residency_bytes(binder, plan);
+    } else {
+        return projected_derived_residency_bytes(binder, plan, target_linear_policy<Target>());
+    }
+}
+
 } // namespace
 
 namespace {
@@ -458,8 +468,8 @@ std::uint32_t automatic_pool_tokens(DeviceContext& device, artifact::Reader& rea
         probe.prefill_chunk = context_prefill(options.prefill_chunk, native);
         artifact::Binder binder(reader);
         auto load_plan = Target::plan_load(binder, probe, weights_profile);
-        const std::size_t derived = projected_derived_residency_bytes(
-            binder, load_plan.materialization(), target_linear_policy<Target>());
+        const std::size_t derived = target_projected_derived_bytes<Target>(
+            binder, load_plan.materialization());
         const std::size_t extra = target_extra_derived_bytes<Target>(probe);
         const std::size_t startup = startup_host_growth_bytes(device.device, probe.kv_capacity);
         const std::size_t budget = subtract_saturating(
@@ -543,8 +553,7 @@ ConstructedTarget construct_registered(const EngineOptions& raw_options, DeviceC
                 auto plan = Target::plan_load(probe, candidate, weights_profile);
                 const auto budget = subtract_saturating(
                     runtime_bytes_after_planned_weights(plan.materialization().device_capacity_bytes),
-                    projected_derived_residency_bytes(probe, plan.materialization(),
-                                                       target_linear_policy<Target>()) +
+                    target_projected_derived_bytes<Target>(probe, plan.materialization()) +
                         target_extra_derived_bytes<Target>(candidate) + family::ExpertCache::pool_floor());
                 if (candidate.max_context == 0) {
                     candidate.max_context = std::min<std::uint32_t>(geometry.max_context,
@@ -571,8 +580,7 @@ ConstructedTarget construct_registered(const EngineOptions& raw_options, DeviceC
     artifact::Binder binder(reader);
     auto load_plan = Target::plan_load(binder, options, weights_profile);
     const std::size_t derived_residency_bytes =
-        projected_derived_residency_bytes(binder, load_plan.materialization(),
-                                          target_linear_policy<Target>());
+        target_projected_derived_bytes<Target>(binder, load_plan.materialization());
     // A target's own load-time derived buffers (target_extra_derived_bytes) exist once the model is constructed, so the
     // final sizing's free-memory reading already holds them: they are booked in the PREFLIGHT only (auto context, the
     // host-MoE probe), never subtracted again from the final reading.
@@ -888,8 +896,7 @@ StageFit stage_fit(artifact::Reader& reader, const EngineOptions& stage,
     // last visit; 0 elsewhere and for every target that declares none -- M8b review)
     fit.budget_bytes = subtract_saturating(
         runtime_bytes_after_planned_weights(plan.materialization().device_capacity_bytes),
-        projected_derived_residency_bytes(binder, plan.materialization(),
-                                          target_linear_policy<Target>()) +
+        target_projected_derived_bytes<Target>(binder, plan.materialization()) +
             target_extra_derived_bytes<Target>(stage));
     // A stage that banks experts needs a pool beside its KV, and the pool sizes itself from
     // what the weights and the runtime leave: a fit that ignored it offloaded one layer,

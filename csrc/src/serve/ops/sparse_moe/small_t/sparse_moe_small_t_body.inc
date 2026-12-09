@@ -20,7 +20,6 @@ __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x
                                              float* __restrict__ partial_scores) {
     static_assert(Tokens >= 1 && Tokens <= kSparseMoeSmallTMax);
     __shared__ float partial[kRouterWarps][Tokens];
-    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     const int row       = static_cast<int>(blockIdx.x) / kRouterPartitions;
     const int partition = static_cast<int>(blockIdx.x) - row * kRouterPartitions;
     const int warp      = static_cast<int>(threadIdx.x) >> 5;
@@ -30,6 +29,8 @@ __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x
     const uint2 weight = load_vec<uint2>(router + static_cast<std::int64_t>(row) * kHidden + k);
     const float2 w0    = bf16x2_bits_to_float2(weight.x);
     const float2 w1    = bf16x2_bits_to_float2(weight.y);
+
+    pdl::wait_for_dependencies();
 
     float accumulator[Tokens];
 #pragma unroll
@@ -50,6 +51,7 @@ __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x
         if (lane == 0) { partial[warp][token] = sum; }
     }
     __syncthreads();
+    pdl::trigger_dependents();
 
     if (warp == 0) {
         for (int token = lane; token < Tokens; token += 32) {
@@ -75,7 +77,6 @@ sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_scores, int* __re
     __shared__ float scores[Tokens][kRouterRows];
     __shared__ float selected_logits[Tokens][kTopK];
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) { pdl::trigger_dependents(); }
     pdl::wait_for_dependencies();
     for (int index = tid; index < Tokens * kRouterRows; index += static_cast<int>(blockDim.x)) {
         float sum = 0.0f;
@@ -86,6 +87,7 @@ sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_scores, int* __re
         reinterpret_cast<float*>(scores)[index] = sum;
     }
     __syncthreads();
+    if (tid == 0) { pdl::trigger_dependents(); }
 
     const int resident_warps = static_cast<int>(blockDim.x) >> 5;
     for (int token = tid >> 5; token < Tokens; token += resident_warps) {
@@ -111,7 +113,6 @@ __global__ void sparse_moe_small_t_s2_two_batch_kernel(const float* __restrict__
     __shared__ float selected_logits[kBatchTokens][kTopK];
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
-    if (tid == 0) { pdl::trigger_dependents(); }
     pdl::wait_for_dependencies();
 
 #pragma unroll
@@ -132,6 +133,7 @@ __global__ void sparse_moe_small_t_s2_two_batch_kernel(const float* __restrict__
             scores[token][row] = sum;
         }
         __syncthreads();
+        if (token_begin == 0 && tid == 0) { pdl::trigger_dependents(); }
         if (warp < batch_tokens) {
             const int token = token_begin + warp;
             sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
@@ -148,10 +150,9 @@ __global__ void sparse_moe_small_t_s2_two_batch_kernel(const float* __restrict__
 template <int Tokens>
 void launch_s1(const __nv_bfloat16* x, const __nv_bfloat16* router, float* partial_scores,
                cudaStream_t stream) {
-    sparse_moe_small_t_s1_kernel<Tokens>
-        <<<kRouterRows * kRouterPartitions, kRouterWarps * 32, 0, stream>>>(x, router,
-                                                                            partial_scores);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(kRouterRows * kRouterPartitions), dim3(kRouterWarps * 32), 0, stream},
+        sparse_moe_small_t_s1_kernel<Tokens>, x, router, partial_scores));
 }
 
 template <int Tokens>

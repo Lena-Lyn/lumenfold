@@ -76,9 +76,12 @@ struct Package {
     /// constant: `detail::Variant` is only forward-declared here.
     [[nodiscard]] static std::uint32_t maximum_context() noexcept;
     [[nodiscard]] static std::size_t extra_derived_residency_bytes(const EngineOptions& options);
-    /// Every linear of this target runs an A16 profile: nothing is derived from its W8 weights,
-    /// and the registry's reservation projection may take that at its word.
-    static constexpr ops::LinearPolicy linear_policy = ops::LinearPolicy::A16Only;
+    [[nodiscard]] static std::size_t projected_derived_residency_bytes(
+        const artifact::Binder& binder, const artifact::MaterializationPlan& plan);
+    /// Prefill W8 projections use AllowA8 (deriving FP8/FP4 planes on first prefill or decode-W4
+    /// use unless LUMENFOLD_QWEN4_PREFILL_A16=1); declare AllowA8 so the registry reserves derived
+    /// plane residency before sizing KV capacity.
+    static constexpr ops::LinearPolicy linear_policy = ops::LinearPolicy::AllowA8;
 
     using WeightsProfile  = detail::WeightsProfile;
     using LoadPlan        = detail::LoadPlan;

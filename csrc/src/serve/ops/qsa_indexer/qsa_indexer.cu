@@ -1,12 +1,16 @@
 #include <cstring>
 #include "api/ops/qsa_indexer.h"
 
+#include "ops/common/memory.cuh"
+#include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -32,7 +36,6 @@ constexpr int kThreads  = kWarps * kWarp;
 constexpr int kScoreThreads = 128;
 constexpr int kScoreLanes   = 8;
 constexpr int kScoreGroups  = kWarp / kScoreLanes;          // blocks per warp per unrolled step
-constexpr int kScoreDims    = kHeadDim / kScoreLanes;       // 16 dims of every head per lane
 constexpr int kScoreUnroll  = 4;
 constexpr int kWarpBlocks   = kScoreGroups * kScoreUnroll;  // 16
 constexpr int kScoreStep    = kScoreThreads / kWarp * kWarpBlocks;
@@ -46,10 +49,21 @@ constexpr int kPooledBytesOffset  = kRawScaleBytesOffset + kPagedKVPageSize * kG
 constexpr int kPooledScaleBytesOffset = kPooledBytesOffset + kBlocksPerPage * kHeadDim; // 10752
 constexpr int kPositionsBytesOffset   = kPooledScaleBytesOffset + kBlocksPerPage * kGroupsPerKey * static_cast<int>(sizeof(__nv_bfloat16)); // 10880
 constexpr int kPageBytesUsed          = kPositionsBytesOffset + kBlocksPerPage * 4 * static_cast<int>(sizeof(std::int32_t)); // 11136
+constexpr int kPageMinBytesOffset     = kPageBytesUsed; // 11136
+constexpr int kPageMaxBytesOffset     = kPageMinBytesOffset + kHeadDim * static_cast<int>(sizeof(__nv_bfloat16)); // 11392
+constexpr int kPageBoundsMagicOffset  = kPageMaxBytesOffset + kHeadDim * static_cast<int>(sizeof(__nv_bfloat16)); // 11648
+constexpr std::uint64_t kQsaPageBoundsMagic = 0x515341424E445331ULL;
+constexpr int kPruneMinBlocks         = 16384; // >64K context enables two-stage exact page-bound pruning
+constexpr int kMaxSeedPages           = 128;   // up to 2,048 seed blocks in SMEM
+constexpr int kUbStepPages            = 8;
+constexpr int kScoreStepPages         = kScoreStep / kBlocksPerPage; // 4 pages per CTA step
 static_assert(kWarpBlocks * kBlock == kPagedKVPageSize, "a warp step reads one page's pooled keys");
-static_assert(kPageBytesUsed <= kPagedKVPageSize * kQsaIndexerStorageHeadDim,
-              "FP8 raw/pooled keys, scales, and block positions fit in a page");
-static_assert((kPooledBytesOffset % 16) == 0 && (kPooledScaleBytesOffset % 8) == 0 && (kPositionsBytesOffset % 16) == 0,
+static_assert(kPageBoundsMagicOffset + static_cast<int>(sizeof(std::uint64_t)) <=
+                  kPagedKVPageSize * kQsaIndexerStorageHeadDim,
+              "FP8 raw/pooled keys, scales, positions, and page bounds fit in a page");
+static_assert((kPooledBytesOffset % 16) == 0 && (kPooledScaleBytesOffset % 16) == 0 &&
+                  (kPositionsBytesOffset % 16) == 0 && (kPageMinBytesOffset % 16) == 0 &&
+                  (kPageMaxBytesOffset % 16) == 0 && (kPageBoundsMagicOffset % 16) == 0,
               "aligned offsets within indexer page");
 
 // The cut: radix selection of each row's budget-th largest score, 8 bits per pass.
@@ -151,6 +165,7 @@ __global__ void qsa_append_raw_kernel(const __nv_bfloat16* __restrict__ keys,
                                       const std::int32_t* __restrict__ positions,
                                       const std::int32_t* __restrict__ table_rows,
                                       std::int32_t columns_per_row,
+                                      const std::int32_t* __restrict__ valid_columns,
                                       const std::int32_t* __restrict__ block_tables,
                                       std::int32_t table_stride, std::uint8_t* __restrict__ plane,
                                       int tokens, const std::int32_t* rope_positions,
@@ -159,19 +174,28 @@ __global__ void qsa_append_raw_kernel(const __nv_bfloat16* __restrict__ keys,
     const int lane  = static_cast<int>(threadIdx.x) % kWarp;
     const int token = static_cast<int>(blockIdx.x) * kWarps + warp;
     if (token >= tokens) { return; }
+    const int row = token / columns_per_row;
+    if (valid_columns != nullptr && (token - row * columns_per_row) >= valid_columns[row]) {
+        return;
+    }
     const int d0                    = lane * kPerLane;
     const std::int32_t* block_table = block_tables + static_cast<std::int64_t>(
-                                                         table_rows[token / columns_per_row]) *
+                                                         table_rows[row]) *
                                                          table_stride;
     const __nv_bfloat16* src = keys + static_cast<std::int64_t>(token) * kHeadDim + d0;
     float v[kPerLane];
 #pragma unroll
     for (int i = 0; i < kPerLane; ++i) { v[i] = __bfloat162float(src[i]); }
-    std::uint8_t* dst = plane + indexer_offset<false>(block_table, positions[token]);
-    auto* scale_dst   = reinterpret_cast<__nv_bfloat16*>(plane + indexer_scale_offset<false>(block_table, positions[token]));
+    const int position = positions[token];
+    std::uint8_t* dst = plane + indexer_offset<false>(block_table, position);
+    auto* scale_dst   = reinterpret_cast<__nv_bfloat16*>(plane + indexer_scale_offset<false>(block_table, position));
     quantize_store_group32_fp8(lane, v, dst, scale_dst);
-    if (positions[token] % kBlock == 0 && lane < 4) {
-        block_positions(plane, block_table, positions[token])[lane] = lane == 3 ? 0 :
+    if (position % kPagedKVPageSize == 0 && lane == 0) {
+        *reinterpret_cast<std::uint64_t*>(
+            plane + indexer_page_base(block_table, position) + kPageBoundsMagicOffset) = 0ULL;
+    }
+    if (position % kBlock == 0 && lane < 4) {
+        block_positions(plane, block_table, position)[lane] = lane == 3 ? 0 :
             rope_positions[token + (rope_axes == 3 ? lane * rope_axis_stride : 0)];
     }
 }
@@ -183,6 +207,7 @@ __global__ void qsa_append_raw_kernel(const __nv_bfloat16* __restrict__ keys,
 __global__ void qsa_append_fold_kernel(const std::int32_t* __restrict__ positions,
                                        const std::int32_t* __restrict__ table_rows,
                                        std::int32_t columns_per_row,
+                                       const std::int32_t* __restrict__ valid_columns,
                                        const std::int32_t* __restrict__ block_tables,
                                        std::int32_t table_stride,
                                        const __nv_bfloat16* __restrict__ key_norm,
@@ -194,11 +219,15 @@ __global__ void qsa_append_fold_kernel(const std::int32_t* __restrict__ position
     const int lane  = static_cast<int>(threadIdx.x) % kWarp;
     const int token = static_cast<int>(blockIdx.x) * kWarps + warp;
     if (token >= tokens) { return; }
+    const int row = token / columns_per_row;
+    if (valid_columns != nullptr && (token - row * columns_per_row) >= valid_columns[row]) {
+        return;
+    }
     const int position = positions[token];
     if ((position + 1) % kBlock != 0) { return; } // the block is still open
     const int d0                    = lane * kPerLane;
     const std::int32_t* block_table = block_tables + static_cast<std::int64_t>(
-                                                         table_rows[token / columns_per_row]) *
+                                                         table_rows[row]) *
                                                          table_stride;
     const int first = position - (kBlock - 1);
     float value[kPerLane];
@@ -269,6 +298,141 @@ __global__ void qsa_append_fold_kernel(const std::int32_t* __restrict__ position
     auto* block_scale_dst   = reinterpret_cast<__nv_bfloat16*>(
         plane + indexer_scale_offset<true>(block_table, first));
     quantize_store_group32_fp8(lane, value, block_dst, block_scale_dst);
+}
+
+__device__ __forceinline__ __nv_bfloat16 float_to_bf16_down(float x, bool& ok) {
+    if (!isfinite(x)) {
+        ok = false;
+        return __float2bfloat16(0.0F);
+    }
+    const unsigned bits = __float_as_uint(x);
+    if ((bits & 0x7fffffffU) == 0U) { return __float2bfloat16(0.0F); }
+    unsigned short hi = static_cast<unsigned short>(bits >> 16);
+    if ((bits & 0xffffU) != 0U && (bits >> 31) != 0U) {
+        if ((hi & 0x7fffU) >= 0x7f7fU) {
+            ok = false;
+        } else {
+            ++hi;
+        }
+    }
+    if ((hi & 0x7f80U) == 0U) { hi = (bits >> 31) != 0U ? 0x8080U : 0x0000U; }
+    __nv_bfloat16 out;
+    memcpy(&out, &hi, sizeof(out));
+    return out;
+}
+
+__device__ __forceinline__ __nv_bfloat16 float_to_bf16_up(float x, bool& ok) {
+    if (!isfinite(x)) {
+        ok = false;
+        return __float2bfloat16(0.0F);
+    }
+    const unsigned bits = __float_as_uint(x);
+    if ((bits & 0x7fffffffU) == 0U) { return __float2bfloat16(0.0F); }
+    unsigned short hi = static_cast<unsigned short>(bits >> 16);
+    if ((bits & 0xffffU) != 0U && (bits >> 31) == 0U) {
+        if ((hi & 0x7fffU) >= 0x7f7fU) {
+            ok = false;
+        } else {
+            ++hi;
+        }
+    }
+    if ((hi & 0x7f80U) == 0U) { hi = (bits >> 31) != 0U ? 0x8000U : 0x0080U; }
+    __nv_bfloat16 out;
+    memcpy(&out, &hi, sizeof(out));
+    return out;
+}
+
+// Separate launch after `qsa_append_fold_kernel` so every block on a page has finished
+// writing its pooled key. Computes exact per-page min/max bounds over all 16 pooled keys
+// when a page closes (pos % 64 == 63) or when speculative rollback updates an already-bounded
+// page; incomplete pages keep magic == 0 and are never pruned.
+__global__ void qsa_append_bounds_kernel(const std::int32_t* __restrict__ positions,
+                                         const std::int32_t* __restrict__ table_rows,
+                                         std::int32_t columns_per_row,
+                                         const std::int32_t* __restrict__ valid_columns,
+                                         const std::int32_t* __restrict__ block_tables,
+                                         std::int32_t table_stride,
+                                         std::uint8_t* __restrict__ plane, int tokens) {
+    const int warp  = static_cast<int>(threadIdx.x) / kWarp;
+    const int lane  = static_cast<int>(threadIdx.x) % kWarp;
+    const int token = static_cast<int>(blockIdx.x) * kWarps + warp;
+    if (token >= tokens) { return; }
+    const int row = token / columns_per_row;
+    const int row_valid =
+        valid_columns != nullptr ? min(columns_per_row, max(0, valid_columns[row]))
+                                 : columns_per_row;
+    if ((token - row * columns_per_row) >= row_valid) { return; }
+    const int position = positions[token];
+    if ((position + 1) % kBlock != 0) { return; }
+
+    const int seq_end  = min(tokens, row * columns_per_row + row_valid);
+    const int page_idx = position / kPagedKVPageSize;
+    bool has_later     = false;
+    for (int base = token + 1; base < seq_end; base += kWarp) {
+        if (positions[base] / kPagedKVPageSize > page_idx) { break; }
+        const int t2 = base + lane;
+        if (t2 < seq_end) {
+            const int p2 = positions[t2];
+            if ((p2 / kPagedKVPageSize) == page_idx && ((p2 + 1) % kBlock) == 0) {
+                has_later = true;
+            }
+        }
+    }
+    if (__any_sync(kFullWarpMask, has_later)) { return; }
+
+    const std::int32_t* block_table =
+        block_tables +
+        static_cast<std::int64_t>(table_rows[token / columns_per_row]) * table_stride;
+    std::uint8_t* page_ptr = plane + indexer_page_base(block_table, position);
+    auto* magic_ptr        = reinterpret_cast<std::uint64_t*>(page_ptr + kPageBoundsMagicOffset);
+    const bool page_closed = (position + 1) % kPagedKVPageSize == 0;
+    const bool need_bounds =
+        __shfl_sync(kFullWarpMask, (page_closed || *magic_ptr == kQsaPageBoundsMagic) ? 1 : 0, 0) != 0;
+    if (!need_bounds) { return; }
+
+    const int d0    = lane * kPerLane;
+    const int group = lane >> 3;
+    float lo[kPerLane];
+    float hi[kPerLane];
+    bool ok = true;
+    for (int b = 0; b < kBlocksPerPage; ++b) {
+        const std::uint8_t* kptr = page_ptr + kPooledBytesOffset + b * kHeadDim + d0;
+        const auto* sptr         = reinterpret_cast<const __nv_bfloat16*>(
+            page_ptr + kPooledScaleBytesOffset +
+            b * kGroupsPerKey * static_cast<int>(sizeof(__nv_bfloat16)));
+        const float s            = __bfloat162float(sptr[group]);
+        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(kptr);
+        std::uint8_t bytes[kPerLane];
+        memcpy(bytes, &packed, sizeof(bytes));
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            __nv_fp8_e4m3 q;
+            q.__x           = bytes[i];
+            const float val = static_cast<float>(q) * s;
+            if (!isfinite(val)) { ok = false; }
+            if (b == 0) {
+                lo[i] = hi[i] = val;
+            } else {
+                lo[i] = fminf(lo[i], val);
+                hi[i] = fmaxf(hi[i], val);
+            }
+        }
+    }
+    __nv_bfloat16 lo_bf16[kPerLane];
+    __nv_bfloat16 hi_bf16[kPerLane];
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+        lo_bf16[i] = float_to_bf16_down(lo[i], ok);
+        hi_bf16[i] = float_to_bf16_up(hi[i], ok);
+    }
+    uint2 lo_pack, hi_pack;
+    memcpy(&lo_pack, lo_bf16, sizeof(lo_pack));
+    memcpy(&hi_pack, hi_bf16, sizeof(hi_pack));
+    *reinterpret_cast<uint2*>(page_ptr + kPageMinBytesOffset + d0 * sizeof(__nv_bfloat16)) = lo_pack;
+    *reinterpret_cast<uint2*>(page_ptr + kPageMaxBytesOffset + d0 * sizeof(__nv_bfloat16)) = hi_pack;
+    const bool all_ok = __all_sync(kFullWarpMask, ok);
+    __syncwarp();
+    if (lane == 0) { *magic_ptr = all_ok ? kQsaPageBoundsMagic : 0ULL; }
 }
 
 // The first selection, kept as the control behind LUMENFOLD_QSA_SELECT=bisect. One CTA per
@@ -394,103 +558,893 @@ __global__ void qsa_select_kernel(const __nv_bfloat16* __restrict__ q,
     }
 }
 
-// Scores a span of one row's complete blocks into `scores`. The spans spread a row over the GPU,
-// so a decode round of a single query reads its long history on every SM. Eight lanes share one
-// block key: lane `member` holds dims [8m, 8m+8) and [64+8m, 64+8m+8) of every head, which costs
-// three shuffles per head and block where the control spends five.
+__device__ __forceinline__ void qsa_cta_row_range(int block_y, int row_count,
+                                                  std::int32_t columns_per_row,
+                                                  std::int32_t row_offset, int first_seq,
+                                                  int seq_stride_groups, int max_q_tile,
+                                                  int& r_begin, int& r_end) {
+    if (seq_stride_groups == 0) {
+        r_begin = block_y * max_q_tile;
+        r_end   = min(row_count, r_begin + max_q_tile);
+    } else {
+        const int local_seq = block_y / seq_stride_groups;
+        const int local_grp = block_y % seq_stride_groups;
+        const int seq_abs   = first_seq + local_seq;
+        const std::int64_t seq_r0 =
+            static_cast<std::int64_t>(seq_abs) * columns_per_row - row_offset;
+        const std::int64_t r0 = seq_r0 + static_cast<std::int64_t>(local_grp) * max_q_tile;
+        const std::int64_t seq_lim = seq_r0 + columns_per_row;
+        const std::int64_t r1 = min(seq_lim, r0 + max_q_tile);
+        r_begin = static_cast<int>(r0 > 0 ? r0 : std::int64_t{0});
+        r_end   = static_cast<int>(r1 < row_count ? r1 : static_cast<std::int64_t>(row_count));
+    }
+}
+
+// Stage 1 of two-stage page-bound pruning (>64K context): computes per-page upper bound
+// sum_h max(0, sum_d max(q_{h,d}*min_k_d, q_{h,d}*max_k_d)) for complete bounded pages.
+// Unbounded pages (magic != kQsaPageBoundsMagic) conservatively receive +inf.
 template <int Heads>
 __global__ void __launch_bounds__(kScoreThreads)
-    qsa_score_kernel(const __nv_bfloat16* __restrict__ q,
-                     const std::int32_t* __restrict__ positions,
-                     const std::int32_t* __restrict__ table_rows, std::int32_t columns_per_row,
-                     std::int32_t row_offset, const std::int32_t* __restrict__ block_tables,
-                     std::int32_t table_stride, const std::uint8_t* __restrict__ plane,
-                     int budget_blocks, int span, float* __restrict__ scores, int score_stride) {
-    const int row    = static_cast<int>(blockIdx.y);
-    const int scored = (positions[row] + 1) / kBlock;
-    const int begin  = static_cast<int>(blockIdx.x) * span;
-    if (scored <= budget_blocks || begin >= scored) { return; } // the cut writes the identity
-    const int end    = min(begin + span, scored);
-    const int lane   = static_cast<int>(threadIdx.x) % kWarp;
-    const int warp   = static_cast<int>(threadIdx.x) / kWarp;
-    const int group  = lane / kScoreLanes;
-    const int member = lane % kScoreLanes;
+    qsa_page_bounds_ub_kernel(const __nv_bfloat16* __restrict__ q,
+                              const std::int32_t* __restrict__ positions,
+                              const std::int32_t* __restrict__ table_rows,
+                              std::int32_t columns_per_row, std::int32_t row_offset,
+                              int first_seq, int seq_stride_groups,
+                              const std::int32_t* __restrict__ block_tables,
+                              std::int32_t table_stride, const std::uint8_t* __restrict__ plane,
+                              int row_count, int budget_blocks, int ub_span_pages,
+                              float* __restrict__ ub, int ub_stride) {
+    constexpr int kMaxQTile = 64 / Heads;
+    int r_begin = 0, r_end = 0;
+    qsa_cta_row_range(static_cast<int>(blockIdx.y), row_count, columns_per_row, row_offset,
+                      first_seq, seq_stride_groups, kMaxQTile, r_begin, r_end);
+    if (r_begin >= r_end) { return; }
+
+    int max_pages_needed = 0;
+    for (int r = r_begin; r < r_end; ++r) {
+        const int scored_r = (positions[r] + 1) / kBlock;
+        if (scored_r > kPruneMinBlocks && scored_r > budget_blocks) {
+            max_pages_needed = max(max_pages_needed, scored_r >> 4);
+        }
+    }
+    const int begin_page = static_cast<int>(blockIdx.x) * ub_span_pages;
+    if (max_pages_needed == 0 || begin_page >= max_pages_needed) { return; }
+    const int end_page = min(begin_page + ub_span_pages, max_pages_needed);
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int warp     = tid / kWarp;
+    const int lane     = tid % kWarp;
+    const int d0       = lane * kPerLane;
+    const int cta_rows = r_end - r_begin;
     const std::int32_t* block_table =
         block_tables +
-        static_cast<std::int64_t>(table_rows[(row_offset + row) / columns_per_row]) * table_stride;
+        static_cast<std::int64_t>(table_rows[(row_offset + r_begin) / columns_per_row]) *
+            table_stride;
 
-    float qv[Heads][kScoreDims];
-#pragma unroll
-    for (int h = 0; h < Heads; ++h) {
-        const __nv_bfloat16* src =
-            q + (static_cast<std::int64_t>(row) * Heads + h) * kHeadDim + member * 8;
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const uint4 packed = *reinterpret_cast<const uint4*>(src + half * (kHeadDim / 2));
-            const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 v              = __bfloat1622float2(pairs[i]);
-                qv[h][half * 8 + 2 * i]     = v.x;
-                qv[h][half * 8 + 2 * i + 1] = v.y;
+    constexpr int kRowsPerWarpMax = (kMaxQTile + kWarps - 1) / kWarps; // 4 for H=4, 2 for H=8
+    float qv[kRowsPerWarpMax][Heads][kPerLane];
+    int my_rows = 0;
+    if (cta_rows == 1) {
+        my_rows = 1;
+        for (int h = 0; h < Heads; ++h) {
+            const uint2 packed = *reinterpret_cast<const uint2*>(
+                q + (static_cast<std::int64_t>(r_begin) * Heads + h) * kHeadDim + d0);
+            const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+            const float2 f0   = __bfloat1622float2(pairs[0]);
+            const float2 f1   = __bfloat1622float2(pairs[1]);
+            qv[0][h][0] = f0.x; qv[0][h][1] = f0.y;
+            qv[0][h][2] = f1.x; qv[0][h][3] = f1.y;
+        }
+    } else if (cta_rows == 2) {
+        my_rows      = 1;
+        const int lr = warp >> 1;
+        for (int h = 0; h < Heads; ++h) {
+            const uint2 packed = *reinterpret_cast<const uint2*>(
+                q + (static_cast<std::int64_t>(r_begin + lr) * Heads + h) * kHeadDim + d0);
+            const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+            const float2 f0   = __bfloat1622float2(pairs[0]);
+            const float2 f1   = __bfloat1622float2(pairs[1]);
+            qv[0][h][0] = f0.x; qv[0][h][1] = f0.y;
+            qv[0][h][2] = f1.x; qv[0][h][3] = f1.y;
+        }
+    } else {
+        for (int lr = warp, slot = 0; lr < cta_rows; lr += kWarps, ++slot) {
+            ++my_rows;
+            for (int h = 0; h < Heads; ++h) {
+                const uint2 packed = *reinterpret_cast<const uint2*>(
+                    q + (static_cast<std::int64_t>(r_begin + lr) * Heads + h) * kHeadDim + d0);
+                const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+                const float2 f0   = __bfloat1622float2(pairs[0]);
+                const float2 f1   = __bfloat1622float2(pairs[1]);
+                qv[slot][h][0] = f0.x; qv[slot][h][1] = f0.y;
+                qv[slot][h][2] = f1.x; qv[slot][h][3] = f1.y;
             }
         }
     }
 
-    float* row_scores = scores + static_cast<std::int64_t>(row) * score_stride;
-    // `begin` and `span` are whole steps, so every warp step starts a page.
-    for (int first = begin + warp * kWarpBlocks; first < end; first += kScoreStep) {
-        const std::uint8_t* page_keys =
-            plane + indexer_offset<true>(block_table, first * kBlock) + member * 8;
-        const auto* page_scales = reinterpret_cast<const uint2*>(
-            plane + indexer_scale_offset<true>(block_table, first * kBlock));
-        uint2 keys[kScoreUnroll][2];
-        uint2 key_scales[kScoreUnroll];
-#pragma unroll
-        for (int u = 0; u < kScoreUnroll; ++u) {
-            const int slot           = u * kScoreGroups + group;
-            const std::uint8_t* key  = page_keys + slot * kHeadDim;
-            if (first + slot < end) {
-                keys[u][0]    = *reinterpret_cast<const uint2*>(key);
-                keys[u][1]    = *reinterpret_cast<const uint2*>(key + kHeadDim / 2);
-                key_scales[u] = page_scales[slot];
-            } else {
-                keys[u][0] = keys[u][1] = make_uint2(0U, 0U);
-                key_scales[u]           = make_uint2(0U, 0U);
+    __shared__ __align__(16) __nv_bfloat16 smem_bounds[2][kUbStepPages][2 * kHeadDim];
+    __shared__ std::int8_t smem_valid[3][kUbStepPages];
+
+    const auto check_valid = [&](int slot, int step_p0) {
+        if (tid < kUbStepPages) {
+            const int p_idx = step_p0 + tid;
+            std::int8_t v   = 0;
+            if (p_idx < end_page) {
+                const std::int32_t phys = block_table[p_idx];
+                const std::uint8_t* p_ptr =
+                    plane +
+                    static_cast<std::int64_t>(phys) * kPagedKVPageSize * kQsaIndexerStorageHeadDim;
+                const auto magic =
+                    *reinterpret_cast<const std::uint64_t*>(p_ptr + kPageBoundsMagicOffset);
+                v = (magic == kQsaPageBoundsMagic) ? 1 : 0;
+            }
+            smem_valid[slot][tid] = v;
+        }
+    };
+    const auto issue_bounds = [&](int buf, int step_p0, int slot) {
+        // 8 pages * 512 B = 4096 B = 256 chunks of 16 B -> 2 iterations across 128 threads.
+        for (int c = tid; c < kUbStepPages * 32; c += kScoreThreads) {
+            const int p   = c >> 5;
+            const int c16 = c & 31;
+            const int p_idx = step_p0 + p;
+            if (p_idx < end_page && smem_valid[slot][p] != 0) {
+                const std::int32_t phys = block_table[p_idx];
+                const std::uint8_t* src =
+                    plane +
+                    static_cast<std::int64_t>(phys) * kPagedKVPageSize * kQsaIndexerStorageHeadDim +
+                    kPageMinBytesOffset + c16 * 16;
+                cp_async<16, Cache::cg>(&smem_bounds[buf][p][c16 * 8], src);
             }
         }
-#pragma unroll
-        for (int u = 0; u < kScoreUnroll; ++u) {
-            const auto* sc2 = reinterpret_cast<const __nv_bfloat162*>(&key_scales[u]);
-            const float2 s_lo = __bfloat1622float2(sc2[0]); // groups 0, 1
-            const float2 s_hi = __bfloat1622float2(sc2[1]); // groups 2, 3
-            const float half_s[2] = {member < 4 ? s_lo.x : s_lo.y, member < 4 ? s_hi.x : s_hi.y};
-            float kv[kScoreDims];
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                std::uint8_t bytes[8];
-                memcpy(bytes, &keys[u][half], 8);
-                const float sc = half_s[half];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    __nv_fp8_e4m3 q;
-                    q.__x = bytes[i];
-                    kv[half * 8 + i] = static_cast<float>(q) * sc;
+    };
+
+    check_valid(0, begin_page);
+    __syncthreads();
+    issue_bounds(0, begin_page, 0);
+    cp_commit();
+    if (begin_page + kUbStepPages < end_page) { check_valid(1, begin_page + kUbStepPages); }
+    cp_wait<0>();
+    __syncthreads();
+
+    int iter = 0;
+    for (int step_p0 = begin_page; step_p0 < end_page; step_p0 += kUbStepPages, ++iter) {
+        const int buf      = iter & 1;
+        const int s0       = iter % 3;
+        const int s1       = (iter + 1) % 3;
+        const int s2       = (iter + 2) % 3;
+        const int next_p0  = step_p0 + kUbStepPages;
+        if (next_p0 < end_page) {
+            issue_bounds(buf ^ 1, next_p0, s1);
+            cp_commit();
+            if (next_p0 + kUbStepPages < end_page) { check_valid(s2, next_p0 + kUbStepPages); }
+        }
+
+        const int p_start = (cta_rows == 1) ? warp : ((cta_rows == 2) ? (warp & 1) : 0);
+        const int p_step  = (cta_rows == 1) ? kWarps : ((cta_rows == 2) ? 2 : 1);
+        for (int p = p_start; p < kUbStepPages; p += p_step) {
+            const int p_idx = step_p0 + p;
+            if (p_idx >= end_page) { break; }
+            if (smem_valid[s0][p] == 0) {
+                if (lane == 0) {
+                    if (cta_rows == 1) {
+                        ub[static_cast<std::int64_t>(r_begin) * ub_stride + p_idx] = CUDART_INF_F;
+                    } else if (cta_rows == 2) {
+                        const int r = r_begin + (warp >> 1);
+                        if (p_idx < ((positions[r] + 1) / kBlock >> 4)) {
+                            ub[static_cast<std::int64_t>(r) * ub_stride + p_idx] = CUDART_INF_F;
+                        }
+                    } else {
+                        for (int lr = warp; lr < cta_rows; lr += kWarps) {
+                            const int r        = r_begin + lr;
+                            const int scored_r = (positions[r] + 1) / kBlock;
+                            if (scored_r > kPruneMinBlocks && scored_r > budget_blocks &&
+                                p_idx < (scored_r >> 4)) {
+                                ub[static_cast<std::int64_t>(r) * ub_stride + p_idx] =
+                                    CUDART_INF_F;
+                            }
+                        }
+                    }
                 }
+                continue;
+            }
+            const uint2 lo_pk =
+                *reinterpret_cast<const uint2*>(&smem_bounds[buf][p][d0]);
+            const uint2 hi_pk =
+                *reinterpret_cast<const uint2*>(&smem_bounds[buf][p][kHeadDim + d0]);
+            const auto* lo_p2 = reinterpret_cast<const __nv_bfloat162*>(&lo_pk);
+            const auto* hi_p2 = reinterpret_cast<const __nv_bfloat162*>(&hi_pk);
+            const float2 l0   = __bfloat1622float2(lo_p2[0]);
+            const float2 l1   = __bfloat1622float2(lo_p2[1]);
+            const float2 h0   = __bfloat1622float2(hi_p2[0]);
+            const float2 h1   = __bfloat1622float2(hi_p2[1]);
+            const float lo[4] = {l0.x, l0.y, l1.x, l1.y};
+            const float hi[4] = {h0.x, h0.y, h1.x, h1.y};
+
+            for (int slot = 0; slot < my_rows; ++slot) {
+                const int r =
+                    (cta_rows == 1)
+                        ? r_begin
+                        : ((cta_rows == 2) ? (r_begin + (warp >> 1)) : (r_begin + warp + slot * kWarps));
+                float total = 0.0F;
+#pragma unroll
+                for (int h = 0; h < Heads; ++h) {
+                    float dot = 0.0F;
+#pragma unroll
+                    for (int i = 0; i < kPerLane; ++i) {
+                        const float q_val = qv[slot][h][i];
+                        dot += fmaxf(q_val * lo[i], q_val * hi[i]);
+                    }
+                    dot = warp_reduce_sum(dot);
+                    total += fmaxf(dot, 0.0F);
+                }
+                if (lane == 0) {
+                    const int scored_r = (positions[r] + 1) / kBlock;
+                    if (scored_r > kPruneMinBlocks && scored_r > budget_blocks &&
+                        p_idx < (scored_r >> 4)) {
+                        ub[static_cast<std::int64_t>(r) * ub_stride + p_idx] =
+                            isfinite(total) ? total : CUDART_INF_F;
+                    }
+                }
+            }
+        }
+
+        if (next_p0 < end_page) {
+            cp_wait<0>();
+            __syncthreads();
+        }
+    }
+}
+
+// Stage 2 of two-stage page-bound pruning (>64K context): finds the top seed_pages_count
+// pages by UB, scores them exactly into `scores` (marking `ub = -1.0f`), and sets `thresh[row]`
+// to the budget_blocks-th largest exact score among those seed blocks.
+template <int Heads>
+__global__ void __launch_bounds__(kCutThreads)
+    qsa_page_threshold_kernel(const __nv_bfloat16* __restrict__ q,
+                              const std::int32_t* __restrict__ positions,
+                              const std::int32_t* __restrict__ table_rows,
+                              std::int32_t columns_per_row, std::int32_t row_offset,
+                              const std::int32_t* __restrict__ block_tables,
+                              std::int32_t table_stride, const std::uint8_t* __restrict__ plane,
+                              int budget_blocks, float* __restrict__ ub, int ub_stride,
+                              float* __restrict__ thresh, float* __restrict__ scores,
+                              int score_stride) {
+    const int row    = static_cast<int>(blockIdx.x);
+    const int scored = (positions[row] + 1) / kBlock;
+    const int tid    = static_cast<int>(threadIdx.x);
+    if (scored <= kPruneMinBlocks || scored <= budget_blocks || budget_blocks <= 0 ||
+        budget_blocks > kMaxSeedPages * kBlocksPerPage) {
+        if (tid == 0) { thresh[row] = 0.0F; }
+        return;
+    }
+
+    const int pages_scored     = scored >> 4;
+    const int div_budget_pages = (budget_blocks + kBlocksPerPage - 1) / kBlocksPerPage;
+    const int seed_pages_count = min(pages_scored, min(kMaxSeedPages, max(64, div_budget_pages * 2)));
+    float* row_ub              = ub + static_cast<std::int64_t>(row) * ub_stride;
+    const auto* ub_bits        = reinterpret_cast<const unsigned*>(row_ub);
+    const int lane             = tid % kWarp;
+    const int warp             = tid / kWarp;
+
+    __shared__ unsigned histogram[kCutWarps][kRadixBins];
+    __shared__ float seed_scores[kMaxSeedPages * kBlocksPerPage];
+    __shared__ int seed_pages[kMaxSeedPages];
+    __shared__ int seed_count;
+    __shared__ unsigned cut_prefix;
+    __shared__ unsigned cut_rank;
+
+    const auto radix_select = [&](const unsigned* arr, int count_items, int target_rank) {
+        unsigned prefix = 0U, decided = 0U, rank = static_cast<unsigned>(target_rank);
+        for (int shift = 32 - kRadixBits; shift >= 0; shift -= kRadixBits) {
+            for (int i = tid; i < kCutWarps * kRadixBins; i += kCutThreads) {
+                histogram[i / kRadixBins][i % kRadixBins] = 0U;
+            }
+            __syncthreads();
+            for (int base = 0; base < count_items; base += kCutThreads * kCutUnroll) {
+                unsigned value[kCutUnroll];
+#pragma unroll
+                for (int u = 0; u < kCutUnroll; ++u) {
+                    const int b = base + u * kCutThreads + tid;
+                    value[u]    = b < count_items ? arr[b] : 0U;
+                }
+#pragma unroll
+                for (int u = 0; u < kCutUnroll; ++u) {
+                    const int b          = base + u * kCutThreads + tid;
+                    const bool counted   = b < count_items && (value[u] & decided) == prefix;
+                    const unsigned digit =
+                        counted ? (value[u] >> shift) & (kRadixBins - 1) : kRadixBins;
+                    const unsigned peers = __match_any_sync(kFullWarpMask, digit);
+                    if (counted && lane == __ffs(peers) - 1) {
+                        atomicAdd(&histogram[warp][digit], static_cast<unsigned>(__popc(peers)));
+                    }
+                }
+            }
+            __syncthreads();
+            for (int bin = tid; bin < kRadixBins; bin += kCutThreads) {
+                unsigned total = 0U;
+#pragma unroll
+                for (int w = 0; w < kCutWarps; ++w) { total += histogram[w][bin]; }
+                histogram[0][bin] = total;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                unsigned count[kLaneBins];
+                unsigned sum = 0U;
+#pragma unroll
+                for (int i = 0; i < kLaneBins; ++i) {
+                    count[i] = histogram[0][kRadixBins - 1 - lane * kLaneBins - i];
+                    sum += count[i];
+                }
+                unsigned running = sum;
+#pragma unroll
+                for (int offset = 1; offset < kWarp; offset <<= 1) {
+                    const unsigned other = __shfl_up_sync(kFullWarpMask, running, offset);
+                    if (lane >= offset) { running += other; }
+                }
+                const unsigned crossing = __ballot_sync(kFullWarpMask, running >= rank);
+                if (lane == __ffs(crossing) - 1) {
+                    unsigned above = running - sum;
+#pragma unroll
+                    for (int i = 0; i < kLaneBins; ++i) {
+                        if (above + count[i] >= rank) {
+                            const unsigned bin = kRadixBins - 1 - lane * kLaneBins - i;
+                            cut_prefix         = prefix | (bin << shift);
+                            cut_rank           = rank - above;
+                            break;
+                        }
+                        above += count[i];
+                    }
+                }
+            }
+            __syncthreads();
+            prefix = cut_prefix;
+            rank   = cut_rank;
+            decided |= static_cast<unsigned>(kRadixBins - 1) << shift;
+        }
+        return prefix;
+    };
+
+    bool local_finite_pos = false;
+    for (int p = tid; p < pages_scored; p += kCutThreads) {
+        const unsigned b = ub_bits[p];
+        if (b > 0U && b < 0x7f800000U) { local_finite_pos = true; }
+    }
+    const bool any_finite_pos = __syncthreads_or(local_finite_pos);
+    if (!any_finite_pos) {
+        if (tid == 0) { thresh[row] = 0.0F; }
+        return;
+    }
+
+    const unsigned ub_cut_bits = radix_select(ub_bits, pages_scored, seed_pages_count);
+    if (ub_cut_bits >= 0x7f800000U) {
+        if (tid == 0) { thresh[row] = 0.0F; }
+        return;
+    }
+
+    if (tid == 0) { seed_count = 0; }
+    __syncthreads();
+    for (int p = tid; p < pages_scored; p += kCutThreads) {
+        if (ub_bits[p] > ub_cut_bits) {
+            const int idx = atomicAdd(&seed_count, 1);
+            if (idx < seed_pages_count) { seed_pages[idx] = p; }
+        }
+    }
+    __syncthreads();
+    for (int p = tid; p < pages_scored; p += kCutThreads) {
+        if (ub_bits[p] == ub_cut_bits) {
+            const int idx = atomicAdd(&seed_count, 1);
+            if (idx < seed_pages_count) { seed_pages[idx] = p; }
+        }
+    }
+    __syncthreads();
+    const int n_seeds = min(seed_count, seed_pages_count);
+    if (n_seeds * kBlocksPerPage < budget_blocks) {
+        if (tid == 0) { thresh[row] = 0.0F; }
+        return;
+    }
+
+    const int d0 = lane * kPerLane;
+    float qv[Heads][kPerLane];
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        const __nv_bfloat16* src =
+            q + (static_cast<std::int64_t>(row) * Heads + h) * kHeadDim + d0;
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) { qv[h][i] = __bfloat162float(src[i]); }
+    }
+
+    const std::int32_t* block_table =
+        block_tables +
+        static_cast<std::int64_t>(table_rows[(row_offset + row) / columns_per_row]) * table_stride;
+    float* row_scores = scores + static_cast<std::int64_t>(row) * score_stride;
+    const int group   = lane >> 3;
+    for (int idx = warp; idx < n_seeds; idx += kCutWarps) {
+        const int p             = seed_pages[idx];
+        const std::int32_t phys = block_table[p];
+        const std::uint8_t* p_ptr =
+            plane + static_cast<std::int64_t>(phys) * kPagedKVPageSize * kQsaIndexerStorageHeadDim;
+        for (int s = 0; s < kBlocksPerPage; ++s) {
+            const std::uint8_t* kptr = p_ptr + kPooledBytesOffset + s * kHeadDim + d0;
+            const auto* sptr         = reinterpret_cast<const __nv_bfloat16*>(
+                p_ptr + kPooledScaleBytesOffset +
+                s * kGroupsPerKey * static_cast<int>(sizeof(__nv_bfloat16)));
+            const float sc             = __bfloat162float(sptr[group]);
+            const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(kptr);
+            std::uint8_t bytes[kPerLane];
+            memcpy(bytes, &packed, sizeof(bytes));
+            float kv[kPerLane];
+#pragma unroll
+            for (int i = 0; i < kPerLane; ++i) {
+                __nv_fp8_e4m3 qf;
+                qf.__x = bytes[i];
+                kv[i]  = static_cast<float>(qf) * sc;
             }
             float total = 0.0F;
 #pragma unroll
             for (int h = 0; h < Heads; ++h) {
                 float dot = 0.0F;
 #pragma unroll
-                for (int i = 0; i < kScoreDims; ++i) { dot += qv[h][i] * kv[i]; }
-                dot = warp_sum<kScoreLanes>(dot);
-                total += fmaxf(dot, 0.0F); // rectified per head, as in the reference
+                for (int i = 0; i < kPerLane; ++i) { dot += qv[h][i] * kv[i]; }
+                dot = warp_reduce_sum(dot);
+                total += fmaxf(dot, 0.0F);
             }
-            const int block = first + u * kScoreGroups + group;
-            if (member == 0 && block < end) { row_scores[block] = total; }
+            if (lane == 0) {
+                const int b                         = p * kBlocksPerPage + s;
+                row_scores[b]                       = total;
+                seed_scores[idx * kBlocksPerPage + s] = total;
+            }
+        }
+        if (lane == 0) { row_ub[p] = -1.0F; }
+    }
+    __syncthreads();
+
+    const unsigned* seed_bits = reinterpret_cast<const unsigned*>(seed_scores);
+    const unsigned lb_bits    = radix_select(seed_bits, n_seeds * kBlocksPerPage, budget_blocks);
+    if (tid == 0) { thresh[row] = __uint_as_float(lb_bits); }
+}
+
+// Scores spans of a same-sequence tile of query rows into `scores`.
+// Uses double-buffered cp.async into swizzled shared memory + SM120 FP8 Tensor Cores
+// (m16n8k32.f32.e4m3.e4m3.f32) with exact 2-term power-of-2 BF16 query decomposition and
+// per-group-32 scale accumulation, plus optional two-stage page-bound pruning (>64K context).
+template <int Heads>
+__global__ void __launch_bounds__(kScoreThreads)
+    qsa_score_kernel(const __nv_bfloat16* __restrict__ q,
+                     const std::int32_t* __restrict__ positions,
+                     const std::int32_t* __restrict__ table_rows, std::int32_t columns_per_row,
+                     std::int32_t row_offset, int first_seq, int seq_stride_groups,
+                     const std::int32_t* __restrict__ block_tables, std::int32_t table_stride,
+                     const std::uint8_t* __restrict__ plane, int row_count, int budget_blocks,
+                     int span, float* __restrict__ scores, int score_stride,
+                     const float* __restrict__ ub = nullptr, int ub_stride = 0,
+                     const float* __restrict__ thresh = nullptr) {
+    constexpr int kMaxQTile = 64 / Heads;
+    int r_begin = 0, r_end = 0;
+    qsa_cta_row_range(static_cast<int>(blockIdx.y), row_count, columns_per_row, row_offset,
+                      first_seq, seq_stride_groups, kMaxQTile, r_begin, r_end);
+    if (r_begin >= r_end) { return; }
+
+    int max_scored = 0;
+    for (int r = r_begin; r < r_end; ++r) {
+        const int scored_r = (positions[r] + 1) / kBlock;
+        if (scored_r > budget_blocks) { max_scored = max(max_scored, scored_r); }
+    }
+    const int begin = static_cast<int>(blockIdx.x) * span;
+    if (max_scored <= budget_blocks || begin >= max_scored) { return; }
+    const int end = min(begin + span, max_scored);
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int warp     = tid / kWarp;
+    const int lane     = tid % kWarp;
+    const int cta_rows = r_end - r_begin;
+    const std::int32_t* block_table =
+        block_tables +
+        static_cast<std::int64_t>(table_rows[(row_offset + r_begin) / columns_per_row]) *
+            table_stride;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    // Pre-Ada scalar fallback for compilation compatibility.
+    const int group  = lane / kScoreLanes;
+    const int member = lane % kScoreLanes;
+    for (int r = r_begin; r < r_end; ++r) {
+        const int scored_r = (positions[r] + 1) / kBlock;
+        if (scored_r <= budget_blocks || begin >= scored_r) { continue; }
+        const int r_end_blk = min(end, scored_r);
+        float qv[Heads][kScoreDims];
+#pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+            const __nv_bfloat16* src =
+                q + (static_cast<std::int64_t>(r) * Heads + h) * kHeadDim + member * 8;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const uint4 packed = *reinterpret_cast<const uint4*>(src + half * (kHeadDim / 2));
+                const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 v              = __bfloat1622float2(pairs[i]);
+                    qv[h][half * 8 + 2 * i]     = v.x;
+                    qv[h][half * 8 + 2 * i + 1] = v.y;
+                }
+            }
+        }
+        float* row_scores = scores + static_cast<std::int64_t>(r) * score_stride;
+        for (int first = begin + warp * kWarpBlocks; first < r_end_blk; first += kScoreStep) {
+            const int p_idx = first >> 4;
+            if (ub != nullptr && scored_r > kPruneMinBlocks && p_idx < (scored_r >> 4)) {
+                const float page_ub = ub[static_cast<std::int64_t>(r) * ub_stride + p_idx];
+                if (page_ub < 0.0F) { continue; }
+                if ((page_ub * (1.0F + 1.0e-4F) + 1.0e-5F) < thresh[r]) {
+                    for (int u = 0; u < kScoreUnroll; ++u) {
+                        const int blk = first + u * kScoreGroups + group;
+                        if (member == 0 && blk < r_end_blk) { row_scores[blk] = 0.0F; }
+                    }
+                    continue;
+                }
+            }
+            const std::uint8_t* page_keys =
+                plane + indexer_offset<true>(block_table, first * kBlock) + member * 8;
+            const auto* page_scales = reinterpret_cast<const uint2*>(
+                plane + indexer_scale_offset<true>(block_table, first * kBlock));
+            for (int u = 0; u < kScoreUnroll; ++u) {
+                const int slot = u * kScoreGroups + group;
+                const int blk  = first + slot;
+                if (blk >= r_end_blk) { continue; }
+                const uint2 k0_v  = *reinterpret_cast<const uint2*>(page_keys + slot * kHeadDim);
+                const uint2 k1_v  = *reinterpret_cast<const uint2*>(page_keys + slot * kHeadDim + kHeadDim / 2);
+                const uint2 sc_v  = page_scales[slot];
+                const auto* sc2   = reinterpret_cast<const __nv_bfloat162*>(&sc_v);
+                const float2 s_lo = __bfloat1622float2(sc2[0]);
+                const float2 s_hi = __bfloat1622float2(sc2[1]);
+                const float half_s[2] = {member < 4 ? s_lo.x : s_lo.y, member < 4 ? s_hi.x : s_hi.y};
+                float kv[kScoreDims];
+                const uint2 halves[2] = {k0_v, k1_v};
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    std::uint8_t bytes[8];
+                    memcpy(bytes, &halves[half], 8);
+                    const float sc = half_s[half];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        __nv_fp8_e4m3 fq;
+                        fq.__x           = bytes[i];
+                        kv[half * 8 + i] = static_cast<float>(fq) * sc;
+                    }
+                }
+                float total = 0.0F;
+#pragma unroll
+                for (int h = 0; h < Heads; ++h) {
+                    float dot = 0.0F;
+#pragma unroll
+                    for (int i = 0; i < kScoreDims; ++i) { dot += qv[h][i] * kv[i]; }
+                    dot = warp_sum<kScoreLanes>(dot);
+                    total += fmaxf(dot, 0.0F);
+                }
+                if (member == 0) { row_scores[blk] = total; }
+            }
         }
     }
+#else
+    const int cta_m        = cta_rows * Heads;
+    const int m_tiles_pow2 = cta_m <= 16 ? 1 : (cta_m <= 32 ? 2 : 4);
+    const int warps_per_mt = kWarps / m_tiles_pow2;
+    const int my_mt        = warp / warps_per_mt;
+    const int my_page_sub  = warp % warps_per_mt;
+    const int gid          = lane >> 2;
+    const int lid          = lane & 3;
+
+    unsigned a_hi[kGroupsPerKey][4];
+    unsigned a_lo[kGroupsPerKey][4];
+    float sq_hi0[kGroupsPerKey], sq_hi1[kGroupsPerKey];
+    float sq_lo0[kGroupsPerKey], sq_lo1[kGroupsPerKey];
+
+    const auto pack_q_half = [&](int g, int m_row, unsigned& reg_hi_0, unsigned& reg_hi_1,
+                                 unsigned& reg_lo_0, unsigned& reg_lo_1, float& out_sq_hi,
+                                 float& out_sq_lo) {
+        const int lr   = m_row / Heads;
+        const int head = m_row - lr * Heads;
+        float v[8]     = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+        if (lr < cta_rows) {
+            const __nv_bfloat16* row_q =
+                q + (static_cast<std::int64_t>(r_begin + lr) * Heads + head) * kHeadDim + g * 32;
+            const uint2 p0    = *reinterpret_cast<const uint2*>(row_q + 4 * lid);
+            const uint2 p1    = *reinterpret_cast<const uint2*>(row_q + 16 + 4 * lid);
+            const auto* b0    = reinterpret_cast<const __nv_bfloat162*>(&p0);
+            const auto* b1    = reinterpret_cast<const __nv_bfloat162*>(&p1);
+            const float2 f00  = __bfloat1622float2(b0[0]);
+            const float2 f01  = __bfloat1622float2(b0[1]);
+            const float2 f10  = __bfloat1622float2(b1[0]);
+            const float2 f11  = __bfloat1622float2(b1[1]);
+            v[0] = f00.x; v[1] = f00.y; v[2] = f01.x; v[3] = f01.y;
+            v[4] = f10.x; v[5] = f10.y; v[6] = f11.x; v[7] = f11.y;
+        }
+        float amax = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(v[i])); }
+        amax = fmaxf(amax, __shfl_xor_sync(kFullWarpMask, amax, 1, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(kFullWarpMask, amax, 2, 4));
+        float sq_h = 0.0F;
+        if (amax > 0.0F) {
+            int exp = 0;
+            frexpf(amax, &exp);
+            sq_h = ldexpf(1.0F, max(exp - 8, -110));
+        }
+        const float inv_sq_h = sq_h > 0.0F ? 1.0F / sq_h : 0.0F;
+        std::uint8_t c_hi[8];
+        float res[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __nv_fp8x2_storage_t q2 = __nv_cvt_float2_to_fp8x2(
+                make_float2(v[2 * i] * inv_sq_h, v[2 * i + 1] * inv_sq_h), __NV_SATFINITE,
+                __NV_E4M3);
+            c_hi[2 * i]     = static_cast<std::uint8_t>(q2 & 0xffU);
+            c_hi[2 * i + 1] = static_cast<std::uint8_t>(q2 >> 8);
+            const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(q2, __NV_E4M3);
+            const float2 f2      = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+            res[2 * i]           = v[2 * i] - f2.x * sq_h;
+            res[2 * i + 1]       = v[2 * i + 1] - f2.y * sq_h;
+        }
+        memcpy(&reg_hi_0, &c_hi[0], 4);
+        memcpy(&reg_hi_1, &c_hi[4], 4);
+        out_sq_hi = sq_h;
+
+        float amax_r = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { amax_r = fmaxf(amax_r, fabsf(res[i])); }
+        amax_r = fmaxf(amax_r, __shfl_xor_sync(kFullWarpMask, amax_r, 1, 4));
+        amax_r = fmaxf(amax_r, __shfl_xor_sync(kFullWarpMask, amax_r, 2, 4));
+        float sq_l = 0.0F;
+        if (amax_r > 0.0F) {
+            int exp = 0;
+            frexpf(amax_r, &exp);
+            sq_l = ldexpf(1.0F, max(exp - 8, -110));
+        }
+        const float inv_sq_l = sq_l > 0.0F ? 1.0F / sq_l : 0.0F;
+        std::uint8_t c_lo[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __nv_fp8x2_storage_t q2 = __nv_cvt_float2_to_fp8x2(
+                make_float2(res[2 * i] * inv_sq_l, res[2 * i + 1] * inv_sq_l), __NV_SATFINITE,
+                __NV_E4M3);
+            c_lo[2 * i]     = static_cast<std::uint8_t>(q2 & 0xffU);
+            c_lo[2 * i + 1] = static_cast<std::uint8_t>(q2 >> 8);
+        }
+        memcpy(&reg_lo_0, &c_lo[0], 4);
+        memcpy(&reg_lo_1, &c_lo[4], 4);
+        out_sq_lo = sq_l;
+    };
+
+#pragma unroll
+    for (int g = 0; g < kGroupsPerKey; ++g) {
+        const int m_row0 = my_mt * 16 + gid;
+        const int m_row1 = m_row0 + 8;
+        pack_q_half(g, m_row0, a_hi[g][0], a_hi[g][2], a_lo[g][0], a_lo[g][2], sq_hi0[g],
+                    sq_lo0[g]);
+        pack_q_half(g, m_row1, a_hi[g][1], a_hi[g][3], a_lo[g][1], a_lo[g][3], sq_hi1[g],
+                    sq_lo1[g]);
+    }
+
+    __shared__ __align__(16) std::uint8_t smem_k[2][kScoreStepPages * kBlocksPerPage * kHeadDim];
+    __shared__ __align__(16) __nv_bfloat16 smem_s[2][kScoreStepPages * kBlocksPerPage * kGroupsPerKey];
+    __shared__ std::uint8_t page_state[3][kScoreStepPages];
+
+    const auto compute_page_state = [&](int slot, int s_base) {
+        if (tid < kScoreStepPages * 16) {
+            const int p          = tid >> 4;
+            const int lr         = tid & 15;
+            const int page_blk0  = s_base + p * kBlocksPerPage;
+            bool need_load       = false;
+            bool need_write      = false;
+            if (page_blk0 < end && lr < cta_rows) {
+                const int r_abs    = r_begin + lr;
+                const int scored_r = (positions[r_abs] + 1) / kBlock;
+                if (page_blk0 < scored_r && scored_r > budget_blocks) {
+                    const int p_idx = page_blk0 >> 4;
+                    if (ub != nullptr && scored_r > kPruneMinBlocks && p_idx < (scored_r >> 4)) {
+                        const float page_ub =
+                            ub[static_cast<std::int64_t>(r_abs) * ub_stride + p_idx];
+                        if (page_ub >= 0.0F) {
+                            need_write = true;
+                            if ((page_ub * (1.0F + 1.0e-4F) + 1.0e-5F) >= thresh[r_abs]) {
+                                need_load = true;
+                            }
+                        }
+                    } else {
+                        need_write = true;
+                        need_load  = true;
+                    }
+                }
+            }
+            unsigned ld_mask = __ballot_sync(kFullWarpMask, need_load);
+            unsigned wr_mask = __ballot_sync(kFullWarpMask, need_write);
+            const unsigned half_mask = (p & 1) == 0 ? 0x0000ffffU : 0xffff0000U;
+            if (lr == 0) {
+                page_state[slot][p] =
+                    ((ld_mask & half_mask) != 0U) ? 1 : (((wr_mask & half_mask) != 0U) ? 2 : 0);
+            }
+        }
+    };
+
+    const auto issue_cp_async = [&](int buf, int s_base, int slot) {
+        const int key_l = tid >> 3;
+        const int c16   = tid & 7;
+#pragma unroll
+        for (int p = 0; p < kScoreStepPages; ++p) {
+            if (page_state[slot][p] == 1) {
+                const int page_blk0     = s_base + p * kBlocksPerPage;
+                const std::int32_t phys = block_table[page_blk0 >> 4];
+                const std::uint8_t* page_ptr =
+                    plane +
+                    static_cast<std::int64_t>(phys) * kPagedKVPageSize * kQsaIndexerStorageHeadDim;
+                const int blk = page_blk0 + key_l;
+                std::uint8_t* dst_k =
+                    &smem_k[buf][p * kBlocksPerPage * kHeadDim + key_l * kHeadDim +
+                                 ((c16 ^ (key_l & 7)) << 4)];
+                const std::uint8_t* src_k =
+                    page_ptr + kPooledBytesOffset + key_l * kHeadDim + c16 * 16;
+                cp_async_zfill<16, Cache::cg>(dst_k,
+                                              blk < end ? src_k : page_ptr + kPooledBytesOffset,
+                                              blk < end ? 16 : 0);
+            }
+        }
+        if (tid < kScoreStepPages * 8) {
+            const int p_sc = tid >> 3;
+            const int c_sc = tid & 7;
+            if (page_state[slot][p_sc] == 1) {
+                const int page_blk0     = s_base + p_sc * kBlocksPerPage;
+                const std::int32_t phys = block_table[page_blk0 >> 4];
+                const std::uint8_t* page_ptr =
+                    plane +
+                    static_cast<std::int64_t>(phys) * kPagedKVPageSize * kQsaIndexerStorageHeadDim;
+                const int blk_sc = page_blk0 + 2 * c_sc;
+                __nv_bfloat16* dst_s =
+                    &smem_s[buf][p_sc * kBlocksPerPage * kGroupsPerKey + c_sc * 8];
+                const std::uint8_t* src_s = page_ptr + kPooledScaleBytesOffset + c_sc * 16;
+                cp_async_zfill<16, Cache::cg>(
+                    dst_s, blk_sc < end ? src_s : page_ptr + kPooledScaleBytesOffset,
+                    blk_sc < end ? 16 : 0);
+            }
+        }
+    };
+
+    compute_page_state(0, begin);
+    __syncthreads();
+    issue_cp_async(0, begin, 0);
+    cp_commit();
+    if (begin + kScoreStep < end) { compute_page_state(1, begin + kScoreStep); }
+    cp_wait<0>();
+    __syncthreads();
+
+    const auto write_score_pair = [&](int lr, int b0, int p_idx, float v0, float v1) {
+        if (lr >= cta_rows) { return; }
+        const int r_abs    = r_begin + lr;
+        const int scored_r = (positions[r_abs] + 1) / kBlock;
+        if (scored_r <= budget_blocks || b0 >= scored_r) { return; }
+        if (ub != nullptr && scored_r > kPruneMinBlocks && p_idx < (scored_r >> 4)) {
+            if (ub[static_cast<std::int64_t>(r_abs) * ub_stride + p_idx] < 0.0F) { return; }
+        }
+        float* r_scores = scores + static_cast<std::int64_t>(r_abs) * score_stride;
+        r_scores[b0]    = v0;
+        if (b0 + 1 < scored_r) { r_scores[b0 + 1] = v1; }
+    };
+
+    int iter = 0;
+    for (int step_base = begin; step_base < end; step_base += kScoreStep, ++iter) {
+        const int buf       = iter & 1;
+        const int s0        = iter % 3;
+        const int s1        = (iter + 1) % 3;
+        const int s2        = (iter + 2) % 3;
+        const int next_base = step_base + kScoreStep;
+        if (next_base < end) {
+            issue_cp_async(buf ^ 1, next_base, s1);
+            cp_commit();
+            if (next_base + kScoreStep < end) {
+                compute_page_state(s2, next_base + kScoreStep);
+            }
+        }
+
+        for (int p = my_page_sub; p < kScoreStepPages; p += warps_per_mt) {
+            const int pst = page_state[s0][p];
+            if (pst == 0) { continue; }
+            const int page_blk0 = step_base + p * kBlocksPerPage;
+            const int p_idx     = page_blk0 >> 4;
+            if (pst == 2) {
+                if (gid == 0 || (Heads == 4 && gid == 4)) {
+                    const int tok_even =
+                        Heads == 4 ? (my_mt * 4 + (gid == 0 ? 0 : 1)) : (my_mt * 2);
+                    const int tok_odd = tok_even + (Heads == 4 ? 2 : 1);
+                    write_score_pair(tok_even, page_blk0 + 2 * lid, p_idx, 0.0F, 0.0F);
+                    write_score_pair(tok_even, page_blk0 + 8 + 2 * lid, p_idx, 0.0F, 0.0F);
+                    write_score_pair(tok_odd, page_blk0 + 2 * lid, p_idx, 0.0F, 0.0F);
+                    write_score_pair(tok_odd, page_blk0 + 8 + 2 * lid, p_idx, 0.0F, 0.0F);
+                }
+                continue;
+            }
+
+            const std::uint8_t* k_tile = &smem_k[buf][p * kBlocksPerPage * kHeadDim];
+            const __nv_bfloat16* s_tile =
+                &smem_s[buf][p * kBlocksPerPage * kGroupsPerKey];
+
+            const uint2 sc0_a = *reinterpret_cast<const uint2*>(&s_tile[(2 * lid) * 4]);
+            const uint2 sc0_b = *reinterpret_cast<const uint2*>(&s_tile[(2 * lid + 1) * 4]);
+            const uint2 sc1_a = *reinterpret_cast<const uint2*>(&s_tile[(8 + 2 * lid) * 4]);
+            const uint2 sc1_b = *reinterpret_cast<const uint2*>(&s_tile[(8 + 2 * lid + 1) * 4]);
+            const auto* s0a_p = reinterpret_cast<const __nv_bfloat162*>(&sc0_a);
+            const auto* s0b_p = reinterpret_cast<const __nv_bfloat162*>(&sc0_b);
+            const auto* s1a_p = reinterpret_cast<const __nv_bfloat162*>(&sc1_a);
+            const auto* s1b_p = reinterpret_cast<const __nv_bfloat162*>(&sc1_b);
+            const float2 f0a_lo = __bfloat1622float2(s0a_p[0]), f0a_hi = __bfloat1622float2(s0a_p[1]);
+            const float2 f0b_lo = __bfloat1622float2(s0b_p[0]), f0b_hi = __bfloat1622float2(s0b_p[1]);
+            const float2 f1a_lo = __bfloat1622float2(s1a_p[0]), f1a_hi = __bfloat1622float2(s1a_p[1]);
+            const float2 f1b_lo = __bfloat1622float2(s1b_p[0]), f1b_hi = __bfloat1622float2(s1b_p[1]);
+            const float sk0_a[4] = {f0a_lo.x, f0a_lo.y, f0a_hi.x, f0a_hi.y};
+            const float sk0_b[4] = {f0b_lo.x, f0b_lo.y, f0b_hi.x, f0b_hi.y};
+            const float sk1_a[4] = {f1a_lo.x, f1a_lo.y, f1a_hi.x, f1a_hi.y};
+            const float sk1_b[4] = {f1b_lo.x, f1b_lo.y, f1b_hi.x, f1b_hi.y};
+
+            float dot0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+            float dot1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+            const int k_idx = (lane & 7) + ((lane >> 4) << 3);
+            const int c_off = (lane >> 3) & 1;
+
+#pragma unroll
+            for (int g = 0; g < kGroupsPerKey; ++g) {
+                const int c_chunk = 2 * g + c_off;
+                unsigned b[4];
+                ldmatrix_x4(b[0], b[1], b[2], b[3],
+                            smem_addr(&k_tile[k_idx * kHeadDim + ((c_chunk ^ (k_idx & 7)) << 4)]));
+                float d0_hi[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                float d1_hi[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                float d0_lo[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                float d1_lo[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                mma_fp8_e4m3(d0_hi[0], d0_hi[1], d0_hi[2], d0_hi[3], a_hi[g][0], a_hi[g][1],
+                             a_hi[g][2], a_hi[g][3], b[0], b[1]);
+                mma_fp8_e4m3(d1_hi[0], d1_hi[1], d1_hi[2], d1_hi[3], a_hi[g][0], a_hi[g][1],
+                             a_hi[g][2], a_hi[g][3], b[2], b[3]);
+                mma_fp8_e4m3(d0_lo[0], d0_lo[1], d0_lo[2], d0_lo[3], a_lo[g][0], a_lo[g][1],
+                             a_lo[g][2], a_lo[g][3], b[0], b[1]);
+                mma_fp8_e4m3(d1_lo[0], d1_lo[1], d1_lo[2], d1_lo[3], a_lo[g][0], a_lo[g][1],
+                             a_lo[g][2], a_lo[g][3], b[2], b[3]);
+
+                dot0[0] += sk0_a[g] * (sq_hi0[g] * d0_hi[0] + sq_lo0[g] * d0_lo[0]);
+                dot0[1] += sk0_b[g] * (sq_hi0[g] * d0_hi[1] + sq_lo0[g] * d0_lo[1]);
+                dot0[2] += sk0_a[g] * (sq_hi1[g] * d0_hi[2] + sq_lo1[g] * d0_lo[2]);
+                dot0[3] += sk0_b[g] * (sq_hi1[g] * d0_hi[3] + sq_lo1[g] * d0_lo[3]);
+                dot1[0] += sk1_a[g] * (sq_hi0[g] * d1_hi[0] + sq_lo0[g] * d1_lo[0]);
+                dot1[1] += sk1_b[g] * (sq_hi0[g] * d1_hi[1] + sq_lo0[g] * d1_lo[1]);
+                dot1[2] += sk1_a[g] * (sq_hi1[g] * d1_hi[2] + sq_lo1[g] * d1_lo[2]);
+                dot1[3] += sk1_b[g] * (sq_hi1[g] * d1_hi[3] + sq_lo1[g] * d1_lo[3]);
+            }
+
+            float s0_a = fmaxf(dot0[0], 0.0F), s0_b = fmaxf(dot0[1], 0.0F);
+            float s0_c = fmaxf(dot0[2], 0.0F), s0_d = fmaxf(dot0[3], 0.0F);
+            float s1_a = fmaxf(dot1[0], 0.0F), s1_b = fmaxf(dot1[1], 0.0F);
+            float s1_c = fmaxf(dot1[2], 0.0F), s1_d = fmaxf(dot1[3], 0.0F);
+
+            const auto reduce_heads = [&](float& x) {
+                x += __shfl_xor_sync(kFullWarpMask, x, 4);
+                x += __shfl_xor_sync(kFullWarpMask, x, 8);
+                if constexpr (Heads == 8) { x += __shfl_xor_sync(kFullWarpMask, x, 16); }
+            };
+            reduce_heads(s0_a); reduce_heads(s0_b); reduce_heads(s0_c); reduce_heads(s0_d);
+            reduce_heads(s1_a); reduce_heads(s1_b); reduce_heads(s1_c); reduce_heads(s1_d);
+
+            if (gid == 0 || (Heads == 4 && gid == 4)) {
+                const int tok_even =
+                    Heads == 4 ? (my_mt * 4 + (gid == 0 ? 0 : 1)) : (my_mt * 2);
+                const int tok_odd = tok_even + (Heads == 4 ? 2 : 1);
+                write_score_pair(tok_even, page_blk0 + 2 * lid, p_idx, s0_a, s0_b);
+                write_score_pair(tok_even, page_blk0 + 8 + 2 * lid, p_idx, s1_a, s1_b);
+                write_score_pair(tok_odd, page_blk0 + 2 * lid, p_idx, s0_c, s0_d);
+                write_score_pair(tok_odd, page_blk0 + 8 + 2 * lid, p_idx, s1_c, s1_d);
+            }
+        }
+
+        if (next_base < end) {
+            cp_wait<0>();
+            __syncthreads();
+        }
+    }
+#endif
 }
 
 // One CTA per query row. The scores are non-negative, so their bit patterns order like the
@@ -771,27 +1725,56 @@ void qsa_tile_union(const Tensor& mask, Tensor& blocks, Tensor& counts, cudaStre
     require(blocks.ne[0] == words * kWarp && blocks.ne[1] == tiles && counts.ne[0] == tiles,
             "tile union lists must be [words * 32, tiles] and counts [tiles]");
     if (tiles == 0) { return; }
-    const auto smem = static_cast<int>(words * sizeof(std::uint32_t));
-    require(smem <= 48 * 1024, "tile union: the history's mask row exceeds 48 KiB");
+    const auto smem        = static_cast<int>(words * sizeof(std::uint32_t));
+    const auto static_smem = static_cast<int>(sizeof(int) * (kUnionThreads / kWarp));
+    require(smem + static_smem <= 48 * 1024, "tile union: the history's mask row exceeds 48 KiB");
     qsa_tile_union_kernel<<<tiles, kUnionThreads, smem, stream>>>(
         static_cast<const std::uint32_t*>(mask.data), words, rows,
         static_cast<std::int32_t*>(blocks.data), static_cast<int>(blocks.ne[0]),
         static_cast<std::int32_t*>(counts.data));
 }
 
+int ub_span(int y_groups, int pages) {
+    const std::int64_t wanted =
+        std::max<std::int64_t>(1, (2 * multiprocessors() + y_groups - 1) / y_groups);
+    const std::int64_t most   = std::max<std::int64_t>(1, (pages + kUbStepPages - 1) / kUbStepPages);
+    const std::int64_t splits = std::min(wanted, most);
+    const std::int64_t span   = (pages + splits - 1) / splits;
+    return static_cast<int>((span + kUbStepPages - 1) / kUbStepPages * kUbStepPages);
+}
+
 std::size_t qsa_indexer_select_workspace_capacity_bytes(std::int32_t rows, std::int32_t keys,
                                                         const QsaIndexerGeometry& geometry) {
     require(rows >= 0 && keys >= 0 && geometry.block > 0, "workspace geometry must be positive");
+    const auto round_up = [](std::size_t bytes) { return (bytes + 255U) / 256U * 256U; };
     const std::size_t blocks =
         static_cast<std::size_t>((keys + geometry.block - 1) / geometry.block);
-    const auto tile = static_cast<std::size_t>(qsa_select_row_tile(rows, keys, geometry));
-    return tile * blocks * sizeof(float) + 256U;
+    const auto max_rows   = static_cast<std::size_t>(std::max(rows, 1));
+    const auto scratch    = static_cast<std::size_t>(kSelectScratchBytes);
+    const auto tile       = static_cast<std::size_t>(qsa_select_row_tile(rows, keys, geometry));
+    const auto max_scores = std::max(round_up(tile * blocks * sizeof(float)),
+                                     round_up(std::min(scratch, max_rows * blocks * sizeof(float))));
+    std::size_t total     = max_scores + 256U;
+    const int budget      = geometry.top_k / geometry.block;
+    if (blocks > static_cast<std::size_t>(kPruneMinBlocks) && budget > 0 &&
+        blocks > static_cast<std::size_t>(budget) && budget <= kMaxSeedPages * kBlocksPerPage) {
+        const std::size_t pages = blocks / kBlocksPerPage;
+        const auto max_ub       = std::max(
+            round_up(tile * pages * sizeof(float)),
+            round_up(std::min(scratch / kBlocksPerPage, max_rows * pages * sizeof(float))));
+        const auto max_prune_tile = std::min(
+            max_rows, std::max<std::size_t>(
+                          1, scratch / (static_cast<std::size_t>(kPruneMinBlocks + 1) * sizeof(float))));
+        total += max_ub + round_up(max_prune_tile * sizeof(float));
+    }
+    return total;
 }
 
 void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tensor& table_rows,
                         std::int32_t columns_per_row, const Tensor& key_norm,
                         const QsaIndexerGeometry& geometry, PagedKVBatchLayerView cache,
-                        cudaStream_t stream, const Tensor& rope_positions) {
+                        cudaStream_t stream, const Tensor& rope_positions,
+                        const Tensor& valid_columns) {
     require(geometry.head_dim == kHeadDim && geometry.block == kBlock,
             "only the 128-wide, 4-cell indexer is registered");
     require(geometry.rotary_dim > 0 && geometry.rotary_dim <= kHeadDim &&
@@ -818,27 +1801,39 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
     require(geometry.mrope_height >= 0 && geometry.mrope_width >= 0 &&
                 geometry.mrope_height <= (geometry.rotary_dim / 2 + 1) / 3 &&
                 geometry.mrope_width <= geometry.rotary_dim / 6, "invalid mRoPE sections");
-    const int blocks = (tokens + kWarps - 1) / kWarps;
+    const int blocks    = (tokens + kWarps - 1) / kWarps;
+    const int sequences = (tokens + columns_per_row - 1) / columns_per_row;
     require(table_rows.data != nullptr && table_rows.dtype == DType::I32,
             "table rows must be a non-null I32 vector");
-    require(columns_per_row > 0 && (tokens + columns_per_row - 1) / columns_per_row <=
-                                       static_cast<std::int32_t>(table_rows.ne[0]),
+    require(columns_per_row > 0 && sequences <= static_cast<std::int32_t>(table_rows.ne[0]),
             "table rows must cover every column's sequence");
+    const std::int32_t* valid_ptr = nullptr;
+    if (valid_columns.data != nullptr) {
+        require(valid_columns.dtype == DType::I32 && valid_columns.is_contiguous() &&
+                    static_cast<std::int32_t>(valid_columns.numel()) >= sequences,
+                "qsa_indexer_append: valid_columns must be a contiguous I32 tensor covering sequences");
+        valid_ptr = static_cast<const std::int32_t*>(valid_columns.data);
+    }
     qsa_append_raw_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(keys.data),
         static_cast<const std::int32_t*>(positions.data),
-        static_cast<const std::int32_t*>(table_rows.data), columns_per_row,
+        static_cast<const std::int32_t*>(table_rows.data), columns_per_row, valid_ptr,
         static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
         static_cast<std::uint8_t*>(cache.indexer_pages.data), tokens,
         static_cast<const std::int32_t*>(rope.data), rope.nb[1] / sizeof(std::int32_t), rope.ne[1]);
     qsa_append_fold_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const std::int32_t*>(positions.data),
-        static_cast<const std::int32_t*>(table_rows.data), columns_per_row,
+        static_cast<const std::int32_t*>(table_rows.data), columns_per_row, valid_ptr,
         static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
         static_cast<const __nv_bfloat16*>(key_norm.data),
         static_cast<std::uint8_t*>(cache.indexer_pages.data), tokens, geometry.rotary_dim,
         geometry.rope_theta, geometry.rms_eps, geometry.mrope_height, geometry.mrope_width,
         geometry.yarn != nullptr ? *geometry.yarn : RopeYarn{}, geometry.yarn != nullptr);
+    qsa_append_bounds_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(positions.data),
+        static_cast<const std::int32_t*>(table_rows.data), columns_per_row, valid_ptr,
+        static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
+        static_cast<std::uint8_t*>(cache.indexer_pages.data), tokens);
 }
 
 void qsa_indexer_select(const Tensor& q, const Tensor& positions, const Tensor& table_rows,
@@ -856,6 +1851,7 @@ void qsa_indexer_select(const Tensor& q, const Tensor& positions, const Tensor& 
                 cache.indexer_pages.ne[1] == kPagedKVPageSize,
             "indexer pages must hold FP8 separate raw and pooled keys");
     require(q.ne[0] == kHeadDim && q.ne[1] == geometry.heads, "q must be [head_dim, heads, rows]");
+    require(geometry.heads == 4 || geometry.heads == 8, "qsa_indexer: unregistered indexer head count");
     const int rows = static_cast<int>(q.ne[2]);
     if (rows == 0) { return; }
     const int words = qsa_block_mask_words(keys, geometry.block);
@@ -875,40 +1871,73 @@ void qsa_indexer_select(const Tensor& q, const Tensor& positions, const Tensor& 
         const char* value = std::getenv("LUMENFOLD_QSA_SELECT");
         return value != nullptr && std::string(value) == "bisect";
     }();
-    const int span = score_span(std::min(tile, rows), blocks);
-    // One tile of query rows at a time: the rows are independent, and the per-row scratch is
-    // what would otherwise scale with the context length.
+    const bool use_prune = !bisect && blocks > kPruneMinBlocks && budget > 0 && blocks > budget &&
+                           budget <= kMaxSeedPages * kBlocksPerPage;
+    const int pages = use_prune ? (blocks / kBlocksPerPage) : 0;
+    Tensor ub       = use_prune ? workspace.alloc(DType::FP32, {pages, tile}) : Tensor{};
+    Tensor thresh   = use_prune ? workspace.alloc(DType::FP32, {tile}) : Tensor{};
+    // Wait on sequence boundaries when a sequence exceeds one warp-MMA Q tile (16 for 4H, 8 for 8H),
+    // ensuring every scoring CTA only touches rows from a single sequence.
+    const int max_q_tile    = 64 / geometry.heads;
+    const bool clamp_to_seq = columns_per_row > max_q_tile;
+
     const auto launch = [&](auto heads, int first, int count) {
         constexpr int kHeads = decltype(heads)::value;
         const auto* q_rows = static_cast<const __nv_bfloat16*>(q.data) +
                              static_cast<std::int64_t>(first) * kHeadDim * geometry.heads;
-        const auto* row_positions = static_cast<const std::int32_t*>(positions.data) + first;
-        const auto* tables        = static_cast<const std::int32_t*>(cache.block_tables.data);
-        const auto* plane         = static_cast<const std::uint8_t*>(cache.indexer_pages.data);
+        const auto* row_positions   = static_cast<const std::int32_t*>(positions.data) + first;
+        const auto* table_rows_ptr  = static_cast<const std::int32_t*>(table_rows.data);
+        const auto* tables          = static_cast<const std::int32_t*>(cache.block_tables.data);
+        const auto table_stride     = static_cast<std::int32_t>(cache.block_tables.ne[0]);
+        const auto* plane           = static_cast<const std::uint8_t*>(cache.indexer_pages.data);
         auto* row_mask = static_cast<std::uint32_t*>(mask.data) + static_cast<std::int64_t>(first) * words;
         auto* row_scores = static_cast<float*>(scores.data);
         if (bisect) {
             qsa_select_kernel<kHeads><<<count, kThreads, 0, stream>>>(
-                q_rows, row_positions, static_cast<const std::int32_t*>(table_rows.data),
-                columns_per_row, first, tables, cache.block_tables.ne[0], plane, row_mask, words,
-                budget, row_scores, stride);
+                q_rows, row_positions, table_rows_ptr, columns_per_row, first, tables,
+                table_stride, plane, row_mask, words, budget, row_scores, stride);
             return;
         }
-        const dim3 grid((blocks + span - 1) / span, count);
+        const int first_seq         = first / columns_per_row;
+        const int last_seq          = (first + count - 1) / columns_per_row;
+        const int seq_stride_groups = (first_seq == last_seq) ? 0 : 1;
+        const int y_groups =
+            seq_stride_groups == 0 ? ((count + max_q_tile - 1) / max_q_tile)
+                                   : (last_seq - first_seq + 1);
+        float* ub_ptr     = use_prune ? static_cast<float*>(ub.data) : nullptr;
+        float* thresh_ptr = use_prune ? static_cast<float*>(thresh.data) : nullptr;
+        if (use_prune) {
+            const int ub_span_p = ub_span(y_groups, pages);
+            const dim3 ub_grid((pages + ub_span_p - 1) / ub_span_p, y_groups);
+            qsa_page_bounds_ub_kernel<kHeads><<<ub_grid, kScoreThreads, 0, stream>>>(
+                q_rows, row_positions, table_rows_ptr, columns_per_row, first, first_seq,
+                seq_stride_groups, tables, table_stride, plane, count, budget, ub_span_p, ub_ptr,
+                pages);
+            qsa_page_threshold_kernel<kHeads><<<count, kCutThreads, 0, stream>>>(
+                q_rows, row_positions, table_rows_ptr, columns_per_row, first, tables,
+                table_stride, plane, budget, ub_ptr, pages, thresh_ptr, row_scores, stride);
+        }
+        const int span = score_span(y_groups, blocks);
+        const dim3 grid((blocks + span - 1) / span, y_groups);
         qsa_score_kernel<kHeads><<<grid, kScoreThreads, 0, stream>>>(
-            q_rows, row_positions, static_cast<const std::int32_t*>(table_rows.data),
-            columns_per_row, first, tables, cache.block_tables.ne[0], plane, budget, span,
-            row_scores, stride);
+            q_rows, row_positions, table_rows_ptr, columns_per_row, first, first_seq,
+            seq_stride_groups, tables, table_stride, plane, count, budget, span, row_scores,
+            stride, ub_ptr, pages, thresh_ptr);
         qsa_cut_kernel<<<count, kCutThreads, 0, stream>>>(row_positions, row_mask, words, budget,
                                                          row_scores, stride);
     };
-    for (int first = 0; first < rows; first += tile) {
-        const int count = std::min(tile, rows - first);
+    for (int first = 0; first < rows;) {
+        int count = std::min(tile, rows - first);
+        if (clamp_to_seq) {
+            const int seq_end = (first / columns_per_row + 1) * columns_per_row;
+            count             = std::min(count, seq_end - first);
+        }
         switch (geometry.heads) {
         case 4: launch(std::integral_constant<int, 4>{}, first, count); break;
         case 8: launch(std::integral_constant<int, 8>{}, first, count); break;
         default: throw std::invalid_argument("qsa_indexer: unregistered indexer head count");
         }
+        first += count;
     }
 }
 

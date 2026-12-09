@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/bf16_vector.cuh"
 #include "ops/linear_attention/gated_delta_net/common.cuh"
 #include "ops/linear_attention/gated_delta_net/launch.h"
@@ -84,6 +85,8 @@ static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 
     float* state_h = ssm_state + static_cast<std::int64_t>(h_v) * kStateDim * kStateDim;
 
+    pdl::wait_for_dependencies();
+
     __align__(16) float s_tile[kDvPerWarp][kQkPerLane];
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
@@ -141,6 +144,7 @@ static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
         }
     }
 
+    pdl::trigger_dependents();
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
         store_qk_lane(s_tile[r], state_h + static_cast<std::int64_t>(dv_base + r) * kStateDim,
@@ -342,6 +346,8 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const GdnStateStorage* read_h =
         state_read + static_cast<std::int64_t>(h_v) * kStateDim * kStateDim;
 
+    pdl::wait_for_dependencies();
+
     __align__(16) float state[kDvPerWarp][kQkPerLane];
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
@@ -368,6 +374,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
                                        dv_base, lane, scale);
     }
 
+    pdl::trigger_dependents();
     GdnStateStorage* write_h = state_write + static_cast<std::int64_t>(h_v) * kStateDim * kStateDim;
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
@@ -816,7 +823,10 @@ __device__ __forceinline__ void recurrent_bf16_body(const Access& access,
                                                     const RecurrentCoordinates& coord,
                                                     std::int32_t width, std::int32_t valid) {
     if constexpr (Mode == RecurrentMode::Fold) {
-        if (valid == 0) { return; }
+        if (valid == 0) {
+            pdl::trigger_dependents();
+            return;
+        }
     }
 
     const GdnStateStorage* initial = access.state_read_base(coord);
@@ -861,6 +871,7 @@ __device__ __forceinline__ void recurrent_bf16_body(const Access& access,
         }
     }
 
+    pdl::trigger_dependents();
     if constexpr (Mode == RecurrentMode::Fold) {
         access.store_final_state(coord, state);
         access.publish_final_conv_history(coord, valid);
@@ -878,6 +889,7 @@ template <bool NormalizeInputs, bool Batched, bool Masked, ForgetGate Gate = For
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     recurrent_snapshot_kernel(SnapshotAccess<Batched, Masked, Gate> access) {
     static_assert(!Masked || Batched);
+    pdl::wait_for_dependencies();
     const RecurrentCoordinates coord = access.coordinates();
     recurrent_bf16_body<RecurrentMode::Snapshot, NormalizeInputs>(access, coord, access.width,
                                                                   access.active_columns(coord));
@@ -886,6 +898,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 template <bool Masked, ForgetGate Gate = ForgetGate::Scalar>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     recurrent_record_kernel(RecordAccess<Masked, Gate> access) {
+    pdl::wait_for_dependencies();
     const RecurrentCoordinates coord = access.coordinates();
     recurrent_bf16_body<RecurrentMode::Record, true>(access, coord, access.width,
                                                      access.active_columns(coord));
@@ -909,6 +922,8 @@ struct StashAccess {
 /// `static` for the reason recurrent_fp32_kernel gives: the Kimi delta rule includes this file.
 static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     replay_stash_kernel(const __grid_constant__ StashAccess access) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     const FoldAccess<>& records      = access.records;
     const RecurrentCoordinates coord = records.coordinates();
     const std::int32_t commit        = records.active_columns(coord);
@@ -946,6 +961,7 @@ static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 template <ForgetGate Gate = ForgetGate::Scalar>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     recurrent_fold_kernel(const __grid_constant__ FoldAccess<Gate> access) {
+    pdl::wait_for_dependencies();
     const RecurrentCoordinates coord = access.coordinates();
     recurrent_bf16_body<RecurrentMode::Fold, true>(access, coord, access.width,
                                                    access.active_columns(coord));

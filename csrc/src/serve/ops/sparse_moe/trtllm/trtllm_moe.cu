@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-#include "core/device.h"
+#include "core/pdl.cuh"
 
 #include "tensorrt_llm/kernels/cutlass_kernels/include/common.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h"
@@ -63,7 +63,7 @@ bool fused_finalize() {
 bool pdl_enabled() {
     static const bool value = [] {
         const char* raw = std::getenv("LUMENFOLD_MOE_TRTLLM_PDL");
-        return raw == nullptr || std::string(raw) != "0";
+        return pdl::pdl_supported() && (raw == nullptr || std::string(raw) != "0");
     }();
     return value;
 }
@@ -372,6 +372,8 @@ void launch(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t token
 
 __global__ void widen_vec8_kernel(const __nv_bfloat16* __restrict__ source,
                                   float* __restrict__ target, std::int64_t vec_count) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     const std::int64_t v = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (v >= vec_count) { return; }
     const std::int64_t idx = v << 3;
@@ -390,6 +392,8 @@ __global__ void widen_vec8_kernel(const __nv_bfloat16* __restrict__ source,
 
 __global__ void widen_kernel(const __nv_bfloat16* __restrict__ source, float* __restrict__ target,
                              std::int64_t count) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     const std::int64_t index = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < count) { target[index] = __bfloat162float(source[index]); }
 }
@@ -398,21 +402,43 @@ void widen(const __nv_bfloat16* source, float* target, std::int64_t count, cudaS
     if (count <= 0) { return; }
     constexpr int kThreads = 256;
     const std::int64_t vec_count = count >> 3;
+    const bool use_pdl           = pdl_enabled();
     if (vec_count > 0 && (((reinterpret_cast<std::uintptr_t>(source) |
                             reinterpret_cast<std::uintptr_t>(target)) & 15u) == 0)) {
         const int vec_threads           = vec_count <= 16384 ? 64 : kThreads;
         const std::int64_t vec_blocks = (vec_count + vec_threads - 1) / vec_threads;
-        widen_vec8_kernel<<<static_cast<unsigned>(vec_blocks), vec_threads, 0, stream>>>(
-            source, target, vec_count);
+        if (use_pdl) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(static_cast<unsigned>(vec_blocks)), dim3(vec_threads), 0, stream},
+                widen_vec8_kernel, source, target, vec_count));
+        } else {
+            widen_vec8_kernel<<<static_cast<unsigned>(vec_blocks), vec_threads, 0, stream>>>(
+                source, target, vec_count);
+            CUDA_CHECK(cudaGetLastError());
+        }
         const std::int64_t tail = count - (vec_count << 3);
         if (tail > 0) {
-            widen_kernel<<<1, kThreads, 0, stream>>>(source + (vec_count << 3),
-                                                     target + (vec_count << 3), tail);
+            if (use_pdl) {
+                CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(kThreads), 0, stream}, widen_kernel,
+                                                 source + (vec_count << 3),
+                                                 target + (vec_count << 3), tail));
+            } else {
+                widen_kernel<<<1, kThreads, 0, stream>>>(source + (vec_count << 3),
+                                                         target + (vec_count << 3), tail);
+                CUDA_CHECK(cudaGetLastError());
+            }
         }
         return;
     }
     const std::int64_t blocks = (count + kThreads - 1) / kThreads;
-    widen_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(source, target, count);
+    if (use_pdl) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(blocks)), dim3(kThreads), 0, stream}, widen_kernel,
+            source, target, count));
+    } else {
+        widen_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(source, target, count);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 // -----------------------------------------------------------------------------------------------

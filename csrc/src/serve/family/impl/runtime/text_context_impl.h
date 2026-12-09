@@ -2488,7 +2488,8 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         const Tensor column_positions =
             cache_positions.numel() == tokens ? cache_positions.view({tokens}) : cache_positions;
         ops::qsa_indexer_append(raw_keys, column_positions, table_rows, columns_per_row,
-                                indexer.key_norm, geometry, cache, s, indexer_positions);
+                                indexer.key_norm, geometry, cache, s, indexer_positions,
+                                valid_columns);
         if (!sparse) { return ops::GqaBlockMask{}; }
 
         const std::int32_t width = geometry.head_dim * geometry.heads;

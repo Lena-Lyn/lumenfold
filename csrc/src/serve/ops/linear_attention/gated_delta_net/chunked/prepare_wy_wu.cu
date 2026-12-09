@@ -1,3 +1,4 @@
+#include "core/pdl.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/chunked/prepare_wy_wu.cuh"
 
@@ -17,10 +18,11 @@ cudaError_t launch_fixed(const prepare_wy_wu_config& cfg, dim3 grid, head_map qk
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     if (err != cudaSuccess) { return err; }
 
-    kernel::prepare_wy_wu_kernel<KPanelCols, WuPanelCols, BlockWarps>
-        <<<grid, dim3(threads, 1, 1), smem_bytes, cfg.stream>>>(
-            cfg.k, cfg.v, cfg.g_in, cfg.beta, cfg.W, cfg.U, cfg.g_cumsum_out, qk_map, cfg.valid_tokens ? cfg.valid_tokens : cfg.L);
-    return cudaGetLastError();
+    return pdl::launch_dependent(
+        {grid, dim3(threads, 1, 1), static_cast<std::size_t>(smem_bytes), cfg.stream},
+        kernel::prepare_wy_wu_kernel<KPanelCols, WuPanelCols, BlockWarps>, cfg.k, cfg.v, cfg.g_in,
+        cfg.beta, cfg.W, cfg.U, cfg.g_cumsum_out, qk_map,
+        cfg.valid_tokens ? cfg.valid_tokens : cfg.L);
 }
 
 } // namespace

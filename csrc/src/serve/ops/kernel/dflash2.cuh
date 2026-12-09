@@ -345,6 +345,23 @@ __global__ void __launch_bounds__(256) dflash_hc_mean_streams_kernel(
 
 // One block per lane, one warp per candidate: a position's K edge scores in parallel, then
 // greedy argmax (T<=0 / no sampling) or top-K normalized stochastic draft draw (T>0).
+__global__ void dflash_apply_suffix_overrides_kernel(std::int32_t* __restrict__ drafts,
+                                                     float* __restrict__ draft_chosen_prob,
+                                                     const std::int32_t* __restrict__ override_tokens,
+                                                     const std::uint8_t* __restrict__ override_valid,
+                                                     std::int32_t draft_stride, std::int32_t k,
+                                                     std::int32_t batch_size) {
+    const int idx   = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+    const int total = k * batch_size;
+    if (idx >= total) { return; }
+    const int row = idx / k;
+    const int col = idx - row * k;
+    if (override_valid[idx] != 0) {
+        drafts[static_cast<std::int64_t>(row) * draft_stride + col] = override_tokens[idx];
+        if (draft_chosen_prob != nullptr) { draft_chosen_prob[idx] = 0.0F; }
+    }
+}
+
 __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                                    const std::int32_t* __restrict__ ids,
                                    const float* __restrict__ values,

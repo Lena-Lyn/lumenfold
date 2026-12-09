@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/common/token_slices.h"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
 #include "ops/linear/w8/w8_rowsplit_gemm_medium_t_splitk.cuh"
@@ -99,14 +100,15 @@ DeviceTraits device_traits() {
 }
 
 // Whether the consistent route runs the pipelined kernel (w8_rowsplit_gemm_pipelined.cuh): on
-// sm_90, where it was measured, unless LUMENFOLD_W8_PIPELINED is "0"; "1" forces it on any
-// device. Its outputs are the medium-T kernel's bits either way.
+// sm_90 and sm_120 (RTX 5090), unless LUMENFOLD_W8_PIPELINED is "0"; "1" forces it on any device.
+// Its outputs are the medium-T kernel's bits either way.
 bool pipelined_route() {
     static const int forced = [] {
         const char* raw = std::getenv("LUMENFOLD_W8_PIPELINED");
         return raw == nullptr || *raw == '\0' ? -1 : (raw[0] == '0' ? 0 : 1);
     }();
-    return forced >= 0 ? forced == 1 : device_traits().major == 9;
+    const int major = device_traits().major;
+    return forced >= 0 ? forced == 1 : (major == 9 || major == 12);
 }
 
 // Whether the consistent route may give a pipelined CTA two sets of warps over one staging of
@@ -139,9 +141,19 @@ void launch_pipelined(const __nv_bfloat16* x, const Weight& w, W8ContiguousOutpu
     }
     const dim3 grid(static_cast<unsigned>(w.n / Layout::kRowsPerCta),
                     static_cast<unsigned>((count + Columns - 1) / Columns));
-    kernel<<<grid, Layout::kThreads, Layout::kBytes, stream>>>(
-        x, static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales),
-        output, count, w.k);
+    CUDA_CHECK(pdl::launch_dependent({grid, dim3(Layout::kThreads), Layout::kBytes, stream},
+                                     kernel, x, static_cast<const std::uint8_t*>(w.qdata),
+                                     static_cast<const std::uint8_t*>(w.scales), output, count,
+                                     w.k));
+}
+
+template <int Columns, int Stages, int RowTiles, int RowGroups = 1>
+bool try_launch_pipelined(const DeviceTraits& traits, const __nv_bfloat16* x, const Weight& w,
+                          W8ContiguousOutput output, int count, cudaStream_t stream) {
+    using Layout = W8PipelinedLayout<Columns, Stages, RowTiles, RowGroups>;
+    if (Layout::kBytes > static_cast<std::size_t>(traits.smem_optin)) { return false; }
+    launch_pipelined<Columns, Stages, RowTiles, RowGroups>(x, w, output, count, stream);
+    return true;
 }
 
 } // namespace
@@ -178,33 +190,46 @@ void launch_w8_consistent(const Tensor& x, const Weight& w, Tensor& out, cudaStr
         }
         if (pipelined) {
             const auto* activations = static_cast<const __nv_bfloat16*>(input.data);
-            // From the variants' sweep on an H100 (sinfer_w8_pipelined_test bench; Qwen3-8B's W8
-            // head 151936 x 4096 and a 12288 x 4096 projection). Up to 8 columns the weights
-            // dominate: four groups in flight, the head 330 -> 229 us. From 9 to 32 columns a
-            // CTA stages more activations than codes, so where the rows give each SM four or
-            // more CTAs of 64 rows, two warp sets share one staging: the head at 16 columns
-            // 311 -> 274 us, at 32 380 -> 333. Past 32 columns the medium-T kernel stays (the
-            // head 526 us against 523 grouped, the projection 45 against 54 pipelined).
+            // SM120 has 99 KiB opt-in SMEM/CTA (vs Hopper's 228 KiB): cap stages on constrained
+            // SMEM devices so non-grouped paths stay <= ~40 KiB and run 2+ CTAs/SM concurrently.
+            const bool compact_smem = traits.major == 12 || traits.smem_optin <= 101376;
             const bool grouped = row_pairs && row_groups_allowed() && w.n % 64 == 0 &&
                                  w.n / 64 >= 4 * traits.sms &&
                                  W8PipelinedLayout<32, 2, 2, 2>::kBytes <=
                                      static_cast<std::size_t>(traits.smem_optin);
+            bool launched = false;
             if (count <= 8) {
-                if (row_pairs) { launch_pipelined<8, 4, 2>(activations, w, output, count, stream); }
-                else { launch_pipelined<8, 4, 1>(activations, w, output, count, stream); }
-                return;
+                if (row_pairs) {
+                    launched = compact_smem
+                                   ? try_launch_pipelined<8, 3, 2>(traits, activations, w, output, count, stream)
+                                   : try_launch_pipelined<8, 4, 2>(traits, activations, w, output, count, stream);
+                } else {
+                    launched = try_launch_pipelined<8, 4, 1>(traits, activations, w, output, count, stream);
+                }
+            } else if (count <= 16) {
+                if (grouped) {
+                    launched = try_launch_pipelined<16, 2, 2, 2>(traits, activations, w, output, count, stream);
+                } else if (row_pairs) {
+                    launched = compact_smem
+                                   ? try_launch_pipelined<16, 2, 2>(traits, activations, w, output, count, stream)
+                                   : try_launch_pipelined<16, 4, 2>(traits, activations, w, output, count, stream);
+                } else {
+                    launched = compact_smem
+                                   ? try_launch_pipelined<16, 3, 1>(traits, activations, w, output, count, stream)
+                                   : try_launch_pipelined<16, 4, 1>(traits, activations, w, output, count, stream);
+                }
+            } else if (count <= 32) {
+                if (grouped) {
+                    launched = try_launch_pipelined<32, 2, 2, 2>(traits, activations, w, output, count, stream);
+                } else if (row_pairs) {
+                    launched =
+                        try_launch_pipelined<32, 3, 2>(traits, activations, w, output, count, stream) ||
+                        try_launch_pipelined<32, 2, 2>(traits, activations, w, output, count, stream);
+                } else if (compact_smem) {
+                    launched = try_launch_pipelined<32, 2, 1>(traits, activations, w, output, count, stream);
+                }
             }
-            if (count <= 16) {
-                if (grouped) { launch_pipelined<16, 2, 2, 2>(activations, w, output, count, stream); }
-                else if (row_pairs) { launch_pipelined<16, 4, 2>(activations, w, output, count, stream); }
-                else { launch_pipelined<16, 4, 1>(activations, w, output, count, stream); }
-                return;
-            }
-            if (count <= 32 && (grouped || row_pairs)) {
-                if (grouped) { launch_pipelined<32, 2, 2, 2>(activations, w, output, count, stream); }
-                else { launch_pipelined<32, 3, 2>(activations, w, output, count, stream); }
-                return;
-            }
+            if (launched) { return; }
         }
         const auto launch_hidden = [&]<int Columns, int Hidden>() {
             const dim3 tiles(1, (count + Columns - 1) / Columns);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/common.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/prepare_wy_wu.cuh"
@@ -285,6 +286,7 @@ __launch_bounds__(kThreads, 1) __global__
 
     // This warp's value rows are dv0 and dv0 + 8; tile n covers key columns [8n, 8n + 8).
     const int dv0 = warp * 16 + gid;
+    pdl::wait_for_dependencies();
     float S[kStateDim / 8][4];
 #pragma unroll
     for (int n = 0; n < kStateDim / 8; ++n) {
@@ -534,6 +536,7 @@ __launch_bounds__(kThreads, 1) __global__
         issue_v(c + 1);
     }
     cp_wait<0>();
+    pdl::trigger_dependents();
 
 #pragma unroll
     for (int n = 0; n < kStateDim / 8; ++n) {

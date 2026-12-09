@@ -6,16 +6,23 @@
 #include <api/family/frontend_resources.h>
 #include <api/family/prepared_prompt.h>
 
+#include "artifact/binder.h"
 #include "artifact/reader.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8/cert_w8_head.h"
 #include "ops/linear/w8/w8_q4.h"
+#include "ops/linear/w8a8/w4fp4_plane.h"
+#include "ops/linear/w8a8/w8fp8_plane.h"
 #include "targets/qwen4exp/impl/load/bindings.h"
 #include "targets/qwen4exp/impl/variant.h"
 #include "core/device.h"
 #include "runtime/engine/kv_capacity.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace sinfer::targets::qwen4exp::detail {
@@ -66,6 +73,30 @@ std::size_t Package::extra_derived_residency_bytes(const EngineOptions& options)
     return bytes;
 }
 
+std::size_t Package::projected_derived_residency_bytes(const artifact::Binder& binder,
+                                                     const artifact::MaterializationPlan& plan) {
+    if (!ops::detail::w8fp8_plane_enabled() && !ops::detail::marlin_plane_enabled()) { return 0; }
+    const char* raw_a16 = std::getenv("LUMENFOLD_QWEN4_PREFILL_A16");
+    if (raw_a16 != nullptr && raw_a16[0] != '\0' && std::strcmp(raw_a16, "0") != 0) { return 0; }
+    std::uint64_t trunk_w8_bytes = 0;
+    for (const artifact::DeviceMaterialization& object : plan.device_objects) {
+        const auto& descriptor = binder.descriptor(object.object);
+        const auto* tensor     = std::get_if<artifact::TensorDescriptor>(&descriptor);
+        if (tensor == nullptr || tensor->format != artifact::NumericFormat::W8G32_F16S) { continue; }
+        const std::string_view name = tensor->name;
+        const bool is_layer_linear  = name.starts_with("text/layers/") || name.starts_with("mtp/");
+        const bool is_dflash_ctx =
+            name.starts_with("dflash/layers/") &&
+            (name.ends_with("/context_key") || name.ends_with("/context_value"));
+        if (is_layer_linear || is_dflash_ctx) {
+            trunk_w8_bytes += object.bytes;
+        }
+    }
+    // Prefill dense layer projections derive 1 byte/weight FP8 planes (~1.0x code bytes plus
+    // minor scale/cache overhead); DFlash W8_Q4 and CertW8 head are booked in extra_derived_residency_bytes.
+    return static_cast<std::size_t>(trunk_w8_bytes + trunk_w8_bytes / 10U);
+}
+
 Package::WeightsProfile Package::resolve_weights(const artifact::ArtifactIdentity& identity) {
     if (identity.architecture == target_key && identity.weights_id == "w8-hc-v1") {
         return WeightsProfile::W8HyperConnection;
@@ -114,8 +145,7 @@ Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptio
     // pool is created before the engine measures free memory, and that measurement happens
     // before materialisation too.
     family::ExpertCache::configure_derived_reserve(
-        targets::projected_derived_residency_bytes(binder, plan.materialization,
-                                                       Package::linear_policy) +
+        Package::projected_derived_residency_bytes(binder, plan.materialization) +
         static_cast<std::size_t>(plan.materialization.device_capacity_bytes));
     // What the pool will insist on where experts are banked, for a stage planner deciding how
     // much to offload; zero otherwise, set on every plan.
@@ -198,6 +228,9 @@ Package::create_program(const LoadedModel& model, SequencePlan&& plan, DeviceCon
     // The program captures its decode graphs at construction; the cuBLASLt route must own its
     // handle and workspace before any capture (plans themselves are host-side).
     ops::detail::bf16_cublaslt_prewarm();
+    if (ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4) {
+        (void)ops::detail::w4fp4_alpha_one();
+    }
     detail::Variant::prewarm_device_scratch(model.impl_->data.runtime.geometry);
     // Routed NVFP4 experts run on the vendored TRT-LLM runner, which picks its grouped GEMMs'
     // tactics per round width by measurement. That launches and synchronises, so it happens
@@ -221,6 +254,9 @@ Package::create_program(const LoadedModel& model, SequencePlan&& plan, DeviceCon
         (void)ops::w8_q4_prepare(df.selector_projection, device.stream);
         for (const auto& layer : df.layers) {
             (void)ops::w8_q4_prepare(layer.query_key_value, device.stream);
+            // context_key and context_value ARE invoked at T <= 64 during DFlash decode rounds
+            // (append_context_impl), and share query_key_value's Q4 tiles zero-copy via RowSplit
+            // offset lookup in w8_q4; prepare falls back cleanly only if unaligned or distinct.
             (void)ops::w8_q4_prepare(layer.context_key, device.stream);
             (void)ops::w8_q4_prepare(layer.context_value, device.stream);
             (void)ops::w8_q4_prepare(layer.attention_output, device.stream);

@@ -18,6 +18,7 @@
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/w8/w8_dispatch.h"
+#include "ops/linear/w8a8/w8a8_dispatch.h"
 
 #include <cstdint>
 #include <limits>
@@ -25,6 +26,10 @@
 #include <string>
 
 namespace sinfer::ops {
+namespace detail {
+void w8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
+                 WorkspaceArena* workspace, cudaStream_t stream);
+} // namespace detail
 namespace {
 
 std::int64_t checked_numel(const Tensor& tensor, const char* label) {
@@ -109,15 +114,17 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::q6_dispatch(x, w, out, policy, stream);
         return;
     case QType::W8G32_F16S:
-        // Marlin band (PATCHES.md #33): the vocab head and any plain W8 GEMM
-        // in the batch band run the vendored kernel straight into `out`
-        // (its row-major [T,N] result is this column-major [N,T] buffer).
-        if (detail::w8_marlin_eligible(w.n, w.k) &&
+        // Marlin band (PATCHES.md #33): A16 batches (and AllowA8 calls below the
+        // W8A8/FP8 threshold or without caller workspace) run the vendored kernel
+        // straight into `out` (its row-major [T,N] result is this column-major [N,T] buffer).
+        if (!(policy == LinearPolicy::AllowA8 &&
+              x.ne[1] >= detail::kW8A8LinearMinTokens && workspace != nullptr) &&
+            detail::w8_marlin_eligible(w.n, w.k) &&
             x.ne[1] >= detail::marlin_min_band_tokens() && x.ne[1] <= detail::marlin_fixed_m() &&
             detail::marlin_w8_run(x, w, out, stream)) {
             return;
         }
-        detail::w8_dispatch(x, w, out, policy, stream);
+        detail::w8_dispatch(x, w, out, policy, workspace, stream);
         return;
     case QType::BF16_CTRL:
         detail::bf16_dispatch(x, w, out, policy, stream);
@@ -179,6 +186,10 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::W8G32_F16S:
         (void)detail::select_w8_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_w8_launch(output_rows, input_rows, max_tokens, policy);
+        if (policy == LinearPolicy::AllowA8) {
+            return detail::w8a8_gemm_store_workspace_capacity_bytes(
+                output_rows, input_rows, max_tokens);
+        }
         return 0;
     case QType::BF16_CTRL:
         (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);

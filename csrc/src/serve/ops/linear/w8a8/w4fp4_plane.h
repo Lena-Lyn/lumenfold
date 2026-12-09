@@ -73,6 +73,10 @@ W4Fp4AtomActivations w4fp4_act_quant_atom(const Tensor& x, void* workspace, cuda
 // Device-resident 1.0f for the cutlass alpha pointer.
 const float* w4fp4_alpha_one();
 
+// Non-allocating lookup of the device-resident 1.0f for stream-capture paths;
+// returns nullptr if not yet populated.
+[[nodiscard]] const float* w4fp4_alpha_one_cached() noexcept;
+
 // Workspace bytes for the cutlass prefill path of one call: activation codes
 // + atom SF (+ the [tokens, parent_rows] BF16 staging buffer for families
 // whose outputs are split/paired after the GEMM).

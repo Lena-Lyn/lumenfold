@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/common.cuh"
 
@@ -409,6 +410,7 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16
     //
     // No __syncthreads here -- per-chunk K loader below issues one before
     // any read of g_smem / beta_smem can race the scan stores.
+    pdl::wait_for_dependencies();
     if (tid < BT) {
         const int64_t boff = (cs + tid) * H_v + h_v;
         beta_smem[tid]     = cs + tid < valid_tokens ? beta_in[boff] : 0.0f;
@@ -709,6 +711,7 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16
     }
 
     // === Phase WU-C/D: W = T_inv @ (beta * exp(g) * K), same FP32 panel path ===
+    pdl::trigger_dependents();
     __syncthreads();
 #pragma unroll
     for (int panel = 0; panel < N_WU_PANELS; ++panel) {

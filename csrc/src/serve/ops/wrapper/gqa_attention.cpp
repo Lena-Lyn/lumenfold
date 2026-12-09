@@ -811,11 +811,39 @@ void launch_cached_prompt_tiles(const Tensor& q, const Tensor& positions,
     });
 }
 
+std::int32_t small_t_max_width_for(std::int32_t q_heads, std::int32_t kv_heads,
+                                   DType cache_dtype) {
+    if (cache_dtype == DType::I8) {
+        return detail::gqa_attention_small_t_max_width(q_heads, kv_heads);
+    }
+    if (q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0) {
+        throw std::invalid_argument("gqa_attention small-T width: unsupported head geometry");
+    }
+    const std::int32_t group = q_heads / kv_heads;
+    const std::int32_t rows  = 64 / group;
+    return rows < 8 ? rows : 8;
+}
+
+detail::GqaAttentionRoute resolve_route_for(std::int32_t q_heads, std::int32_t kv_heads,
+                                          std::int32_t width, std::int32_t batch_size,
+                                          DType cache_dtype, GqaExecutionEnvelope envelope) {
+    const std::int32_t step = small_t_max_width_for(q_heads, kv_heads, cache_dtype);
+    if (width >= 1 && width <= step) { return detail::GqaAttentionRoute::SmallT; }
+    if (batch_size > 1) { return detail::GqaAttentionRoute::ChunkedSmallT; }
+    const std::uint32_t prompt_visible_keys =
+        width <= 2 * step ? kTwoChunkPromptVisibleKeys : kThreeChunkPromptVisibleKeys;
+    if (q_heads == 16 && width <= kMaximumVerifyTokens &&
+        envelope.max_visible_keys > prompt_visible_keys) {
+        return detail::GqaAttentionRoute::ChunkedSmallT;
+    }
+    return detail::GqaAttentionRoute::Prompt;
+}
+
 template <typename Launch>
 void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceArena& workspace,
                             std::int32_t kv_heads, DType cache_dtype,
                             GqaExecutionEnvelope envelope, Tensor& out, Launch&& launch) {
-    const std::int32_t step = detail::gqa_attention_small_t_max_width(q.ne[1], kv_heads);
+    const std::int32_t step = small_t_max_width_for(q.ne[1], kv_heads, cache_dtype);
     for (std::int32_t begin = 0; begin < q.ne[2]; begin += step) {
         const std::int32_t count = std::min(step, q.ne[2] - begin);
         auto chunk_scope         = workspace.scope();
@@ -836,7 +864,7 @@ void launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                             const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
                             GqaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
                             cudaStream_t stream, GqaBlockMask selection = {}) {
-    const std::int32_t step = detail::gqa_attention_small_t_max_width(q.ne[1], k.ne[1]);
+    const std::int32_t step = small_t_max_width_for(q.ne[1], k.ne[1], cache.dtype);
     for (std::int32_t begin = 0; begin < q.ne[2]; begin += step) {
         const std::int32_t count = std::min(step, q.ne[2] - begin);
         auto chunk_scope         = workspace.scope();
@@ -857,15 +885,15 @@ void launch_cached_chunked_batch_small_t(const Tensor& q, const Tensor& position
                                         GqaExecutionEnvelope envelope, WorkspaceArena& workspace,
                                         Tensor& out, cudaStream_t stream,
                                         GqaBlockMask selection = {}) {
-    const std::int32_t width  = q.ne[2];
-    const std::int32_t step   = detail::gqa_attention_small_t_max_width(q.ne[1], cache.num_kv_heads);
-    const std::int32_t count  = std::min(width, step);
-    const std::int32_t splits = detail::gqa_attention_split_capacity(
-        q.ne[0], q.ne[1], cache.num_kv_heads, count, cache.dtype, envelope);
-    SmallTWorkspace partial =
-        allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], count, splits, q.ne[3]);
-    for (std::int32_t begin = 0; begin < width; begin += count) {
-        const std::int32_t chunk = std::min(count, width - begin);
+    const std::int32_t width = q.ne[2];
+    const std::int32_t step  = small_t_max_width_for(q.ne[1], cache.num_kv_heads, cache.dtype);
+    for (std::int32_t begin = 0; begin < width; begin += step) {
+        const std::int32_t chunk = std::min(step, width - begin);
+        auto chunk_scope         = workspace.scope();
+        const std::int32_t splits = detail::gqa_attention_split_capacity(
+            q.ne[0], q.ne[1], cache.num_kv_heads, chunk, cache.dtype, envelope);
+        SmallTWorkspace partial =
+            allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], chunk, splits, q.ne[3]);
         detail::gqa_attention_cached_batch_small_t_launch(
             q, positions, valid_columns, table_rows, scale, cache, envelope, begin, chunk,
             partial.acc, partial.m, partial.l, out, stream, selection);
@@ -893,7 +921,7 @@ namespace detail {
 GqaAttentionRoute gqa_attention_resolve_route(std::int32_t q_heads, std::int32_t kv_heads,
                                               std::int32_t width, std::int32_t batch_size,
                                               GqaExecutionEnvelope envelope) {
-    const std::int32_t step = gqa_attention_small_t_max_width(q_heads, kv_heads);
+    const std::int32_t step = small_t_max_width_for(q_heads, kv_heads, DType::BF16);
     if (width >= 1 && width <= step) { return GqaAttentionRoute::SmallT; }
     if (batch_size > 1) { return GqaAttentionRoute::ChunkedSmallT; }
     const std::uint32_t prompt_visible_keys =
@@ -1014,7 +1042,7 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t head_dim, std::i
     };
     const auto exact_capacity = [&](std::int32_t width) {
         const detail::GqaAttentionRoute route =
-            detail::gqa_attention_resolve_route(q_heads, kv_heads, width, batch_size, envelope);
+            resolve_route_for(q_heads, kv_heads, width, batch_size, cache_dtype, envelope);
         if (route == detail::GqaAttentionRoute::Prompt) {
             if (cache_dtype == DType::I8) { return std::size_t{0}; }
             if (batch_size == 1 &&
@@ -1030,7 +1058,7 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t head_dim, std::i
             return exact_prompt_capacity(width);
         }
         if (route == detail::GqaAttentionRoute::SmallT) { return chunk_capacity(width); }
-        const std::int32_t step = detail::gqa_attention_small_t_max_width(q_heads, kv_heads);
+        const std::int32_t step = small_t_max_width_for(q_heads, kv_heads, cache_dtype);
         std::size_t maximum     = 0;
         for (std::int32_t begin = 0; begin < width; begin += step) {
             maximum = std::max(maximum, chunk_capacity(std::min(step, width - begin)));
@@ -1064,7 +1092,7 @@ std::size_t gqa_attention_history_workspace_capacity_bytes(std::int32_t head_dim
             ? std::min(max_width, prompt_kernel_min_columns() - 1) : max_width;
     if (batch_size == 1 && cache_dtype != DType::I8 && tiled_max >= min_width &&
         envelope.min_visible_keys < envelope.max_visible_keys &&
-        detail::gqa_attention_resolve_route(q_heads, kv_heads, tiled_max, 1,
+        resolve_route_for(q_heads, kv_heads, tiled_max, 1, cache_dtype,
             {envelope.min_visible_keys, envelope.min_visible_keys, envelope.sliding_window}) ==
             detail::GqaAttentionRoute::Prompt) {
         const int splits = detail::gqa_attention_split_capacity(head_dim, q_heads, kv_heads,
@@ -1091,7 +1119,7 @@ bool nvfp4_tuned_small_t(std::int32_t head_dim, std::int32_t q_heads, std::int32
         return false;
     }
     const auto route =
-        detail::gqa_attention_resolve_route(q_heads, kv_heads, width, batch, envelope);
+        resolve_route_for(q_heads, kv_heads, width, batch, DType::NVFP4, envelope);
     return route == detail::GqaAttentionRoute::SmallT ||
            route == detail::GqaAttentionRoute::ChunkedSmallT;
 }
@@ -1130,7 +1158,7 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
         }
         auto scope = workspace.scope();
         const auto route =
-            detail::gqa_attention_resolve_route(q.ne[1], kv_heads, width, batch, envelope);
+            resolve_route_for(q.ne[1], kv_heads, width, batch, cache.dtype, envelope);
         if (route == detail::GqaAttentionRoute::ChunkedSmallT) {
             launch_cached_chunked_batch_small_t(q, positions, valid_columns, kv_table_rows, scale,
                                                 cache, envelope, workspace, out, stream, selection);
@@ -1189,7 +1217,7 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
     }
     auto scope = workspace.scope();
     const detail::GqaAttentionRoute route =
-        detail::gqa_attention_resolve_route(q.ne[1], kv_heads, width, batch, envelope);
+        resolve_route_for(q.ne[1], kv_heads, width, batch, cache.dtype, envelope);
     if (route == detail::GqaAttentionRoute::ChunkedSmallT) {
         launch_chunked_small_t(q, k, v, positions, valid_columns, kv_table_rows, scale, cache,
                                envelope, workspace, out, stream, selection);
@@ -1280,8 +1308,8 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
             return;
         }
         auto scope = workspace.scope();
-        const auto route = detail::gqa_attention_resolve_route(q.ne[1], cache.num_kv_heads, width,
-                                                               batch, envelope);
+        const auto route = resolve_route_for(q.ne[1], cache.num_kv_heads, width,
+                                             batch, cache.dtype, envelope);
         if (route == detail::GqaAttentionRoute::ChunkedSmallT) {
             launch_cached_chunked_batch_small_t(q, positions, valid_columns, kv_table_rows, scale,
                                                 cache, envelope, workspace, out, stream, selection);
@@ -1332,7 +1360,7 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
     }
     auto scope = workspace.scope();
     const detail::GqaAttentionRoute route =
-        detail::gqa_attention_resolve_route(q.ne[1], cache.num_kv_heads, width, batch, envelope);
+        resolve_route_for(q.ne[1], cache.num_kv_heads, width, batch, cache.dtype, envelope);
     if (route == detail::GqaAttentionRoute::ChunkedSmallT) {
         launch_cached_chunked_batch_small_t(q, positions, valid_columns, kv_table_rows, scale,
                                             cache, envelope, workspace, out, stream, selection);
@@ -1382,8 +1410,8 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
             return;
         }
         auto scope = workspace.scope();
-        if (detail::gqa_attention_resolve_route(q.ne[1], cache.num_kv_heads, q.ne[2], 1,
-                                                envelope) == detail::GqaAttentionRoute::ChunkedSmallT) {
+        if (resolve_route_for(q.ne[1], cache.num_kv_heads, q.ne[2], 1, cache.dtype,
+                              envelope) == detail::GqaAttentionRoute::ChunkedSmallT) {
             launch_cached_chunked_small_t(q, positions, scale, cache, envelope, workspace, out,
                                           stream, selection);
             return;
@@ -1430,14 +1458,14 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
         return;
     }
     auto scope = workspace.scope();
-    if (detail::gqa_attention_resolve_route(q.ne[1], cache.num_kv_heads, q.ne[2], 1, envelope) ==
+    if (resolve_route_for(q.ne[1], cache.num_kv_heads, q.ne[2], 1, cache.dtype, envelope) ==
         detail::GqaAttentionRoute::ChunkedSmallT) {
         launch_cached_chunked_small_t(q, positions, scale, cache, envelope, workspace, out, stream,
                                       selection);
         return;
     }
     if (q.ne[2] >= 1 &&
-        q.ne[2] <= detail::gqa_attention_small_t_max_width(q.ne[1], cache.num_kv_heads)) {
+        q.ne[2] <= small_t_max_width_for(q.ne[1], cache.num_kv_heads, cache.dtype)) {
         const std::int32_t splits =
             detail::gqa_attention_split_capacity(q.ne[0], q.ne[1], cache.num_kv_heads, q.ne[2],
                                                  cache.dtype, envelope);
@@ -1468,7 +1496,7 @@ bool gqa_attention_packs_prompt(std::int32_t head_dim, std::int32_t q_heads,
            supported_attention_shape(head_dim, q_heads, kv_heads) &&
            optimized_decode_shape(head_dim, q_heads, kv_heads, cache_dtype) &&
            !fa3_takes_rows(head_dim, q_heads, kv_heads, cache_dtype, width, 1, {}) &&
-           detail::gqa_attention_resolve_route(q_heads, kv_heads, width, 1, envelope) ==
+           resolve_route_for(q_heads, kv_heads, width, 1, cache_dtype, envelope) ==
                detail::GqaAttentionRoute::Prompt;
 }
 

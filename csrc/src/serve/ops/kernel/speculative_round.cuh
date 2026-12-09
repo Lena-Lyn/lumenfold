@@ -800,8 +800,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
-    __shared__ float merge_val[kSamplerBlock * kSamplerFastCandidates];
-    __shared__ int merge_idx[kSamplerBlock * kSamplerFastCandidates];
+    __shared__ SamplingFallbackStorage fallback_storage;
     __shared__ int n_support;
     __shared__ int a_sh;
     __shared__ int done_sh;
@@ -829,9 +828,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
             sampling_build_truncated_small(row_logits, base, token_domain, cfg, red_val, red_idx,
                                            cand_val, cand_idx, prob, &n_support, row_drafts, i);
         } else {
-            sampling_build_truncated_block_fast(row_logits, base, token_domain, cfg, merge_val,
-                                                merge_idx, cand_val, cand_idx, prob, &n_support,
-                                                row_drafts, i);
+            sampling_build_truncated_block_fast(row_logits, base, token_domain, cfg,
+                                                &fallback_storage, cand_val, cand_idx, prob,
+                                                &n_support, row_drafts, i);
         }
         if (tid == 0 && done_sh == 0) {
             const int L = L_sh;

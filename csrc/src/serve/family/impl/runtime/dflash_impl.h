@@ -16,6 +16,8 @@
 #include "api/ops/linear_pair.h"
 #include "api/ops/linear_swiglu.h"
 #include "ops/linear/w8/cert_w8_head.h"
+#include "ops/linear/w8/w8_q4.h"
+#include "family/impl/runtime/suffix_proposer.h"
 #include "api/ops/prepare_masked_block.h"
 #include "api/ops/prepare_ragged_prefix.h"
 #include "api/ops/rmsnorm.h"
@@ -30,10 +32,21 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+namespace sinfer::ops::detail {
+
+void dflash_apply_suffix_overrides_launch(std::int32_t* drafts, float* draft_chosen_prob,
+                                          const std::int32_t* override_tokens,
+                                          const std::uint8_t* override_valid,
+                                          std::int32_t draft_stride, std::int32_t k,
+                                          std::int32_t batch_size, cudaStream_t stream);
+
+} // namespace sinfer::ops::detail
 
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS::schedule {
 namespace {
@@ -165,9 +178,116 @@ DraftDistViews acquire_draft_dist_views(const DFlashPersistentState* key, std::i
     };
 }
 
+struct SuffixRuntimeSlab {
+    static constexpr std::size_t kMaxSlots =
+        static_cast<std::size_t>(kDFlashDecodeMaximumDrafts) * kMaximumBatchColumns;
+
+    int device_id          = -1;
+    const void* key        = nullptr;
+    std::int32_t* d_tokens = nullptr;
+    std::uint8_t* d_valid  = nullptr;
+    std::int32_t* h_tokens = nullptr;
+    std::uint8_t* h_valid  = nullptr;
+    cudaEvent_t done_event      = nullptr;
+    bool has_event              = false;
+    std::size_t gpu_dirty_bytes = 0;
+    std::mutex step_mu;
+    family::detail::SuffixBatchTracker<static_cast<std::int32_t>(kMaximumBatchColumns),
+                                       static_cast<std::int32_t>(kDFlashDecodeMaximumDrafts)>
+        tracker;
+};
+
+struct SuffixRuntimeRegistry {
+    std::mutex mu;
+    std::vector<std::unique_ptr<SuffixRuntimeSlab>> entries;
+    ~SuffixRuntimeRegistry() {
+        for (const auto& entry : entries) {
+            if (!entry) { continue; }
+            int cur = -1;
+            if (cudaGetDevice(&cur) != cudaSuccess) { return; }
+            if (cur != entry->device_id && cudaSetDevice(entry->device_id) != cudaSuccess) { continue; }
+            if (entry->done_event != nullptr) { (void)cudaEventDestroy(entry->done_event); }
+            if (entry->d_tokens != nullptr) { (void)cudaFree(entry->d_tokens); }
+            if (entry->d_valid != nullptr) { (void)cudaFree(entry->d_valid); }
+            if (entry->h_tokens != nullptr) { (void)cudaFreeHost(entry->h_tokens); }
+            if (entry->h_valid != nullptr) { (void)cudaFreeHost(entry->h_valid); }
+            if (cur != entry->device_id) { (void)cudaSetDevice(cur); }
+        }
+    }
+};
+
+SuffixRuntimeRegistry& suffix_runtime_registry() {
+    // Heap-allocated intentionally so process-exit CUDA teardown cannot race ~SuffixRuntimeRegistry.
+    static SuffixRuntimeRegistry* r = new SuffixRuntimeRegistry();
+    return *r;
+}
+
+SuffixRuntimeSlab* ensure_suffix_slab(DFlashBatchContext& state, bool allocate_ok) {
+    int dev_id = 0;
+    CUDA_CHECK(cudaGetDevice(&dev_id));
+    const void* key = &state.frame;
+    auto& reg       = suffix_runtime_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (const auto& entry : reg.entries) {
+        if (entry && entry->device_id == dev_id && entry->key == key) { return entry.get(); }
+    }
+    if (!allocate_ok) { return nullptr; }
+    auto slab       = std::make_unique<SuffixRuntimeSlab>();
+    slab->device_id = dev_id;
+    slab->key       = key;
+    void* d_tok_raw = nullptr;
+    void* d_val_raw = nullptr;
+    void* h_tok_raw = nullptr;
+    void* h_val_raw = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok_raw,
+                          SuffixRuntimeSlab::kMaxSlots * sizeof(std::int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_val_raw,
+                          SuffixRuntimeSlab::kMaxSlots * sizeof(std::uint8_t)));
+    slab->d_tokens = static_cast<std::int32_t*>(d_tok_raw);
+    slab->d_valid  = static_cast<std::uint8_t*>(d_val_raw);
+    CUDA_CHECK(cudaMemsetAsync(slab->d_valid, 0, SuffixRuntimeSlab::kMaxSlots,
+                               state.execution.device.stream));
+    CUDA_CHECK(cudaHostAlloc(&h_tok_raw,
+                             SuffixRuntimeSlab::kMaxSlots * sizeof(std::int32_t),
+                             cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_val_raw,
+                             SuffixRuntimeSlab::kMaxSlots * sizeof(std::uint8_t),
+                             cudaHostAllocDefault));
+    slab->h_tokens = static_cast<std::int32_t*>(h_tok_raw);
+    slab->h_valid  = static_cast<std::uint8_t*>(h_val_raw);
+    CUDA_CHECK(cudaEventCreateWithFlags(&slab->done_event, cudaEventDisableTiming));
+    SuffixRuntimeSlab* raw = slab.get();
+    reg.entries.push_back(std::move(slab));
+    return raw;
+}
+
+inline void dflash_q4_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    if (!ops::lora_active() && ops::detail::w8_q4_launch(x, w, out, stream)) { return; }
+    ops::linear(x, w, out, stream);
+}
+
+inline void dflash_q4_linear_add(const Tensor& x, const Weight& w, Tensor& out,
+                                 WorkspaceArena& work, cudaStream_t stream) {
+    if (!ops::lora_active() && ops::detail::w8_q4_add_launch(x, w, out, stream)) { return; }
+    ops::linear_add(x, w, out, work, stream);
+}
+
+inline void dflash_q4_swiglu(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& work,
+                             cudaStream_t stream) {
+    if (!ops::lora_active() && ops::detail::w8_q4_swiglu_launch(x, w, out, stream)) { return; }
+    ops::linear_swiglu(x, w, out, work, stream);
+}
+
+inline void dflash_q4_qkv(const Tensor& x, const Weight& w, Tensor& q, Tensor& k, Tensor& v,
+                          cudaStream_t stream) {
+    if (!ops::lora_active() && ops::detail::w8_q4_qkv_launch(x, w, q, k, v, stream)) { return; }
+    ops::attn_input_proj(x, w, q, k, v, stream);
+}
+
 template <class V>
 void ensure_draft_dist_buffers(DFlashBatchContext& state) {
     if constexpr (V::supports_dflash) {
+        if (family::detail::dflash_suffix_spec_enabled()) { (void)ensure_suffix_slab(state, true); }
         const auto& cfg = state.execution.model.geometry.dflash;
         if (!cfg.has_selector() || !dflash_selector_enabled() || !dflash_sampled_drafts_enabled() ||
             cfg.selector_top_k <= 0) {
@@ -296,9 +416,9 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
         const auto context_roots =
             workspace_recipe::dflash_context(state.execution.work, columns, config);
         Tensor projected = context_roots.projected;
-        ops::linear(features.view({config.feature_rows, columns}),
-                    state.execution.model.dflash->feature_projection, projected,
-                    state.execution.device.stream);
+        dflash_q4_linear(features.view({config.feature_rows, columns}),
+                         state.execution.model.dflash->feature_projection, projected,
+                         state.execution.device.stream);
         Tensor context = context_roots.normalized;
         ops::rmsnorm(projected, state.execution.model.dflash->context_norm, config.rms_epsilon,
                      false, context, state.execution.device.stream);
@@ -324,14 +444,19 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                 layer_roots.value.view({config.head_dim, config.kv_heads, layer_columns});
             Tensor key_flat   = key_raw.view({config.kv_size(), layer_columns});
             Tensor value_flat = value.view({config.kv_size(), layer_columns});
-            if (config.kv_size() == 1024 && (config.hidden == 5120 ||
-                (config.hidden == 2048 && config.query_size() == 4096))) {
-                ops::linear_pair(layer_context, weight.context_key, weight.context_value, key_flat,
-                                 value_flat, state.execution.device.stream);
-            } else {
-                ops::linear_projections(layer_context, {{weight.context_key, key_flat},
-                                                        {weight.context_value, value_flat}},
-                                        nullptr, state.execution.device.stream);
+            if (ops::lora_active() ||
+                !ops::detail::w8_q4_pair_launch(layer_context, weight.context_key,
+                                                weight.context_value, key_flat, value_flat,
+                                                state.execution.device.stream)) {
+                if (config.kv_size() == 1024 && (config.hidden == 5120 ||
+                    (config.hidden == 2048 && config.query_size() == 4096))) {
+                    ops::linear_pair(layer_context, weight.context_key, weight.context_value, key_flat,
+                                     value_flat, state.execution.device.stream);
+                } else {
+                    ops::linear_projections(layer_context, {{weight.context_key, key_flat},
+                                                            {weight.context_value, value_flat}},
+                                            nullptr, state.execution.device.stream);
+                }
             }
             Tensor key = layer_roots.key.view({config.head_dim, config.kv_heads, layer_columns});
             ops::rmsnorm(key_raw, weight.key_norm, config.rms_epsilon, false, key,
@@ -416,8 +541,8 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                 // convolution, its weights made from those same normed rows.
                 Tensor attention_input = roots.hidden;
                 if (config.has_conv()) {
-                    ops::linear(roots.hidden, weight.attention_conv_projection, conv.dynamic,
-                                state.execution.device.stream);
+                    dflash_q4_linear(roots.hidden, weight.attention_conv_projection, conv.dynamic,
+                                     state.execution.device.stream);
                     ops::dflash_conv(roots.hidden, conv.dynamic, weight.attention_conv_base, 0,
                                      width, nullptr, conv.convolved,
                                      state.execution.device.stream);
@@ -430,8 +555,8 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                 Tensor query_flat = query_raw.view({config.query_size(), columns});
                 Tensor key_flat   = key_raw.view({config.kv_size(), columns});
                 Tensor value_flat = value.view({config.kv_size(), columns});
-                ops::attn_input_proj(attention_input, weight.query_key_value, query_flat, key_flat,
-                                     value_flat, state.execution.device.stream);
+                dflash_q4_qkv(attention_input, weight.query_key_value, query_flat, key_flat,
+                              value_flat, state.execution.device.stream);
                 Tensor query = roots.query.view({config.head_dim, config.query_heads, columns});
                 Tensor key   = roots.key.view({config.head_dim, config.kv_heads, columns});
                 ops::rmsnorm(query_raw, weight.query_norm, config.rms_epsilon, false, query,
@@ -464,15 +589,15 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                 if (config.has_conv()) {
                     // The sublayer's output reaches the residual stream through the same
                     // convolution's second stage.
-                    ops::linear(roots.attention.view({config.query_size(), columns}),
-                                weight.attention_output, conv.projected,
-                                state.execution.device.stream);
+                    dflash_q4_linear(roots.attention.view({config.query_size(), columns}),
+                                     weight.attention_output, conv.projected,
+                                     state.execution.device.stream);
                     ops::dflash_conv(conv.projected, conv.dynamic, weight.attention_conv_base, 1,
                                      width, &residual, residual, state.execution.device.stream);
                 } else {
-                    ops::linear_add(roots.attention.view({config.query_size(), columns}),
-                                    weight.attention_output, residual, state.execution.work,
-                                    state.execution.device.stream);
+                    dflash_q4_linear_add(roots.attention.view({config.query_size(), columns}),
+                                         weight.attention_output, residual, state.execution.work,
+                                         state.execution.device.stream);
                 }
             }
             {
@@ -482,21 +607,21 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                 ops::rmsnorm(residual, weight.post_attention_norm, config.rms_epsilon, false,
                              roots.hidden, state.execution.device.stream);
                 if (config.has_conv()) {
-                    ops::linear(roots.hidden, weight.mlp_conv_projection, conv.dynamic,
-                                state.execution.device.stream);
+                    dflash_q4_linear(roots.hidden, weight.mlp_conv_projection, conv.dynamic,
+                                     state.execution.device.stream);
                     ops::dflash_conv(roots.hidden, conv.dynamic, weight.mlp_conv_base, 0, width,
                                      nullptr, conv.convolved, state.execution.device.stream);
-                    ops::linear_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
-                                       state.execution.work, state.execution.device.stream);
-                    ops::linear(roots.intermediate, weight.down, conv.projected,
-                                state.execution.device.stream);
+                    dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
+                                     state.execution.work, state.execution.device.stream);
+                    dflash_q4_linear(roots.intermediate, weight.down, conv.projected,
+                                     state.execution.device.stream);
                     ops::dflash_conv(conv.projected, conv.dynamic, weight.mlp_conv_base, 1, width,
                                      &residual, residual, state.execution.device.stream);
                 } else {
-                    ops::linear_swiglu(roots.hidden, weight.gate_up, roots.intermediate,
-                                       state.execution.work, state.execution.device.stream);
-                    ops::linear_add(roots.intermediate, weight.down, residual,
-                                    state.execution.work, state.execution.device.stream);
+                    dflash_q4_swiglu(roots.hidden, weight.gate_up, roots.intermediate,
+                                     state.execution.work, state.execution.device.stream);
+                    dflash_q4_linear_add(roots.intermediate, weight.down, residual,
+                                         state.execution.work, state.execution.device.stream);
                 }
             }
         }
@@ -546,8 +671,8 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                         state.execution.model.optimized_proposal->token_ids.data),
                     state.execution.model.geometry.draft_vocab, state.execution.device.stream);
             }
-            ops::linear(proposal_hidden, state.execution.model.dflash->selector_projection,
-                        selector.hidden, state.execution.device.stream);
+            dflash_q4_linear(proposal_hidden, state.execution.model.dflash->selector_projection,
+                             selector.hidden, state.execution.device.stream);
             DraftDistViews dist{};
             if (dflash_sampled_drafts_enabled() && out_dist_ids != nullptr && out_dist_probs != nullptr &&
                 out_chosen_prob != nullptr && frame.sampling != nullptr) {
@@ -704,6 +829,18 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 draft_dist_probs  = Tensor{};
                 draft_chosen_prob = Tensor{};
             }
+            if (k > 0 && family::detail::dflash_suffix_spec_enabled()) {
+                if (const SuffixRuntimeSlab* suffix = ensure_suffix_slab(state, false)) {
+                    ops::detail::dflash_apply_suffix_overrides_launch(
+                        static_cast<std::int32_t*>(drafts.data),
+                        draft_chosen_prob.data != nullptr
+                            ? static_cast<float*>(draft_chosen_prob.data)
+                            : nullptr,
+                        suffix->d_tokens, suffix->d_valid,
+                        static_cast<std::int32_t>(drafts.nb[1] / sizeof(std::int32_t)),
+                        static_cast<std::int32_t>(k), batch_size, stream);
+                }
+            }
             // frame.sampling: the reply-phase draft cut (speculative_prepare_verify_ids).
             ops::speculative_prepare_verify_ids(anchors, drafts, extents, verify_ids, stream, frame.sampling);
         }
@@ -801,8 +938,121 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                          DFlashEnvelopes envelopes, ops::GqaExecutionEnvelope target_envelope,
                          DecodeGraphExecutable* executable) {
     ensure_draft_dist_buffers<Variant>(state);
+    const auto& stage        = state.execution.stage;
+    const bool primary_stage = !stage.features || stage.first == 0;
+    SuffixRuntimeSlab* suffix =
+        (primary_stage && family::detail::dflash_suffix_spec_enabled())
+            ? ensure_suffix_slab(state, true)
+            : nullptr;
+    if (suffix != nullptr && batch_size > 0 &&
+        batch_size <= static_cast<std::int32_t>(kMaximumBatchColumns) &&
+        k <= kDFlashDecodeMaximumDrafts) {
+        std::lock_guard<std::mutex> slab_lock(suffix->step_mu);
+        bool host_idle = true;
+        if (suffix->has_event) {
+            const cudaError_t q = cudaEventQuery(suffix->done_event);
+            if (q == cudaSuccess) {
+                suffix->has_event = false;
+                suffix->tracker.commit_previous_egress(
+                    state.host_egress.licensed_counts.data(),
+                    state.host_egress.licensed_tokens.data());
+            } else {
+                if (q != cudaErrorNotReady) {
+                    (void)cudaGetLastError();
+                    suffix->has_event = false;
+                }
+                host_idle = false;
+                suffix->tracker.cancel_pending();
+                if (suffix->gpu_dirty_bytes > 0) {
+                    CUDA_CHECK(cudaMemsetAsync(suffix->d_valid, 0, suffix->gpu_dirty_bytes,
+                                               state.execution.device.stream));
+                    suffix->gpu_dirty_bytes = 0;
+                }
+            }
+        }
+        if (host_idle) {
+            bool any_real_row = false;
+            for (std::int32_t r = 0; r < batch_size; ++r) {
+                if (state.host_ingress.execution_frontiers[static_cast<std::size_t>(r)] > 0) {
+                    any_real_row = true;
+                    break;
+                }
+            }
+            if (any_real_row) {
+                const auto& sampling     = state.host_ingress.sampling;
+                const auto is_suppressed = [&](std::int32_t row, std::int32_t /*col*/,
+                                               std::int32_t tok) -> bool {
+                    const ops::SamplingConfig& cfg = sampling[static_cast<std::size_t>(row)];
+                    const int nsup                 = std::max(
+                        0, std::min<int>(cfg.suppressed_count, ops::SamplingConfig::kMaxSuppressed));
+                    for (int s = 0; s < nsup; ++s) {
+                        if (cfg.suppressed[s] == tok) { return true; }
+                    }
+                    return false;
+                };
+                const bool any_override = suffix->tracker.prepare_round(
+                    batch_size, static_cast<std::int32_t>(k), state.host_ingress.lanes.data(),
+                    state.host_ingress.execution_frontiers.data(),
+                    state.host_ingress.context_frontiers.data(),
+                    state.host_ingress.anchors.data(), state.host_ingress.proposal_extents.data(),
+                    family::detail::dflash_suffix_min_match(), is_suppressed, suffix->h_tokens,
+                    suffix->h_valid);
+                if (k > 0) {
+                    const std::size_t count =
+                        static_cast<std::size_t>(k) * static_cast<std::size_t>(batch_size);
+                    if (any_override) {
+                        CUDA_CHECK(cudaMemcpyAsync(suffix->d_tokens, suffix->h_tokens,
+                                                   count * sizeof(std::int32_t),
+                                                   cudaMemcpyHostToDevice,
+                                                   state.execution.device.stream));
+                        CUDA_CHECK(cudaMemcpyAsync(suffix->d_valid, suffix->h_valid,
+                                                   count * sizeof(std::uint8_t),
+                                                   cudaMemcpyHostToDevice,
+                                                   state.execution.device.stream));
+                        if (suffix->gpu_dirty_bytes > count) {
+                            CUDA_CHECK(cudaMemsetAsync(suffix->d_valid + count, 0,
+                                                       suffix->gpu_dirty_bytes - count,
+                                                       state.execution.device.stream));
+                        }
+                        suffix->gpu_dirty_bytes = count;
+                    } else if (suffix->gpu_dirty_bytes > 0) {
+                        CUDA_CHECK(cudaMemsetAsync(suffix->d_valid, 0, suffix->gpu_dirty_bytes,
+                                                   state.execution.device.stream));
+                        suffix->gpu_dirty_bytes = 0;
+                    }
+                } else if (suffix->gpu_dirty_bytes > 0) {
+                    CUDA_CHECK(cudaMemsetAsync(suffix->d_valid, 0, suffix->gpu_dirty_bytes,
+                                               state.execution.device.stream));
+                    suffix->gpu_dirty_bytes = 0;
+                }
+            } else {
+                suffix->tracker.cancel_pending();
+                if (suffix->gpu_dirty_bytes > 0) {
+                    CUDA_CHECK(cudaMemsetAsync(suffix->d_valid, 0, suffix->gpu_dirty_bytes,
+                                               state.execution.device.stream));
+                    suffix->gpu_dirty_bytes = 0;
+                }
+            }
+        }
+    }
     auto body = dflash_decode_batch_body(state, batch_size, k, envelopes, target_envelope);
     run_prepared(state, executable, body);
+    if (suffix != nullptr && batch_size > 0 &&
+        batch_size <= static_cast<std::int32_t>(kMaximumBatchColumns) &&
+        k <= kDFlashDecodeMaximumDrafts) {
+        std::lock_guard<std::mutex> slab_lock(suffix->step_mu);
+        bool any_real_row = false;
+        for (std::int32_t r = 0; r < batch_size; ++r) {
+            if (state.host_ingress.execution_frontiers[static_cast<std::size_t>(r)] > 0) {
+                any_real_row = true;
+                break;
+            }
+        }
+        if (any_real_row) {
+            CUDA_CHECK(cudaEventRecord(suffix->done_event, state.execution.device.stream));
+            suffix->has_event = true;
+        }
+    }
 }
 
 void dflash_pipeline_propose(DFlashBatchContext& state, std::int32_t batch_size, std::uint32_t k,

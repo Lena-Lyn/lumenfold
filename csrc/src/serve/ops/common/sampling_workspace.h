@@ -21,11 +21,13 @@ inline constexpr int kSamplerTileItems           = 256;
 inline constexpr int kSamplerItemsPerThread      = 2;
 inline constexpr int kSamplerPartialTileItems    = kSamplerBlock * kSamplerItemsPerThread;
 inline constexpr int kSamplerGroupBlock          = 256;
-inline constexpr int kSamplerGroupItemsPerThread = 2;
+inline constexpr int kSamplerGroupItemsPerThread = 8;
 inline constexpr int kSamplerGroupTileItems      = kSamplerGroupBlock * kSamplerGroupItemsPerThread;
-inline constexpr int kSamplerPartialsPerGroup    = 25;
-inline constexpr int kSamplerFastCandidates      = 20;
+inline constexpr int kSamplerPartialsPerGroup    = 32;
+inline constexpr int kSamplerFastCandidates      = 64;
 inline constexpr int kSamplerCandidateCap        = kSamplerFastCandidates;
+static_assert(kSamplerFastCandidates < kSamplerPartialTileItems,
+              "streaming fallback sort tile must hold previous top-K candidates plus new tokens");
 // Vocabulary items one greedy CTA scans. A greedy row needs only its maximum, so it
 // is read in a few wide chunks with 16-byte loads rather than in 512-item candidate
 // tiles; each chunk's maximum lands in that row's partial-key slots.

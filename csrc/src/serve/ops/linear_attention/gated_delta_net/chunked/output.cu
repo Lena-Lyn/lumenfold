@@ -1,6 +1,7 @@
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/chunked/output.cuh"
 #include "core/device.h"
+#include "core/pdl.cuh"
 
 namespace sinfer::ops::detail::gated_delta_net::chunked {
 namespace {
@@ -19,10 +20,10 @@ cudaError_t launch_fixed(const chunk_output_config& cfg, dim3 grid, head_map qk_
 
     const dim3 block(kernel::THREADS, 1, 1);
 
-    kernel::output_kernel<MULTI_JOB><<<grid, block, smem_bytes, cfg.stream>>>(
-        cfg.q, cfg.k, cfg.v_new, cfg.g_cumsum, cfg.h_chunk, cfg.attn_out, qk_map, cfg.scale,
-        chunks, cfg.valid_tokens ? cfg.valid_tokens : cfg.L);
-    return cudaGetLastError();
+    return pdl::launch_dependent(
+        {grid, block, static_cast<std::size_t>(smem_bytes), cfg.stream},
+        kernel::output_kernel<MULTI_JOB>, cfg.q, cfg.k, cfg.v_new, cfg.g_cumsum, cfg.h_chunk,
+        cfg.attn_out, qk_map, cfg.scale, chunks, cfg.valid_tokens ? cfg.valid_tokens : cfg.L);
 }
 
 } // namespace

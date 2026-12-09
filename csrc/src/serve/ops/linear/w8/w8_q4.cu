@@ -1,5 +1,5 @@
 // Adapted from invergent-ai/surogate (Apache-2.0):
-// 4-bit q4_tile copies of W8G32_F16S row-split weights for DFlash2 drafter decode/verify widths (T <= 8).
+// 4-bit q4_tile copies of W8G32_F16S row-split weights for DFlash2 drafter decode/verify widths (T <= 64).
 
 #include "ops/linear/w8/w8_q4.h"
 
@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <type_traits>
 
 namespace sinfer::ops {
 namespace {
@@ -99,24 +100,48 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0F + expf(-x));
 }
 
-// 4 warps per 16-row block, splitting k across warps with fixed-order SMEM reduction.
+constexpr std::int32_t kW8Q4MaxTokens = 64;
+
+template <int Groups>
 __global__ void __launch_bounds__(128)
     w8_q4_gemm_kernel(const std::uint8_t* __restrict__ tiles, std::int32_t n, std::int32_t k,
                       std::int32_t ebias, const __nv_bfloat16* __restrict__ x,
-                      std::int32_t tokens, __nv_bfloat16* __restrict__ out) {
+                      std::int32_t tokens, __nv_bfloat16* __restrict__ out0,
+                      __nv_bfloat16* __restrict__ out1, __nv_bfloat16* __restrict__ out2,
+                      std::int32_t split1, std::int32_t split2, bool accumulate) {
     pdl::wait_for_dependencies();
     const int rb = static_cast<int>(blockIdx.x);
-    if (rb * 16 >= n) { return; }
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5, lane = tid & 31;
-    const int gid = lane >> 2, lid = lane & 3;
-    const int k_tiles       = k / 64;
-    const bool x_valid      = gid < tokens;
-    const auto* x_row =
-        reinterpret_cast<const unsigned*>(x + static_cast<std::int64_t>(x_valid ? gid : 0) * k);
-    const std::uint8_t* rb_tiles = tiles + static_cast<std::int64_t>(rb) * k_tiles * q4::kTile;
+    if (rb * 16 >= n) {
+        pdl::trigger_dependents();
+        return;
+    }
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int gid     = lane >> 2;
+    const int lid     = lane & 3;
+    const int k_tiles = k / 64;
+    const std::uint8_t* rb_tiles =
+        tiles + static_cast<std::int64_t>(rb) * k_tiles * q4::kTile;
 
-    float c0 = 0.0F, c1 = 0.0F, c2 = 0.0F, c3 = 0.0F;
+    const unsigned* x_rows[Groups];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        const int tok = g * 8 + gid;
+        x_rows[g]     = (tok < tokens)
+                            ? reinterpret_cast<const unsigned*>(x + static_cast<std::int64_t>(tok) * k)
+                            : nullptr;
+    }
+
+    float c[Groups][4];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        c[g][0] = 0.0F;
+        c[g][1] = 0.0F;
+        c[g][2] = 0.0F;
+        c[g][3] = 0.0F;
+    }
+
     for (int t = warp; t < k_tiles; t += 4) {
         const std::uint8_t* tile = rb_tiles + static_cast<std::int64_t>(t) * q4::kTile;
         const uint4 codes        = __ldg(reinterpret_cast<const uint4*>(tile + lane * 16));
@@ -129,67 +154,122 @@ __global__ void __launch_bounds__(128)
             const unsigned word = q4::word_of(codes, s);
             const unsigned lo   = q4::scale_pair((slo >> (8 * s)) & 0xffU, ebias);
             const unsigned hi   = q4::scale_pair((shi >> (8 * s)) & 0xffU, ebias);
-            const int k0        = t * 64 + s * 16 + 2 * lid;
-            const unsigned b0   = x_valid ? x_row[k0 / 2] : 0U;
-            const unsigned b1   = x_valid ? x_row[(k0 + 8) / 2] : 0U;
             const unsigned a0   = q4::decode_pair(word, 0, lo);
             const unsigned a1   = q4::decode_pair(word, 1, hi);
             const unsigned a2   = q4::decode_pair(word, 2, lo);
             const unsigned a3   = q4::decode_pair(word, 3, hi);
-            mma_bf16(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+            const int k0        = t * 64 + s * 16 + 2 * lid;
+            const int i0        = k0 / 2;
+            const int i1        = (k0 + 8) / 2;
+#pragma unroll
+            for (int g = 0; g < Groups; ++g) {
+                const unsigned* xr = x_rows[g];
+                const unsigned b0  = xr != nullptr ? __ldg(&xr[i0]) : 0U;
+                const unsigned b1  = xr != nullptr ? __ldg(&xr[i1]) : 0U;
+                mma_bf16(c[g][0], c[g][1], c[g][2], c[g][3], a0, a1, a2, a3, b0, b1);
+            }
         }
     }
 
-    __shared__ float ws[3][16][8];
+    __shared__ float ws[3][16][Groups * 8];
     if (warp > 0) {
-        ws[warp - 1][gid][2 * lid]     = c0;
-        ws[warp - 1][gid][2 * lid + 1] = c1;
-        ws[warp - 1][gid + 8][2 * lid]     = c2;
-        ws[warp - 1][gid + 8][2 * lid + 1] = c3;
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            const int cb                            = g * 8;
+            ws[warp - 1][gid][cb + 2 * lid]         = c[g][0];
+            ws[warp - 1][gid][cb + 2 * lid + 1]     = c[g][1];
+            ws[warp - 1][gid + 8][cb + 2 * lid]     = c[g][2];
+            ws[warp - 1][gid + 8][cb + 2 * lid + 1] = c[g][3];
+        }
     }
     __syncthreads();
     if (warp == 0) {
-        for (int w = 0; w < 3; ++w) {
-            c0 += ws[w][gid][2 * lid];
-            c1 += ws[w][gid][2 * lid + 1];
-            c2 += ws[w][gid + 8][2 * lid];
-            c3 += ws[w][gid + 8][2 * lid + 1];
+        const int row_base     = rb * 16;
+        __nv_bfloat16* dst     = out0;
+        std::int32_t dst_rows  = split1;
+        std::int32_t local_off = 0;
+        if (row_base >= split2) {
+            dst       = out2;
+            dst_rows  = n - split2;
+            local_off = split2;
+        } else if (row_base >= split1) {
+            dst       = out1;
+            dst_rows  = split2 - split1;
+            local_off = split1;
         }
-        const int row0 = rb * 16 + gid, row1 = row0 + 8, t0 = 2 * lid, t1 = t0 + 1;
-        if (t0 < tokens) {
-            out[static_cast<std::int64_t>(t0) * n + row0] = __float2bfloat16_rn(c0);
-            out[static_cast<std::int64_t>(t0) * n + row1] = __float2bfloat16_rn(c2);
-        }
-        if (t1 < tokens) {
-            out[static_cast<std::int64_t>(t1) * n + row0] = __float2bfloat16_rn(c1);
-            out[static_cast<std::int64_t>(t1) * n + row1] = __float2bfloat16_rn(c3);
+        const int row0 = (row_base - local_off) + gid;
+        const int row1 = row0 + 8;
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            const int cb = g * 8;
+            float s0 = c[g][0], s1 = c[g][1], s2 = c[g][2], s3 = c[g][3];
+#pragma unroll
+            for (int w = 0; w < 3; ++w) {
+                s0 += ws[w][gid][cb + 2 * lid];
+                s1 += ws[w][gid][cb + 2 * lid + 1];
+                s2 += ws[w][gid + 8][cb + 2 * lid];
+                s3 += ws[w][gid + 8][cb + 2 * lid + 1];
+            }
+            const auto store_elem = [&](std::int32_t t_idx, std::int32_t r_idx, float v) {
+                const std::int64_t idx = static_cast<std::int64_t>(t_idx) * dst_rows + r_idx;
+                if (accumulate) { v += __bfloat162float(dst[idx]); }
+                dst[idx] = __float2bfloat16_rn(v);
+            };
+            const int t0 = g * 8 + 2 * lid, t1 = t0 + 1;
+            if (t0 < tokens) {
+                store_elem(t0, row0, s0);
+                store_elem(t0, row1, s2);
+            }
+            if (t1 < tokens) {
+                store_elem(t1, row0, s1);
+                store_elem(t1, row1, s3);
+            }
         }
     }
     pdl::trigger_dependents();
 }
 
 // Fused gate_up SwiGLU kernel: 4 warps compute gate block rb, 4 warps compute up block rb + half/16.
+template <int Groups>
 __global__ void __launch_bounds__(256)
     w8_q4_swiglu_kernel(const std::uint8_t* __restrict__ tiles, std::int32_t half_rows,
                         std::int32_t k, std::int32_t ebias, const __nv_bfloat16* __restrict__ x,
                         std::int32_t tokens, __nv_bfloat16* __restrict__ out) {
     pdl::wait_for_dependencies();
     const int rb = static_cast<int>(blockIdx.x);
-    if (rb * 16 >= half_rows) { return; }
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int role = tid >> 7;        // 0 = gate, 1 = up
-    const int warp = (tid >> 5) & 3;  // 0..3 K-split
-    const int lane = tid & 31;
-    const int gid  = lane >> 2, lid = lane & 3;
-    const int k_tiles        = k / 64;
-    const int row_block      = role == 0 ? rb : (rb + half_rows / 16);
-    const bool x_valid       = gid < tokens;
-    const auto* x_row        =
-        reinterpret_cast<const unsigned*>(x + static_cast<std::int64_t>(x_valid ? gid : 0) * k);
+    if (rb * 16 >= half_rows) {
+        pdl::trigger_dependents();
+        return;
+    }
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int role      = tid >> 7;       // 0 = gate, 1 = up
+    const int warp      = (tid >> 5) & 3; // 0..3 K-split
+    const int lane      = tid & 31;
+    const int gid       = lane >> 2;
+    const int lid       = lane & 3;
+    const int k_tiles   = k / 64;
+    const int row_block = role == 0 ? rb : (rb + half_rows / 16);
     const std::uint8_t* rb_tiles =
         tiles + static_cast<std::int64_t>(row_block) * k_tiles * q4::kTile;
 
-    float c0 = 0.0F, c1 = 0.0F, c2 = 0.0F, c3 = 0.0F;
+    const unsigned* x_rows[Groups];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        const int tok = g * 8 + gid;
+        x_rows[g]     = (tok < tokens)
+                            ? reinterpret_cast<const unsigned*>(x + static_cast<std::int64_t>(tok) * k)
+                            : nullptr;
+    }
+
+    float c[Groups][4];
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        c[g][0] = 0.0F;
+        c[g][1] = 0.0F;
+        c[g][2] = 0.0F;
+        c[g][3] = 0.0F;
+    }
+
     for (int t = warp; t < k_tiles; t += 4) {
         const std::uint8_t* tile = rb_tiles + static_cast<std::int64_t>(t) * q4::kTile;
         const uint4 codes        = __ldg(reinterpret_cast<const uint4*>(tile + lane * 16));
@@ -202,51 +282,76 @@ __global__ void __launch_bounds__(256)
             const unsigned word = q4::word_of(codes, s);
             const unsigned lo   = q4::scale_pair((slo >> (8 * s)) & 0xffU, ebias);
             const unsigned hi   = q4::scale_pair((shi >> (8 * s)) & 0xffU, ebias);
-            const int k0        = t * 64 + s * 16 + 2 * lid;
-            const unsigned b0   = x_valid ? x_row[k0 / 2] : 0U;
-            const unsigned b1   = x_valid ? x_row[(k0 + 8) / 2] : 0U;
             const unsigned a0   = q4::decode_pair(word, 0, lo);
             const unsigned a1   = q4::decode_pair(word, 1, hi);
             const unsigned a2   = q4::decode_pair(word, 2, lo);
             const unsigned a3   = q4::decode_pair(word, 3, hi);
-            mma_bf16(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+            const int k0        = t * 64 + s * 16 + 2 * lid;
+            const int i0        = k0 / 2;
+            const int i1        = (k0 + 8) / 2;
+#pragma unroll
+            for (int g = 0; g < Groups; ++g) {
+                const unsigned* xr = x_rows[g];
+                const unsigned b0  = xr != nullptr ? __ldg(&xr[i0]) : 0U;
+                const unsigned b1  = xr != nullptr ? __ldg(&xr[i1]) : 0U;
+                mma_bf16(c[g][0], c[g][1], c[g][2], c[g][3], a0, a1, a2, a3, b0, b1);
+            }
         }
     }
 
-    __shared__ float ws[2][4][16][8];
-    ws[role][warp][gid][2 * lid]         = c0;
-    ws[role][warp][gid][2 * lid + 1]     = c1;
-    ws[role][warp][gid + 8][2 * lid]     = c2;
-    ws[role][warp][gid + 8][2 * lid + 1] = c3;
-    __syncthreads();
-    if (role == 0 && warp == 0) {
-        const auto finish_acc = [&](int r, int col, float& g, float& u) {
-            g = ws[0][0][r][col] + ws[0][1][r][col] + ws[0][2][r][col] + ws[0][3][r][col];
-            u = ws[1][0][r][col] + ws[1][1][r][col] + ws[1][2][r][col] + ws[1][3][r][col];
-        };
-        const int row0 = rb * 16 + gid, row1 = row0 + 8, t0 = 2 * lid, t1 = t0 + 1;
-        if (t0 < tokens) {
-            float g0, u0, g1, u1;
-            finish_acc(gid, t0, g0, u0);
-            finish_acc(gid + 8, t0, g1, u1);
-            out[static_cast<std::int64_t>(t0) * half_rows + row0] = __float2bfloat16_rn(silu_f32(g0) * u0);
-            out[static_cast<std::int64_t>(t0) * half_rows + row1] = __float2bfloat16_rn(silu_f32(g1) * u1);
+    constexpr int kChunk = Groups <= 4 ? Groups : 4;
+    __shared__ float ws[2][4][16][kChunk * 8];
+    for (int g_base = 0; g_base < Groups; g_base += kChunk) {
+        if (g_base > 0) { __syncthreads(); }
+        const int g_count = (Groups - g_base < kChunk) ? (Groups - g_base) : kChunk;
+        for (int dg = 0; dg < g_count; ++dg) {
+            const int g  = g_base + dg;
+            const int cb = dg * 8;
+            ws[role][warp][gid][cb + 2 * lid]         = c[g][0];
+            ws[role][warp][gid][cb + 2 * lid + 1]     = c[g][1];
+            ws[role][warp][gid + 8][cb + 2 * lid]     = c[g][2];
+            ws[role][warp][gid + 8][cb + 2 * lid + 1] = c[g][3];
         }
-        if (t1 < tokens) {
-            float g0, u0, g1, u1;
-            finish_acc(gid, t1, g0, u0);
-            finish_acc(gid + 8, t1, g1, u1);
-            out[static_cast<std::int64_t>(t1) * half_rows + row0] = __float2bfloat16_rn(silu_f32(g0) * u0);
-            out[static_cast<std::int64_t>(t1) * half_rows + row1] = __float2bfloat16_rn(silu_f32(g1) * u1);
+        __syncthreads();
+        if (role == 0 && warp == 0) {
+            const auto finish_acc = [&](int r, int col, float& gv, float& uv) {
+                gv = ws[0][0][r][col] + ws[0][1][r][col] + ws[0][2][r][col] + ws[0][3][r][col];
+                uv = ws[1][0][r][col] + ws[1][1][r][col] + ws[1][2][r][col] + ws[1][3][r][col];
+            };
+            const int row0 = rb * 16 + gid, row1 = row0 + 8;
+            for (int dg = 0; dg < g_count; ++dg) {
+                const int g      = g_base + dg;
+                const int t0     = g * 8 + 2 * lid;
+                const int t1     = t0 + 1;
+                const int c0_col = dg * 8 + 2 * lid;
+                const int c1_col = c0_col + 1;
+                if (t0 < tokens) {
+                    float g0, u0, g1, u1;
+                    finish_acc(gid, c0_col, g0, u0);
+                    finish_acc(gid + 8, c0_col, g1, u1);
+                    out[static_cast<std::int64_t>(t0) * half_rows + row0] =
+                        __float2bfloat16_rn(silu_f32(g0) * u0);
+                    out[static_cast<std::int64_t>(t0) * half_rows + row1] =
+                        __float2bfloat16_rn(silu_f32(g1) * u1);
+                }
+                if (t1 < tokens) {
+                    float g0, u0, g1, u1;
+                    finish_acc(gid, c1_col, g0, u0);
+                    finish_acc(gid + 8, c1_col, g1, u1);
+                    out[static_cast<std::int64_t>(t1) * half_rows + row0] =
+                        __float2bfloat16_rn(silu_f32(g0) * u0);
+                    out[static_cast<std::int64_t>(t1) * half_rows + row1] =
+                        __float2bfloat16_rn(silu_f32(g1) * u1);
+                }
+            }
         }
     }
     pdl::trigger_dependents();
 }
 
-bool find_copy(const Weight& w, Copy& out) {
+bool find_copy_locked(const Weight& w, Copy& out) {
     if (w.qdata == nullptr || (w.n % 16) != 0) { return false; }
     const auto* ptr = static_cast<const std::uint8_t*>(w.qdata);
-    const std::lock_guard<std::mutex> lock(registry_mutex());
     const auto exact = registry().find(ptr);
     if (exact != registry().end()) {
         out = exact->second;
@@ -273,6 +378,74 @@ bool find_copy(const Weight& w, Copy& out) {
     return false;
 }
 
+bool find_copy(const Weight& w, Copy& out) {
+    if (w.qdata == nullptr || (w.n % 16) != 0) { return false; }
+    const std::lock_guard<std::mutex> lock(registry_mutex());
+    return find_copy_locked(w, out);
+}
+
+std::int32_t tensor_tokens(const Tensor& t, std::int32_t expected_rows) noexcept {
+    if (t.dtype != DType::BF16 || !t.is_contiguous() || t.ne[0] != expected_rows || t.ne[1] <= 0 ||
+        t.ne[2] <= 0 || t.ne[3] != 1) {
+        return 0;
+    }
+    const std::int64_t cols = static_cast<std::int64_t>(t.ne[1]) * t.ne[2];
+    return cols > 0 && cols <= kW8Q4MaxTokens ? static_cast<std::int32_t>(cols) : 0;
+}
+
+bool launch_gemm_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t tokens,
+                        __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
+                        std::int32_t split1, std::int32_t split2, bool accumulate,
+                        cudaStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(c.n / 16);
+    const int groups      = (tokens + 7) / 8;
+    const auto run        = [&](auto tag) {
+        constexpr int Groups = decltype(tag)::value;
+        CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(128), 0, stream},
+                                         w8_q4_gemm_kernel<Groups>, c.tiles, c.n, c.k, c.ebias, x,
+                                         tokens, out0, out1, out2, split1, split2, accumulate));
+    };
+    switch (groups) {
+    case 1: run(std::integral_constant<int, 1>{}); break;
+    case 2: run(std::integral_constant<int, 2>{}); break;
+    case 3: run(std::integral_constant<int, 3>{}); break;
+    case 4: run(std::integral_constant<int, 4>{}); break;
+    case 5: run(std::integral_constant<int, 5>{}); break;
+    case 6: run(std::integral_constant<int, 6>{}); break;
+    case 7: run(std::integral_constant<int, 7>{}); break;
+    case 8: run(std::integral_constant<int, 8>{}); break;
+    default: return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool launch_swiglu_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t tokens,
+                          __nv_bfloat16* out, cudaStream_t stream) {
+    const std::int32_t half_rows = c.n / 2;
+    const unsigned blocks        = static_cast<unsigned>(half_rows / 16);
+    const int groups             = (tokens + 7) / 8;
+    const auto run               = [&](auto tag) {
+        constexpr int Groups = decltype(tag)::value;
+        CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(256), 0, stream},
+                                         w8_q4_swiglu_kernel<Groups>, c.tiles, half_rows, c.k,
+                                         c.ebias, x, tokens, out));
+    };
+    switch (groups) {
+    case 1: run(std::integral_constant<int, 1>{}); break;
+    case 2: run(std::integral_constant<int, 2>{}); break;
+    case 3: run(std::integral_constant<int, 3>{}); break;
+    case 4: run(std::integral_constant<int, 4>{}); break;
+    case 5: run(std::integral_constant<int, 5>{}); break;
+    case 6: run(std::integral_constant<int, 6>{}); break;
+    case 7: run(std::integral_constant<int, 7>{}); break;
+    case 8: run(std::integral_constant<int, 8>{}); break;
+    default: return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 } // namespace
 
 bool w8_q4_enabled() noexcept {
@@ -290,8 +463,8 @@ bool w8_q4_prepare(const Weight& w, cudaStream_t stream) {
         return false;
     }
     {
-        const std::lock_guard<std::mutex> lock(registry_mutex());
-        if (registry().contains(w.qdata)) { return true; }
+        Copy existing;
+        if (find_copy(w, existing)) { return true; }
     }
     const std::int32_t blocks = w.n / 16;
     const std::int32_t ktiles = w.k / 64;
@@ -334,9 +507,8 @@ bool w8_q4_prepare(const Weight& w, cudaStream_t stream) {
 }
 
 bool w8_q4_has(const Weight& w) noexcept {
-    if (w.qdata == nullptr) { return false; }
-    const std::lock_guard<std::mutex> lock(registry_mutex());
-    return registry().contains(w.qdata);
+    Copy c;
+    return find_copy(w, c);
 }
 
 std::size_t w8_q4_bytes() noexcept {
@@ -350,41 +522,83 @@ namespace detail {
 
 bool w8_q4_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     if (!any_q4_flag().load(std::memory_order_acquire)) { return false; }
-    if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || x.ne[1] <= 0 || x.ne[1] > 8 ||
-        !x.is_contiguous() || !out.is_contiguous()) {
-        return false;
-    }
     Copy c;
-    if (!find_copy(w, c) || x.ne[0] != c.k || out.ne[0] != c.n || out.ne[1] != x.ne[1]) {
+    if (!find_copy(w, c)) { return false; }
+    const std::int32_t tokens = tensor_tokens(x, c.k);
+    if (tokens <= 0 || tensor_tokens(out, c.n) != tokens) { return false; }
+    return launch_gemm_groups(c, static_cast<const __nv_bfloat16*>(x.data), tokens,
+                              static_cast<__nv_bfloat16*>(out.data), nullptr, nullptr, c.n, c.n,
+                              false, stream);
+}
+
+bool w8_q4_add_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    if (!any_q4_flag().load(std::memory_order_acquire)) { return false; }
+    Copy c;
+    if (!find_copy(w, c)) { return false; }
+    const std::int32_t tokens = tensor_tokens(x, c.k);
+    if (tokens <= 0 || tensor_tokens(out, c.n) != tokens) { return false; }
+    return launch_gemm_groups(c, static_cast<const __nv_bfloat16*>(x.data), tokens,
+                              static_cast<__nv_bfloat16*>(out.data), nullptr, nullptr, c.n, c.n,
+                              true, stream);
+}
+
+bool w8_q4_qkv_launch(const Tensor& x, const Weight& qkv_w, Tensor& q_out, Tensor& k_out,
+                      Tensor& v_out, cudaStream_t stream) {
+    if (!any_q4_flag().load(std::memory_order_acquire)) { return false; }
+    Copy c;
+    if (!find_copy(qkv_w, c)) { return false; }
+    const std::int32_t tokens = tensor_tokens(x, c.k);
+    const std::int32_t q_rows = q_out.ne[0];
+    const std::int32_t k_rows = k_out.ne[0];
+    const std::int32_t v_rows = v_out.ne[0];
+    if (tokens <= 0 || q_rows <= 0 || k_rows <= 0 || v_rows != k_rows || (q_rows % 16) != 0 ||
+        (k_rows % 16) != 0 || q_rows + k_rows + v_rows != c.n ||
+        tensor_tokens(q_out, q_rows) != tokens || tensor_tokens(k_out, k_rows) != tokens ||
+        tensor_tokens(v_out, v_rows) != tokens) {
         return false;
     }
-    const unsigned blocks = static_cast<unsigned>(c.n / 16);
-    CUDA_CHECK(pdl::launch_dependent(
-        {dim3(blocks), dim3(128), 0, stream}, w8_q4_gemm_kernel, c.tiles, c.n, c.k, c.ebias,
-        static_cast<const __nv_bfloat16*>(x.data), x.ne[1], static_cast<__nv_bfloat16*>(out.data)));
-    CUDA_CHECK(cudaGetLastError());
-    return true;
+    return launch_gemm_groups(c, static_cast<const __nv_bfloat16*>(x.data), tokens,
+                              static_cast<__nv_bfloat16*>(q_out.data),
+                              static_cast<__nv_bfloat16*>(k_out.data),
+                              static_cast<__nv_bfloat16*>(v_out.data), q_rows, q_rows + k_rows,
+                              false, stream);
+}
+
+bool w8_q4_pair_launch(const Tensor& x, const Weight& w0, const Weight& w1, Tensor& out0,
+                       Tensor& out1, cudaStream_t stream) {
+    if (!any_q4_flag().load(std::memory_order_acquire)) { return false; }
+    Copy c0, c1;
+    if (!find_copy(w0, c0) || !find_copy(w1, c1) || c0.k != c1.k) { return false; }
+    const std::int32_t tokens = tensor_tokens(x, c0.k);
+    if (tokens <= 0 || tensor_tokens(out0, c0.n) != tokens || tensor_tokens(out1, c1.n) != tokens) {
+        return false;
+    }
+    const std::size_t c0_bytes =
+        static_cast<std::size_t>(c0.n / 16) * static_cast<std::size_t>(c0.k / 64) * q4::kTile;
+    if (c0.ebias == c1.ebias && c1.tiles == c0.tiles + c0_bytes) {
+        Copy combined = c0;
+        combined.n    = c0.n + c1.n;
+        return launch_gemm_groups(combined, static_cast<const __nv_bfloat16*>(x.data), tokens,
+                                  static_cast<__nv_bfloat16*>(out0.data),
+                                  static_cast<__nv_bfloat16*>(out1.data), nullptr, c0.n,
+                                  combined.n, false, stream);
+    }
+    return launch_gemm_groups(c0, static_cast<const __nv_bfloat16*>(x.data), tokens,
+                              static_cast<__nv_bfloat16*>(out0.data), nullptr, nullptr, c0.n, c0.n,
+                              false, stream) &&
+           launch_gemm_groups(c1, static_cast<const __nv_bfloat16*>(x.data), tokens,
+                              static_cast<__nv_bfloat16*>(out1.data), nullptr, nullptr, c1.n, c1.n,
+                              false, stream);
 }
 
 bool w8_q4_swiglu_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     if (!any_q4_flag().load(std::memory_order_acquire)) { return false; }
-    if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || x.ne[1] <= 0 || x.ne[1] > 8 ||
-        !x.is_contiguous() || !out.is_contiguous()) {
-        return false;
-    }
     Copy c;
-    if (!find_copy(w, c) || (c.n % 32) != 0 || x.ne[0] != c.k || out.ne[0] != c.n / 2 ||
-        out.ne[1] != x.ne[1]) {
-        return false;
-    }
-    const std::int32_t half_rows = c.n / 2;
-    const unsigned blocks        = static_cast<unsigned>(half_rows / 16);
-    CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(256), 0, stream}, w8_q4_swiglu_kernel,
-                                     c.tiles, half_rows, c.k, c.ebias,
-                                     static_cast<const __nv_bfloat16*>(x.data), x.ne[1],
-                                     static_cast<__nv_bfloat16*>(out.data)));
-    CUDA_CHECK(cudaGetLastError());
-    return true;
+    if (!find_copy(w, c) || (c.n % 32) != 0) { return false; }
+    const std::int32_t tokens = tensor_tokens(x, c.k);
+    if (tokens <= 0 || tensor_tokens(out, c.n / 2) != tokens) { return false; }
+    return launch_swiglu_groups(c, static_cast<const __nv_bfloat16*>(x.data), tokens,
+                                static_cast<__nv_bfloat16*>(out.data), stream);
 }
 
 } // namespace detail

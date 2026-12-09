@@ -3,6 +3,7 @@
 #include "ops/linear/w8/w8_q4.h"
 
 #include "ops/linear/w8/w8_rowsplit_wgmma_sm90.h"
+#include "ops/linear/w8a8/w8a8_dispatch.h"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -445,15 +446,24 @@ W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 }
 
 void w8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                 cudaStream_t stream) {
+                 WorkspaceArena* workspace, cudaStream_t stream) {
     if (x.ne[1] <= 8 && w8_q4_launch(x, w, out, stream)) { return; }
     if (x.ne[1] <= kCertW8MaxTokens && cert_w8_head_launch(x, w, out, stream)) { return; }
+    if (policy == LinearPolicy::AllowA8 && workspace != nullptr &&
+        w8a8_gemm_store(x, w, out, *workspace, stream)) {
+        return;
+    }
     W8Launch launch = select_w8_launch(w.n, w.k, x.ne[1], policy);
     // A padded weight keeps SIMT wherever the generic routes would have taken it elsewhere.
     if (w.padded_shape[1] != w.k && measured_w8_a16_launch(w.n, w.k, 1) == nullptr) {
         launch = launch_w8_simt_r8_c4;
     }
     launch(x, w, out, stream);
+}
+
+void w8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
+                 cudaStream_t stream) {
+    w8_dispatch(x, w, out, policy, nullptr, stream);
 }
 
 } // namespace sinfer::ops::detail

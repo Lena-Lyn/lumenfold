@@ -1107,6 +1107,7 @@ target_compile_options(sinfer_inkling_train_t8 PRIVATE
 # relative-bias attention fork, behind a flat C API (inkling_capi.cpp). A shared library of its own beside the trainer
 # shim; nothing in the engine links it. The trainer loads it with ctypes (lumenfold/train/inkling_fastpath/).
 set(INKLING_KERNEL_DIR ${SERVE_ROOT}/../kernels/inkling)
+if(EXISTS "${INKLING_KERNEL_DIR}/elementwise.cu")
 add_library(sinfer_inkling_bwd SHARED EXCLUDE_FROM_ALL
   ${INKLING_KERNEL_DIR}/elementwise.cu
   ${INKLING_KERNEL_DIR}/attn_res_blend.cu
@@ -1126,3 +1127,4 @@ target_compile_options(sinfer_inkling_bwd PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>
   $<$<COMPILE_LANGUAGE:CUDA>:-O3>
   $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math> $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
+endif()

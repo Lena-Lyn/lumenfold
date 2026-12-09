@@ -18,7 +18,7 @@
 
 namespace sinfer::ops {
 
-inline constexpr std::int32_t kCertW8MaxTokens = 8;
+inline constexpr std::int32_t kCertW8MaxTokens = 32;
 inline constexpr std::int32_t kCertW8MaxTopK   = 32;
 
 struct CertW8Certificate {

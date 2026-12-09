@@ -179,6 +179,81 @@ __device__ __forceinline__ void gqa_small_t_widen_nvfp4_tile(
     }
 }
 
+template <typename Geometry, int Bc, int SparseBlock, int Threads, int N, int ScaleWords>
+__device__ __forceinline__ void gqa_small_t_load_sparse_nvfp4_tile(
+    unsigned (&k_raw)[N], unsigned (&v_raw)[N], unsigned (&k_scale_pk)[ScaleWords],
+    unsigned (&v_scale_pk)[ScaleWords], unsigned& valid_mask,
+    const std::uint16_t* block_ids_s, const std::int32_t* physical_pages_s,
+    const std::uint8_t* cache_k, const std::uint8_t* cache_v, const std::uint8_t* scale_k,
+    const std::uint8_t* scale_v, int split_start, int split_end, int first_page, int kv_head,
+    int kb, int selected_blocks, int tid) {
+    constexpr int D       = Geometry::HeadDim;
+    constexpr int kChunks = Bc * (D / 8);
+#pragma unroll
+    for (int w = 0; w < ScaleWords; ++w) {
+        k_scale_pk[w] = 0U;
+        v_scale_pk[w] = 0U;
+    }
+    valid_mask = 0U;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int chunk = tid + i * Threads;
+        if constexpr (kChunks % Threads != 0) {
+            if (chunk >= kChunks) { continue; }
+        }
+        const int key_l = chunk / (D / 8);
+        const int d     = (chunk - key_l * (D / 8)) * 8;
+        const int slot  = kb * (Bc / SparseBlock) + key_l / SparseBlock;
+        const int key   = slot < selected_blocks
+                              ? split_start + static_cast<int>(block_ids_s[slot]) * SparseBlock +
+                                    key_l % SparseBlock
+                              : -1;
+        if (key >= split_start && key < split_end) {
+            const int physical_page = physical_pages_s[(key >> kPagedKVPageShift) - first_page];
+            const int page_offset   = key & kPagedKVPageMask;
+            const std::int64_t code = paged_kv_element_offset<D / 2, Geometry::KVHeads>(
+                physical_page, kv_head, page_offset, d / 2);
+            const std::int64_t group = paged_kv_element_offset<D / kNvfp4KvGroup, Geometry::KVHeads>(
+                physical_page, kv_head, page_offset, d / kNvfp4KvGroup);
+            k_raw[i] = gqa_nvfp4_load_u32(cache_k + code);
+            v_raw[i] = gqa_nvfp4_load_u32(cache_v + code);
+            k_scale_pk[i >> 2] |= static_cast<unsigned>(scale_k[group]) << ((i & 3) * 8);
+            v_scale_pk[i >> 2] |= static_cast<unsigned>(scale_v[group]) << ((i & 3) * 8);
+            valid_mask |= (1U << i);
+        }
+    }
+}
+
+template <int D, int Bc, int Threads, int N, int ScaleWords>
+__device__ __forceinline__ void gqa_small_t_widen_nvfp4_tile_packed(
+    __nv_bfloat16* k_s, __nv_bfloat16* v_s, const unsigned (&k_raw)[N], const unsigned (&v_raw)[N],
+    const unsigned (&k_scale_pk)[ScaleWords], const unsigned (&v_scale_pk)[ScaleWords],
+    unsigned valid_mask, int tid) {
+    constexpr int kChunks = Bc * (D / 8);
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int chunk = tid + i * Threads;
+        if constexpr (kChunks % Threads != 0) {
+            if (chunk >= kChunks) { continue; }
+        }
+        const int key_l      = chunk / (D / 8);
+        const int d          = (chunk - key_l * (D / 8)) * 8;
+        __nv_bfloat16* k_dst = &k_s[key_l * D + gqa_small_t_tc_swz(key_l, d)];
+        __nv_bfloat16* v_dst = &v_s[key_l * D + gqa_small_t_tc_swz(key_l, d)];
+        if ((valid_mask >> i) & 1U) {
+            const auto ks =
+                static_cast<std::uint8_t>((k_scale_pk[i >> 2] >> ((i & 3) * 8)) & 0xffU);
+            const auto vs =
+                static_cast<std::uint8_t>((v_scale_pk[i >> 2] >> ((i & 3) * 8)) & 0xffU);
+            store_vec(k_dst, gqa_kv_dequant_nvfp4x8(k_raw[i], ks));
+            store_vec(v_dst, gqa_kv_dequant_nvfp4x8(v_raw[i], vs));
+        } else {
+            store_vec(k_dst, make_int4(0, 0, 0, 0));
+            store_vec(v_dst, make_int4(0, 0, 0, 0));
+        }
+    }
+}
+
 template <bool Sparse, int SparseBlock>
 __device__ __forceinline__ bool gqa_block_visible(const std::uint32_t* row_words, int key) {
     if constexpr (!Sparse) {
@@ -251,8 +326,6 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     static_assert(WarpsPerCta >= 1 && WarpsPerCta <= 8);
     static_assert(OutputChunk > 0 && Geometry::HeadDim % OutputChunk == 0);
     static_assert(OutputChunk % 8 == 0);
-    static_assert(OutputChunk == Geometry::HeadDim || !CacheInput::writes_cache || QResident,
-                  "output slicing is only used over a populated cache");
     static_assert(!QResident || !Sparse, "the resident-query layout has no QSA block list");
     static_assert(!LaneColumns || (MultiBatch && !CacheInput::writes_cache && !Sparse),
                   "lane columns are for batched launches over a populated cache");
@@ -590,10 +663,13 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     // memory idle through every tile's arithmetic: a lone CTA streamed a few GB/s, and a long
     // context's last wave (2048-key partitions, 1 MB of e4m3 K/V a CTA) added ~220 us to each
     // decode call on a GB10. The widened values and every operation on them are unchanged.
-    constexpr bool kPrefetch   = QResident && kFp8Cache;
-    constexpr bool kPrefetchNv = QResident && kNvfp4Cache;
-    constexpr int kPerThread   = (Bc * (D / 8) + Threads - 1) / Threads;
+    constexpr bool kPrefetch         = QResident && kFp8Cache;
+    constexpr bool kPrefetchNv       = QResident && kNvfp4Cache;
+    constexpr bool kSparsePrefetchNv = !QResident && Sparse && kNvfp4Cache && !CacheInput::writes_cache;
+    constexpr int kPerThread         = (Bc * (D / 8) + Threads - 1) / Threads;
+    constexpr int kSparseScaleWords  = (kPerThread + 3) / 4;
     static_assert(kPagedKVPageSize % Bc == 0, "a key tile must lie inside one cache page");
+    static_assert(!kSparsePrefetchNv || kPerThread <= 32, "valid_mask must cover all per-thread chunks");
     int2 next_k[kPrefetch ? kPerThread : 1];
     int2 next_v[kPrefetch ? kPerThread : 1];
     const auto cached_tile = [&](int tile_k0) {
@@ -620,6 +696,21 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                 nv_k, nv_v, nv_ks, nv_vs, cache_k, cache_v, k_scales, v_scales, physical_page,
                 kv_head, first_tile, tid);
             nv_loaded = true;
+        }
+    }
+    unsigned sp_nv_k[kSparsePrefetchNv ? kPerThread : 1];
+    unsigned sp_nv_v[kSparsePrefetchNv ? kPerThread : 1];
+    unsigned sp_nv_ks[kSparsePrefetchNv ? kSparseScaleWords : 1];
+    unsigned sp_nv_vs[kSparsePrefetchNv ? kSparseScaleWords : 1];
+    unsigned sp_nv_valid_mask = 0U;
+    bool sp_nv_loaded         = false;
+    if constexpr (kSparsePrefetchNv) {
+        if (key_blocks > 0) {
+            gqa_small_t_load_sparse_nvfp4_tile<Geometry, Bc, SparseBlock, Threads>(
+                sp_nv_k, sp_nv_v, sp_nv_ks, sp_nv_vs, sp_nv_valid_mask, block_ids_s,
+                physical_pages_s, cache_k, cache_v, k_scales, v_scales, split_start, split_end,
+                first_page, kv_head, 0, selected_blocks, tid);
+            sp_nv_loaded = true;
         }
     }
 
@@ -662,6 +753,20 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                 gqa_small_t_load_nvfp4_tile<Geometry, Bc, Threads>(
                     nv_k, nv_v, nv_ks, nv_vs, cache_k, cache_v, k_scales, v_scales, next_page,
                     kv_head, next_nv, tid);
+            }
+        }
+        if constexpr (kSparsePrefetchNv) {
+            if (sp_nv_loaded) {
+                gqa_small_t_widen_nvfp4_tile_packed<D, Bc, Threads>(
+                    k_s, v_s, sp_nv_k, sp_nv_v, sp_nv_ks, sp_nv_vs, sp_nv_valid_mask, tid);
+                staged = true;
+            }
+            sp_nv_loaded = kb + 1 < key_blocks;
+            if (sp_nv_loaded) {
+                gqa_small_t_load_sparse_nvfp4_tile<Geometry, Bc, SparseBlock, Threads>(
+                    sp_nv_k, sp_nv_v, sp_nv_ks, sp_nv_vs, sp_nv_valid_mask, block_ids_s,
+                    physical_pages_s, cache_k, cache_v, k_scales, v_scales, split_start, split_end,
+                    first_page, kv_head, kb + 1, selected_blocks, tid);
             }
         }
         // Stage the bf16 K/V key tile with one cp.async wave (16B/thread, high MLP).
@@ -711,8 +816,10 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                 store_vec(v_dst, make_int4(0, 0, 0, 0));
             }
         }
-        sinfer::ops::cp_commit();
-        sinfer::ops::cp_wait<0>();
+        if (!staged) {
+            sinfer::ops::cp_commit();
+            sinfer::ops::cp_wait<0>();
+        }
         __syncthreads();
 
         float score[QKNt][4];

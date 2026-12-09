@@ -1,6 +1,7 @@
 #include "ops/linear_attention/gated_delta_net/launch.h"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/linear_attention/gated_delta_net/recurrent.cuh"
 
 #include <cuda_bf16.h>
@@ -29,12 +30,11 @@ void launch_recurrent_fp32_fixed(const Tensor& q, const Tensor& k, const Tensor&
     const dim3 grid(static_cast<unsigned>(v.ne[1]), 1, static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
 
-    recurrent_fp32_kernel<<<grid, block, 0, stream>>>(
-        static_cast<const float*>(q.data), static_cast<const float*>(k.data),
-        static_cast<const float*>(v.data), static_cast<const float*>(g.data),
-        static_cast<const float*>(beta.data), static_cast<float*>(ssm_state.data),
-        static_cast<float*>(out.data), T, heads, scale);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, block, 0, stream}, recurrent_fp32_kernel, static_cast<const float*>(q.data),
+        static_cast<const float*>(k.data), static_cast<const float*>(v.data),
+        static_cast<const float*>(g.data), static_cast<const float*>(beta.data),
+        static_cast<float*>(ssm_state.data), static_cast<float*>(out.data), T, heads, scale));
 }
 
 template <bool NormalizeQK>
@@ -45,18 +45,18 @@ void launch_recurrent_direct_fixed(const Tensor& q, const Tensor& k, const Tenso
     const auto heads = head_map::of(q.ne[1], v.ne[1]);
     const dim3 grid(static_cast<unsigned>(v.ne[1]), 1, static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
-    recurrent_bf16_direct_kernel<NormalizeQK><<<grid, block, 0, stream>>>(
+    // The state pool stores GdnStateStorage (bf16). This launcher kept an
+    // fp32 cast after the storage change, so the direct form read the slot
+    // at twice its byte extent and wrote twice as much back — the source of
+    // the eager-prefill corruption (PATCHES.md #72).
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, block, 0, stream}, recurrent_bf16_direct_kernel<NormalizeQK>,
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data), static_cast<const float*>(g.data),
         static_cast<const float*>(beta.data),
-        // The state pool stores GdnStateStorage (bf16). This launcher kept an
-        // fp32 cast after the storage change, so the direct form read the slot
-        // at twice its byte extent and wrote twice as much back — the source of
-        // the eager-prefill corruption (PATCHES.md #72).
         static_cast<const GdnStateStorage*>(state_read.data),
         static_cast<GdnStateStorage*>(state_write.data), static_cast<__nv_bfloat16*>(out.data),
-        q.ne[2], heads, scale);
-    CUDA_CHECK(cudaGetLastError());
+        q.ne[2], heads, scale));
 }
 
 template <bool NormalizeInputs, bool Batched, bool Masked,
@@ -89,9 +89,9 @@ void launch_recurrent_snapshot_fixed(const Tensor& q, const Tensor& k, const Ten
         state_slot_stride,
         scale,
     };
-    recurrent_snapshot_kernel<NormalizeInputs, Batched, Masked, Gate>
-        <<<grid, block, 0, stream>>>(access);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, block, 0, stream},
+        recurrent_snapshot_kernel<NormalizeInputs, Batched, Masked, Gate>, access));
 }
 
 template <bool Masked>
@@ -133,8 +133,8 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
         pending.present() ? pending.columns.ne[0] : 0,
         pending.present() ? pending.key.ne[2] : 0,
     };
-    recurrent_record_kernel<Masked><<<grid, block, 0, stream>>>(access);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, block, 0, stream}, recurrent_record_kernel<Masked>, access));
 }
 
 FoldAccess<> record_fold_access(const GdnReplayRecords& records,
@@ -171,8 +171,8 @@ void launch_replay_fold_resolved(const GdnReplayRecords& records,
                               cudaStream_t stream) {
     const FoldAccess<> access = record_fold_access(records, states, rows);
     const dim3 block(kWarpSize, kNumWarps, 1);
-    recurrent_fold_kernel<><<<fold_grid(records, active_rows), block, 0, stream>>>(access);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {fold_grid(records, active_rows), block, 0, stream}, recurrent_fold_kernel<>, access));
 }
 
 } // namespace
@@ -302,8 +302,8 @@ void launch_replay_stash(const GdnReplayRecords& records, LinearAttentionStateAl
         records.pending_key.ne[2],
     };
     const dim3 block(kWarpSize, kNumWarps, 1);
-    replay_stash_kernel<<<fold_grid(records, active_rows), block, 0, stream>>>(access);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {fold_grid(records, active_rows), block, 0, stream}, replay_stash_kernel, access));
 }
 
 void launch_replay_fold_pending(const GdnReplayRecords& records,
@@ -320,8 +320,8 @@ void launch_replay_fold_pending(const GdnReplayRecords& records,
     access.records_by_slot = true;
     access.publish_conv    = false;
     const dim3 block(kWarpSize, kNumWarps, 1);
-    recurrent_fold_kernel<><<<fold_grid(records, active_rows), block, 0, stream>>>(access);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {fold_grid(records, active_rows), block, 0, stream}, recurrent_fold_kernel<>, access));
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net

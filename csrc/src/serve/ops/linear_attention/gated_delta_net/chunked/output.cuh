@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/common.cuh"
 
@@ -353,6 +354,7 @@ __launch_bounds__(THREADS, 4) __global__
                        int chunks, int valid_tokens) {
     extern __shared__ float smem[];
 
+    pdl::wait_for_dependencies();
     const int h_v = static_cast<int>(blockIdx.y);
     if constexpr (MULTI_JOB) {
         const int chunk_stride = static_cast<int>(gridDim.x);
@@ -365,6 +367,7 @@ __launch_bounds__(THREADS, 4) __global__
         output_job(q_in, k_in, v_new_in, g_cumsum_in, h_chunk_in, attn_out, qk_map, scale,
                    static_cast<int>(blockIdx.x), h_v, smem, valid_tokens);
     }
+    pdl::trigger_dependents();
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net::chunked::output

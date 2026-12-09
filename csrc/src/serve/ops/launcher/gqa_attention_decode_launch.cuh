@@ -129,7 +129,6 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                             PagedKVBatchLayerView cache, const GqaSmallTInvocation& invocation,
                             std::int32_t logical_capacity, std::int32_t splits, Tensor& partial_acc,
                             Tensor& partial_m, Tensor& partial_l, cudaStream_t stream) {
-    constexpr int kBlock = 32 * WarpsPerCta;
     const dim3 grid(Geometry::KVHeads, splits, invocation.batch_size);
     Tensor& cache_k = cache.k_pages;
     Tensor& cache_v = cache.v_pages;
@@ -148,38 +147,44 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
     // The K/V/P tiles are dynamic shared memory: a 512-wide head asks for 68 KB, which is past
     // the 48 KB a block may declare statically on sm_89 but inside the 99 KB it may opt into.
     // The limit is raised once per device, per kernel -- the same call the prefill launchers make.
-    constexpr int kSmemBytes = GqaSmallTTcSmem<Geometry, WarpsPerCta>::kBytes;
     // A QSA selection instantiates the sparse specialization; without one the dense kernel is
     // unchanged.
     if (invocation.selection.words != nullptr) {
         if (invocation.selection.block != 4) {
             throw std::invalid_argument("gqa_attention: unregistered QSA block size");
         }
+        constexpr int kRows = TokenTile * Geometry::GroupSize;
+        constexpr int kSparseWarps =
+            (Geometry::HeadDim == 256 || Geometry::HeadDim == 512)
+                ? (kRows > 32 ? 8 : 4)
+                : WarpsPerCta;
+        constexpr int kSparseOutChunk =
+            Geometry::HeadDim == 256
+                ? (kRows <= 16 ? 64 : 128)
+                : (Geometry::HeadDim == 512 ? (kRows <= 16 ? 128 : 256) : Geometry::HeadDim);
+        constexpr int kSparseSmem = GqaSmallTTcSmem<Geometry, kSparseWarps>::kBytes;
+        static_assert(kSparseSmem <= 99 * 1024, "a sparse tile must fit a block's shared memory");
+        const auto kernel = gqa_attention_small_t_tc_partial_bf16_kernel<
+            Geometry, TokenTile, kSparseWarps, MultiBatch, Masked, CacheInput, CacheT, true, 4,
+            false, kSparseOutChunk, false, Nvfp4>;
         CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
-            gqa_attention_small_t_tc_partial_bf16_kernel<Geometry, TokenTile, WarpsPerCta,
-                                                         MultiBatch, Masked, CacheInput, CacheT,
-                                                         true, 4, false, Geometry::HeadDim, false,
-                                                         Nvfp4>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-        gqa_attention_small_t_tc_partial_bf16_kernel<Geometry, TokenTile, WarpsPerCta, MultiBatch,
-                                                     Masked, CacheInput, CacheT, true, 4, false,
-                                                     Geometry::HeadDim, false, Nvfp4>
-            <<<grid, kBlock, kSmemBytes, stream>>>(
-                static_cast<const __nv_bfloat16*>(q.data), input,
-                static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
-                static_cast<CacheT*>(cache_v.data),
-                static_cast<const std::int32_t*>(cache.block_tables.data),
-                invocation.valid_columns == nullptr
-                    ? nullptr
-                    : static_cast<const std::int32_t*>(invocation.valid_columns->data),
-                invocation.table_rows == nullptr
-                    ? nullptr
-                    : static_cast<const std::int32_t*>(invocation.table_rows->data),
-                cache.block_tables.ne[0], invocation.width, invocation.full_width,
-                invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
-                static_cast<float*>(partial_acc.data),
-                static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-                invocation.selection, nullptr, scale_k, scale_v);
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSparseSmem));
+        kernel<<<grid, 32 * kSparseWarps, kSparseSmem, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data), input,
+            static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
+            static_cast<CacheT*>(cache_v.data),
+            static_cast<const std::int32_t*>(cache.block_tables.data),
+            invocation.valid_columns == nullptr
+                ? nullptr
+                : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+            invocation.table_rows == nullptr
+                ? nullptr
+                : static_cast<const std::int32_t*>(invocation.table_rows->data),
+            cache.block_tables.ne[0], invocation.width, invocation.full_width,
+            invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
+            static_cast<float*>(partial_acc.data),
+            static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
+            invocation.selection, nullptr, scale_k, scale_v);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -229,14 +234,16 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                     static_cast<float*>(partial_acc.data),
                     static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                     GqaBlockMask{}, lane_columns_of(invocation), scale_k, scale_v);
+                CUDA_CHECK(cudaGetLastError());
                 return;
             }
         }
-        constexpr bool kSplitOutput = Geometry::HeadDim == 512 && TokenTile >= 8 &&
-                                      !CacheInput::writes_cache;
-        constexpr int kDenseWarps = kSplitOutput ? 8 : WarpsPerCta;
-        constexpr int kOutputChunk = kSplitOutput ? 256 : Geometry::HeadDim;
-        constexpr int kDenseSmem = GqaSmallTTcSmem<Geometry, kDenseWarps>::kBytes;
+        constexpr bool kSplitOutput = Geometry::HeadDim == 512 && TokenTile >= 7;
+        constexpr bool kSplit256    = Geometry::HeadDim == 256 && kRows > 32;
+        constexpr int kDenseWarps   = (kSplitOutput || kSplit256) ? 8 : WarpsPerCta;
+        constexpr int kOutputChunk  = kSplitOutput ? 256 : (kSplit256 ? 128 : Geometry::HeadDim);
+        constexpr int kDenseSmem    = GqaSmallTTcSmem<Geometry, kDenseWarps>::kBytes;
+        static_assert(kDenseSmem <= 99 * 1024, "a dense tile must fit a block's shared memory");
         const auto kernel = gqa_attention_small_t_tc_partial_bf16_kernel<
             Geometry, TokenTile, kDenseWarps, MultiBatch, Masked, CacheInput, CacheT, false, 4,
             LaneColumns, kOutputChunk, false, Nvfp4>;
@@ -541,8 +548,14 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
     case 6:
         SINFER_GQA_SMALL_T_DISPATCH(6, 4);
         break;
+    case 7:
+        if constexpr (Geometry::GroupSize <= 8) {
+            SINFER_GQA_SMALL_T_DISPATCH(7, 4);
+            break;
+        }
+        throw std::invalid_argument("gqa_attention: unsupported query tile");
     case 8:
-        if constexpr (!CacheInput::writes_cache && Geometry::GroupSize <= 8) {
+        if constexpr (Geometry::GroupSize <= 8) {
             SINFER_GQA_SMALL_T_DISPATCH(8, 4);
             break;
         }

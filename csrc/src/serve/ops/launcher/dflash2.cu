@@ -69,6 +69,22 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
     CUDA_CHECK(cudaGetLastError());
 }
 
+void dflash_apply_suffix_overrides_launch(std::int32_t* drafts, float* draft_chosen_prob,
+                                          const std::int32_t* override_tokens,
+                                          const std::uint8_t* override_valid,
+                                          std::int32_t draft_stride, std::int32_t k,
+                                          std::int32_t batch_size, cudaStream_t stream) {
+    if (drafts == nullptr || override_tokens == nullptr || override_valid == nullptr || k <= 0 ||
+        batch_size <= 0) {
+        return;
+    }
+    const std::int32_t total  = k * batch_size;
+    const unsigned int blocks = static_cast<unsigned int>((total + 127) / 128);
+    dflash_apply_suffix_overrides_kernel<<<blocks, 128, 0, stream>>>(
+        drafts, draft_chosen_prob, override_tokens, override_valid, draft_stride, k, batch_size);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void dflash_hc_mean_streams_launch(const Tensor& residual, std::int32_t streams,
                                    Tensor& hidden, cudaStream_t stream) {
     const std::int32_t hidden_width = hidden.ne[0];

@@ -336,15 +336,14 @@ __launch_bounds__(kSamplerBlock) __global__
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
+    __shared__ SamplingFallbackStorage fallback_storage;
     __shared__ int n_support;
-    __shared__ float merge_val[kSamplerBlock * kSamplerFastCandidates];
-    __shared__ int merge_idx[kSamplerBlock * kSamplerFastCandidates];
 
     if (token_domain <= kSamplerTileItems) {
         sampling_build_truncated_small(logits, base, token_domain, cfg, red_val, red_idx, cand_val,
                                        cand_idx, prob, &n_support);
     } else {
-        sampling_build_truncated_block_fast(logits, base, token_domain, cfg, merge_val, merge_idx,
+        sampling_build_truncated_block_fast(logits, base, token_domain, cfg, &fallback_storage,
                                             cand_val, cand_idx, prob, &n_support);
     }
 

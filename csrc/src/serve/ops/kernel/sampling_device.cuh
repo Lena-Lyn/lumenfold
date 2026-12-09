@@ -23,6 +23,11 @@ using SamplingPartialSort =
 using SamplingGroupSort =
     cub::BlockMergeSort<unsigned long long, kSamplerGroupBlock, kSamplerGroupItemsPerThread>;
 
+struct SamplingFallbackStorage {
+    SamplingPartialSort::TempStorage sort_storage;
+    unsigned long long best[kSamplerFastCandidates];
+};
+
 #ifndef SINFER_OPS_LOGIT_VALUE
 #define SINFER_OPS_LOGIT_VALUE
 /// One logit as the float every logits-consuming op compares and sums. Rows are BF16 on
@@ -335,52 +340,54 @@ sampling_build_truncated_small(const LogitT* logits, std::int64_t base, std::int
 }
 
 // Single-block fallback for large columns when the finite multi-block workspace
-// route cannot represent the launch. It still reads each vocab entry once and
-// keeps a bounded per-thread top-20, so it avoids a top_k*vocab global reread.
+// route cannot represent the launch. It reads each vocab entry once and merges
+// chunks via SamplingPartialSort (4.5 KiB SMEM) to support up to 64 candidates
+// without register/SMEM explosion.
 template <typename LogitT>
 __device__ inline void sampling_build_truncated_block_fast(
     const LogitT* logits, std::int64_t base, std::int32_t vocab, const SamplingConfig& cfg,
-    float* merge_val, int* merge_idx, float* cand_val, int* cand_idx, float* prob, int* n_support,
+    SamplingFallbackStorage* fallback, float* cand_val, int* cand_idx, float* prob, int* n_support,
     const std::int32_t* overlay = nullptr, int overlay_len = 0) {
-    const int tid = threadIdx.x;
+    const int tid = static_cast<int>(threadIdx.x);
     const int cap = sampling_candidate_cap(cfg, vocab); // always <= kSamplerFastCandidates
+    constexpr int kChunk = kSamplerPartialTileItems - kSamplerFastCandidates;
+    static_assert(kChunk > 0 && kChunk < kSamplerPartialTileItems);
 
-    float local_val[kSamplerFastCandidates];
-    int local_idx[kSamplerFastCandidates];
+    for (int base_v = 0; base_v < vocab; base_v += kChunk) {
+        unsigned long long keys[kSamplerItemsPerThread];
 #pragma unroll
-    for (int j = 0; j < kSamplerFastCandidates; ++j) {
-        local_val[j] = -CUDART_INF_F;
-        local_idx[j] = INT_MAX;
+        for (int item = 0; item < kSamplerItemsPerThread; ++item) {
+            const int slot = item * kSamplerBlock + tid;
+            if (slot < kChunk) {
+                const int v = base_v + slot;
+                if (v < vocab) {
+                    const float x = sampling_adjusted_logit(logit_value(logits[base + v]), v, cfg,
+                                                            overlay, overlay_len);
+                    keys[item]    = isnan(x) ? 0ull : sampling_sort_key(x, v);
+                } else {
+                    keys[item] = 0ull;
+                }
+            } else {
+                const int b = slot - kChunk;
+                keys[item]  = (base_v == 0 || b >= cap) ? 0ull : fallback->best[b];
+            }
+        }
+        SamplingPartialSort(fallback->sort_storage).Sort(keys, SamplingKeyGreater{});
+#pragma unroll
+        for (int item = 0; item < kSamplerItemsPerThread; ++item) {
+            const int rank = tid * kSamplerItemsPerThread + item;
+            if (rank < cap) { fallback->best[rank] = keys[item]; }
+        }
+        __syncthreads();
     }
 
-    const int fast_cap = cap;
-    for (int v = tid; v < vocab; v += blockDim.x) {
-        const float x = sampling_adjusted_logit(logit_value(logits[base + v]), v, cfg, overlay,
-                                                overlay_len);
-        sampling_insert_candidate(local_val, local_idx, fast_cap, x, v);
-    }
-
-    for (int j = 0; j < kSamplerFastCandidates; ++j) {
-        const int off  = tid * kSamplerFastCandidates + j;
-        merge_val[off] = local_val[j];
-        merge_idx[off] = local_idx[j];
+    if (tid < cap) {
+        const unsigned long long best_key = fallback->best[tid];
+        cand_val[tid]                     = sampling_key_float(best_key);
+        cand_idx[tid]                     = sampling_key_index(best_key);
     }
     __syncthreads();
-
-    if (tid == 0) {
-        for (int j = 0; j < cap; ++j) {
-            cand_val[j] = -CUDART_INF_F;
-            cand_idx[j] = INT_MAX;
-        }
-        const int merge_n = blockDim.x * kSamplerFastCandidates;
-        for (int p = 0; p < merge_n; ++p) {
-            const int idx = merge_idx[p];
-            if (idx == INT_MAX) { continue; }
-            sampling_insert_candidate(cand_val, cand_idx, fast_cap, merge_val[p], idx);
-        }
-    }
-    __syncthreads();
-    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, fast_cap);
+    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, cap);
 }
 
 // thread-0 helper: inverse-CDF pick over a normalized `prob[0..n-1]` support,

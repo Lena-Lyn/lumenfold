@@ -335,7 +335,8 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     if (!w8fp8_plane_enabled() || g_mode != PrefillQuantMode::Fp4 ||
         weight.qtype != QType::W8G32_F16S || weight.layout != QuantLayout::RowSplit ||
         weight.scale_dtype != DType::FP16 || weight.group != 32 || weight.qdata == nullptr ||
-        weight.scales == nullptr || (weight.k % 256) != 0) {
+        weight.scales == nullptr || (weight.k % 256) != 0 ||
+        (weight.padded_shape[1] != 0 && weight.padded_shape[1] != weight.k)) {
         return {nullptr, nullptr, nullptr, nullptr};
     }
 
@@ -343,14 +344,19 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     (void)cudaStreamIsCapturing(stream, &capture_status);
     const bool capturing = capture_status != cudaStreamCaptureStatusNone;
 
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
     auto found = g_planes.find(weight.qdata);
     if (found != g_planes.end()) {
+        const W4Fp4Plane cached{found->second.codes, found->second.sf,
+                                found->second.row_scales, found->second.sf_atom};
         if (!capturing && found->second.ready != nullptr) {
             cudaStreamWaitEvent(stream, found->second.ready, 0);
         }
-        return {found->second.codes, found->second.sf, found->second.row_scales,
-                found->second.sf_atom};
+        lock.unlock();
+        if (!capturing && cached.codes != nullptr) {
+            (void)w4fp4_alpha_one();
+        }
+        return cached;
     }
 
     if (capturing) { return {nullptr, nullptr, nullptr, nullptr}; }
@@ -391,9 +397,13 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     // the delta counts every process on the card, and the graph budget
     // subtracts this from a measurement of its own.
     const auto stored_bytes = plane_storage_bytes(entry.storage.get());
+    const W4Fp4Plane derived{entry.codes, entry.sf, entry.row_scales, entry.sf_atom};
     g_planes.emplace(weight.qdata, std::move(entry));
     g_allocated_bytes += stored_bytes;
-    return {entry.codes, entry.sf, entry.row_scales, entry.sf_atom};
+    lock.unlock();
+    // Eagerly populate alpha_one before any subsequent CUDA graph capture.
+    (void)w4fp4_alpha_one();
+    return derived;
 }
 
 W4Fp4QuantizedActivations w4fp4_act_quant(const Tensor& x, void* workspace,
@@ -437,6 +447,12 @@ const float* w4fp4_alpha_one() {
         state.bytes += plane_storage_bytes(state.alpha_one.get());
     }
     return static_cast<const float*>(state.alpha_one->base());
+}
+
+const float* w4fp4_alpha_one_cached() noexcept {
+    auto& state = device_state();
+    const std::lock_guard<std::mutex> lock(state.mutex);
+    return state.alpha_one ? static_cast<const float*>(state.alpha_one->base()) : nullptr;
 }
 
 std::size_t w4fp4_cutlass_workspace_bytes(std::int32_t parent_rows, std::int32_t input_rows,

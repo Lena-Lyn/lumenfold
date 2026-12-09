@@ -50,6 +50,8 @@ __device__ __forceinline__ float router_row_dot(const __nv_bfloat16* x, const __
 // follow routed paths, while each bank remains indexed by its checkpoint expert.
 __global__ void moe_lora_low_kernel(const __nv_bfloat16* x, const float* act, const int* ids,
                                      const LoraBank* banks, const int* slot, float* low, bool down, int slot_stride) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     const int token = blockIdx.z;
     if (x) { x += token * kHidden; }
     if (act) { act += token * kDecodeScratch; }
@@ -100,6 +102,8 @@ __device__ float moe_lora_adjust(const LoraBank* banks, int index, const int* sl
 
 __global__ void moe_lora_router_kernel(const __nv_bfloat16* x, const LoraBank* banks,
                                         const int* slot, float* scores, int slot_stride) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     const int token = blockIdx.y;
     x += token * kHidden;
     slot += token * slot_stride;
@@ -130,6 +134,8 @@ __global__ void moe_lora_router_kernel(const __nv_bfloat16* x, const LoraBank* b
 // in the same lanes and order, and each row's delta from them as that kernel's lane 0 takes it.
 __global__ void moe_lora_router_low_kernel(const __nv_bfloat16* x, const LoraBank* banks,
                                            const int* slot, float* low, int slot_stride) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     const int token = blockIdx.z;
     x += token * kHidden;
     slot += token * slot_stride;
@@ -149,6 +155,8 @@ __global__ void moe_lora_router_low_kernel(const __nv_bfloat16* x, const LoraBan
 
 __global__ void moe_lora_router_apply_kernel(const LoraBank* banks, const int* slot, const float* low,
                                              float* scores, int slot_stride) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     const int row   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int token = blockIdx.y;
     if (row >= kRouterRows) { return; }
@@ -175,9 +183,11 @@ __global__ void sparse_moe_d1_kernel(const __nv_bfloat16* __restrict__ x,
     const int row   = static_cast<int>(blockIdx.x);
     const int warp  = static_cast<int>(threadIdx.x) >> 5;
     const int lane  = static_cast<int>(threadIdx.x) & 31;
+    pdl::wait_for_dependencies();
     const float dot = router_row_dot(x, router + static_cast<std::int64_t>(row) * kHidden);
     if (lane == 0) { partial[warp] = dot; }
     __syncthreads();
+    pdl::trigger_dependents();
     if (warp == 0) {
         float value = lane < kD1Warps ? partial[lane] : 0.0f;
         value       = warp_reduce_sum<kD1Warps>(value);
@@ -195,6 +205,7 @@ __global__ void sparse_moe_d2_warp_kernel(const float* __restrict__ scores, int*
     alpha += blockIdx.y * kTopK;
     shared_scale += blockIdx.y;
     __shared__ float selected_logits[kTopK];
+    pdl::wait_for_dependencies();
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
                                  kPerExpertScaled>(
@@ -902,9 +913,12 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    if constexpr (!Adaptive) { pdl::wait_for_dependencies(); }
+    pdl::wait_for_dependencies();
     if constexpr (Adaptive) {
-        if (*adaptive_route_jobs >= 0) { return; }
+        if (*adaptive_route_jobs >= 0) {
+            pdl::trigger_dependents();
+            return;
+        }
     }
     const int total_work = tokens * kPathBlocks * kIntermediate;
     const int first_work =
@@ -953,6 +967,7 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
         }
         if constexpr (Adaptive) { __syncthreads(); }
     }
+    pdl::trigger_dependents();
 }
 
 template <class Codec, int Rows>
@@ -1102,6 +1117,7 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
         }
     }
     __syncthreads();
+    pdl::trigger_dependents();
     if (warp == 0 && lane < Rows) {
         float value = __bfloat162float(destination[row_base + lane]);
 #pragma unroll
@@ -1126,8 +1142,12 @@ __global__ void sparse_moe_d4_token_kernel(
     __shared__ float paths[kPaths][Rows];
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
+    pdl::wait_for_dependencies();
     if constexpr (Adaptive) {
-        if (*adaptive_route_jobs >= 0) { return; }
+        if (*adaptive_route_jobs >= 0) {
+            pdl::trigger_dependents();
+            return;
+        }
     }
     constexpr int kRowBlocks = kHidden / Rows;
     const int total_work     = tokens * kRowBlocks;
@@ -1189,6 +1209,7 @@ __global__ void sparse_moe_d4_token_kernel(
         }
         if constexpr (Adaptive) { __syncthreads(); }
     }
+    pdl::trigger_dependents();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1210,6 +1231,7 @@ __global__ void __launch_bounds__(512) sparse_moe_expert_groups_kernel(
     __shared__ int cursor[kExperts];
     const int tid = static_cast<int>(threadIdx.x);
     for (int e = tid; e < kExperts; e += 512) { count[e] = 0; }
+    pdl::wait_for_dependencies();
     __syncthreads();
     for (int p = tid; p < paths; p += 512) { atomicAdd(&count[token_ids[p]], 1); }
     __syncthreads();
@@ -1230,6 +1252,7 @@ __global__ void __launch_bounds__(512) sparse_moe_expert_groups_kernel(
         groups[0]  = n;
     }
     __syncthreads();
+    pdl::trigger_dependents();
     for (int p = tid; p < paths; p += 512) {
         entries[atomicAdd(&cursor[token_ids[p]], 1)] = p;
     }
@@ -1299,7 +1322,11 @@ __global__ void __launch_bounds__(256) sparse_moe_d3_expert_kernel(
     constexpr int kChunk = 4;
     __shared__ __align__(16) __nv_bfloat16 x_shared[kChunk][kHidden];
     const int index = static_cast<int>(blockIdx.y);
-    if (index >= groups[0]) { return; }
+    pdl::wait_for_dependencies();
+    if (index >= groups[0]) {
+        pdl::trigger_dependents();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int expert   = groups[1 + index];
     const int begin    = groups[1 + paths + index];
@@ -1343,6 +1370,7 @@ __global__ void __launch_bounds__(256) sparse_moe_d3_expert_kernel(
         }
         __syncthreads();
     }
+    pdl::trigger_dependents();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1413,6 +1441,7 @@ __global__ void __launch_bounds__(1024) sparse_moe_adapter_groups_kernel(
     __shared__ int cursor[kExperts];
     const int tid = static_cast<int>(threadIdx.x);
     for (int e = tid; e < kExperts; e += 1024) { count[e] = 0; }
+    pdl::wait_for_dependencies();
     __syncthreads();
     for (int p = tid; p < paths; p += 1024) { atomicAdd(&count[ids[p]], 1); }
     __syncthreads();
@@ -1435,6 +1464,7 @@ __global__ void __launch_bounds__(1024) sparse_moe_adapter_groups_kernel(
         groups[0] = n;
     }
     __syncthreads();
+    pdl::trigger_dependents();
     for (int p = tid; p < paths; p += 1024) { entries[atomicAdd(&cursor[ids[p]], 1)] = p; }
 }
 
@@ -1473,7 +1503,11 @@ __global__ void __launch_bounds__(kAdapterWarps * 32, Shared ? 1 : 2) sparse_moe
     __shared__ __align__(16) __nv_bfloat16 x_shared[kAdapterChunk][Staging::kSize];
     int expert, begin, end;
     const int* entries;
-    if (!adapter_tile<Shared>(groups, paths, tokens, expert, begin, end, entries)) { return; }
+    pdl::wait_for_dependencies();
+    if (!adapter_tile<Shared>(groups, paths, tokens, expert, begin, end, entries)) {
+        pdl::trigger_dependents();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int j   = static_cast<int>(blockIdx.x) * kAdapterWarps + warp;
     using Tokens  = WideRowsTokens<Codec, kHidden, 2>;
@@ -1543,6 +1577,7 @@ __global__ void __launch_bounds__(kAdapterWarps * 32, Shared ? 1 : 2) sparse_moe
         }
         __syncthreads();
     }
+    pdl::trigger_dependents();
 }
 
 // Down: block (kAdapterWarps x kD4Rows output rows, tile), a warp kD4Rows rows, the tile's
@@ -1559,7 +1594,11 @@ __global__ void __launch_bounds__(kAdapterWarps * 32) sparse_moe_d4_adapter_kern
     __shared__ __align__(16) float act_shared[kAdapterChunk][Staging::kSize];
     int expert, begin, end;
     const int* entries;
-    if (!adapter_tile<Shared>(groups, paths, tokens, expert, begin, end, entries)) { return; }
+    pdl::wait_for_dependencies();
+    if (!adapter_tile<Shared>(groups, paths, tokens, expert, begin, end, entries)) {
+        pdl::trigger_dependents();
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int row_base = (static_cast<int>(blockIdx.x) * kAdapterWarps + warp) * kD4Rows;
     using Tokens       = WideRowsTokens<Codec, kIntermediate, kD4Rows>;
@@ -1623,11 +1662,14 @@ __global__ void __launch_bounds__(kAdapterWarps * 32) sparse_moe_d4_adapter_kern
         }
         __syncthreads();
     }
+    pdl::trigger_dependents();
 }
 
 // The residual plus every path's partial in path order, as the per-path down kernel adds them.
 __global__ void sparse_moe_adapter_combine_kernel(const float* __restrict__ partials,
                                                   __nv_bfloat16* __restrict__ destination) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     const int token = static_cast<int>(blockIdx.y);
     const int row   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= kHidden) { return; }
@@ -1671,28 +1713,27 @@ void launch_d3_adapter(const Tensor& x, const PreparedSparseMoeWeights& weights,
         const std::int32_t tokens = x.ne[1];
         const std::int32_t paths  = tokens * kTopK;
         auto* groups              = static_cast<int*>(workspace.adapter_groups.data);
-        sparse_moe_adapter_groups_kernel<<<1, 1024, 0, stream>>>(
-            static_cast<const int*>(workspace.ids.data), paths, groups);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(1), dim3(1024), 0, stream}, sparse_moe_adapter_groups_kernel,
+            static_cast<const int*>(workspace.ids.data), paths, groups));
         const auto* input = static_cast<const __nv_bfloat16*>(x.data);
         auto* act         = static_cast<float*>(workspace.scratch.data);
         const auto* low   = static_cast<const float*>(workspace.lora_low.data);
-        sparse_moe_d3_adapter_kernel<AdapterGateUpCodec, false>
-            <<<dim3(kIntermediate / kAdapterWarps, adapter_routed_tiles(paths)),
-               kAdapterWarps * 32, 0, stream>>>(
-                input, groups, paths, tokens,
-                static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
-                static_cast<const std::uint8_t*>(weights.routed_gate_up.scales),
-                weights.routed_gate_up_scale, act, adapters, adapter_slot, low, workspace.slot_stride);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(kIntermediate / kAdapterWarps, adapter_routed_tiles(paths)),
+             dim3(kAdapterWarps * 32), 0, stream},
+            sparse_moe_d3_adapter_kernel<AdapterGateUpCodec, false>, input, groups, paths, tokens,
+            static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
+            static_cast<const std::uint8_t*>(weights.routed_gate_up.scales),
+            weights.routed_gate_up_scale, act, adapters, adapter_slot, low, workspace.slot_stride));
         if constexpr (kHasShared) {
-            sparse_moe_d3_adapter_kernel<W8Codec, true>
-                <<<dim3(kIntermediate / kAdapterWarps, adapter_shared_tiles(tokens)), kAdapterWarps * 32,
-                   0, stream>>>(input, groups, paths, tokens,
-                                static_cast<const std::uint8_t*>(weights.shared_gate_up.qdata),
-                                static_cast<const std::uint8_t*>(weights.shared_gate_up.scales), nullptr,
-                                act, adapters, adapter_slot, low, workspace.slot_stride);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(kIntermediate / kAdapterWarps, adapter_shared_tiles(tokens)),
+                 dim3(kAdapterWarps * 32), 0, stream},
+                sparse_moe_d3_adapter_kernel<W8Codec, true>, input, groups, paths, tokens,
+                static_cast<const std::uint8_t*>(weights.shared_gate_up.qdata),
+                static_cast<const std::uint8_t*>(weights.shared_gate_up.scales), nullptr, act,
+                adapters, adapter_slot, low, workspace.slot_stride));
         }
     } else {
         (void)x; (void)weights; (void)workspace; (void)stream; (void)adapters; (void)adapter_slot;
@@ -1713,26 +1754,24 @@ void launch_d4_adapter(const PreparedSparseMoeWeights& weights, Tensor& destinat
         const auto* low           = static_cast<const float*>(workspace.lora_low.data);
         auto* partials            = static_cast<float*>(workspace.adapter_partials.data);
         constexpr int kRowBlocks  = kHidden / (kAdapterWarps * kD4Rows);
-        sparse_moe_d4_adapter_kernel<AdapterDownCodec, false>
-            <<<dim3(kRowBlocks, adapter_routed_tiles(paths)), kAdapterWarps * 32, 0,
-               stream>>>(groups, paths, tokens, alpha, shared_scale, act,
-                         static_cast<const std::uint8_t*>(weights.routed_down.qdata),
-                         static_cast<const std::uint8_t*>(weights.routed_down.scales),
-                         weights.routed_down_scale, partials, adapters, adapter_slot, low,
-                         workspace.slot_stride);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(kRowBlocks, adapter_routed_tiles(paths)), dim3(kAdapterWarps * 32), 0, stream},
+            sparse_moe_d4_adapter_kernel<AdapterDownCodec, false>, groups, paths, tokens, alpha,
+            shared_scale, act, static_cast<const std::uint8_t*>(weights.routed_down.qdata),
+            static_cast<const std::uint8_t*>(weights.routed_down.scales),
+            weights.routed_down_scale, partials, adapters, adapter_slot, low, workspace.slot_stride));
         if constexpr (kHasShared) {
-            sparse_moe_d4_adapter_kernel<W8Codec, true>
-                <<<dim3(kRowBlocks, adapter_shared_tiles(tokens)), kAdapterWarps * 32, 0, stream>>>(
-                    groups, paths, tokens, alpha, shared_scale, act,
-                    static_cast<const std::uint8_t*>(weights.shared_down.qdata),
-                    static_cast<const std::uint8_t*>(weights.shared_down.scales), nullptr, partials,
-                    adapters, adapter_slot, low, workspace.slot_stride);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(kRowBlocks, adapter_shared_tiles(tokens)), dim3(kAdapterWarps * 32), 0, stream},
+                sparse_moe_d4_adapter_kernel<W8Codec, true>, groups, paths, tokens, alpha,
+                shared_scale, act, static_cast<const std::uint8_t*>(weights.shared_down.qdata),
+                static_cast<const std::uint8_t*>(weights.shared_down.scales), nullptr, partials,
+                adapters, adapter_slot, low, workspace.slot_stride));
         }
-        sparse_moe_adapter_combine_kernel<<<dim3((kHidden + 255) / 256, tokens), 256, 0, stream>>>(
-            partials, static_cast<__nv_bfloat16*>(destination.data));
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3((kHidden + 255) / 256, tokens), dim3(256), 0, stream},
+            sparse_moe_adapter_combine_kernel, partials,
+            static_cast<__nv_bfloat16*>(destination.data)));
     } else {
         (void)weights; (void)destination; (void)workspace; (void)stream; (void)adapters; (void)adapter_slot;
         throw std::logic_error("sparse_moe: no expert-major adapter kernels for this geometry");
@@ -1741,11 +1780,11 @@ void launch_d4_adapter(const PreparedSparseMoeWeights& weights, Tensor& destinat
 
 void launch_d1(const Tensor& x, const Weight& router_shared_gate,
                const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream) {
-    sparse_moe_d1_kernel<<<dim3(kRouterRows, x.ne[1]), kD1Warps * 32, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(kRouterRows, x.ne[1]), dim3(kD1Warps * 32), 0, stream}, sparse_moe_d1_kernel,
         static_cast<const __nv_bfloat16*>(x.data),
         static_cast<const __nv_bfloat16*>(router_shared_gate.qdata),
-        static_cast<float*>(workspace.scratch.data));
-    CUDA_CHECK(cudaGetLastError());
+        static_cast<float*>(workspace.scratch.data)));
 }
 
 template <class Codec>
@@ -1838,10 +1877,9 @@ void launch_d2_d3(const Tensor& x, const PreparedSparseMoeWeights& weights, Tens
     auto* ids          = static_cast<int*>(workspace.ids.data);
     auto* alpha        = static_cast<float*>(workspace.alpha.data);
     auto* shared_scale = static_cast<float*>(workspace.shared_scale.data);
-    sparse_moe_d2_warp_kernel<<<dim3(1, x.ne[1]), 32, 0, stream>>>(scores, ids, alpha, shared_scale,
-                                                   weights.router_bias,
-                                                   weights.per_expert_scale);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(1, x.ne[1]), dim3(32), 0, stream}, sparse_moe_d2_warp_kernel, scores, ids, alpha,
+        shared_scale, weights.router_bias, weights.per_expert_scale));
     // The round hook sees the final ids before the expert kernels; its launches sit between
     // D2 and D3 on the stream, so D3's programmatic wait resolves against them.
     if (hook != nullptr && hook->resolve != nullptr) {
@@ -1854,10 +1892,11 @@ void launch_d2_d3(const Tensor& x, const PreparedSparseMoeWeights& weights, Tens
     }
 
     if (adapters) {
-        moe_lora_low_kernel<<<dim3(moe_lora_rank_rows(workspace), 2 * kPaths, x.ne[1]), 32, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data), nullptr, ids, adapters, adapter_slot,
-            static_cast<float*>(workspace.lora_low.data), false, workspace.slot_stride);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(moe_lora_rank_rows(workspace), 2 * kPaths, x.ne[1]), dim3(32), 0, stream},
+            moe_lora_low_kernel, static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const float*>(nullptr), ids, adapters, adapter_slot,
+            static_cast<float*>(workspace.lora_low.data), false, workspace.slot_stride));
     }
     if (grouped) {
         launch_d3_adapter(x, weights, workspace, stream, adapters, adapter_slot);
@@ -1975,12 +2014,12 @@ void launch_d3_small_t_paths(const Tensor& x, const PreparedSparseMoeWeights& we
     const auto* shared_codes  = weights.shared_output.data ? nullptr : static_cast<const std::uint8_t*>(weights.shared_gate_up.qdata);
     const auto* shared_scales = static_cast<const std::uint8_t*>(weights.shared_gate_up.scales);
     if constexpr (Adaptive) {
-        sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, true>
-            <<<kAdaptiveD3Blocks, PathsPerBlock * 32, 0, stream>>>(
-                input, token_ids, routed_codes, routed_high, routed_scales,
-                weights.slot_of_expert, weights.routed_gate_up_scale, shared_codes, shared_scales,
-                token_activations, tokens, adaptive_route_jobs);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(kAdaptiveD3Blocks), dim3(PathsPerBlock * 32), 0, stream},
+            sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, true>, input, token_ids,
+            routed_codes, routed_high, routed_scales, weights.slot_of_expert,
+            weights.routed_gate_up_scale, shared_codes, shared_scales, token_activations, tokens,
+            adaptive_route_jobs));
     } else {
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(kIntermediate, tokens * kPathBlocks), dim3(PathsPerBlock * 32), 0, stream},
@@ -2031,7 +2070,8 @@ void launch_d4_small_t_rows(const PreparedSparseMoeWeights& weights, Tensor& des
                             const int* adaptive_route_jobs) {
     require_d4_codec_geometry<Codec>();
     const dim3 grid = Adaptive ? dim3(kAdaptiveD4Blocks) : dim3(kHidden / Rows, tokens);
-    sparse_moe_d4_token_kernel<Codec, Rows, Adaptive><<<grid, kPaths * 32, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, dim3(kPaths * 32), 0, stream}, sparse_moe_d4_token_kernel<Codec, Rows, Adaptive>,
         token_ids, token_alpha, shared_scale, token_activations,
         static_cast<const std::uint8_t*>(weights.routed_down.qdata),
         static_cast<const std::uint8_t*>(weights.routed_down.qhigh),
@@ -2039,8 +2079,7 @@ void launch_d4_small_t_rows(const PreparedSparseMoeWeights& weights, Tensor& des
         weights.routed_down_scale, static_cast<const std::uint8_t*>(weights.shared_down.qdata),
         static_cast<const std::uint8_t*>(weights.shared_down.scales),
         static_cast<const __nv_bfloat16*>(weights.shared_output.data),
-        static_cast<__nv_bfloat16*>(destination.data), tokens, adaptive_route_jobs);
-    CUDA_CHECK(cudaGetLastError());
+        static_cast<__nv_bfloat16*>(destination.data), tokens, adaptive_route_jobs));
 }
 
 template <class Codec, bool Adaptive>
@@ -2073,13 +2112,13 @@ template <class Codec, int Rows>
 void launch_d3_expert(const Tensor& x, const PreparedSparseMoeWeights& weights, const int* groups,
                       std::int32_t paths, float* token_activations, cudaStream_t stream) {
     const dim3 grid(kIntermediate / Rows, std::min<std::int32_t>(paths, kExperts));
-    sparse_moe_d3_expert_kernel<Codec, Rows><<<grid, 256, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, dim3(256), 0, stream}, sparse_moe_d3_expert_kernel<Codec, Rows>,
         static_cast<const __nv_bfloat16*>(x.data), groups, paths,
         static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
         static_cast<const std::uint8_t*>(weights.routed_gate_up.qhigh),
         static_cast<const std::uint8_t*>(weights.routed_gate_up.scales), weights.routed_gate_up_scale,
-        token_activations);
-    CUDA_CHECK(cudaGetLastError());
+        token_activations));
 }
 
 } // namespace
@@ -2110,8 +2149,8 @@ bool decode_launch_expert_major(const Tensor& x, const PreparedSparseMoeWeights&
         return false;
     } else {
     const std::int32_t paths = tokens * kTopK;
-    sparse_moe_expert_groups_kernel<<<1, 512, 0, stream>>>(token_ids, paths, groups);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(512), 0, stream},
+                                     sparse_moe_expert_groups_kernel, token_ids, paths, groups));
     bool launched = false;
     switch (weights.routed_gate_up.qtype) {
 #define SINFER_D3_EXPERT(NAME)                                                                      \
@@ -2150,6 +2189,8 @@ __global__ void sparse_moe_route_stats_kernel(const int* __restrict__ token_ids,
     for (int i = static_cast<int>(threadIdx.x); i < kWords; i += static_cast<int>(blockDim.x)) {
         seen[i] = 0u;
     }
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
     __syncthreads();
     for (int i = static_cast<int>(threadIdx.x); i < tokens * kTopK; i += static_cast<int>(blockDim.x)) {
         const int expert = token_ids[i];
@@ -2172,8 +2213,8 @@ inline void sparse_moe_route_stats(const int* token_ids, std::int32_t tokens, cu
         return raw != nullptr ? std::strtol(raw, nullptr, 10) : 0L;
     }();
     if (every <= 0 || tokens <= 0) { return; }
-    sparse_moe_route_stats_kernel<<<1, 256, 0, stream>>>(token_ids, tokens);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(256), 0, stream}, sparse_moe_route_stats_kernel,
+                                     token_ids, tokens));
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
     if (capture != cudaStreamCaptureStatusNone) { return; }
@@ -2317,27 +2358,30 @@ void decode_launch(const Tensor& x, const Tensor& router_x, const PreparedSparse
     launch_d1(router_x, weights.router_shared_gate, workspace, stream);
     const bool grouped = adapter_grouped(x, weights, workspace, adapters);
     if (grouped) {
-        moe_lora_router_low_kernel<<<dim3(moe_lora_rank_rows(workspace), 2, x.ne[1]), 32, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(router_x.data), adapters, adapter_slot,
-            static_cast<float*>(workspace.lora_low.data), workspace.slot_stride);
-        CUDA_CHECK(cudaGetLastError());
-        moe_lora_router_apply_kernel<<<dim3((kRouterRows + 127) / 128, x.ne[1]), 128, 0, stream>>>(
-            adapters, adapter_slot, static_cast<const float*>(workspace.lora_low.data),
-            static_cast<float*>(workspace.scratch.data), workspace.slot_stride);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(moe_lora_rank_rows(workspace), 2, x.ne[1]), dim3(32), 0, stream},
+            moe_lora_router_low_kernel, static_cast<const __nv_bfloat16*>(router_x.data),
+            adapters, adapter_slot, static_cast<float*>(workspace.lora_low.data),
+            workspace.slot_stride));
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3((kRouterRows + 127) / 128, x.ne[1]), dim3(128), 0, stream},
+            moe_lora_router_apply_kernel, adapters, adapter_slot,
+            static_cast<const float*>(workspace.lora_low.data),
+            static_cast<float*>(workspace.scratch.data), workspace.slot_stride));
     } else if (adapters) {
-        moe_lora_router_kernel<<<dim3(kRouterRows, x.ne[1]), 32, 0, stream>>>(
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(kRouterRows, x.ne[1]), dim3(32), 0, stream}, moe_lora_router_kernel,
             static_cast<const __nv_bfloat16*>(router_x.data), adapters, adapter_slot,
-            static_cast<float*>(workspace.scratch.data), workspace.slot_stride);
-        CUDA_CHECK(cudaGetLastError());
+            static_cast<float*>(workspace.scratch.data), workspace.slot_stride));
     }
     launch_d2_d3(x, weights, destination, workspace, stream, hook, adapters, adapter_slot, grouped);
     if (adapters) {
-        moe_lora_low_kernel<<<dim3(moe_lora_rank_rows(workspace), kPaths, x.ne[1]), 32, 0, stream>>>(
-            nullptr, static_cast<const float*>(workspace.scratch.data),
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(moe_lora_rank_rows(workspace), kPaths, x.ne[1]), dim3(32), 0, stream},
+            moe_lora_low_kernel, static_cast<const __nv_bfloat16*>(nullptr),
+            static_cast<const float*>(workspace.scratch.data),
             static_cast<const int*>(workspace.ids.data), adapters, adapter_slot,
-            static_cast<float*>(workspace.lora_low.data), true, workspace.slot_stride);
-        CUDA_CHECK(cudaGetLastError());
+            static_cast<float*>(workspace.lora_low.data), true, workspace.slot_stride));
     }
     if (grouped) {
         launch_d4_adapter(weights, destination, workspace, stream, adapters, adapter_slot);
