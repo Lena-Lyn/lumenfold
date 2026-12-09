@@ -48,34 +48,34 @@
   <!-- 4 Dynamic Worker Lanes -->
   <rect x="65" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
   <text x="160" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane A: Shared Repo</text>
-  <text x="160" y="291" font-size="10" fill="#166534" text-anchor="middle">16K Prefix Hit (47.1 ms)</text>
-  <text x="160" y="305" font-size="9" fill="#166534" text-anchor="middle">18.5× TTFT vs cold prefill</text>
+  <text x="160" y="291" font-size="10" fill="#166534" text-anchor="middle">16K Prefix Hit (47.9 ms)</text>
+  <text x="160" y="305" font-size="9" fill="#166534" text-anchor="middle">2-Hit GDN · 12.5× TTFT</text>
 
   <rect x="265" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
   <text x="360" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane B: 512K Long Ctx</text>
   <text x="360" y="291" font-size="10" fill="#166534" text-anchor="middle">Elastic On-Demand KV</text>
-  <text x="360" y="305" font-size="9" fill="#166534" text-anchor="middle">512K run: 180.8 eng dec tok/s</text>
+  <text x="360" y="305" font-size="9" fill="#166534" text-anchor="middle">523K run: 207.4 tok/s (2.5G free)</text>
 
   <rect x="465" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
   <text x="560" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane C: Vision + Think</text>
   <text x="560" y="291" font-size="10" fill="#166534" text-anchor="middle">Lossless T=0.6 Sampling</text>
-  <text x="560" y="305" font-size="9" fill="#166534" text-anchor="middle">97.2% of greedy speed kept</text>
+  <text x="560" y="305" font-size="9" fill="#166534" text-anchor="middle">328–378 tok/s (up to 97.1%)</text>
 
   <rect x="665" y="253" width="190" height="63" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="760" y="274" font-size="11" font-weight="700" fill="#b45309" text-anchor="middle">Lane D: Mixed 16K Prefill</text>
-  <text x="760" y="291" font-size="10" fill="#b45309" text-anchor="middle">ITL: 13.4 ms p50 / 47.7 ms p95</text>
-  <text x="760" y="305" font-size="9" fill="#b45309" text-anchor="middle">10.8K prefill + 184–210 dec</text>
+  <text x="760" y="274" font-size="11" font-weight="700" fill="#b45309" text-anchor="middle">Lane D: Zero-Rebuild</text>
+  <text x="760" y="291" font-size="10" fill="#b45309" text-anchor="middle">0 Graph Rebuilds (1K..262K)</text>
+  <text x="760" y="305" font-size="9" fill="#b45309" text-anchor="middle">chunk=4096 · 0 preemptions</text>
 
   <!-- Bandwidth Amortization Box -->
   <rect x="65" y="347" width="790" height="60" rx="8" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
-  <text x="460" y="370" font-size="12" font-weight="700" fill="#1e40af" text-anchor="middle">SM120 Compute + Bandwidth Engine: AllowA8 FP8 Prefill + Q4 DFlash2 + Suffix GPU + MoE T=9</text>
-  <text x="460" y="390" font-size="10" fill="#1e40af" text-anchor="middle">Prefill up to 22.3K tok/s · B=1: 348–490 tok/s · B=4: 680–839 dec tok/s · B=8: 1,152 dec tok/s (full production)</text>
+  <text x="460" y="370" font-size="12" font-weight="700" fill="#1e40af" text-anchor="middle">SM120 Compute + Bandwidth Engine: W4Fp4 Prefill + GPack=8 NVFP4 FA2 + Adaptive DFlash2 + Suffix</text>
+  <text x="460" y="390" font-size="10" fill="#1e40af" text-anchor="middle">Prefill up to 30.3K tok/s · B=1: 297–373 (peak 797) · B=4: 850–1,058 · B=8: 1,292–1,447 tok/s</text>
 
   <!-- Memory Virtualization Box -->
   <rect x="65" y="423" width="790" height="68" rx="8" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
   <text x="460" y="446" font-size="12" font-weight="700" fill="#6b21a8" text-anchor="middle">Balanced Context Hierarchy (Pure 32 GB VRAM + Page-Locked DDR5 Host Tier)</text>
-  <text x="460" y="465" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 1 (VRAM): 805,952 NVFP4 KV tokens + 1,222 MiB FP8 prefill planes + 60 MiB CUDA VMM (6.17 GiB free after startup)</text>
-  <text x="460" y="481" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 2 (36 GiB DDR5): Cross-Request Shared Prefix Cache (47.1 ms TTFT) + ActiveSpill over PCIe 5.0 (0 preemptions)</text>
+  <text x="460" y="465" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 1 (VRAM): 862,464 NVFP4 KV tokens + 24 KiB L1 O(1) bitset + 64 warm VMM granules (6.01 GiB free)</text>
+  <text x="460" y="481" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 2 (36 GiB DDR5): 20.5 GiB Host Bank + Shared Prefix (47.9 ms TTFT) + PCIe 5.0 ActiveSpill (0 preempts)</text>
 
   <text x="460" y="534" font-size="10" fill="#94a3b8" text-anchor="middle">github.com/Lena-Lyn/lumenfold  |  Apache License 2.0</text>
 </svg>

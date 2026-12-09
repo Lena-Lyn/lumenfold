@@ -9,56 +9,48 @@
 
   <!-- Title -->
   <text x="460" y="34" font-size="18" font-weight="700" fill="#0f172a" text-anchor="middle">RTX 5090 Uncached Decode &amp; Prefill Scaling (cache=0, Qwen4-35B-A3B-NVFP4)</text>
-  <text x="460" y="54" font-size="11" fill="#64748b" text-anchor="middle">Full-production binary (SM120 / CUDA 13.0.88): NVFP4 KV (805,952 tok) + DFlash2 Full-Head + Vision + &lt;think&gt; + 36 GB Host Tier</text>
+  <text x="460" y="54" font-size="11" fill="#64748b" text-anchor="middle">Full-production binary (SM120 / CUDA 13.0.88): NVFP4 KV (862,464 tok) + DFlash2 Full-Head + Vision + &lt;think&gt; + 36 GB Host Tier</text>
 
-  <!-- Left Panel: Concurrent Decode Scaling (y=304 for 0, y=104 for 1400 -> 1 tok/s = 200/1400 px) -->
+  <!-- Left Panel -->
   <rect x="40" y="74" width="420" height="270" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <text x="250" y="96" font-size="12" font-weight="700" fill="#0f172a" text-anchor="middle">Aggregate Decode Throughput (tok/s)</text>
 
   <line x1="88" y1="304" x2="438" y2="304" stroke="#94a3b8" stroke-width="1.2"/>
-  <line x1="88" y1="247" x2="438" y2="247" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="88" y1="190" x2="438" y2="190" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="88" y1="133" x2="438" y2="133" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="88" y1="254" x2="438" y2="254" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="88" y1="204" x2="438" y2="204" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="88" y1="154" x2="438" y2="154" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
 
   <text x="80" y="308" font-size="9.5" fill="#64748b" text-anchor="end">0</text>
-  <text x="80" y="251" font-size="9.5" fill="#64748b" text-anchor="end">400</text>
-  <text x="80" y="194" font-size="9.5" fill="#64748b" text-anchor="end">800</text>
-  <text x="80" y="137" font-size="9.5" fill="#64748b" text-anchor="end">1,200</text>
+  <text x="80" y="258" font-size="9.5" fill="#64748b" text-anchor="end">400</text>
+  <text x="80" y="208" font-size="9.5" fill="#64748b" text-anchor="end">800</text>
+  <text x="80" y="158" font-size="9.5" fill="#64748b" text-anchor="end">1,200</text>
 
-  <!-- Bars: scale 200px / 1400 = 0.142857 px/tok/s -->
-  <!-- B=1 Python T=0.6 (348.3 -> 49.8px) & Math T=0 (489.8 -> 70.0px) -->
-  <rect x="108" y="254.2" width="28" height="49.8" rx="3" fill="#3b82f6"/>
-  <text x="122" y="248" font-size="9" font-weight="700" fill="#1d4ed8" text-anchor="middle">348</text>
-  <rect x="140" y="234.0" width="28" height="70.0" rx="3" fill="#10b981"/>
-  <text x="154" y="228" font-size="9" font-weight="700" fill="#047857" text-anchor="middle">490</text>
-  <text x="138" y="324" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">B = 1</text>
+  <rect x="104" y="257.4" width="28" height="46.6" rx="3" fill="#3b82f6"/>
+  <text x="118" y="251" font-size="9" font-weight="700" fill="#1d4ed8" text-anchor="middle">373</text>
+  <rect x="136" y="204.4" width="28" height="99.6" rx="3" fill="#10b981"/>
+  <text x="150" y="198" font-size="9" font-weight="700" fill="#047857" text-anchor="middle">797</text>
+  <text x="134" y="324" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">B = 1</text>
 
-  <!-- B=4 Python T=0.6 (679.7 -> 97.1px) & Math T=0 (839.1 -> 119.9px) -->
-  <rect x="220" y="206.9" width="28" height="97.1" rx="3" fill="#3b82f6"/>
-  <text x="234" y="201" font-size="9" font-weight="700" fill="#1d4ed8" text-anchor="middle">680</text>
-  <rect x="252" y="184.1" width="28" height="119.9" rx="3" fill="#10b981"/>
-  <text x="266" y="178" font-size="9" font-weight="700" fill="#047857" text-anchor="middle">839</text>
-  <text x="250" y="324" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">B = 4</text>
+  <rect x="202" y="225.9" width="34" height="78.1" rx="3" fill="#6366f1"/>
+  <text x="219" y="220" font-size="9" font-weight="700" fill="#4338ca" text-anchor="middle">625</text>
+  <text x="219" y="324" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">B = 2</text>
 
-  <!-- B=4 64K concurrent (545.6 -> 77.9px) -->
-  <rect x="310" y="226.1" width="32" height="77.9" rx="3" fill="#8b5cf6"/>
-  <text x="326" y="220" font-size="9" font-weight="700" fill="#6d28d9" text-anchor="middle">546</text>
-  <text x="326" y="324" font-size="10" font-weight="700" fill="#1e293b" text-anchor="middle">4×64K</text>
+  <rect x="284" y="171.8" width="34" height="132.2" rx="3" fill="#0284c7"/>
+  <text x="301" y="165" font-size="9" font-weight="700" fill="#0369a1" text-anchor="middle">1,058</text>
+  <text x="301" y="324" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">B = 4</text>
 
-  <!-- B=8 2K (1152.3 -> 164.6px) -->
-  <rect x="380" y="139.4" width="34" height="164.6" rx="3" fill="#0ea5e9"/>
-  <text x="397" y="133" font-size="9.5" font-weight="700" fill="#0369a1" text-anchor="middle">1,152</text>
-  <text x="397" y="324" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">B = 8</text>
+  <rect x="366" y="123.1" width="36" height="180.9" rx="3" fill="#ea580c"/>
+  <text x="384" y="117" font-size="9.5" font-weight="700" fill="#c2410c" text-anchor="middle">1,447</text>
+  <text x="384" y="324" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">B = 8</text>
 
-  <!-- Left legend -->
   <rect x="96" y="106" width="10" height="10" rx="2" fill="#3b82f6"/>
-  <text x="111" y="114.5" font-size="9.5" fill="#1e293b">Python Code (T=0.6)</text>
-  <rect x="218" y="106" width="10" height="10" rx="2" fill="#10b981"/>
-  <text x="233" y="114.5" font-size="9.5" fill="#1e293b">Math Step (T=0)</text>
-  <rect x="328" y="106" width="10" height="10" rx="2" fill="#0ea5e9"/>
-  <text x="343" y="114.5" font-size="9.5" fill="#1e293b">8×2K (T=0.6/bench)</text>
+  <text x="111" y="114.5" font-size="9.5" fill="#1e293b">Code (1x)</text>
+  <rect x="172" y="106" width="10" height="10" rx="2" fill="#10b981"/>
+  <text x="187" y="114.5" font-size="9.5" fill="#1e293b">Math Peak (1x)</text>
+  <rect x="278" y="106" width="10" height="10" rx="2" fill="#ea580c"/>
+  <text x="293" y="114.5" font-size="9.5" fill="#1e293b">Batched Aggregate</text>
 
-  <!-- Right Panel: Single-Request Prefill Speedup & Decode vs Context Length -->
+  <!-- Right Panel -->
   <rect x="480" y="74" width="400" height="270" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <text x="680" y="96" font-size="12" font-weight="700" fill="#0f172a" text-anchor="middle">Uncached Cold Prefill Scaling (4K–512K, tok/s)</text>
 
@@ -69,57 +61,50 @@
   <line x1="528" y1="124" x2="858" y2="124" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
 
   <text x="520" y="308" font-size="9.5" fill="#64748b" text-anchor="end">0</text>
-  <text x="520" y="263" font-size="9.5" fill="#64748b" text-anchor="end">6K</text>
-  <text x="520" y="218" font-size="9.5" fill="#64748b" text-anchor="end">12K</text>
-  <text x="520" y="173" font-size="9.5" fill="#64748b" text-anchor="end">18K</text>
-  <text x="520" y="128" font-size="9.5" fill="#64748b" text-anchor="end">24K</text>
+  <text x="520" y="263" font-size="9.5" fill="#64748b" text-anchor="end">8K</text>
+  <text x="520" y="218" font-size="9.5" fill="#64748b" text-anchor="end">16K</text>
+  <text x="520" y="173" font-size="9.5" fill="#64748b" text-anchor="end">24K</text>
+  <text x="520" y="128" font-size="9.5" fill="#64748b" text-anchor="end">32K</text>
 
-  <!-- Scale: 180px / 24000 = 0.0075 px per tok/s -->
-  <!-- 4K: 22318 -> 167.4px -->
-  <rect x="542" y="136.6" width="28" height="167.4" rx="3" fill="#2563eb"/>
-  <text x="556" y="130" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">22.3K</text>
+  <rect x="542" y="133.5" width="28" height="170.5" rx="3" fill="#2563eb"/>
+  <text x="556" y="127" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">30.3K</text>
   <text x="556" y="324" font-size="9.5" font-weight="700" fill="#1e293b" text-anchor="middle">4K</text>
 
-  <!-- 16K: 19388 -> 145.4px -->
-  <rect x="594" y="158.6" width="28" height="145.4" rx="3" fill="#2563eb"/>
-  <text x="608" y="152" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">19.4K</text>
+  <rect x="594" y="154.4" width="28" height="149.6" rx="3" fill="#2563eb"/>
+  <text x="608" y="148" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">26.6K</text>
   <text x="608" y="324" font-size="9.5" font-weight="700" fill="#1e293b" text-anchor="middle">16K</text>
 
-  <!-- 32K: 15674 -> 117.6px -->
-  <rect x="646" y="186.4" width="28" height="117.6" rx="3" fill="#3b82f6"/>
-  <text x="660" y="180" font-size="8.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">15.7K</text>
+  <rect x="646" y="165.6" width="28" height="138.4" rx="3" fill="#3b82f6"/>
+  <text x="660" y="159" font-size="8.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">24.6K</text>
   <text x="660" y="324" font-size="9.5" font-weight="700" fill="#1e293b" text-anchor="middle">32K</text>
 
-  <!-- 64K: 12730 -> 95.5px -->
-  <rect x="698" y="208.5" width="28" height="95.5" rx="3" fill="#3b82f6"/>
-  <text x="712" y="202" font-size="8.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">12.7K</text>
+  <rect x="698" y="196.9" width="28" height="107.1" rx="3" fill="#3b82f6"/>
+  <text x="712" y="191" font-size="8.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">19.0K</text>
   <text x="712" y="324" font-size="9.5" font-weight="700" fill="#1e293b" text-anchor="middle">64K</text>
 
-  <!-- 128K: 9504 -> 71.3px -->
-  <rect x="750" y="232.7" width="28" height="71.3" rx="3" fill="#60a5fa"/>
-  <text x="764" y="226" font-size="8.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">9.5K</text>
+  <rect x="750" y="211.6" width="28" height="92.4" rx="3" fill="#60a5fa"/>
+  <text x="764" y="205" font-size="8.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">16.4K</text>
   <text x="764" y="324" font-size="9.5" font-weight="700" fill="#1e293b" text-anchor="middle">128K</text>
 
-  <!-- 512K: 5131 -> 38.5px -->
-  <rect x="802" y="265.5" width="28" height="38.5" rx="3" fill="#60a5fa"/>
-  <text x="816" y="259" font-size="8.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">5.1K</text>
+  <rect x="802" y="262.1" width="28" height="41.9" rx="3" fill="#60a5fa"/>
+  <text x="816" y="256" font-size="8.5" font-weight="700" fill="#1d4ed8" text-anchor="middle">7.5K</text>
   <text x="816" y="324" font-size="9.5" font-weight="700" fill="#1e293b" text-anchor="middle">512K</text>
 
   <!-- Bottom 3 Production Callout Cards -->
   <rect x="40" y="362" width="264" height="72" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
   <text x="172" y="385" font-size="11.5" font-weight="700" fill="#1e40af" text-anchor="middle">Lossless Stochastic Sampling</text>
-  <text x="172" y="404" font-size="10.5" fill="#1e40af" text-anchor="middle">3-domain avg: 358.8 (T=0) → 348.8 (T=0.6)</text>
-  <text x="172" y="421" font-size="9.5" fill="#3b82f6" text-anchor="middle">97.2% greedy speed kept; T=1.0: 338.2 tok/s</text>
+  <text x="172" y="404" font-size="10.5" fill="#1e40af" text-anchor="middle">T=0: 389–420 → T=0.6: 328–378</text>
+  <text x="172" y="421" font-size="9.5" fill="#3b82f6" text-anchor="middle">Up to 97.1% greedy speed · T=1.0: 369</text>
 
   <rect x="328" y="362" width="264" height="72" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2"/>
-  <text x="460" y="385" font-size="11.5" font-weight="700" fill="#065f46" text-anchor="middle">16K Shared Prefix Cache</text>
-  <text x="460" y="404" font-size="10.5" fill="#065f46" text-anchor="middle">Cold 869.3 ms → Warm 47.1 ms TTFT</text>
-  <text x="460" y="421" font-size="9.5" fill="#059669" text-anchor="middle">18.5× faster TTFT (16,320 tokens reused)</text>
+  <text x="460" y="385" font-size="11.5" font-weight="700" fill="#065f46" text-anchor="middle">16K Hybrid GDN 2-Hit Prefix</text>
+  <text x="460" y="404" font-size="10.5" fill="#065f46" text-anchor="middle">Cold 598.1 ms → Warm 47.85 ms</text>
+  <text x="460" y="421" font-size="9.5" fill="#059669" text-anchor="middle">12.5× faster TTFT (16,064 tokens reused)</text>
 
   <rect x="616" y="362" width="264" height="72" rx="8" fill="#fef3c7" stroke="#fcd34d" stroke-width="1.2"/>
-  <text x="748" y="385" font-size="11.5" font-weight="700" fill="#92400e" text-anchor="middle">Mixed 16K Prefill Isolation</text>
-  <text x="748" y="404" font-size="10.5" fill="#92400e" text-anchor="middle">Decode ITL p50 13.4 ms / p95 47.7 ms</text>
-  <text x="748" y="421" font-size="9.5" fill="#b45309" text-anchor="middle">10.8K tok/s prefill · 184–210 decode · 0 preempts</text>
+  <text x="748" y="385" font-size="11.5" font-weight="700" fill="#92400e" text-anchor="middle">512K Stress &amp; Zero-Rebuild</text>
+  <text x="748" y="404" font-size="10.5" fill="#92400e" text-anchor="middle">523K @ 207.4 tok/s · 2,570 MiB free</text>
+  <text x="748" y="421" font-size="9.5" fill="#b45309" text-anchor="middle">0 graph rebuilds (1K..262K) · 0 preempts</text>
 
-  <text x="460" y="456" font-size="9.5" fill="#94a3b8" text-anchor="middle">Measured on single RTX 5090 (SM120, CUDA 13.0.88) · github.com/Lena-Lyn/lumenfold</text>
+  <text x="460" y="456" font-size="9.5" fill="#94a3b8" text-anchor="middle">Single RTX 5090 (SM120, CUDA 13.0.88) · bench/benchmark.py · github.com/Lena-Lyn/lumenfold</text>
 </svg>

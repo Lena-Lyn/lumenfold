@@ -1,0 +1,9 @@
+# Python dependencies for checkpoint conversion (lumenfold.serve.convert.*)
+# Note: bench/benchmark.py has zero third-party dependencies (Python stdlib only).
+torch>=2.5
+numpy>=1.26
+safetensors>=0.4
+transformers>=4.48
+tokenizers>=0.20
+sentencepiece>=0.2
+gguf>=0.14

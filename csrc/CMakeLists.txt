@@ -47,7 +47,7 @@ FetchContent_Declare(
 FetchContent_Declare(
     minja
     GIT_REPOSITORY https://github.com/ochafik/minja.git
-    GIT_TAG main
+    GIT_TAG 143465ab2f924f7729a8ca5313a12fb83a106d6d
     SOURCE_SUBDIR _none
     EXCLUDE_FROM_ALL
     PATCH_COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_minja.sh
