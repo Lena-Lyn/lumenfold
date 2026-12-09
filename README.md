@@ -1,82 +1,94 @@
 # Lumenfold
 
-*Turn a single 32 GB RTX 5090 into a Cloud-orchestrated, 1M-context concurrent worker pool.*
+*Turn a single 32 GB RTX 5090 into a Cloud-orchestrated, long-context concurrent worker pool.*
 
-**Lumenfold** is a specialized C++/CUDA serving engine built for **NVIDIA Blackwell (RTX 5090, SM120)** and **Qwen4 (`qwen4exp`) hybrid-attention MoE models** (`Qwen4-35B-A3B-NVFP4` paired with `RadixArk/Qwen4-35B-A3B-Dflash2`).
+English | [简体中文](README.zh-CN.md)
 
-Instead of stripping `<think>` reasoning, locking `temperature=0`, slicing slots statically with `-np`, or streaming layers over PCIe to chase single-stream micro-benchmarks, **Lumenfold targets real distributed desktop productivity**: serving **1 to 16 dynamic concurrent agent lanes** behind a Cloud SOTA orchestrator, with **1M pure-VRAM context** and full multimodal / reasoning / stochastic sampling intact.
+**Lumenfold** is a specialized C++/CUDA serving engine engineered specifically for **NVIDIA Blackwell (RTX 5090, `sm_120a`, CUDA 13.0+)** and **Qwen4 (`qwen4exp`) hybrid-attention MoE models** (`Qwen4-35B-A3B-NVFP4` paired with `RadixArk/Qwen4-35B-A3B-Dflash2`).
 
-- **Essays & Design Philosophy:** [Why Lumenfold Exists: Beyond Single-Stream Benchmarks (EN)](docs/architecture.md) · [为什么做 Lumenfold：架构思想与设计取舍（中文）](docs/architecture.zh-CN.md)
+Instead of stripping `<think>` reasoning, locking `temperature=0`, slicing static `-np` slots, or streaming layers over PCIe to chase single-stream synthetic benchmarks, **Lumenfold is built for distributed desktop productivity**: serving **1 to 16 dynamic concurrent agent lanes** behind a Cloud SOTA orchestrator, with **805,952 pure-VRAM NVFP4 KV tokens** (up to `512K+` uncached single-stream verified), **36 GiB page-locked DDR5 prefix virtualization**, and full **multimodal vision / `<think>` / tool-calling / lossless stochastic sampling (`T > 0`)** kept active at once.
+
+- **Architecture Deep Dive:** [Why Lumenfold Exists: Beyond Single-Stream Benchmarks (EN)](docs/architecture.md) · [为什么做 Lumenfold：脱离单路跑分的架构取舍（中文）](docs/architecture.zh-CN.md)
 
 ![Beyond Single-Stream Benchmarks: Cloud SOTA + Local 5090 Worker Pool](docs/assets/distributed-worker-pool.svg)
 
-> **Scope & Provenance**
+> **Provenance & Target Scope**
 > - **Independent Apache-2.0 derivative:** Derived from [`invergent-ai/surogate`](https://github.com/invergent-ai/surogate) (Apache-2.0, originally built on [`Neroued/ninfer`](https://github.com/Neroued/ninfer)), adapting MIT components from [`jesdga95/basalt`](https://github.com/jesdga95/basalt) and [`gpillon/ignis`](https://github.com/gpillon/ignis). Not affiliated with or endorsed by Invergent SA; see [`NOTICE`](NOTICE).
-> - **Hardware & OS target:** Tuned specifically for **RTX 5090 (SM120) + CUDA 13.0+ + Linux / WSL2 + `qwen4exp`**. Older GPU architectures (SM80/SM89), CUDA 12.x, and native Windows builds are unsupported.
+> - **Hardware & toolchain target:** Built strictly for **RTX 5090 (`sm_120a`) + CUDA 13.0+ + Linux / WSL2 + `qwen4exp`**. Older GPU architectures (`sm_80`/`sm_89`), CUDA 12.x toolchains (`ptxas` 12.8 lacks `sm_120a` SMEM >48 KB & macro support), and native Windows builds are unsupported.
 
 ---
 
-## Core Capabilities
+## Core Architecture & SM120 Optimizations
 
-### 1. Equivalent 1M Pure-VRAM Context Across 1–16 Dynamic Lanes
-- **SM120 NVFP4 FlashAttention-2 + FP8 QSA:** Compresses full-attention KV pages from `614 KB` to `491 KB` via 8:1 GQA sharing, sparse QSA tile-union gather, hardware `e2m1x2` intrinsic decoding, and Group-32 FP8 indexing. Auto-resolves up to **1,046,452 context tokens (`1,072,000` KV pool tokens)** in pure 32 GB VRAM while leaving **`7.75 GiB` free after startup**.
-- **CUDA VMM Elastic Planes & Zero Static Slicing:** Isolates hybrid GDN linear-attention recurrent state and DFlash2 draft state into **60 MiB CUDA VMM granules**. Under `--kv-admission ondemand`, `1–16` requests share the entire 1M pool dynamically without static per-slot context splitting.
-- **24–36 GiB Page-Locked DDR5 Tier & Prefix Continuity:** Deduplicates shared repository/system prompts across concurrent workers (**16K shared prefix reuse in `44.7 ms` TTFT**, `23.7×` faster than cold prefill), restores across BPE boundary merges via byte-level prefix anchoring, and spills burst capacity asynchronously over PCIe 5.0 via `ActiveSpill`.
+### 1. Memory Virtualization & High-Capacity Pure-VRAM Pool
+- **SM120 NVFP4 FlashAttention-2 + FP8 QSA Indexer:** Compresses full-attention KV pages from `614,400 B` to `491,520 B` (`64 tokens/page`) via 8:1 GQA sharing, hardware `e2m1x2` inline decode, and two-stage Group-32 FP8 QSA sparse pruning.
+- **Exact Derived-Residency Budgeting (`AllowA8` FP8 Prefill without KV Starvation):** Replaces generic `1.5×` W8 over-projection (`4,605 MiB`) with exact trunk-layer accounting (`1,222 MiB` actual derived FP8 planes on `qwen4exp`), auto-resolving **`805,952` pure-VRAM KV tokens** (`12,593` pages, `max_model_len = 780,281`) alongside `20.23 GiB` GPU weights while leaving **`6.17 GiB` free headroom after startup** (`0` preemptions and `0` growth refusals across the entire `512K` & `8×` concurrency suite). *(Need maximum native context instead of FP8 prefill? Set `LUMENFOLD_QWEN4_PREFILL_A16=1` to trade FP8 prefill planes for even more KV pages.)*
+- **60 MiB CUDA VMM Elastic Planes & Zero Static Slicing:** Isolates GDN linear-attention recurrent state and DFlash2 local state into dynamic `60 MiB` CUDA VMM granules under `--kv-admission ondemand`.
+- **36 GiB Page-Locked DDR5 Shared Prefix + ActiveSpill:** Shares identical repository/system KV + GDN prefixes across agent lanes with byte-level BPE boundary anchoring (`meet_held`), cutting `16K` shared-prefix TTFT from **`869.33 ms` cold to `47.06 ms` warm (`18.5×` speedup, `16,320` tokens reused)**.
 
-### 2. Zero-Compromise Production Stack
-- Keeps **`--vision --offload-vision`**, **`--thinking-retention all`**, **tool calling**, and **exact Top-16 DFlash2 residual rejection sampling (`T > 0`)** active together.
-- Stochastic sampling preserves **96.4%** of greedy throughput (`367.2 → 354.1 dec tok/s` across 4 domains at `T=0.6`, and `339.9 dec tok/s` with `0.0` repetition at `T=1.0`).
+### 2. Saturation-First SM120 Compute & Speculation Kernels
+- **Direct Column-Major `AllowA8` Prefill (`w8a8_gemm_store` + Capture-Safe `W4Fp4`):** Routes `qwen4exp` trunk projections (`T >= 32`) directly into column-major FP8/FP4 W8A8/W4A4 GEMMs without intermediate BF16 buffers, pushing uncached cold prefill to **`22,318 tok/s` @ 4K**, **`19,388 tok/s` @ 16K**, **`15,620–15,674 tok/s` @ 31K–32K**, and **`12,730 tok/s` @ 64K**.
+- **Hardware-Matched MoE, GDN PDL & Conv1d Fixes:** Switches routed NVFP4 MoE dynamically between `W4A16` (`T <= 8`, avoiding TRT-LLM launch overhead during single-lane DFlash2 verify) and `TRT-LLM W4A4 PDL` (`T >= 9`), eliminates 64-bit integer division (`ptxas sm_120a` miscompile) in `causal_conv1d_silu`, and overlaps GDN recurrent/chunked launches via CUDA 13 Programmatic Dependent Launch (`PDL`) inside CUDA Graphs.
+- **Zero-Copy Q4 DFlash2 Drafter + GPU `SuffixBatchTracker`:** Compresses DFlash2 `W8` layers to `q4_tile` blocks with zero-copy `context_key`/`context_value` aliasing onto `query_key_value`, paired with 32-chunk split Top-K reduction and device-side `SuffixBatchTracker` periodic continuation overrides (`--spec-adaptive` + `--full-head-draft`).
+- **Lossless Stochastic Sampling (`T > 0`):** Exact Top-K residual rejection sampling preserves **`97.2%`** of greedy throughput (`358.75 → 348.77 tok/s` across Math/Code/ZH-Thinking at `T=0.6`, and `338.21 tok/s` at `T=1.0`).
 
-### 3. SM120 Kernels & Agentic Concurrency Scheduler
-- **Q4 DFlash2 Drafter + Split Top-K:** Quantizes the 5-layer DFlash2 drafter's `W8` projections into `q4_tile` blocks (verified against the full-precision target model for lossless acceptance) paired with a 32-chunk split Top-K reduction and vectorized `uint4` context walk.
-- **Width-Aware MoE & W8 Routing:** Routes MoE columns across `T <= 8` (`W4A16`, avoiding TRT-LLM small-batch overhead for `B=1` DFlash2) and `T >= 9` (`TRT-LLM W4A4`), while splitting `W8` `T=9..16` projections between `launch_w8_small_t` (wide fused QKV/GDN) and `launch_w8_consistent` (deep-K output projections).
-- **Concurrency-Aware Speculation & Mixed-Workload Isolation:** Locks `k=7` at `B <= 2`, adapts online across `{3, 7}` at `B = 3..8`, switches cleanly to `k=0` at `B = 9..16`, and isolates foreground streams under heavy prefill (`68.6 ms` p95 ITL during an active 16K prefill; `191 ms` short-turn prefill overtake).
+### 3. Production Capabilities Verified End-to-End
+All benchmarks below were measured with **`--vision --offload-vision`**, **`--thinking-retention all`**, **`--enable-auto-tool-choice`**, **`--full-head-draft`**, and **`--prefix-cache-host-gb 36`** enabled simultaneously. Functional quality checks verify bilingual reasoning (`0.0` repetition), structured JSON tool calls (`get_kv_budget`), greedy KV parity (`math_exact_368=True`), and visual color/region grounding.
 
 ---
 
 ## Live Uncached Benchmarks (RTX 5090, `cache=0`)
 
-![RTX 5090 Uncached Decode Scaling](docs/assets/concurrency-scaling.svg)
+![RTX 5090 Uncached Decode & Prefill Scaling](docs/assets/concurrency-scaling.svg)
 
-**Test hardware:** Single **NVIDIA RTX 5090 32 GB** (`sm_120a`, `1,792 GB/s` GDDR7, driver `621.40`, CUDA `13.0.88`, WSL2 Ubuntu 24.04 on Ryzen 9 9950X + DDR5). Every run uses unique uncached prompts (`cache=0`) unless explicitly testing shared-prefix hit latency.
+**Test Environment:** Single **NVIDIA RTX 5090 32 GB** (`sm_120a`, `1,792 GB/s` GDDR7, driver `621.40`, **CUDA `13.0.88`**), WSL2 Ubuntu 24.04, 78 GiB system RAM, `Qwen4-35B-A3B-NVFP4` + `Qwen4-35B-A3B-Dflash2` (`20.23 GiB` GPU weights + `20.50 GiB` pinned host expert bank). Every benchmark runs unique uncached prompts (`cache=0`) unless explicitly testing shared-prefix hit latency.
 
-### Throughput & Latency Matrix (`Qwen4-35B-A3B-NVFP4`)
+### Standard `bench/benchmark.py` Matrix (`cache=0`, Full Production Stack)
 
-| Configuration (`cache=0`) | `B=1` Single | `B=2` Concurrent | `B=4` Concurrent | `B=8` Concurrent | `B=16` Concurrent |
-|---|---:|---:|---:|---:|---:|
-| **Full Production (`1M` NVFP4 + `--full-head-draft` + `--vision` + `<think>` + `24 GB` Host Tier)** | **`349.1` dec** (`315.6` wall, Python `T=0.6`, `<think>`) | **`564.8` dec** (`500.2` wall, Tech `T=0`) | **`949.2` dec** (`769.1` wall, Python `T=0.6`) | **`1,165.1` dec** (`870.6` wall, `T=0`) | **`1,468.8` dec** (`1,198.1` wall, `T=0`, `k=0`) |
-| **DFlash2 Shortlist (`fp8` KV, `--lm-head-draft`)** | Tech **`391.4`** (`8.76 ms/step`)<br>Python **`420.4`** · Math **`476.9 dec`**<br>Tech `T=0.6`: **`344.2 dec`** | **`480.3` dec** (`435.8` wall) | **`865.7` dec** (`713.5` wall) | **`1,172.9` dec** (`982.3` wall) | **`1,991.4` dec** (`1,530.6` wall) |
-| **DFlash2 Shortlist (`1M` NVFP4 KV, `--lm-head-draft`)** | Python **`421.0`** · Math **`417.1`** (`T=0`)<br>Tech `T=0.6`: **`338.3 dec`** (`9.05 ms/step`) | — | **`732.2` dec** (`562.3` wall) | **`1,080.7` dec** (`724.7` wall) | **`1,393.6` dec** (`1,135.0` wall) |
-| **Plain Non-Speculative (`fp8` / `1M nvfp4`)** | `186.6` / `180.7` dec | — | `609.6` / `603.2` dec | `1,051.2` dec | **`1,593.6`** / **`1,520.0` dec** |
+| Workload | Prompt / Gen Tokens | TTFT (Prefill) | Decode Throughput | Notes |
+|---|---:|---:|---:|---|
+| `1x_ZH_Chat_T0.6` | `90` / `600` | `56.7 ms` | **`240.8 tok/s`** | Thinking ON, `T=0.6` |
+| `1x_Python_Code_T0.6` | `79` / `1400` | `42.8 ms` | **`348.3 tok/s`** | Thinking ON, `T=0.6` |
+| `1x_Math_Step_T0.6` | `123` / `600` | `41.0 ms` | **`457.5 tok/s`** | Thinking + Answer, `T=0.6` |
+| `1x_Math_Step_T0` | `93` / `600` | `40.9 ms` | **`489.8 tok/s`** | Greedy `T=0` |
+| `1x_31K_Cold_Prefill` | `31,094` / `200` | `1,990.7 ms` (`15,619.7 tok/s`) | **`481.4 tok/s`** | 31K uncached prompt |
+| `4x_Python_Code_T0.6` | `232` / `4400` | — | **`679.7 dec`** (`671.7 e2e`, `6.55 s`) | Lanes: `182.5 / 170.0 / 198.9 / 200.1` |
+| `4x_MathStruct_T0` | `300` / `2800` | — | **`839.1 dec`** (`821.4 e2e`, `3.41 s`) | Lanes: `232.2 / 228.3 / 229.9 / 209.9` |
 
-### Production Behavior Metrics (Full Production 1M Configuration)
+### Concurrency, Mixed Prefill Isolation & Long Context Scaling (`512` to `512K`)
 
-| Workload | Measured Result |
-|---|---|
-| **4-Domain Stochastic Sampling (`--mode dflash_sampling`)** | Greedy `T=0`: **`367.18` dec** (`Math`: **`550.58` dec**, `itl_p50 = 9.88 ms`) · `T=0.6`: **`354.05` dec** (96.4% retained) · `T=1.0`: **`339.88` dec** (`0.0` repetition) |
-| **Mixed 16K Background Prefill (`--mode mixed`)** | Active decode lanes under `9,311 tok/s` 16K prefill: **`68.63 ms` p95 / `68.95 ms` max ITL**, `0` preemptions |
-| **Short-Turn Prefill Overtake (`overtake_share`)** | Short turn queued behind an active 16K prefill (`1.393 s` total) completes end-to-end in **`191 ms`** |
-| **16K Shared Prefix Reuse (`--mode host_tier`)** | Cold TTFT **`1,059.89 ms`** → Warm shared prefix (`16,320` cached tokens): **`44.67 ms` TTFT** (`23.7×` speedup) |
+| Suite / Scenario | Prompt × Concurrency | Cold Prefill Rate | Aggregate / Lane Decode | Speculative & Latency Telemetry |
+|---|---|---:|---:|---|
+| **`4x2k_dec1024`** (`T=0.6`) | `~2K × 4` (`4,096` gen) | — | **`746.0 tok/s`** (`wall 6.18 s`) | `10.08 tok/round`, `avg_batch=3.79` |
+| **`4x8k_dec512`** (`T=0.6`) | `~8K × 4` (`2,048` gen) | — | **`670.2 tok/s`** (`wall 4.77 s`) | `9.51 tok/round`, `avg_batch=3.84` |
+| **`4x16k_dec512`** (`T=0.6`) | `~16K × 4` (`2,048` gen) | — | **`641.5 tok/s`** (`wall 7.08 s`) | `9.25 tok/round`, `avg_batch=3.80` |
+| **`4x64k_dec256`** (`261K` live KV) | `~64K × 4` (`1,024` gen) | — | **`545.6 tok/s`** (`wall 25.05 s`) | `8.95 tok/round`, `0` preemptions |
+| **`8x2k_dec512`** (`T=0.6`) | `~2K × 8` (`4,096` gen) | — | **`1,152.3 tok/s`** (`wall 4.78 s`) | `19.47 tok/round`, `avg_batch=6.87` |
+| **`dflash_sampling`** (Math/Code/ZH) | 3-domain average | — | `T=0`: **`358.75`** · `T=0.6`: **`348.77`** · `T=1.0`: **`338.21`** | **`97.2%`** greedy speed at `T=0.6`; Math `T=1.0`: `471.86 tok/s` |
+| **`mixed` isolation** | `1×16K` prefill + `2×2K` dec | `10,774.4 tok/s` | `209.59 / 184.34 tok/s` | Decode ITL: **`13.4 ms` p50 / `47.72–49.27 ms` p95** |
+| **`host_tier` shared prefix** | `16,363` prompt (`16,320` hit) | `869.33 ms` cold → **`47.06 ms`** warm | — | **`18.5×` TTFT speedup** across filler requests |
+| **Single `4K` / `16K` / `64K`** | `4,110` / `16,374` / `65,334` | **`22,318` / `19,388` / `12,730 tok/s`** | `254.9 / 266.9 / 218.7 tok/s` | TTFT: `184.2 ms` / `844.6 ms` / `5.13 s` |
+| **Single `128K` / `256K` / `512K`** | `130,836` / `261,939` / `522,053` | `9,504` / `7,260` / `5,131 tok/s` | `200.8` / `112.7` / **`180.8 eng`** (`83.1 e2e`) | At `522K` live KV: `66.8%` pool used, `2,311 MiB` VRAM still free |
 
-### Architectural Comparison
+### Design Trade-Offs (Different Workloads, Different Tools)
 
-| Engine / Approach | Primary Strength | Context & Concurrency Model on 32 GB VRAM | Target Use Case |
+| Engine / Approach | Primary Strength | Context & Concurrency on 32 GB VRAM | Best Fit |
 |---|---|---|---|
-| **Lumenfold** | **1–16 concurrent lanes @ equivalent 1M ctx**, `T>0` lossless DFlash2 + Vision + `<think>`, up to `1,991 dec tok/s` | Elastic `NVFP4` 1M VRAM pool (`ondemand`) + 24–36 GiB DDR5 shared prefix / `ActiveSpill` | Headless Linux/WSL2 API & Cloud-orchestrated multi-agent worker pool |
-| **Single-Stream / RAM-Offload Runners** *(e.g. `Wallawalla47/Infernix`)* | Peak Windows single-stream greedy latency (`~3.7–4.7 ms/step` via `Dense8`/2-bit screening) & streaming 100B+ experts from RAM/SSD | Single-user focus (`~262K` ctx typical for offloaded 125B models) | Local Windows desktop single-chat or running >32 GB checkpoints |
-| **Static-Slot Engines** *(e.g. `llama.cpp`, `Strata`)* | Broad model coverage & portable CPU/GPU GGUF ecosystem | Static `-np` slot slicing divides total context by concurrency | General-purpose local inference without SM120/Qwen4 specialization |
+| **Lumenfold** | **1–16 concurrent lanes @ 806K NVFP4 VRAM pool**, `T>0` lossless DFlash2 + Vision + `<think>`, **`1,152 tok/s`** @ 8x | Dynamic `ondemand` CUDA VMM pool + `36 GiB` DDR5 shared prefix (`47.1 ms` 16K hit) | Headless Linux/WSL2 API behind Cloud SOTA orchestrators |
+| **Single-Stream / RAM-Offload Runners** *(e.g. `Wallawalla47/Infernix`)* | Peak Windows single-stream greedy latency & streaming 100B+ experts over DDR5/NVMe | Single-user focus or RAM/SSD-streamed >32 GB models | Interactive single-user Windows desktop chat or >32 GB checkpoints |
+| **Static-Slot Engines** *(e.g. `llama.cpp`, `Strata`)* | Broad model coverage & portable CPU/GPU GGUF ecosystem | Static `-np` slicing divides total context by concurrency | General-purpose local serving without `sm_120a` / `qwen4exp` specialization |
 
 ---
 
 ## Build, Convert & Run
 
 ### 1. Prerequisites
-- NVIDIA Blackwell GPU (`sm_120a`, RTX 5090) with CUDA 13.0+ driver & toolkit (`ptxas` 13.0+ required for >48 KB static shared memory kernels)
-- CMake 3.25+, Ninja or GNU Make, C++20 (`g++` 12+), Rust/Cargo (for `llguidance`), Python 3.11+
+- NVIDIA Blackwell GPU (**RTX 5090, `sm_120a`**) with **CUDA 13.0+** driver & toolkit (`ptxas` 13.0+ required for SM120 CUTLASS 4.6 block-scaled kernels and >48 KB static SMEM).
+- CMake 3.25+, Ninja or GNU Make, C++20 (`g++` 12+), Rust/Cargo (for `llguidance`), Python 3.11+.
 
 ### 2. Build `lumenfold-engine`
 ```bash
-cmake -S csrc -B build \
+cmake -S csrc -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DLUMENFOLD_CUDA_ARCHS=120a
 
@@ -92,8 +104,7 @@ PYTHONPATH=. python3 -m lumenfold.serve.convert.qwen4exp.checkpoint \
   --dflash-model /path/to/Qwen4-35B-A3B-Dflash2
 ```
 
-### 4. Launch the OpenAI-Compatible Server (Full 1M Production Mode)
-`--kv-cache-dtype nvfp4` automatically resolves up to native `1,048,576` tokens without requiring `--max-model-len`:
+### 4. Launch the OpenAI-Compatible Server (Production Mode)
 ```bash
 export LUMENFOLD_QWEN4_DFLASH_TAP=next
 export LUMENFOLD_DFLASH_SAMPLED_DRAFTS=1
@@ -101,11 +112,12 @@ export LD_LIBRARY_PATH="$(pwd)/build:${LD_LIBRARY_PATH}"
 
 ./build/lumenfold-engine /path/to/qwen4-35b-dflash2.sinfer \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
-  --host 127.0.0.1 --port 8000 \
+  --host 127.0.0.1 --port 5094 \
   --kv-cache-dtype nvfp4 \
   --kv-capacity auto \
   --elastic-kv \
   --kv-admission ondemand \
+  --max-model-len auto \
   --max-num-seqs 16 \
   --spec-max-lanes 8 \
   --spec dflash \
@@ -114,15 +126,21 @@ export LD_LIBRARY_PATH="$(pwd)/build:${LD_LIBRARY_PATH}"
   --full-head-draft \
   --vision --offload-vision \
   --enable-prefix-caching \
-  --prefix-cache-host-gb 24 \
+  --prefix-cache-host-gb 36 \
   --enable-auto-tool-choice \
   --thinking-retention all
 ```
-*(Set `--prefix-cache-host-gb 36` on 96–128 GB RAM hosts, or `0` to disable host caching; switch `--full-head-draft` to `--lm-head-draft` to prioritize peak tokens/s with the shortlist proposal head.)*
+*(Set `--prefix-cache-host-gb 24` on 64 GB RAM hosts or `0` to disable host caching; switch `--full-head-draft` to `--lm-head-draft` to draft via the shortlist vocabulary head, or export `LUMENFOLD_QWEN4_PREFILL_A16=1` to trade FP8 prefill acceleration for maximum near-1M KV capacity.)*
 
-### 5. Reproduce Benchmarks
+### 5. Reproduce Benchmarks & Verification
 ```bash
-python3 bench/benchmark.py http://127.0.0.1:8000/v1/chat/completions Qwen4-35B-A3B-NVFP4
+# Uncached end-to-end latency & concurrency suite
+python3 bench/benchmark.py http://127.0.0.1:5094/v1/chat/completions Qwen4-35B-A3B-NVFP4
+
+# Optional CUDA 13 unit & kernel test targets (on RTX 5090 host)
+cmake -S csrc -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLUMENFOLD_CUDA_ARCHS=120a -DLUMENFOLD_SERVE_TESTS=ON
+cmake --build build --target sinfer_gqa_attention_test sinfer_sparse_moe_test sinfer_causal_conv1d_silu_test sinfer_dflash2_test -j8
+ctest --test-dir build --output-on-failure -R "sinfer_(gqa|causal_conv1d|gated_delta_net|dflash2|sparse_moe|linear_.*w8|linear_.*nvfp4)"
 ```
 
 ---
@@ -133,5 +151,5 @@ Licensed under the **Apache License, Version 2.0** — see [`LICENSE`](LICENSE) 
 
 - **Base serving engine & converter:** [`invergent-ai/surogate`](https://github.com/invergent-ai/surogate) (Apache-2.0)
 - **Original serve runtime provenance:** [`Neroued/ninfer`](https://github.com/Neroued/ninfer) (Apache-2.0) and SGLang radix prefix cache (Apache-2.0)
-- **Adapted MIT kernels & scheduling primitives:** [`gpillon/ignis`](https://github.com/gpillon/ignis) (2-pass split Top-K) and [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`meet_held` BPE boundary prefix anchor, burst admission guard, PDL SASS verification)
+- **Adapted MIT kernels & scheduling primitives:** [`gpillon/ignis`](https://github.com/gpillon/ignis) (2-pass split Top-K) and [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`meet_held` BPE boundary prefix anchor, burst admission guard, PDL SASS barrier verification)
 - **Draft model architecture & weights:** `RadixArk/Qwen4-35B-A3B-Dflash2`

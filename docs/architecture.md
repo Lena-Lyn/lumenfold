@@ -4,70 +4,63 @@
 
 ![Beyond Single-Stream Benchmarks: Cloud SOTA + Local 5090 Worker Pool](assets/distributed-worker-pool.svg)
 
-Most discussions around running LLMs on a consumer GPU (such as a 32 GB RTX 5090) focus on **single-stream interactive chat benchmarks**: disable `<think>`, pin `temperature=0`, fire one short prompt, and measure peak `tok/s`—or offload a 100B+ checkpoint across system RAM so a single conversation feels slightly smarter.
+Most discussions around running LLMs on a 32 GB RTX 5090 focus on **single-stream interactive benchmarks**: disable `<think>`, pin `temperature=0`, send one short prompt, and measure peak `tok/s`—or stream a 100B+ checkpoint over PCIe/DDR5 so one conversation feels slightly smarter.
 
-**Lumenfold was built for a different problem:** turning one 32 GB consumer GPU into an **elastic, 1M-context concurrent worker pool** driven by a Cloud SOTA orchestrator.
+**Lumenfold targets a different workload:** turning one 32 GB GPU into an **elastic, high-context concurrent worker pool** orchestrated by a Cloud SOTA planner.
 
 ---
 
-## 1. The Core Thesis: Cloud Frontier Brain + Local Concurrent Worker Pool
+## 1. The Core Thesis: Cloud Frontier Control Plane + Local 5090 Worker Pool
 
-When you integrate local inference into real software engineering, research, and agentic pipelines, single-stream trophy numbers stop mattering quickly:
+Once local inference is wired into real software engineering and research pipelines, single-stream trophy numbers quickly stop dominating system value:
 
-1. **The Memory-Bandwidth Wall (Why Single-Stream Leaves Silicon Idle)**
-   - An RTX 5090 has **1,792 GB/s** of GDDR7 bandwidth. During single-request decode (`B = 1`), the GPU must stream **~20.7 GiB** of resident MoE weights from VRAM just to advance one lane by one verification step.
-   - When an orchestrator fans out **4 to 16 concurrent subtasks**, the hardware **amortizes that exact weight read across active lanes**. On uncached `Qwen4-35B-A3B-NVFP4` with full `<think>`, vision, and `T=0.6` sampling enabled, single-stream Python coding runs at **`349.1 dec tok/s`**, while 4 concurrent tasks reach **`949.2 dec tok/s`** (`769.1` end-to-end wall), 8 concurrent lanes reach **`1,165.1 dec tok/s`**, and 16 lanes reach **`1,468.8 dec tok/s`** (or up to **`1,991.4 dec tok/s`** with `--lm-head-draft`).
+1. **The Memory-Bandwidth Wall (Why Concurrency Multiplies Useful Work)**
+   - An RTX 5090 provides **1,792 GB/s** of GDDR7 bandwidth. During single-request decode (`B = 1`), streaming **`20.23 GiB`** of GPU-resident weights yields a single decode lane (`348.3–489.8 tok/s` uncached depending on domain & temperature).
+   - When an orchestrator fans out **4 to 8 concurrent workorders**, the GPU amortizes that weight read across active lanes: aggregate decode scales to **`679.7–839.1 tok/s`** at `4×` (including **`545.6 tok/s`** with **4×64K (`261K`)** live KV!) and **`1,152.3 tok/s`** at `8×2K`—all with `vision`, `<think>`, and `T=0.6` sampling enabled.
 
 2. **Desktop MapReduce: Protecting Cloud SOTA Context**
-   - **Cloud SOTA (Control Plane / Reduce):** Frontier models excel at planning, debugging, and final synthesis, but they are expensive, rate-limited, and degrade when flooded with 200 KB of raw build logs or source trees.
-   - **Local 5090 Worker Pool (Execution Plane / Map):** For essentially the cost of electricity, the orchestrator dispatches 4–16 independent workorders in parallel—repo audits, paper extraction, screenshot checks, or unit-test generation—and pulls back compact, verified diffs and summaries in seconds.
+   - **Cloud SOTA (Control Plane / Reduce):** Frontier models excel at planning and synthesis, but degrade when flooded with hundreds of kilobytes of raw logs or source files.
+   - **Local 5090 Pool (Execution Plane / Map):** For electricity cost alone, the orchestrator dispatches parallel verification, extraction, and code-audit lanes and reduces compact diffs back to the frontier brain.
 
 ---
 
 ## 2. Explicit Design Trade-Offs (Apples vs. Oranges)
 
-No engine maximizes every axis simultaneously. Performance comes from choosing what to optimize for:
-
-| Design Axis | Single-User / Greedy Peak / Offloaded Large-Model Runners | **Lumenfold (Cloud-Orchestrated 1M Worker Pool)** |
+| Design Axis | Single-Stream / RAM-Offload Runners | **Lumenfold (Cloud-Orchestrated Concurrent Pool)** |
 |---|---|---|
-| **Primary Goal** | Lowest single-request latency (`T=0` greedy, e.g. `Dense8` or 125B streamed from RAM/NVMe) | **Multi-lane aggregate goodput** with `vision + <think> + T>0 sampling` preserved |
-| **Context & Slot Policy** | Static `-np` / `--batch` slicing (`llama.cpp`, `Strata`), or `262K`–`800K` INT8 KV ceilings | **Dynamic 1M pure-VRAM elastic pool (`1,072,000` KV tokens)** shared across `1..16` lanes with zero pre-slicing |
-| **Multi-Lane Speculation** | Fixed draft `k`, or small verify caps that drop early under multi-lane load | **Concurrency-aware DFlash2**: `k=7` at `B<=2`, online `{3,7}` bandit at `B=3..8`, `k=0` at `B>8`; Q4 drafter + split Top-K |
-| **Mixed Workload Isolation** | Background long prefills stall active decode lanes for hundreds of milliseconds | **Micro-sliced prefill + `overtake_share`**: `68.6 ms` p95 decode ITL under a 16K prefill; `191 ms` short-turn overtake |
-| **Memory Placement on 32 GB** | Streams 100B+ routed experts from DDR5/SSD (`~170–204 tok/s` single, `262K` ctx) | Keeps `Qwen4-35B-A3B-NVFP4` **100% VRAM-resident**, leaving `7.75 GiB` idle headroom beside 1M KV |
+| **Primary Metric** | Peak `T=0` single-request latency or streaming >32 GB checkpoints over RAM/SSD | **Full-stack multi-lane aggregate goodput** (`vision + <think> + T>0 sampling`) |
+| **Context & Slot Allocation** | Static `-np` / `--batch` slicing divides total context by concurrency | **Elastic NVFP4 VRAM pool (`805,952` KV tokens)** shared dynamically across `1–16` lanes (`ondemand`) |
+| **Prefill Acceleration vs. Capacity** | Static A16 prefill prioritizes max KV ceiling (`~1M`) over prefill compute | Default **`AllowA8` FP8 prefill** (`1,222 MiB` derived planes, up to **`22.3K tok/s`** prefill, `6.17 GiB` headroom) + `LUMENFOLD_QWEN4_PREFILL_A16=1` opt-back |
+| **Multi-Lane Speculation** | Fixed draft length `k` or sharp collapse under concurrent load | **Concurrency-aware DFlash2 + Q4 tiles + Suffix Automaton**: lossless `T>0` rejection (`97.2%` of greedy @ `T=0.6`) |
+| **Mixed Workload Isolation** | Large background prefills stall active streams for hundreds of ms | **Micro-sliced prefill + `overtake_share`**: active decode ITL stays **`13.4 ms` p50 / `47.7–49.3 ms` p95** under `10.8K tok/s` 16K prefill |
 
-> *Credit where due:* Community engines such as `Wallawalla47/Infernix` push single-stream Windows latency (`~3.7–4.7 ms/step`) and RAM/NVMe expert offloading for 100B+ checkpoints remarkably far. For single-user Windows desktop chat or running models larger than VRAM, that is the right tool. Lumenfold exists for the complementary workload: **Linux/WSL2 headless API orchestration, 1M pure-VRAM NVFP4 KV, non-degrading 4–16 lane throughput, and DDR5 state virtualization.**
-
----
-
-## 3. Giving Every Lane Equivalent 1M Context
-
-Physically, 32 GB of GDDR7 cannot hold four independent 1M KV caches simultaneously (~40 GB required). Lumenfold makes orchestrated agents *behave* as if each lane has massive context through a three-tier memory hierarchy:
-
-1. **Compact 1M Pure-VRAM Pool + 60 MiB CUDA VMM (`7.75 GiB` Idle Headroom)**
-   - **SM120 Tensor-Core NVFP4 FlashAttention-2** (using hardware `cvt.rn.f16x2.e2m1x2` KV decode) paired with a **Group-32 FP8 QSA Indexer** shrinks full-attention KV pages by 20% (`614 KB → 491 KB`), fitting **1,046,452–1,048,576 tokens** inside 32 GB VRAM.
-   - Isolating GDN linear-attention recurrent state and DFlash2 draft state into **60 MiB CUDA VMM granules** keeps idle auxiliary state around `120 MiB` instead of pre-allocating gigabytes across 16 empty slots.
-
-2. **Cross-Request Shared Prefix Cache (`44.7 ms` TTFT on 16K)**
-   - When 4–16 orchestrated agents analyze the same repository, schema, or codebase, shared KV + GDN prefix chunks are stored once and reused across requests. Measured on a 16,363-token shared prompt, TTFT drops from **`1,059.9 ms` cold to `44.7 ms` warm (`23.7×` speedup)**.
-   - Byte-level BPE boundary anchoring (`meet_held`) recovers retained prefixes even when appended tokens merge across a prior turn's token boundary.
-
-3. **On-Demand Admission + Page-Locked DDR5 `ActiveSpill`**
-   - Under `--kv-admission ondemand`, total active capacity grows page-by-page across whichever lanes need it, and overflows asynchronously over PCIe 5.0 into **24–36 GiB of page-locked DDR5** for zero-recomputation restoration.
+> *Credit where due:* Projects such as `Wallawalla47/Infernix` push Windows native drivers, `Dense8`/2-bit drafting, and DDR5/NVMe expert streaming for 100B+ checkpoints remarkably far. Lumenfold optimizes the complementary architecture: **Linux/WSL2 headless API orchestration, SM120 FP8 prefill + NVFP4 KV, non-degrading `4–8+` lane throughput, and 36 GiB DDR5 prefix caching.**
 
 ---
 
-## 4. SM120 Kernel & Concurrency Design
+## 3. Balanced Context Hierarchy (`32 GB VRAM + 36 GiB Page-Locked DDR5`)
 
-![RTX 5090 Uncached Decode Scaling](assets/concurrency-scaling.svg)
+1. **805,952 Pure-VRAM NVFP4 Tokens + `60 MiB` CUDA VMM (`6.17 GiB` Free After Startup)**
+   - **SM120 Tensor-Core NVFP4 FlashAttention-2** (hardware `cvt.rn.f16x2.e2m1x2`) + **Group-32 FP8 QSA Indexer** cuts full-attention KV pages from `614 KB` to `491 KB`.
+   - Exact target-level derived-plane accounting (`Package::projected_derived_residency_bytes`) reserves only the **`1,222 MiB`** actually materialized by dense trunk FP8 prefill projections rather than `1.5×` over all W8 objects (`4,605 MiB`), unlocking **`805,952` KV tokens** (`12,593` pages, **`780,281` `max_model_len`**) with **`512K` (`522,053` tok)** end-to-end uncached verified (`66.8%` pool utilization, `2,311 MiB` VRAM still free).
 
-Lumenfold keeps adaptation inside the engine rather than asking the orchestrator to guess flags per call:
+2. **Cross-Request Shared Prefix Cache (`47.06 ms` TTFT on 16K)**
+   - Shared repository/system prefixes are stored once across agents with byte-level BPE boundary anchoring (`meet_held`). Measured across filler interference on a `16,363`-token prompt, TTFT drops from **`869.33 ms` cold to `47.06 ms` warm (`18.5×` speedup, `16,320` tokens reused)**.
 
-- **Zero-Loss Q4 DFlash2 Drafting + Split Top-K:** The 5-layer DFlash2 drafter executes `W8` projections from quantized `q4_tile` blocks while the full-precision target verifies every draft token, paired with a 32-chunk split Top-K kernel and `uint4` context walk.
-- **Width-Matched Kernel Selection:** Routed NVFP4 MoE switches from `W4A16` (`T <= 8`, keeping `B=1` DFlash2 free of TRT-LLM small-M overhead at `8.7–9.0 ms/step`) to `TRT-LLM W4A4` at `T >= 9` (`B=4..16`), while `W8` projections split across `T <= 8` (`simt_r8_c4`) and `T = 9..16` (`w8_small_t` for wide fused QKV/GDN inputs, `w8_consistent` Split-K for deep-K outputs).
-- **Lossless `T > 0` Stochastic Sampling:** Exact Top-16 residual rejection sampling retains **96.4%** of greedy speed (`367.2 → 354.1 dec tok/s` across 4 domains at `T=0.6`, and `339.9 dec tok/s` with `0.0` repetition at `T=1.0`).
-- **Short-Turn Overtake (`overtake_share`):** Bounded prefill overtake lets short tool calls and conversational turns finish in **`191 ms`** behind an active 16K background prefill, while keeping concurrent decode ITL bounded to **`68.6 ms` p95**.
+3. **On-Demand Admission + 36 GiB DDR5 `ActiveSpill`**
+   - Under `--kv-admission ondemand`, `60 MiB` CUDA VMM auxiliary granules allocate on demand per sequence and overflow over PCIe 5.0 into `36 GiB` page-locked DDR5 (`0` preemptions and `0` growth refusals across the entire `multi` and `512K` suite).
 
 ---
 
-*See the root [`README.md`](../README.md) for full benchmark tables, build instructions, and [`bench/benchmark.py`](../bench/benchmark.py).*
+## 4. SM120 Kernel & Scheduling Highlights
+
+![RTX 5090 Uncached Decode & Prefill Scaling](assets/concurrency-scaling.svg)
+
+- **Direct Column-Major `AllowA8` Prefill (`w8a8_gemm_store`) + Capture-Safe `W4Fp4`:** Eliminates intermediate BF16 staging across dense trunk layers (`22,318 tok/s` @ `4K`, `19,388 tok/s` @ `16K`, `12,730 tok/s` @ `64K`, `9,504 tok/s` @ `128K`).
+- **Q4 DFlash2 Drafting + GPU `SuffixBatchTracker`:** `w8_q4` compresses DFlash2 layers into `q4_tile` blocks with zero-copy `context_key`/`context_value` aliasing onto `query_key_value`, paired with 32-chunk split Top-K and GPU suffix continuation overrides (`suffix_proposer.h`).
+- **CUDA 13 PDL + 32-bit `causal_conv1d` Dispatch:** Hardware `PDL` overlaps GDN recurrent/chunked launches and TRT-LLM MoE steps (`T >= 9`) inside CUDA Graphs, while unsigned 32-bit block math in `causal_conv1d.cu` eliminates 64-bit `sdiv` instructions and `sm_120a` miscompiles.
+- **Lossless Stochastic Sampling (`T > 0`):** Top-K residual rejection sampling keeps **`97.2%`** of greedy throughput (`358.75 → 348.77 tok/s` @ `T=0.6`; `338.21 tok/s` @ `T=1.0`).
+
+---
+
+*See the root [`README.md`](../README.md) ([中文版](../README.zh-CN.md)) for full verified benchmark tables, build commands, and [`bench/benchmark.py`](../bench/benchmark.py).*

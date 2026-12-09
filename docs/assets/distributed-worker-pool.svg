@@ -15,11 +15,11 @@
 
   <!-- Title -->
   <text x="460" y="34" font-size="18" font-weight="700" fill="#0f172a" text-anchor="middle">Beyond Single-Stream Benchmarks: Cloud SOTA + Local 5090 Worker Pool</text>
-  <text x="460" y="54" font-size="11" fill="#64748b" text-anchor="middle">MapReduce-style heterogeneous inference: Frontier models plan &amp; judge; one 32 GB RTX 5090 runs 1–16 concurrent lanes</text>
+  <text x="460" y="54" font-size="11" fill="#64748b" text-anchor="middle">MapReduce-style heterogeneous inference: Frontier models plan &amp; verify; one 32 GB RTX 5090 runs 1–16 dynamic concurrent lanes</text>
 
   <!-- Outer Local Worker Container -->
   <rect x="30" y="196" width="860" height="314" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="6,4"/>
-  <text x="48" y="216" font-size="11" font-weight="700" fill="#64748b">LOCAL WORKER NODE — Single RTX 5090 32 GB (Lumenfold SM120, 1,792 GB/s GDDR7)</text>
+  <text x="48" y="216" font-size="11" font-weight="700" fill="#64748b">LOCAL WORKER NODE — Single RTX 5090 32 GB (Lumenfold SM120 / CUDA 13, 1,792 GB/s GDDR7)</text>
 
   <!-- Connectors -->
   <line x1="460" y1="130" x2="460" y2="146" stroke="#3b82f6" stroke-width="1.6"/>
@@ -48,34 +48,34 @@
   <!-- 4 Dynamic Worker Lanes -->
   <rect x="65" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
   <text x="160" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane A: Shared Repo</text>
-  <text x="160" y="291" font-size="10" fill="#166534" text-anchor="middle">16K Prefix Hit (44.7 ms)</text>
-  <text x="160" y="305" font-size="9" fill="#166534" text-anchor="middle">23.7× TTFT vs cold prefill</text>
+  <text x="160" y="291" font-size="10" fill="#166534" text-anchor="middle">16K Prefix Hit (47.1 ms)</text>
+  <text x="160" y="305" font-size="9" fill="#166534" text-anchor="middle">18.5× TTFT vs cold prefill</text>
 
   <rect x="265" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
-  <text x="360" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane B: Long Papers</text>
+  <text x="360" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane B: 512K Long Ctx</text>
   <text x="360" y="291" font-size="10" fill="#166534" text-anchor="middle">Elastic On-Demand KV</text>
-  <text x="360" y="305" font-size="9" fill="#166534" text-anchor="middle">BPE anchor + structured JSON</text>
+  <text x="360" y="305" font-size="9" fill="#166534" text-anchor="middle">512K run: 180.8 eng dec tok/s</text>
 
   <rect x="465" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
   <text x="560" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane C: Vision + Think</text>
   <text x="560" y="291" font-size="10" fill="#166534" text-anchor="middle">Lossless T=0.6 Sampling</text>
-  <text x="560" y="305" font-size="9" fill="#166534" text-anchor="middle">96.4% of greedy speed kept</text>
+  <text x="560" y="305" font-size="9" fill="#166534" text-anchor="middle">97.2% of greedy speed kept</text>
 
   <rect x="665" y="253" width="190" height="63" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
   <text x="760" y="274" font-size="11" font-weight="700" fill="#b45309" text-anchor="middle">Lane D: Mixed 16K Prefill</text>
-  <text x="760" y="291" font-size="10" fill="#b45309" text-anchor="middle">Active ITL: 68.6 ms p95</text>
-  <text x="760" y="305" font-size="9" fill="#b45309" text-anchor="middle">Short-turn overtake: 191 ms</text>
+  <text x="760" y="291" font-size="10" fill="#b45309" text-anchor="middle">ITL: 13.4 ms p50 / 47.7 ms p95</text>
+  <text x="760" y="305" font-size="9" fill="#b45309" text-anchor="middle">10.8K prefill + 184–210 dec</text>
 
   <!-- Bandwidth Amortization Box -->
   <rect x="65" y="347" width="790" height="60" rx="8" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
-  <text x="460" y="370" font-size="12" font-weight="700" fill="#1e40af" text-anchor="middle">Bandwidth Amortization Engine: Q4 DFlash2 Drafter + Split-W8 &amp; MoE Crossover (T=9)</text>
-  <text x="460" y="390" font-size="10" fill="#1e40af" text-anchor="middle">1–2 lanes lock k=7 (349–551 tok/s) · 4 lanes @ T=0.6: 949 tok/s · 16 lanes: 1,469–1,991 dec tok/s</text>
+  <text x="460" y="370" font-size="12" font-weight="700" fill="#1e40af" text-anchor="middle">SM120 Compute + Bandwidth Engine: AllowA8 FP8 Prefill + Q4 DFlash2 + Suffix GPU + MoE T=9</text>
+  <text x="460" y="390" font-size="10" fill="#1e40af" text-anchor="middle">Prefill up to 22.3K tok/s · B=1: 348–490 tok/s · B=4: 680–839 dec tok/s · B=8: 1,152 dec tok/s (full production)</text>
 
   <!-- Memory Virtualization Box -->
   <rect x="65" y="423" width="790" height="68" rx="8" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
-  <text x="460" y="446" font-size="12" font-weight="700" fill="#6b21a8" text-anchor="middle">Equivalent 1M Context Hierarchy (Pure 32 GB VRAM + Page-Locked DDR5 Virtual Memory)</text>
-  <text x="460" y="465" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 1 (VRAM): 1,072,000 NVFP4 KV + FP8 QSA tokens + 60 MiB CUDA VMM elastic planes (7.75 GiB free after startup)</text>
-  <text x="460" y="481" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 2 (24–36 GiB DDR5): Cross-Request Shared Prefix Cache (44.7 ms TTFT) + ActiveSpill over PCIe 5.0</text>
+  <text x="460" y="446" font-size="12" font-weight="700" fill="#6b21a8" text-anchor="middle">Balanced Context Hierarchy (Pure 32 GB VRAM + Page-Locked DDR5 Host Tier)</text>
+  <text x="460" y="465" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 1 (VRAM): 805,952 NVFP4 KV tokens + 1,222 MiB FP8 prefill planes + 60 MiB CUDA VMM (6.17 GiB free after startup)</text>
+  <text x="460" y="481" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 2 (36 GiB DDR5): Cross-Request Shared Prefix Cache (47.1 ms TTFT) + ActiveSpill over PCIe 5.0 (0 preemptions)</text>
 
   <text x="460" y="534" font-size="10" fill="#94a3b8" text-anchor="middle">github.com/Lena-Lyn/lumenfold  |  Apache License 2.0</text>
 </svg>
