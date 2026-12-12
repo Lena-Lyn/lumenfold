@@ -253,6 +253,10 @@ struct GenerationRequest {
     std::string ispar_attempt_id;
     /// The id this server logs as `[req N]`. Lane freeze/resume/cancel address the generation by it.
     std::uint64_t logged_request_id = 0;
+    /// Caller-controlled admission queue priority (higher runs earlier, default 0) and session id.
+    std::int32_t priority = 0;
+    std::string session_id;
+    bool disable_prefix_cache = false;
     std::string json_schema;
     bool parallel_decoding = false;
     std::string model;

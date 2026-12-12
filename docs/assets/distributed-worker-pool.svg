@@ -1,81 +1,123 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 550" width="920" height="550">
+<svg viewBox="0 0 940 526" width="780" height="436" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
+    .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
+  </style>
   <defs>
-    <style>
-      text { font-family: 'Inter', 'PingFang SC', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
-    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
+    </marker>
     <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
       <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
     </marker>
     <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#22c55e"/>
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#16a34a"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#9333ea"/>
+    </marker>
+    <marker id="arrow-pink" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#db2777"/>
     </marker>
   </defs>
-
-  <rect x="0" y="0" width="920" height="550" fill="#ffffff"/>
+  <rect x="0" y="0" width="940" height="526" rx="12" fill="#ffffff"/>
 
   <!-- Title -->
-  <text x="460" y="34" font-size="18" font-weight="700" fill="#0f172a" text-anchor="middle">Beyond Single-Stream Benchmarks: Cloud SOTA + Local 5090 Worker Pool</text>
-  <text x="460" y="54" font-size="11" fill="#64748b" text-anchor="middle">MapReduce-style heterogeneous inference: Frontier models plan &amp; verify; one 32 GB RTX 5090 runs 1–16 dynamic concurrent lanes</text>
+  <text x="470" y="32" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Architecture: Turning One RTX 5090 into a Controlled Elastic Inference OS</text>
+  <text x="470" y="50" font-size="11" fill="#475569" text-anchor="middle">The Bitter Lesson: Engine owns SM120 physics &amp; exact telemetry; Humans / Cloud SOTA own 100% of orchestration policy</text>
 
-  <!-- Outer Local Worker Container -->
-  <rect x="30" y="196" width="860" height="314" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="6,4"/>
-  <text x="48" y="216" font-size="11" font-weight="700" fill="#64748b">LOCAL WORKER NODE — Single RTX 5090 32 GB (Lumenfold SM120 / CUDA 13, 1,792 GB/s GDDR7)</text>
+  <!-- 1. Background Dashed Containers -->
+  <rect x="20" y="64" width="900" height="84" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="34" y="80" font-size="11" font-weight="600" fill="#475569">Policy Layer · External Orchestrators (Humans / Cloud SOTA / Agent Frameworks)</text>
 
-  <!-- Connectors -->
-  <line x1="460" y1="130" x2="460" y2="146" stroke="#3b82f6" stroke-width="1.6"/>
-  <path d="M460,172 L460,185" fill="none" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <rect x="20" y="198" width="900" height="110" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="34" y="214" font-size="11" font-weight="600" fill="#1d4ed8">Control &amp; Execution Plane · Lumenfold Engine (RTX 5090 SM120 / CUDA 13.0+ / Qwen4-35B-A3B-NVFP4 + DFlash2)</text>
 
-  <line x1="160" y1="229" x2="760" y2="229" stroke="#3b82f6" stroke-width="1.5"/>
-  <path d="M160,229 L160,242" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
-  <path d="M360,229 L360,242" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
-  <path d="M560,229 L560,242" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
-  <path d="M760,229 L760,242" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <rect x="20" y="340" width="900" height="142" rx="10" fill="#f8fafc" stroke="#16a34a" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="34" y="356" font-size="11" font-weight="600" fill="#15803d">Elastic Multi-Tier Pool · Utilizing One Consumer 5090 PC End-to-End (Borrow &amp; Reclaim on Demand)</text>
 
-  <path d="M160,316 L160,336" fill="none" stroke="#22c55e" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-  <path d="M360,316 L360,336" fill="none" stroke="#22c55e" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-  <path d="M560,316 L560,336" fill="none" stroke="#22c55e" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-  <path d="M760,316 L760,336" fill="none" stroke="#22c55e" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <!-- 2. Connectors & Arrows -->
+  <!-- Top <-> Mid -->
+  <path d="M52,153 L52,187" fill="none" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <text x="66" y="177" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="start">↓ Commands: OpenAI API (priority, session_id) + /park /thaw /evict</text>
 
-  <!-- Cloud SOTA Top Box -->
-  <rect x="120" y="72" width="680" height="58" rx="9" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="460" y="96" font-size="14" font-weight="700" fill="#1e40af" text-anchor="middle">Cloud SOTA Orchestrator (Planner / Tool Coordinator / Final Verifier)</text>
-  <text x="460" y="116" font-size="11" fill="#1e40af" text-anchor="middle">Preserves clean frontier context · Fans out parallel workorders · Consumes compact diffs &amp; structured summaries</text>
+  <path d="M888,193 L888,159" fill="none" stroke="#9333ea" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
+  <text x="874" y="177" font-size="10.5" font-weight="600" fill="#6b21a8" text-anchor="end">↑ Ground Truth: /v1/control/{telemetry, sessions, requests}</text>
 
-  <!-- Dispatch Pill -->
-  <rect x="170" y="146" width="580" height="26" rx="13" fill="#eff6ff" stroke="#93c5fd" stroke-width="1"/>
-  <text x="460" y="163" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="middle">Dynamic Map Fan-Out (1–16 lanes, zero static slot slicing) · Structured Results Reduce Back to Cloud</text>
+  <!-- Mid -> Bottom vertical connectors -->
+  <path d="M134,313 L134,329" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M358,313 L358,329" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M582,313 L582,329" fill="none" stroke="#d97706" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+  <path d="M806,313 L806,329" fill="none" stroke="#db2777" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
 
-  <!-- 4 Dynamic Worker Lanes -->
-  <rect x="65" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
-  <text x="160" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane A: Shared Repo</text>
-  <text x="160" y="291" font-size="10" fill="#166534" text-anchor="middle">16K Prefix Hit (47.9 ms)</text>
-  <text x="160" y="305" font-size="9" fill="#166534" text-anchor="middle">2-Hit GDN · 12.5× TTFT</text>
+  <!-- Tier-to-tier horizontal migration arrows (30px gaps: 231..261, 455..485, 679..709) -->
+  <!-- L1 <-> L2 -->
+  <path d="M236,408 L250,408" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <path d="M256,426 L242,426" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <!-- L2 <-> L3 -->
+  <path d="M460,408 L474,408" fill="none" stroke="#d97706" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+  <path d="M480,426 L466,426" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <!-- L3 -> L4 -->
+  <path d="M684,417 L698,417" fill="none" stroke="#db2777" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
 
-  <rect x="265" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
-  <text x="360" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane B: 512K Long Ctx</text>
-  <text x="360" y="291" font-size="10" fill="#166534" text-anchor="middle">Elastic On-Demand KV</text>
-  <text x="360" y="305" font-size="9" fill="#166534" text-anchor="middle">523K run: 207.4 tok/s (2.5G free)</text>
+  <!-- 3. Boxes & Text -->
+  <!-- Top Layer Boxes (y=88..136, h=48) -->
+  <rect x="35" y="88" width="274" height="48" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="172" y="108" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Human Engineers / Users</text>
+  <text x="172" y="125" font-size="10" fill="#1e40af" text-anchor="middle">VIP interactive turns (priority=100)</text>
 
-  <rect x="465" y="253" width="190" height="63" rx="7" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
-  <text x="560" y="274" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">Lane C: Vision + Think</text>
-  <text x="560" y="291" font-size="10" fill="#166534" text-anchor="middle">Lossless T=0.6 Sampling</text>
-  <text x="560" y="305" font-size="9" fill="#166534" text-anchor="middle">328–378 tok/s (up to 97.1%)</text>
+  <rect x="333" y="88" width="274" height="48" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
+  <text x="470" y="108" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">Cloud SOTA Orchestrator</text>
+  <text x="470" y="125" font-size="10" fill="#6b21a8" text-anchor="middle">Reads telemetry → promote / park / thaw / evict</text>
 
-  <rect x="665" y="253" width="190" height="63" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="760" y="274" font-size="11" font-weight="700" fill="#b45309" text-anchor="middle">Lane D: Zero-Rebuild</text>
-  <text x="760" y="291" font-size="10" fill="#b45309" text-anchor="middle">0 Graph Rebuilds (1K..262K)</text>
-  <text x="760" y="305" font-size="9" fill="#b45309" text-anchor="middle">chunk=4096 · 0 preemptions</text>
+  <rect x="631" y="88" width="274" height="48" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="768" y="108" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Multi-Agent Scheduler</text>
+  <text x="768" y="125" font-size="10" fill="#1e40af" text-anchor="middle">1–32 dynamic lanes · batch jobs (priority=-10)</text>
 
-  <!-- Bandwidth Amortization Box -->
-  <rect x="65" y="347" width="790" height="60" rx="8" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
-  <text x="460" y="370" font-size="12" font-weight="700" fill="#1e40af" text-anchor="middle">SM120 Compute + Bandwidth Engine: W4Fp4 Prefill + GPack=8 NVFP4 FA2 + Adaptive DFlash2 + Suffix</text>
-  <text x="460" y="390" font-size="10" fill="#1e40af" text-anchor="middle">Prefill up to 30.3K tok/s · B=1: 297–373 (peak 797) · B=4: 850–1,058 · B=8: 1,292–1,447 tok/s</text>
+  <!-- Mid Layer Boxes (y=224..294, h=70) -->
+  <rect x="35" y="224" width="274" height="70" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="172" y="245" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Deterministic Priority Queue</text>
+  <text x="172" y="264" font-size="10" fill="#1e40af" text-anchor="middle">Strict (priority DESC, arrival_seq ASC)</text>
+  <text x="172" y="281" font-size="10" fill="#475569" text-anchor="middle">Live boost 0.37ms · cancel 499 · 0 hot locks</text>
 
-  <!-- Memory Virtualization Box -->
-  <rect x="65" y="423" width="790" height="68" rx="8" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
-  <text x="460" y="446" font-size="12" font-weight="700" fill="#6b21a8" text-anchor="middle">Balanced Context Hierarchy (Pure 32 GB VRAM + Page-Locked DDR5 Host Tier)</text>
-  <text x="460" y="465" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 1 (VRAM): 862,464 NVFP4 KV tokens + 24 KiB L1 O(1) bitset + 64 warm VMM granules (6.01 GiB free)</text>
-  <text x="460" y="481" font-size="10" fill="#6b21a8" text-anchor="middle">Tier 2 (36 GiB DDR5): 20.5 GiB Host Bank + Shared Prefix (47.9 ms TTFT) + PCIe 5.0 ActiveSpill (0 preempts)</text>
+  <rect x="333" y="224" width="274" height="70" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="470" y="245" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">SM120 Kernels &amp; Dynamic Spec</text>
+  <text x="470" y="264" font-size="10" fill="#b45309" text-anchor="middle">SoloDraftPolicy T=2..8 · hc-fused · SmallT</text>
+  <text x="470" y="281" font-size="10" fill="#78350f" text-anchor="middle">0 HostFunc · 1,002 single / 8,963 C=32 tok/s</text>
 
-  <text x="460" y="534" font-size="10" fill="#94a3b8" text-anchor="middle">github.com/Lena-Lyn/lumenfold  |  Apache License 2.0</text>
+  <rect x="631" y="224" width="274" height="70" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="768" y="245" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">Explicit Tier Migration</text>
+  <text x="768" y="264" font-size="10" fill="#6b21a8" text-anchor="middle">park(host|disk, preempt) · thaw · DELETE</text>
+  <text x="768" y="281" font-size="10" fill="#475569" text-anchor="middle">No static per-lane cap · native 1M ceiling</text>
+
+  <!-- Bottom Layer Boxes (y=368..468, h=100; x=37, 261, 485, 709; w=194) -->
+  <rect x="37" y="368" width="194" height="100" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="134" y="390" font-size="12" font-weight="700" fill="#14532d" text-anchor="middle">L1 Elastic VRAM</text>
+  <text x="134" y="409" font-size="10.5" font-weight="600" fill="#166534" text-anchor="middle">RTX 5090 32 GB GDDR7</text>
+  <text x="134" y="431" font-size="10" fill="#1e293b" text-anchor="middle">762K (32-lane) – 1,048K (1-lane)</text>
+  <text x="134" y="450" font-size="10" fill="#166534" text-anchor="middle">30.9K tok/s prefill @ 16K</text>
+
+  <rect x="261" y="368" width="194" height="100" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="358" y="390" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">L2 Pinned RAM</text>
+  <text x="358" y="409" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="middle">96 GB DDR5 (HostKvPool)</text>
+  <text x="358" y="431" font-size="10" fill="#1e293b" text-anchor="middle">DDR5 → VRAM thaw in 5.5 ms</text>
+  <text x="358" y="450" font-size="10" fill="#1e40af" text-anchor="middle">2-Hit shared prefix 93.5–98.1%</text>
+
+  <rect x="485" y="368" width="194" height="100" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="582" y="390" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">L3 Verified NVMe</text>
+  <text x="582" y="409" font-size="10.5" font-weight="600" fill="#b45309" text-anchor="middle">4 TB NVMe (xxHash64)</text>
+  <text x="582" y="431" font-size="10" fill="#1e293b" text-anchor="middle">8.4K = 102 MB · read 57.3 ms</text>
+  <text x="582" y="450" font-size="10" fill="#b45309" text-anchor="middle">Turn 2 TTFT 22.1 ms (12.7×)</text>
+
+  <rect x="709" y="368" width="194" height="100" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="806" y="390" font-size="12" font-weight="700" fill="#831843" text-anchor="middle">L4 Evict + Recompute</text>
+  <text x="806" y="409" font-size="10.5" font-weight="600" fill="#9d174d" text-anchor="middle">Short &lt;2K jobs skip disk</text>
+  <text x="806" y="431" font-size="10" fill="#1e293b" text-anchor="middle">DELETE frees KV instantly (96K)</text>
+  <text x="806" y="450" font-size="10" fill="#9d174d" text-anchor="middle">Cold prefill 2K = ~65 ms</text>
+
+  <!-- Honest Physical Boundary Footnote -->
+  <text x="470" y="506" font-size="10.5" fill="#475569" text-anchor="middle">Physical reality check: Each Qwen4 session holds ~50 MB fixed BF16 GDN state; evict &amp; recompute &lt;2K sessions, park/thaw ≥8K sessions.</text>
 </svg>

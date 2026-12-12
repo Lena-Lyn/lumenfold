@@ -306,10 +306,10 @@ __global__ void router_gemv_small_kernel(const __nv_bfloat16* __restrict__ x,
             for (int w = 0; w < kWarps; ++w) { total += warp_sum[r][t][w]; }
             scores[static_cast<std::int64_t>(t) * kRouterRows + (row0 + r)] = total;
         }
-    } else if (x_conv != nullptr && x_f16 != nullptr) {
+    } else if (x_conv != nullptr && x_f16 != nullptr && warp == 1) {
         const int conv_ctas =
             (static_cast<int>(gridDim.x) < 64) ? static_cast<int>(gridDim.x) : 64;
-        if (bid < conv_ctas && warp == 1) {
+        if (bid < conv_ctas) {
             const int total_u4 = (tokens * kHidden) / 8;
             for (int idx = bid * 32 + lane; idx < total_u4; idx += conv_ctas * 32) {
                 convert_bf16x8_to_f16x8(x_conv, x_f16, idx);
@@ -1615,8 +1615,9 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
 
 #pragma unroll
                     for (int nb = 0; nb < Cfg::kNC; ++nb) {
+                        const int ag = (Cfg::kTT < 8 && g >= Cfg::kTT) ? 0 : g;
                         const std::uint8_t* ptr =
-                            A_s + (nb * 8 + g) * Cfg::kAStride + h * 64 + c * 4;
+                            A_s + (nb * 8 + ag) * Cfg::kAStride + h * 64 + c * 4;
                         const std::uint32_t b0_m0 = *reinterpret_cast<const std::uint32_t*>(ptr);
                         const std::uint32_t b1_m0 = *reinterpret_cast<const std::uint32_t*>(ptr + 16);
                         const std::uint32_t b0_m1 = *reinterpret_cast<const std::uint32_t*>(ptr + 32);
@@ -1691,7 +1692,7 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
     }
 }
 
-template <bool Overwrite>
+template <bool Overwrite, int Threads = 32>
 __global__ void combine_w4a16_kernel(const float* __restrict__ partials,
                                      const int* __restrict__ ids,
                                      const int* __restrict__ slot_of_expert,
@@ -1699,10 +1700,12 @@ __global__ void combine_w4a16_kernel(const float* __restrict__ partials,
                                      const __nv_bfloat16* __restrict__ shared_output,
                                      __nv_bfloat16* __restrict__ destination, int tokens) {
     static_assert(kTopK <= 32);
-    static_assert(kHidden % 64 == 0);
+    static_assert(Threads == 32 || Threads == 64);
+    static_assert(kHidden % (Threads * 2) == 0);
     const int token = static_cast<int>(blockIdx.y);
-    const int lane  = static_cast<int>(threadIdx.x); // 0..31 (1 warp/CTA, 64 cols/CTA)
-    const int col   = (static_cast<int>(blockIdx.x) * 32 + lane) * 2;
+    const int tid   = static_cast<int>(threadIdx.x); // 0..Threads-1 (2*Threads cols/CTA)
+    const int lane  = tid & 31;
+    const int col   = (static_cast<int>(blockIdx.x) * Threads + tid) * 2;
     if (token >= tokens) { return; }
 
     pdl::wait_for_dependencies();
@@ -2210,7 +2213,7 @@ __global__ void shared_w8_down_mma_kernel(const __nv_bfloat16* __restrict__ acti
 
 // --- Per-Geometry Entry Points -----------------------------------------------------------------
 
-template <int TT>
+template <int TT, bool SmallT = (TT < 8)>
 void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_of_expert,
                                    const PreparedSparseMoeWeights& weights,
                                    const __nv_bfloat16* x_ptr, __half* x_f16, const float* alpha,
@@ -2234,13 +2237,17 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
                                          bf16_to_f16_kernel, x_ptr, x_f16, total_u4));
     }
 
-    // Specialize TT=8 GateUp with Rows=32, Stages=3 (`gu_blocks = 1,020`, `15.0 KB` SMEM) to
-    // keep wave-2 balanced across all 170 SMs (no 1,700-CTA straggler cliff) and hide cold HBM
-    // latency with 2 prefetched stages ahead of compute.
+    // Specialize SmallT (`T <= 8`, TT=4 for T<=4 and TT=8 for 5<=T<=8) GateUp & Down with
+    // Rows=32, Stages=3 (`gu/down_blocks = 1,360` at TT=4 or `1,020` at TT=8) to eliminate
+    // Down's `680`-CTA wave-3 cliff at T=5..8 and hide cold HBM latency behind 3 stages.
     using GateCfg =
-        std::conditional_t<TT == 8, tma_w4a16::W4A16StageConfig<kHidden, TT, true, 32, 2, 1, 3>,
+        std::conditional_t<(SmallT || TT == 8),
+                           tma_w4a16::W4A16StageConfig<kHidden, TT, true, 32, 2, 1, 3>,
                            tma_w4a16::W4A16StageConfig<kHidden, TT, true, 64, 4, 2, 2>>;
-    using DownCfg = tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 64, 4, 2, 2>;
+    using DownCfg =
+        std::conditional_t<SmallT,
+                           tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 32, 2, 1, 3>,
+                           tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 64, 4, 2, 2>>;
 
     auto* gu_kernel   = persistent_w4a16_kernel<GateCfg>;
     auto* down_kernel = persistent_w4a16_kernel<DownCfg>;
@@ -2273,15 +2280,27 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
 
     if (shared_join != nullptr) { shared_join->wait_on(stream); }
 
-    const dim3 comb_grid(kHidden / 64, tokens);
-    if (epilogue == SparseMoeEpilogue::Overwrite) {
-        CUDA_CHECK(pdl::launch_dependent({comb_grid, dim3(32), 0, stream},
-                                         combine_w4a16_kernel<true>, partials, ids, slot_of_expert,
-                                         shared_scale, shared_output, destination, tokens));
+    auto launch_combine = [&]<int CombThreads>() {
+        const dim3 comb_grid(kHidden / (CombThreads * 2), tokens);
+        if (epilogue == SparseMoeEpilogue::Overwrite) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {comb_grid, dim3(CombThreads), 0, stream}, combine_w4a16_kernel<true, CombThreads>,
+                partials, ids, slot_of_expert, shared_scale, shared_output, destination, tokens));
+        } else {
+            CUDA_CHECK(pdl::launch_dependent(
+                {comb_grid, dim3(CombThreads), 0, stream}, combine_w4a16_kernel<false, CombThreads>,
+                partials, ids, slot_of_expert, shared_scale, shared_output, destination, tokens));
+        }
+    };
+    if constexpr (SmallT && (kHidden % 128 == 0)) {
+        if (tokens >= 6) {
+            // 16 * T <= 128 <= 170 SMs keeps combine in 1 wave at T=6..8 instead of 2 waves.
+            launch_combine.template operator()<64>();
+        } else {
+            launch_combine.template operator()<32>();
+        }
     } else {
-        CUDA_CHECK(pdl::launch_dependent({comb_grid, dim3(32), 0, stream},
-                                         combine_w4a16_kernel<false>, partials, ids, slot_of_expert,
-                                         shared_scale, shared_output, destination, tokens));
+        launch_combine.template operator()<32>();
     }
 }
 
@@ -2339,7 +2358,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             kHasShared && (kSharedIntermediate < kHidden) && (tokens == 1) &&
             (total_tokens == 1) && (weights.shared_output.data != nullptr) &&
             (weights.shared_output.ne[0] == kSharedIntermediate);
-        const bool rtr_conv_x = !hook_resolves && (tokens >= 2) && (tokens <= 16);
+        const bool rtr_conv_x  = !hook_resolves && (tokens >= 2) && (tokens <= 16);
         const auto* rtr_x_conv = rtr_conv_x ? x_ptr : nullptr;
         __half* rtr_x_f16      = rtr_conv_x ? x_f16 : nullptr;
 
@@ -2475,7 +2494,9 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         int* tok_of        = dst_slot + paths;
         auto* partials     = static_cast<float*>(partials_t.data);
 
+        const bool use_tt4  = !hook_resolves && (tokens <= 4);
         const bool use_tt8  = (tokens <= 32);
+        const bool small_t  = (tokens <= 8);
         bool need_plan_only = false;
         bool convert_x      = true;
 
@@ -2516,19 +2537,30 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         }
 
         const SparseMoeSharedJoin* slice_join = (offset == 0) ? shared_join : nullptr;
-        if (use_tt8) {
-            launch_w4a16_persistent_slice<8>(tokens, ids, weights.slot_of_expert, weights, x_ptr,
-                                             x_f16, alpha, shared_scale, shared_out_slice, out_ptr,
-                                             n_groups, n_tiles, group_expert, group_start, dst_slot,
-                                             tok_of, tile_meta, h_act, partials, need_plan_only,
-                                             convert_x, epilogue, slice_join, stream);
+        if (use_tt4) {
+            launch_w4a16_persistent_slice<4, true>(
+                tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
+                shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
+                tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
+                slice_join, stream);
+        } else if (small_t) {
+            launch_w4a16_persistent_slice<8, true>(
+                tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
+                shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
+                tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
+                slice_join, stream);
+        } else if (use_tt8) {
+            launch_w4a16_persistent_slice<8, false>(
+                tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
+                shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
+                tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
+                slice_join, stream);
         } else {
-            launch_w4a16_persistent_slice<16>(tokens, ids, weights.slot_of_expert, weights, x_ptr,
-                                              x_f16, alpha, shared_scale, shared_out_slice, out_ptr,
-                                              n_groups, n_tiles, group_expert, group_start,
-                                              dst_slot, tok_of, tile_meta, h_act, partials,
-                                              need_plan_only, convert_x, epilogue, slice_join,
-                                              stream);
+            launch_w4a16_persistent_slice<16, false>(
+                tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
+                shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
+                tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
+                slice_join, stream);
         }
     }
 }

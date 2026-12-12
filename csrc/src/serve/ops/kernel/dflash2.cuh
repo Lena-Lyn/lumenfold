@@ -27,14 +27,7 @@ __global__ void dflash_conv_kernel(const __nv_bfloat16* __restrict__ input,
                                    int hidden, int columns, int groups, int stage, int width) {
     const int vectors = hidden / 8;
     const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= static_cast<long long>(vectors) * columns) return;
-    const int column  = static_cast<int>(index / vectors);
-    const int channel = static_cast<int>(index % vectors) * 8;
-    const int row     = column % width;
-    const int group   = channel / (hidden / groups);
-    const __nv_bfloat16* weights = dynamic + static_cast<long long>(column) * 4 * groups;
-    const float current_dynamic  = __bfloat162float(weights[(stage * 2) * groups + group]);
-    const float previous_dynamic = __bfloat162float(weights[(stage * 2 + 1) * groups + group]);
+    const bool active     = index < static_cast<long long>(vectors) * columns;
 
     const auto load = [](const __nv_bfloat16* source, float (&values)[8]) {
         const uint4 packed = *reinterpret_cast<const uint4*>(source);
@@ -46,30 +39,55 @@ __global__ void dflash_conv_kernel(const __nv_bfloat16* __restrict__ input,
             values[2 * i + 1] = pair.y;
         }
     };
-    const long long offset = static_cast<long long>(column) * hidden + channel;
-    float x[8], current[8], value[8];
-    load(input + offset, x);
-    load(base + (stage * 2) * hidden + channel, current);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { value[i] = x[i] * (current[i] + current_dynamic); }
-    if (row > 0) {
-        float before[8], previous[8];
-        load(input + offset - hidden, before);
-        load(base + (stage * 2 + 1) * hidden + channel, previous);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) { value[i] += before[i] * (previous[i] + previous_dynamic); }
+
+    int column = 0;
+    int channel = 0;
+    int row = 0;
+    int group = 0;
+    long long offset = 0;
+    float current[8]{};
+    float previous[8]{};
+    if (active) {
+        column  = static_cast<int>(index / vectors);
+        channel = static_cast<int>(index % vectors) * 8;
+        row     = column % width;
+        group   = channel / (hidden / groups);
+        offset  = static_cast<long long>(column) * hidden + channel;
+        // Static base conv weights can be preloaded while waiting on upstream PDL producers.
+        load(base + (stage * 2) * hidden + channel, current);
+        if (row > 0) { load(base + (stage * 2 + 1) * hidden + channel, previous); }
     }
-    if (residual != nullptr) {
-        float stream[8];
-        load(residual + offset, stream);
+    pdl::wait_for_dependencies();
+
+    if (active) {
+        const __nv_bfloat16* weights = dynamic + static_cast<long long>(column) * 4 * groups;
+        const float current_dynamic  = __bfloat162float(weights[(stage * 2) * groups + group]);
+        const float previous_dynamic = __bfloat162float(weights[(stage * 2 + 1) * groups + group]);
+        float x[8], value[8];
+        load(input + offset, x);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { value[i] += stream[i]; }
+        for (int i = 0; i < 8; ++i) { value[i] = x[i] * (current[i] + current_dynamic); }
+        if (row > 0) {
+            float before[8];
+            load(input + offset - hidden, before);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] += before[i] * (previous[i] + previous_dynamic); }
+        }
+        if (residual != nullptr) {
+            float stream[8];
+            load(residual + offset, stream);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] += stream[i]; }
+        }
+        uint4 packed;
+        auto* pairs = reinterpret_cast<__nv_bfloat162*>(&packed);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { pairs[i] = __floats2bfloat162_rn(value[2 * i], value[2 * i + 1]); }
+        *reinterpret_cast<uint4*>(out + offset) = packed;
     }
-    uint4 packed;
-    auto* pairs = reinterpret_cast<__nv_bfloat162*>(&packed);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) { pairs[i] = __floats2bfloat162_rn(value[2 * i], value[2 * i + 1]); }
-    *reinterpret_cast<uint4*>(out + offset) = packed;
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 namespace dflash2 {
@@ -408,7 +426,8 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                                    std::int32_t* __restrict__ draft_dist_ids,
                                    float* __restrict__ draft_dist_probs,
                                    float* __restrict__ draft_chosen_prob,
-                                   float draw_temp_scale) {
+                                   float draw_temp_scale,
+                                   float* __restrict__ draft_conf = nullptr) {
     __shared__ float scores[32];
     __shared__ float4 lm_lo[128];
     __shared__ float4 lm_hi[128];
@@ -418,6 +437,7 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
     const int warp       = tid >> 5;
     const int lane       = tid & 31;
     const auto clamp     = [vocab](int token) { return token < 0 ? 0 : (token >= vocab ? vocab - 1 : token); };
+    pdl::wait_for_dependencies();
     if (tid == 0) previous = anchors[lane_index];
     __syncthreads();
     const bool use_stochastic = sampling != nullptr && frontiers != nullptr &&
@@ -513,6 +533,28 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
         if (warp == 0) {
             const int cand_id = (lane < k) ? ids[col_off + lane] : -1;
             const float s_val = (lane < k) ? scores[lane] : -CUDART_INF_F;
+            if (draft_conf != nullptr) {
+                // Export uncooled softmax confidence 1/Z over valid selector candidates before any
+                // stochastic temperature scaling mutates `scores` (adapted from basalt candidate_pick, MIT).
+                const bool conf_valid = (lane < k) && isfinite(s_val) && (cand_id >= 0);
+                float best_conf_s     = conf_valid ? s_val : -CUDART_INF_F;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    best_conf_s = fmaxf(best_conf_s, __shfl_xor_sync(0xffffffffu, best_conf_s, off));
+                }
+                const float conf_e =
+                    (conf_valid && isfinite(best_conf_s))
+                        ? ((s_val == best_conf_s) ? 1.0F : expf(s_val - best_conf_s))
+                        : 0.0F;
+                float conf_z = conf_e;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    conf_z += __shfl_xor_sync(0xffffffffu, conf_z, off);
+                }
+                if (lane == 0) {
+                    draft_conf[column] = (conf_z > 0.0F) ? (1.0F / conf_z) : 0.0F;
+                }
+            }
             if (!use_stochastic) {
                 if (lane == 0) {
                     int best = 0;
@@ -625,6 +667,9 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
         }
         if (position + 1 < positions) { __syncthreads(); }
     }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void dflash_prepare_commit_kernel(
@@ -635,6 +680,7 @@ __global__ void dflash_prepare_commit_kernel(
     std::int64_t source_column_stride, std::int64_t source_lane_stride) {
     const std::int32_t column = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t batch  = static_cast<std::int32_t>(blockIdx.y);
+    pdl::wait_for_dependencies();
     const std::int32_t raw    = valid_columns[batch];
     const std::int32_t count  = raw < 0 ? 0 : (raw > width ? width : raw);
     const bool live           = column < count;
@@ -652,6 +698,9 @@ __global__ void dflash_prepare_commit_kernel(
         positions[column + width * batch] = frontiers[batch] + clamped;
         if (column == 0) { counts[batch] = count; }
     }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void dflash_clamp_committed_counts_kernel(const std::int32_t* __restrict__ raw_counts,
@@ -659,11 +708,16 @@ __global__ void dflash_clamp_committed_counts_kernel(const std::int32_t* __restr
                                                      std::int32_t* __restrict__ committed_counts,
                                                      std::int32_t batch) {
     const std::int32_t row = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (row >= batch) { return; }
-    const std::int32_t accepted = accepted_drafts[row] < 0 ? 0 : accepted_drafts[row];
-    const std::int32_t raw      = raw_counts[row] < 0 ? 0 : raw_counts[row];
-    const std::int32_t want     = accepted + 1;
-    committed_counts[row]       = want < raw ? want : raw;
+    pdl::wait_for_dependencies();
+    if (row < batch) {
+        const std::int32_t accepted = accepted_drafts[row] < 0 ? 0 : accepted_drafts[row];
+        const std::int32_t raw      = raw_counts[row] < 0 ? 0 : raw_counts[row];
+        const std::int32_t want     = accepted + 1;
+        committed_counts[row]       = want < raw ? want : raw;
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void __launch_bounds__(256) dflash_shortlist_append_kernel(

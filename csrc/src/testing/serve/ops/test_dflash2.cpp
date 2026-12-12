@@ -127,12 +127,14 @@ int run_walk(int k, int dims) {
     const std::vector<int> anchors{3, 150, 299};
 
     std::vector<int> expected(static_cast<std::size_t>(columns));
+    std::vector<float> expected_conf(static_cast<std::size_t>(columns));
     for (int b = 0; b < batch; ++b) {
         int previous = anchors[static_cast<std::size_t>(b)];
         for (int p = 0; p < positions; ++p) {
             const int column = b * positions + p;
             int best = 0;
             double best_score = -std::numeric_limits<double>::infinity();
+            std::vector<double> col_scores(static_cast<std::size_t>(k));
             for (int j = 0; j < k; ++j) {
                 const int candidate = ids[static_cast<std::size_t>(column) * k + j];
                 double edge = 0.0;
@@ -142,11 +144,15 @@ int run_walk(int k, int dims) {
                             successor[static_cast<std::size_t>(candidate) * dims + d];
                 }
                 const double score = values[static_cast<std::size_t>(column) * k + j] + edge;
+                col_scores[static_cast<std::size_t>(j)] = score;
                 if (score > best_score) {
                     best_score = score;
                     best = j;
                 }
             }
+            double z = 0.0;
+            for (double s : col_scores) { z += std::exp(s - best_score); }
+            expected_conf[static_cast<std::size_t>(column)] = static_cast<float>(1.0 / z);
             previous = ids[static_cast<std::size_t>(column) * k + best];
             expected[static_cast<std::size_t>(column)] = previous;
         }
@@ -155,6 +161,7 @@ int run_walk(int k, int dims) {
     DeviceBuffer hidden_d = to_device_bf16(hidden), predecessor_d = to_device_bf16(predecessor);
     DeviceBuffer successor_d = to_device_bf16(successor);
     GuardedDeviceBuffer drafts(static_cast<std::size_t>(columns) * sizeof(std::int32_t));
+    GuardedDeviceBuffer conf(static_cast<std::size_t>(columns) * sizeof(float));
     Tensor anchors_t(anchors_d.p, DType::I32, {batch});
     Tensor ids_t(ids_d.p, DType::I32, {k, columns});
     Tensor values_t(values_d.p, DType::FP32, {k, columns});
@@ -162,12 +169,32 @@ int run_walk(int k, int dims) {
     Tensor predecessor_t(predecessor_d.p, DType::BF16, {dims, vocab});
     Tensor successor_t(successor_d.p, DType::BF16, {dims, vocab});
     Tensor drafts_t(drafts.data(), DType::I32, {columns});
+    Tensor conf_t(conf.data(), DType::FP32, {positions, batch});
     ops::dflash_select_walk(anchors_t, ids_t, values_t, hidden_t, predecessor_t, successor_t, positions,
                             drafts_t, nullptr);
     cuda_synchronize();
     const std::string label = "dflash_select_walk K=" + std::to_string(k) + " D=" + std::to_string(dims);
     int failures = verify_exact(label.c_str(), from_device<std::int32_t>(drafts.data(), expected.size()), expected);
     failures += drafts.verify_guards((label + " guards").c_str());
+
+    ops::detail::dflash_select_walk_launch(anchors_t, ids_t, values_t, hidden_t, predecessor_t,
+                                           successor_t, positions, drafts_t, nullptr, nullptr,
+                                           nullptr, nullptr, nullptr, nullptr, -1.0F, &conf_t);
+    cuda_synchronize();
+    failures += verify_exact((label + " conf drafts").c_str(),
+                             from_device<std::int32_t>(drafts.data(), expected.size()), expected);
+    const auto got_conf = from_device<float>(conf.data(), static_cast<std::size_t>(columns));
+    for (int col = 0; col < columns; ++col) {
+        if (!std::isfinite(got_conf[static_cast<std::size_t>(col)]) ||
+            std::abs(got_conf[static_cast<std::size_t>(col)] -
+                     expected_conf[static_cast<std::size_t>(col)]) > 5e-4F) {
+            std::cerr << label << " conf mismatch col=" << col
+                      << " got=" << got_conf[static_cast<std::size_t>(col)]
+                      << " expected=" << expected_conf[static_cast<std::size_t>(col)] << '\n';
+            ++failures;
+        }
+    }
+    failures += conf.verify_guards((label + " conf guards").c_str());
     return failures;
 }
 
@@ -207,6 +234,7 @@ int run_walk_stochastic(int k, int dims) {
     GuardedDeviceBuffer dist_ids(static_cast<std::size_t>(k) * columns * sizeof(std::int32_t));
     GuardedDeviceBuffer dist_probs(static_cast<std::size_t>(k) * columns * sizeof(float));
     GuardedDeviceBuffer chosen_prob(static_cast<std::size_t>(columns) * sizeof(float));
+    GuardedDeviceBuffer conf(static_cast<std::size_t>(columns) * sizeof(float));
 
     Tensor anchors_t(anchors_d.p, DType::I32, {batch});
     Tensor frontiers_t(frontiers_d.p, DType::I32, {batch});
@@ -219,6 +247,7 @@ int run_walk_stochastic(int k, int dims) {
     Tensor dist_ids_t(dist_ids.data(), DType::I32, {k, positions, batch});
     Tensor dist_probs_t(dist_probs.data(), DType::FP32, {k, positions, batch});
     Tensor chosen_prob_t(chosen_prob.data(), DType::FP32, {positions, batch});
+    Tensor conf_t(conf.data(), DType::FP32, {positions, batch});
 
     ops::dflash_select_walk(anchors_t, ids_t, values_t, hidden_t, pred_t, succ_t, positions,
                             drafts_t, nullptr, &frontiers_t,
@@ -251,13 +280,19 @@ int run_walk_stochastic(int k, int dims) {
     ops::detail::dflash_select_walk_launch(
         anchors_t, ids_t, values_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
         &frontiers_t, static_cast<const ops::SamplingConfig*>(sampling_d.p), &dist_ids_t,
-        &dist_probs_t, &chosen_prob_t, 0.4F);
+        &dist_probs_t, &chosen_prob_t, 0.4F, &conf_t);
     cuda_synchronize();
 
     const auto got_drafts = from_device<std::int32_t>(drafts.data(), columns);
     const auto got_dids   = from_device<std::int32_t>(dist_ids.data(), static_cast<std::size_t>(k) * columns);
     const auto got_dprobs = from_device<float>(dist_probs.data(), static_cast<std::size_t>(k) * columns);
     const auto got_cprob  = from_device<float>(chosen_prob.data(), columns);
+    const auto got_conf   = from_device<float>(conf.data(), columns);
+    double expected_uncooled_z = 0.0;
+    for (int j = 0; j < k; ++j) {
+        expected_uncooled_z += std::exp(double(values[static_cast<std::size_t>(j)]));
+    }
+    const float expected_uncooled_conf = static_cast<float>(1.0 / expected_uncooled_z);
     for (int col = 0; col < columns; ++col) {
         double sum = 0.0;
         int nonzero = 0;
@@ -272,10 +307,13 @@ int run_walk_stochastic(int k, int dims) {
             }
         }
         if (std::abs(sum - 1.0) > 1e-4 || nonzero < 2 ||
-            std::abs(match_prob - got_cprob[static_cast<std::size_t>(col)]) > 1e-5F) {
+            std::abs(match_prob - got_cprob[static_cast<std::size_t>(col)]) > 1e-5F ||
+            std::abs(got_conf[static_cast<std::size_t>(col)] - expected_uncooled_conf) > 1e-5F) {
             std::cerr << "run_walk_stochastic col=" << col << " sum=" << sum
                       << " nonzero=" << nonzero << " match=" << match_prob
-                      << " chosen=" << got_cprob[static_cast<std::size_t>(col)] << '\n';
+                      << " chosen=" << got_cprob[static_cast<std::size_t>(col)]
+                      << " conf=" << got_conf[static_cast<std::size_t>(col)]
+                      << " expected_conf=" << expected_uncooled_conf << '\n';
             ++failures;
         }
     }
@@ -283,6 +321,7 @@ int run_walk_stochastic(int k, int dims) {
     failures += dist_ids.verify_guards("walk_stochastic dist_ids");
     failures += dist_probs.verify_guards("walk_stochastic dist_probs");
     failures += chosen_prob.verify_guards("walk_stochastic chosen_prob");
+    failures += conf.verify_guards("walk_stochastic conf");
     return failures;
 }
 

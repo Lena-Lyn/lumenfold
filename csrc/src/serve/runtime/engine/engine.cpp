@@ -15,6 +15,7 @@
 #include "core/sleep.h"
 #include "core/unified_memory.h"
 #include "runtime/engine/concurrent_executor.h"
+#include "runtime/engine/control_plane.h"
 #include "targets/registry.h"
 
 #include <chrono>
@@ -27,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 #include <utility>
 #include <variant>
@@ -196,7 +198,23 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
     return impl->wait(sink, cancellation);
 }
 
-class Engine::Impl {
+class EngineControlProxy {
+public:
+    virtual ~EngineControlProxy() = default;
+    virtual runtime::control::TelemetrySnapshot control_telemetry() = 0;
+    virtual std::vector<runtime::control::SessionSnapshot> control_sessions() = 0;
+    virtual std::vector<runtime::control::RequestSnapshot> control_requests() = 0;
+    virtual runtime::control::PriorityUpdateResult control_set_request_priority(std::uint64_t, std::int32_t) = 0;
+    virtual runtime::control::CancelRequestResult control_cancel_request(std::uint64_t, runtime::control::TierTarget) = 0;
+    virtual runtime::control::SessionActionResult control_park_session(const std::string&, runtime::control::TierTarget, bool) = 0;
+    virtual runtime::control::SessionActionResult control_thaw_session(const std::string&, runtime::control::TierTarget) = 0;
+    virtual runtime::control::SessionActionResult control_evict_session(const std::string&, runtime::control::TierTarget, bool) = 0;
+};
+
+void register_engine_control_proxy(const Engine* key, const std::shared_ptr<EngineControlProxy>& proxy);
+void unregister_engine_control_proxy(const Engine* key);
+
+class Engine::Impl final : public EngineControlProxy {
 public:
     // One ConcurrentExecutor per target instance, derived from the registry's
     // own list so a new target needs no edit here.
@@ -339,13 +357,75 @@ public:
     ModelSamplingDefaults sampling_defaults;
     Executor executor;
     bool memory_asleep = false;
+
+    template <class Fn>
+    auto with_exec(Fn&& fn) {
+        using Return = decltype(fn(*std::get<1>(executor)));
+        return std::visit(
+            [&](auto& exec) -> Return {
+                using Exec = std::remove_cvref_t<decltype(exec)>;
+                if constexpr (std::is_same_v<Exec, std::monostate>) {
+                    throw std::logic_error("concurrent Engine executor is unavailable");
+                } else {
+                    return fn(*exec);
+                }
+            },
+            executor);
+    }
+
+    runtime::control::TelemetrySnapshot control_telemetry() override {
+        return with_exec([&](auto& exec) { return exec.control_telemetry(options.max_context); });
+    }
+    std::vector<runtime::control::SessionSnapshot> control_sessions() override {
+        return with_exec([&](auto& exec) { return exec.control_sessions(); });
+    }
+    std::vector<runtime::control::RequestSnapshot> control_requests() override {
+        return with_exec([&](auto& exec) { return exec.control_requests(); });
+    }
+    runtime::control::PriorityUpdateResult
+    control_set_request_priority(std::uint64_t id, std::int32_t prio) override {
+        return with_exec([&](auto& exec) { return exec.control_set_request_priority(id, prio); });
+    }
+    runtime::control::CancelRequestResult
+    control_cancel_request(std::uint64_t id, runtime::control::TierTarget park) override {
+        return with_exec([&](auto& exec) { return exec.control_cancel_request(id, park); });
+    }
+    runtime::control::SessionActionResult
+    control_park_session(const std::string& sid, runtime::control::TierTarget target, bool preempt) override {
+        return with_exec([&](auto& exec) { return exec.control_park_session(sid, target, preempt); });
+    }
+    runtime::control::SessionActionResult
+    control_thaw_session(const std::string& sid, runtime::control::TierTarget target) override {
+        return with_exec([&](auto& exec) { return exec.control_thaw_session(sid, target); });
+    }
+    runtime::control::SessionActionResult
+    control_evict_session(const std::string& sid, runtime::control::TierTarget tier, bool force) override {
+        return with_exec([&](auto& exec) { return exec.control_evict_session(sid, tier, force); });
+    }
 };
 
-Engine::Engine(EngineOptions options) : impl_(std::make_shared<Impl>(std::move(options))) {}
+Engine::Engine(EngineOptions options) : impl_(std::make_shared<Impl>(std::move(options))) {
+    register_engine_control_proxy(this, impl_);
+}
 
-Engine::~Engine()                            = default;
-Engine::Engine(Engine&&) noexcept            = default;
-Engine& Engine::operator=(Engine&&) noexcept = default;
+Engine::~Engine() {
+    unregister_engine_control_proxy(this);
+}
+
+Engine::Engine(Engine&& other) noexcept : impl_(std::move(other.impl_)) {
+    unregister_engine_control_proxy(&other);
+    if (impl_) { register_engine_control_proxy(this, impl_); }
+}
+
+Engine& Engine::operator=(Engine&& other) noexcept {
+    if (this != &other) {
+        unregister_engine_control_proxy(this);
+        unregister_engine_control_proxy(&other);
+        impl_ = std::move(other.impl_);
+        if (impl_) { register_engine_control_proxy(this, impl_); }
+    }
+    return *this;
+}
 
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
@@ -989,5 +1069,89 @@ void Engine::reset_memory_peaks() noexcept {
         },
         impl_->executor);
 }
+
+namespace {
+
+struct EngineControlRegistry {
+    std::mutex mu;
+    std::unordered_map<const Engine*, std::weak_ptr<EngineControlProxy>> map;
+};
+
+EngineControlRegistry& engine_control_registry() {
+    static auto* instance = new EngineControlRegistry();
+    return *instance;
+}
+
+std::shared_ptr<EngineControlProxy> lookup_engine_control_proxy(const Engine& engine) {
+    auto& reg = engine_control_registry();
+    std::lock_guard lock(reg.mu);
+    const auto it = reg.map.find(&engine);
+    if (it == reg.map.end()) { return nullptr; }
+    return it->second.lock();
+}
+
+std::shared_ptr<EngineControlProxy> require_engine_control_proxy(const Engine& engine) {
+    auto proxy = lookup_engine_control_proxy(engine);
+    if (proxy == nullptr) { throw std::logic_error("Engine is unavailable or moved from"); }
+    return proxy;
+}
+
+} // namespace
+
+void register_engine_control_proxy(const Engine* key,
+                                   const std::shared_ptr<EngineControlProxy>& proxy) {
+    if (key == nullptr || proxy == nullptr) { return; }
+    auto& reg = engine_control_registry();
+    std::lock_guard lock(reg.mu);
+    reg.map[key] = proxy;
+}
+
+void unregister_engine_control_proxy(const Engine* key) {
+    if (key == nullptr) { return; }
+    auto& reg = engine_control_registry();
+    std::lock_guard lock(reg.mu);
+    reg.map.erase(key);
+}
+
+namespace runtime::control {
+
+TelemetrySnapshot get_telemetry(const Engine& engine) {
+    return require_engine_control_proxy(engine)->control_telemetry();
+}
+
+std::vector<SessionSnapshot> list_sessions(const Engine& engine) {
+    return require_engine_control_proxy(engine)->control_sessions();
+}
+
+std::vector<RequestSnapshot> list_requests(const Engine& engine) {
+    return require_engine_control_proxy(engine)->control_requests();
+}
+
+PriorityUpdateResult set_request_priority(const Engine& engine, std::uint64_t request_id,
+                                          std::int32_t priority) {
+    return require_engine_control_proxy(engine)->control_set_request_priority(request_id, priority);
+}
+
+CancelRequestResult cancel_request(const Engine& engine, std::uint64_t request_id,
+                                   TierTarget park_target) {
+    return require_engine_control_proxy(engine)->control_cancel_request(request_id, park_target);
+}
+
+SessionActionResult park_session(const Engine& engine, const std::string& session_id,
+                                 TierTarget target, bool preempt) {
+    return require_engine_control_proxy(engine)->control_park_session(session_id, target, preempt);
+}
+
+SessionActionResult thaw_session(const Engine& engine, const std::string& session_id,
+                                 TierTarget target) {
+    return require_engine_control_proxy(engine)->control_thaw_session(session_id, target);
+}
+
+SessionActionResult evict_session(const Engine& engine, const std::string& session_id,
+                                  TierTarget tier, bool force) {
+    return require_engine_control_proxy(engine)->control_evict_session(session_id, tier, force);
+}
+
+} // namespace runtime::control
 
 } // namespace sinfer

@@ -33,12 +33,15 @@ void dflash_conv_launch(const Tensor& input, const Tensor& dynamic, const Tensor
     const std::int32_t hidden  = input.ne[0];
     const std::int32_t columns = input.ne[1];
     const long long threads    = static_cast<long long>(hidden / 8) * columns;
+    if (threads <= 0) { return; }
     constexpr int kBlock       = 256;
-    dflash_conv_kernel<<<static_cast<unsigned>((threads + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(input.data), static_cast<const __nv_bfloat16*>(dynamic.data),
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(static_cast<unsigned>((threads + kBlock - 1) / kBlock)), dim3(kBlock), 0, stream},
+        dflash_conv_kernel, static_cast<const __nv_bfloat16*>(input.data),
+        static_cast<const __nv_bfloat16*>(dynamic.data),
         static_cast<const __nv_bfloat16*>(base.data),
         residual != nullptr ? static_cast<const __nv_bfloat16*>(residual->data) : nullptr,
-        static_cast<__nv_bfloat16*>(out.data), hidden, columns, groups, stage, width);
+        static_cast<__nv_bfloat16*>(out.data), hidden, columns, groups, stage, width));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -89,11 +92,25 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                cudaStream_t stream, const Tensor* frontiers,
                                const SamplingConfig* sampling, Tensor* draft_dist_ids,
                                Tensor* draft_dist_probs, Tensor* draft_chosen_prob,
-                               float draw_temp_scale) {
-    const std::int32_t k     = ids.ne[0];
-    const std::int32_t lanes = ids.ne[1] / positions;
+                               float draw_temp_scale, Tensor* draft_conf) {
+    const std::int32_t k       = ids.ne[0];
+    const std::int32_t columns = ids.ne[1];
+    const std::int32_t lanes   = columns / positions;
+    if (draft_conf != nullptr) {
+        const bool valid_shape =
+            draft_conf->data != nullptr && draft_conf->dtype == DType::FP32 &&
+            draft_conf->is_contiguous() && draft_conf->ne[2] == 1 && draft_conf->ne[3] == 1 &&
+            ((draft_conf->ne[0] == columns && draft_conf->ne[1] == 1) ||
+             (draft_conf->ne[0] == positions && draft_conf->ne[1] == lanes));
+        if (!valid_shape) {
+            throw std::invalid_argument(
+                "dflash_select_walk_launch: draft_conf must be contiguous FP32 [P, B] or [P*B]");
+        }
+    }
     const float temp_scale   = draw_temp_scale >= 0.0F ? draw_temp_scale : dflash_draw_temp_scale();
-    dflash_walk_kernel<<<lanes, 32 * k, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(static_cast<unsigned>(lanes)), dim3(static_cast<unsigned>(32 * k)), 0, stream},
+        dflash_walk_kernel,
         static_cast<const std::int32_t*>(anchors.data), static_cast<const std::int32_t*>(ids.data),
         static_cast<const float*>(values.data), static_cast<const __nv_bfloat16*>(hidden.data),
         static_cast<const __nv_bfloat16*>(predecessor.data),
@@ -104,7 +121,8 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
         draft_dist_ids != nullptr ? static_cast<std::int32_t*>(draft_dist_ids->data) : nullptr,
         draft_dist_probs != nullptr ? static_cast<float*>(draft_dist_probs->data) : nullptr,
         draft_chosen_prob != nullptr ? static_cast<float*>(draft_chosen_prob->data) : nullptr,
-        temp_scale);
+        temp_scale,
+        draft_conf != nullptr ? static_cast<float*>(draft_conf->data) : nullptr));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -153,13 +171,14 @@ void dflash_prepare_commit_launch(const Tensor& source, const Tensor& lanes,
     const std::int64_t source_col_stride   = source.nb[1] / static_cast<std::int64_t>(sizeof(uint4));
     const std::int64_t source_lane_stride  = source.nb[2] / static_cast<std::int64_t>(sizeof(uint4));
     const dim3 grid(static_cast<unsigned>(width), static_cast<unsigned>(batch));
-    dflash_prepare_commit_kernel<<<grid, 256, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, dim3(256), 0, stream}, dflash_prepare_commit_kernel,
         static_cast<const uint4*>(source.data), static_cast<const std::int32_t*>(lanes.data),
         static_cast<const std::int32_t*>(frontiers.data),
         static_cast<const std::int32_t*>(valid_columns.data),
         static_cast<uint4*>(destination.data), static_cast<std::int32_t*>(positions.data),
         static_cast<std::int32_t*>(counts.data), vectors_per_column, width, source_col_stride,
-        source_lane_stride);
+        source_lane_stride));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -168,10 +187,11 @@ void dflash_clamp_committed_counts_launch(const Tensor& raw_counts,
                                           cudaStream_t stream) {
     const std::int32_t batch  = committed_counts.ne[0];
     const unsigned int blocks = static_cast<unsigned int>((batch + 63) / 64);
-    dflash_clamp_committed_counts_kernel<<<blocks, 64, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(blocks), dim3(64), 0, stream}, dflash_clamp_committed_counts_kernel,
         static_cast<const std::int32_t*>(raw_counts.data),
         static_cast<const std::int32_t*>(accepted_drafts.data),
-        static_cast<std::int32_t*>(committed_counts.data), batch);
+        static_cast<std::int32_t*>(committed_counts.data), batch));
     CUDA_CHECK(cudaGetLastError());
 }
 

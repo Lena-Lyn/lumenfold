@@ -133,6 +133,14 @@ private:
     void handle_lane_resume(const httplib::Request& req, httplib::Response& res);
     void handle_lane_cancel(const httplib::Request& req, httplib::Response& res);
     void handle_lanes(const httplib::Request& req, httplib::Response& res);
+    void handle_control_telemetry(const httplib::Request& req, httplib::Response& res);
+    void handle_control_sessions(const httplib::Request& req, httplib::Response& res);
+    void handle_control_session_park(const httplib::Request& req, httplib::Response& res);
+    void handle_control_session_thaw(const httplib::Request& req, httplib::Response& res);
+    void handle_control_session_evict(const httplib::Request& req, httplib::Response& res);
+    void handle_control_requests(const httplib::Request& req, httplib::Response& res);
+    void handle_control_request_priority(const httplib::Request& req, httplib::Response& res);
+    void handle_control_request_cancel(const httplib::Request& req, httplib::Response& res);
     /// Prometheus text exposition of the same snapshot `/kv_stats` reads. Behind the API key
     /// when one is set: it names every attached model and its token counts, which is not
     /// something to hand an unauthenticated caller. A scraper sends the key like any client.

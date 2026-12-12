@@ -572,6 +572,66 @@ void* Program<Variant>::pipeline_draft_import_buffer() const noexcept {
 }
 
 template <>
+ControlHostDiskTelemetry Program<Variant>::control_telemetry() noexcept {
+    return impl_->control_telemetry();
+}
+
+template <>
+std::vector<ControlProgramSession> Program<Variant>::control_sessions() noexcept {
+    return impl_->control_sessions();
+}
+
+template <>
+void Program<Variant>::control_bind_lane_session(std::uint32_t lane, std::string session_id,
+                                                 std::int32_t priority,
+                                                 std::int64_t last_active_ms) noexcept {
+    impl_->control_bind_lane_session(lane, std::move(session_id), priority, last_active_ms);
+}
+
+template <>
+void Program<Variant>::control_update_session_priority(const std::string& session_id,
+                                                     std::int32_t priority) noexcept {
+    impl_->control_update_session_priority(session_id, priority);
+}
+
+template <>
+bool Program<Variant>::control_needs_terminal_dflash_sync(std::uint32_t lane) const noexcept {
+    return impl_->control_needs_terminal_dflash_sync(lane);
+}
+
+template <>
+ControlProgramResult Program<Variant>::control_park_lane(std::uint32_t lane,
+                                                         const std::string& session_id,
+                                                         ControlTierTarget target,
+                                                         std::int32_t priority,
+                                                         std::int64_t last_active_ms) {
+    return impl_->control_park_lane(lane, session_id, target, priority, last_active_ms);
+}
+
+template <>
+ControlProgramResult Program<Variant>::control_park_session(const std::string& session_id,
+                                                            ControlTierTarget target) {
+    return impl_->control_park_session(session_id, target);
+}
+
+template <>
+bool Program<Variant>::control_can_thaw_vram(const std::string& session_id) noexcept {
+    return impl_->control_can_thaw_vram(session_id);
+}
+
+template <>
+ControlProgramResult Program<Variant>::control_thaw_session(const std::string& session_id,
+                                                            ControlTierTarget target) {
+    return impl_->control_thaw_session(session_id, target);
+}
+
+template <>
+ControlProgramResult Program<Variant>::control_evict_session(const std::string& session_id,
+                                                             ControlTierTarget tier) {
+    return impl_->control_evict_session(session_id, tier);
+}
+
+template <>
 std::span<const std::byte> Program<Variant>::speculative_outcome() const noexcept {
     return impl_->speculative_outcome();
 }

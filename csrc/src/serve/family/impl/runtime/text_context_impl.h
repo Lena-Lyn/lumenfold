@@ -208,6 +208,20 @@ void DFlashFeatureSink::begin(const Tensor& value) {
     }
 }
 
+struct DFlashTapsReadyHook {
+    void (*fn)(void*, cudaStream_t) = nullptr;
+    void* ctx                       = nullptr;
+};
+inline thread_local DFlashTapsReadyHook g_dflash_taps_ready_hook{};
+
+struct ScopedDFlashTapsReadyHook {
+    DFlashTapsReadyHook previous = g_dflash_taps_ready_hook;
+    ScopedDFlashTapsReadyHook(void (*fn)(void*, cudaStream_t), void* ctx) noexcept {
+        g_dflash_taps_ready_hook = DFlashTapsReadyHook{fn, ctx};
+    }
+    ~ScopedDFlashTapsReadyHook() { g_dflash_taps_ready_hook = previous; }
+};
+
 void DFlashFeatureSink::capture_layer(int layer, const Tensor& value, cudaStream_t stream) {
     const auto it = std::find(layers.begin(), layers.end(), layer);
     if (it == layers.end()) { return; }
@@ -225,6 +239,18 @@ void DFlashFeatureSink::capture_layer(int layer, const Tensor& value, cudaStream
             batch_features->slice(0, static_cast<std::int32_t>(index) * value.ne[0], value.ne[0]);
         ops::scatter_bf16_batch(source, *batch_lanes, *batch_valid_columns, target, stream);
         captured_mask |= 1U << index;
+        // Fire the side-stream context commit immediately once the final DFlash tap lands
+        // (e.g. after layer 35, or on layer 36 when deferred) so context projection runs
+        // in parallel behind the remaining target layers instead of colliding with lm_head.
+        const std::uint32_t complete_mask =
+            layers.empty() ? 0U : (layers.size() == 32 ? ~0U : ((1U << layers.size()) - 1U));
+        if (complete_mask != 0U && captured_mask == complete_mask &&
+            g_dflash_taps_ready_hook.fn != nullptr) {
+            void (*fn)(void*, cudaStream_t) = g_dflash_taps_ready_hook.fn;
+            void* ctx                       = g_dflash_taps_ready_hook.ctx;
+            g_dflash_taps_ready_hook        = {};
+            fn(ctx, stream);
+        }
         return;
     }
     if (active_tokens > destination->ne[1]) {
@@ -303,6 +329,29 @@ inline void flush_pending_dflash_tap(int expected_layer, const Tensor& hidden,
     }
 }
 
+/// Slice row-0 GDN replay planes down to active verify `width` for solo dynamic-window verify
+/// while keeping the layer stride at `replay.spec.width` so `resolve_speculative_pending` folds
+/// and stashes match without changing `program_impl.h`.
+[[nodiscard]] inline GdnReplayRecordLayer slice_solo_replay_layer(const GdnReplayRecords& replay,
+                                                                   std::int32_t gidx,
+                                                                   std::int32_t batch_size,
+                                                                   std::int32_t width) {
+    GdnReplayRecordLayer records = replay.layer(gidx, batch_size);
+    if (batch_size == 1 && width > 0 && width < replay.spec.width) {
+        records.conv  = Tensor(records.conv.data, records.conv.dtype, {records.conv.ne[0], width, 1});
+        records.key   = Tensor(records.key.data, records.key.dtype,
+                               {records.key.ne[0], records.key.ne[1], width, 1});
+        records.value = Tensor(records.value.data, records.value.dtype,
+                               {records.value.ne[0], records.value.ne[1], width, 1});
+        records.gate  = Tensor(records.gate.data, records.gate.dtype,
+                               {records.gate.ne[0], records.gate.ne[1], width, 1});
+        if (records.beta.data != nullptr) {
+            records.beta = Tensor(records.beta.data, records.beta.dtype, {records.beta.ne[0], width, 1});
+        }
+    }
+    return records;
+}
+
 template <class Variant>
 inline void flush_residual_if_pending(Tensor& residual, cudaStream_t stream) {
     if constexpr (requires { Variant::flush_pending_residual_combine(residual, stream); }) {
@@ -323,20 +372,6 @@ private:
             Variant::clear_pending_residual_combine();
         }
     }
-};
-
-struct DFlashTapsReadyHook {
-    void (*fn)(void*, cudaStream_t) = nullptr;
-    void* ctx                       = nullptr;
-};
-inline thread_local DFlashTapsReadyHook g_dflash_taps_ready_hook{};
-
-struct ScopedDFlashTapsReadyHook {
-    DFlashTapsReadyHook previous = g_dflash_taps_ready_hook;
-    ScopedDFlashTapsReadyHook(void (*fn)(void*, cudaStream_t), void* ctx) noexcept {
-        g_dflash_taps_ready_hook = DFlashTapsReadyHook{fn, ctx};
-    }
-    ~ScopedDFlashTapsReadyHook() { g_dflash_taps_ready_hook = previous; }
 };
 
 template <class Variant, class Tap>
@@ -2106,7 +2141,7 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
                     active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
                 if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
                     GdnReplayRecordLayer records =
-                        replay_records_->layer(gidx, active_sequence_batch_);
+                        slice_solo_replay_layer(*replay_records_, gidx, active_sequence_batch_, width);
                     Tensor qkv_batch =
                         records.conv.view({cfg_.conv_dim, width, active_sequence_batch_});
                     Tensor qkv_flat = qkv_batch.view({cfg_.conv_dim, T});
@@ -2172,7 +2207,8 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
             if (replay_records_ == nullptr) {
                 throw std::logic_error("Replay-record GDN has no record storage");
             }
-            GdnReplayRecordLayer records = replay_records_->layer(gidx, active_sequence_batch_);
+            GdnReplayRecordLayer records =
+                slice_solo_replay_layer(*replay_records_, gidx, active_sequence_batch_, width);
             Variant::gdn_input_projection_record(projection_input, *w.projection, *w.conv1d,
                                                  conv_states, valid, *active_linear_state_slots_,
                                                  records.conv, query_output, key_output,
@@ -2224,7 +2260,8 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
             // Replay-record exists so a speculative round can be re-folded from the tokens it
             // accepted; the mixer says which recurrence records, and a mixer without the form
             // refuses there.
-            GdnReplayRecordLayer records = replay_records_->layer(gidx, active_sequence_batch_);
+            GdnReplayRecordLayer records =
+                slice_solo_replay_layer(*replay_records_, gidx, active_sequence_batch_, width);
             family::detail::linear_recurrence_record<Variant>(
                 q_batch, k_batch, v_batch, g_batch, beta_batch, cfg_.gdn_scale, recurrent_states, valid,
                 *active_linear_state_slots_, records, out_batch, s);

@@ -623,6 +623,11 @@ sinfer_add_test(sinfer_serve_options_test
 sinfer_add_test(sinfer_replica_router_test
   SOURCES test_replica_router.cpp
   LIBRARIES sinfer_serve)
+# Orchestration control plane: priority/session_id parsing, queue order, tier lifecycle, and telemetry.
+sinfer_add_test(sinfer_control_plane_test
+  SOURCES test_control_plane.cpp
+  LIBRARIES sinfer_serve)
+target_compile_options(sinfer_control_plane_test PRIVATE -UNDEBUG)
 target_compile_options(sinfer_replica_router_test PRIVATE -UNDEBUG)
 # --thinking-retention: normalization and matching (a tau2-style re-serialized request), LRU / TTL, tenant and model
 # isolation, the context budget. No model or GPU.

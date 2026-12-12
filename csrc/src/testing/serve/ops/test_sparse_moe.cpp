@@ -139,6 +139,158 @@ int run_lfm2() {
     return lfm2_moe32::run_profile(profile) + lfm2_moe64::run_profile(profile);
 }
 
+int run_small_t_overwrite_and_replays() {
+    using namespace qwen36;
+    const std::vector<float> router         = make_router();
+    const std::vector<std::uint16_t> r_bits = bf16_bits(router);
+    DeviceBuffer device_router              = to_device(r_bits);
+    DeviceRowSplit routed_gate(QType::NVFP4, kRoutedGateRows, kHidden);
+    DeviceRowSplit routed_down(QType::NVFP4, kRoutedDownRows, kIntermediate);
+    DeviceRowSplit shared_gate(QType::W8G32_F16S, kSharedGateRows, kHidden);
+    DeviceRowSplit shared_down(QType::W8G32_F16S, kHidden, kIntermediate);
+
+    std::vector<float> gu_scales(static_cast<std::size_t>(kExperts) * 2, 1.0f);
+    std::vector<float> dn_scales(static_cast<std::size_t>(kExperts), 1.0f);
+    std::vector<int> expert_ids;
+    for (const RoutePattern& route : kRoutePatterns) {
+        for (int expert : route.selected) {
+            if (std::find(expert_ids.begin(), expert_ids.end(), expert) == expert_ids.end()) {
+                expert_ids.push_back(expert);
+            }
+        }
+    }
+    std::sort(expert_ids.begin(), expert_ids.end());
+
+    std::vector<HostExpert> experts;
+    for (int expert : expert_ids) {
+        const float factor = 0.8f + static_cast<float>((expert * 3) % 11) * 0.045f;
+        const auto gu_src  = make_gate_up(kExpertGateRows, kHidden, 100U + expert, factor);
+        const auto dn_src  = make_down(kHidden, kIntermediate, 300U + expert, factor);
+        const float g_sc   = 0.55f + static_cast<float>((expert * 7) % 13) * 0.07f;
+        const float d_sc   = 0.71f + static_cast<float>((expert * 3) % 17) * 0.05f;
+        gu_scales[static_cast<std::size_t>(expert) * 2]     = g_sc;
+        gu_scales[static_cast<std::size_t>(expert) * 2 + 1] = g_sc;
+        dn_scales[static_cast<std::size_t>(expert)]         = d_sc;
+        auto gu = swap_halves_of_dequant(
+            pack_nvfp4(swap_halves(gu_src, kHidden), kExpertGateRows, kHidden, {g_sc, g_sc}),
+            kHidden);
+        auto dn = pack_nvfp4(dn_src, kHidden, kIntermediate, {d_sc});
+        routed_gate.copy_rows(gu, expert * kExpertGateRows);
+        routed_down.copy_rows(dn, expert * kHidden);
+        experts.push_back({expert, std::move(gu), std::move(dn)});
+    }
+    const auto sg_host = quantized_weight::pack_w8g32_row_split(
+        make_gate_up(kSharedGateRows, kHidden, 0x512U, 0.93f), kSharedGateRows, kHidden);
+    const auto sd_host = quantized_weight::pack_w8g32_row_split(
+        make_down(kHidden, kIntermediate, 0x731U, 0.87f), kHidden, kIntermediate);
+    shared_gate.copy_rows(sg_host, 0);
+    shared_down.copy_rows(sd_host, 0);
+
+    DeviceBuffer gu_sc_dev = to_device(gu_scales);
+    DeviceBuffer dn_sc_dev = to_device(dn_scales);
+    DeviceBuffer unit_ones = to_device(std::vector<float>(kExperts, 1.0f));
+
+    std::vector<std::vector<float>> inputs;
+    std::vector<std::vector<double>> refs;
+    const std::vector<float> zero_res(kHidden, 0.0f);
+    for (int p = 0; p < static_cast<int>(kRoutePatterns.size()); ++p) {
+        inputs.push_back(make_input(p));
+        refs.push_back(sparse_moe_oracle(inputs.back(), zero_res, router, {}, experts, sg_host,
+                                         sd_host, kRoutePatterns[p]));
+    }
+
+    ops::SparseMoeWeights weights{
+        .router_shared_gate      = dense_bf16_weight(device_router.p, kGeometry.router_rows(),
+                                                     kHidden),
+        .routed_scale            = kRoutedScale,
+        .shared_gated            = kSharedGated,
+        .swiglu_limit            = kSwigluLimit,
+        .activation              = kActivation,
+        .routed_gate_up          = routed_gate.weight(),
+        .routed_down             = routed_down.weight(),
+        .shared_gate_up          = shared_gate.weight(),
+        .shared_down             = shared_down.weight(),
+        .experts_per_token       = kTopK,
+        .routed_gate_up_scale    = static_cast<const float*>(gu_sc_dev.p),
+        .routed_down_scale       = static_cast<const float*>(dn_sc_dev.p),
+        .routed_gate_up_act_scale = static_cast<const float*>(unit_ones.p),
+        .routed_gate_up_alpha     = static_cast<const float*>(unit_ones.p),
+        .routed_down_act_scale    = static_cast<const float*>(unit_ones.p),
+        .routed_down_alpha        = static_cast<const float*>(unit_ones.p),
+    };
+
+    int failures = 0;
+    for (std::int32_t tokens = 2; tokens <= 8; ++tokens) {
+        const std::size_t elems = static_cast<std::size_t>(kHidden) * tokens;
+        std::vector<float> in_vals(elems);
+        std::vector<double> ref(elems);
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            const int pat = (tokens + t) % static_cast<int>(kRoutePatterns.size());
+            std::copy(inputs[pat].begin(), inputs[pat].end(),
+                      in_vals.begin() + static_cast<std::size_t>(t) * kHidden);
+            std::copy(refs[pat].begin(), refs[pat].end(),
+                      ref.begin() + static_cast<std::size_t>(t) * kHidden);
+        }
+        const auto in_bits     = bf16_bits(in_vals);
+        DeviceBuffer dev_x     = to_device(in_bits);
+        DeviceBuffer dev_rx    = to_device(in_bits); // Distinct allocation for router_x != x.
+        DeviceBuffer poison1   = to_device(bf16_bits(std::vector<float>(elems, 3.75f)));
+        DeviceBuffer poison2   = to_device(bf16_bits(std::vector<float>(elems, -11.25f)));
+        GuardedBf16Output dst(elems);
+
+        Tensor x(dev_x.p, DType::BF16, {kHidden, tokens});
+        Tensor rx(dev_rx.p, DType::BF16, {kHidden, tokens});
+        Tensor destination(dst.data(), DType::BF16, {kHidden, tokens});
+        const std::size_t cap = ops::sparse_moe_workspace_capacity_bytes(
+            kGeometry, QType::NVFP4, QType::NVFP4, tokens, tokens);
+        WorkspaceArena workspace(cap);
+
+        cudaStream_t stream  = nullptr;
+        cudaGraph_t graph    = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+                   "create small-t graph stream");
+        cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                   "begin small-t graph capture");
+        ops::sparse_moe(x, rx, weights, ops::SparseMoeEpilogue::Overwrite, destination, workspace,
+                        stream, ops::SparseMoeRoundHook{});
+        cuda_check(cudaStreamEndCapture(stream, &graph), "end small-t graph capture");
+        cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+                   "instantiate small-t graph");
+        // Ensure setup H2D transfers on stream 0 finish before `cudaStreamNonBlocking` replays.
+        cuda_synchronize();
+
+        // Replay #1 from poison1.
+        cuda_check(cudaMemcpyAsync(dst.data(), poison1.p, destination.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream),
+                   "poison1 small-t dst");
+        cuda_check(cudaGraphLaunch(exec, stream), "small-t graph replay 1");
+        cuda_check(cudaStreamSynchronize(stream), "sync small-t graph replay 1");
+        failures += compare_output("small-t overwrite replay1 T=" + std::to_string(tokens),
+                                   dst.values(), ref, kSparseMoeA16Tolerance);
+
+        // Re-poison and replay 3 more times back-to-back to verify graph-safe repeated execution.
+        cuda_check(cudaMemcpyAsync(dst.data(), poison2.p, destination.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream),
+                   "poison2 small-t dst");
+        for (int r = 0; r < 3; ++r) {
+            cuda_check(cudaGraphLaunch(exec, stream), "small-t graph replay multi");
+        }
+        cuda_check(cudaStreamSynchronize(stream), "sync small-t graph replay multi");
+        const std::string tag = "small-t overwrite replay4 T=" + std::to_string(tokens);
+        failures += compare_output(tag, dst.values(), ref, kSparseMoeA16Tolerance);
+        failures += dst.verify_guards(tag);
+        if (workspace.used() != 0 || workspace.peak_used() > cap) {
+            std::cerr << tag << ": workspace usage out of bounds\n";
+            ++failures;
+        }
+        cuda_check(cudaGraphExecDestroy(exec), "destroy small-t graph exec");
+        cuda_check(cudaGraphDestroy(graph), "destroy small-t graph");
+        cuda_check(cudaStreamDestroy(stream), "destroy small-t stream");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -150,10 +302,18 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--lfm2") { return run_lfm2() ? 1 : 0; }
     if (argc == 2 && std::string(argv[1]) == "--nvfp4-small-t") {
         if (!nvfp4_device("sparse_moe nvfp4 small-T")) { return 77; }
-        constexpr std::array<std::int32_t, 7> tokens{{1, 2, 4, 15, 16, 17, 31}};
+        constexpr std::array<std::int32_t, 12> tokens{{1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 31}};
         const CodecProfile profile{"nvfp4 small-T crossover", QType::NVFP4,
                                    QType::NVFP4, tokens, true};
-        return qwen36::run_profile(profile) ? 1 : 0;
+        int failures = qwen36::run_profile(profile);
+        const CodecProfile nvfp4{"nvfp4 small-t graph matrix", QType::NVFP4, QType::NVFP4, {}, true};
+        qwen36::SparseMoeFixture fixture(nvfp4);
+        for (std::int32_t t = 2; t <= 8; ++t) {
+            failures += fixture.run(t, t % 3, true);
+            failures += fixture.run_capture(t, t % 3, true);
+        }
+        failures += run_small_t_overwrite_and_replays();
+        return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--prefill-warp-skew") {
         // The prefill route's scan and gather each replaced block-shared state (the scan's
@@ -186,9 +346,9 @@ int main(int argc, char** argv) {
         }
         if (nvfp4_device("sparse_moe capture nvfp4")) {
             const CodecProfile nvfp4{"nvfp4", QType::NVFP4, QType::NVFP4, {}, false};
-            for (const std::int32_t tokens : {1, 2, 16, 17, 31, 768}) {
+            for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 31, 768}) {
                 qwen36::SparseMoeFixture fixture(nvfp4);
-                failures += fixture.run_capture(tokens, tokens % 3, tokens <= 2);
+                failures += fixture.run_capture(tokens, tokens % 3, tokens <= 8);
             }
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " sparse_moe routing capture\n";

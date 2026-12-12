@@ -1,66 +1,99 @@
-# Why Lumenfold Exists: Beyond Single-Stream Benchmarks
+# Lumenfold Architecture & Design Philosophy: Turning One RTX 5090 into a Controlled Elastic Inference OS
 
-*Language: **English** | [中文版 (Chinese)](architecture.zh-CN.md)*
+*Language: **English** | [简体中文](architecture.zh-CN.md)*
 
-![Beyond Single-Stream Benchmarks: Cloud SOTA + Local 5090 Worker Pool](assets/distributed-worker-pool.svg)
+![Lumenfold Architecture: Turning One RTX 5090 into a Controlled Elastic Inference OS](assets/distributed-worker-pool.svg)
 
-Most discussions around running LLMs on a 32 GB RTX 5090 focus on **single-stream interactive benchmarks**: disable `<think>`, pin `temperature=0`, send one short prompt, and measure peak `tok/s`—or stream a 100B+ checkpoint over PCIe/DDR5 so one conversation feels slightly smarter.
+A consumer workstation equipped with an RTX 5090 32 GB, 96 GB DDR5, and a 4 TB NVMe drive usually wastes most of its silicon under conventional local serving: either it handles a single chat window while DDR5 and NVMe sit idle, or it slices 32 GB of VRAM into static per-lane context slots so opening 16 lanes cuts every session's context ceiling to a fraction of its native length.
 
-**Lumenfold targets a different workload:** turning one 32 GB GPU into an **elastic, `862K–932K` pure-VRAM concurrent worker pool** orchestrated by a Cloud SOTA planner.
-
----
-
-## 1. The Core Thesis: Cloud Frontier Control Plane + Local 5090 Worker Pool
-
-Once local inference is wired into real software engineering and research pipelines, single-stream trophy numbers quickly stop dominating system value:
-
-1. **The Memory-Bandwidth Wall (Why Concurrency Multiplies Useful Work)**
-   - An RTX 5090 provides **1,792 GB/s** of GDDR7 bandwidth. During single-request decode (`B = 1`), streaming **`20.23 GiB`** of GPU-resident weights yields a single decode lane (`297–373 tok/s` across `1K–64K` Python code; `590–797 tok/s` structured/math peak).
-   - When an orchestrator fans out **4 to 8 concurrent workorders**, the GPU amortizes that weight read across active lanes: aggregate decode scales to **`850–1,058 tok/s`** at `4×` and **`1,292–1,447 tok/s`** at `8×`—with `vision`, `<think>`, tool calling, and lossless sampling active and **`0` preemptions / `0` graph rebuilds**.
-
-2. **Desktop MapReduce: Protecting Cloud SOTA Context**
-   - **Cloud SOTA (Control Plane / Reduce):** Frontier models excel at planning and synthesis, but degrade when flooded with hundreds of kilobytes of raw logs or source files.
-   - **Local 5090 Pool (Execution Plane / Map):** For electricity cost alone, the orchestrator dispatches parallel verification, extraction, and code-audit lanes and reduces compact diffs back to the frontier brain.
+**Lumenfold approaches single-GPU inference like an operating system** — unifying VRAM, pinned DDR5, xxHash64-verified NVMe, and SM120 compute into **one elastic resource pool controlled by an explicit, deterministic HTTP Control Plane** driven by humans or external Cloud SOTA orchestrators.
 
 ---
 
-## 2. Explicit Design Trade-Offs (Apples vs. Oranges)
+## 1. Two Core Principles: Elastic Pool & The Bitter Lesson
 
-| Design Axis | Single-Stream / RAM-Offload Runners | **Lumenfold (Cloud-Orchestrated Concurrent Pool)** |
+### 1.1 One Elastic Resource Pool (Zero Static Per-Lane Context Caps)
+- Lumenfold **never** slices VRAM into static per-lane context partitions. Every session retains the full native logical context ceiling (up to `1,048,576` tokens without YaRN) and dynamically borrows 64-token physical pages on demand from a shared `PagedKvCache` pool.
+- The only capacity trade-off is the physical per-lane reservation for BF16 GDN recurrent state and DFlash scratch buffers:
+  - `--max-num-seqs 1`: **`1,048,576` KV tokens** (full native 1M pure-VRAM context);
+  - `--max-num-seqs 16`: **`1,014,272` KV tokens**;
+  - `--max-num-seqs 32`: **`762,368` KV tokens**.
+- When sudden heavy workloads arrive (such as two concurrent 48K-token codebase analyses), an external orchestrator can immediately `park` idle or low-priority background sessions to DDR5 or NVMe, or `DELETE` short sessions to reclaim physical VRAM pages instantaneously.
+
+### 1.2 Strict Mechanism / Policy Separation (The Bitter Lesson)
+Lumenfold deliberately refuses to bury "smart auto-scheduling" or "auto-eviction" heuristics inside the C++ inference engine:
+- **Mechanisms & ground truth live inside the engine**:
+  - Exact physical telemetry (`kv_capacity_tokens`, `kv_used_tokens`, `kv_free_tokens`, VRAM / DDR5 / NVMe byte footprints and counters, live session states `running | retained_vram | parked_host | parked_disk`, and active/queued request lists);
+  - Strictly deterministic admission order `(priority DESC, arrival_seq ASC)` with zero silent preemption;
+  - Sub-millisecond `/v1/control/*` primitives that bypass the generation admission semaphore: live priority mutation, live cancellation (exact HTTP `499` / `finish_reason="cancelled"`), explicit `park` (returns exact `409 Conflict` on running sessions unless `preempt:true`), explicit `thaw` (returns `409` if insufficient room — never silently evicts peers), and explicit `DELETE`.
+- **100% of orchestration policy lives outside**: humans or Cloud SOTA orchestrators combine application semantics, tool-call wait states, and SLA budgets to decide who jumps the queue, who moves to DDR5/NVMe, and who gets evicted for cold recompute. See [Control Plane API Reference](control-plane.md) for full schemas and state transitions.
+
+---
+
+## 2. Three-Tier Memory Physics: When to `park` vs. When to `DELETE`
+
+`Qwen4-35B-A3B` is a hybrid architecture combining 30 Gated DeltaNet (GDN) linear-recurrent layers with 10 full-attention layers equipped with a Query-Sparse Attention (QSA) top-2048 indexer. That architecture dictates the real storage cost curve:
+
+- **Full-attention KV compresses to 4-bit NVFP4**: each 64-token page occupies just `491,520 B` and is dequantized inline via hardware `e2m1x2` instructions inside SM120 FlashAttention-2.
+- **GDN recurrent state stays in BF16 (`~50 MB` physical floor)**: recurrent state cannot be lossily truncated per page, so every parked session carries a fixed **`~50 MB` BF16 GDN snapshot** regardless of prompt length (measured on disk: `1,017` tokens = **`55.5 MB`**, `8,358` tokens = **`102.4 MB`**).
+- **2-Hit Shared Prefix Promotion**: first sight records 64-token page hashes; second hit automatically snapshots GDN + KV at the longest common page boundary; subsequent requests borrow whole VRAM pages zero-copy via `meet_held` BPE boundary anchoring. Measured multi-turn hit rate across 32 lanes is **`93.52%`** (Turns 2–4 **`95.60%`**), reaching **`99.1%`** across 8 coding agents sharing a 4K repo prefix, and **`98.07%`** across VRAM → DDR5 → NVMe spill/restore (`0` dropped sessions).
+
+Combined with RTX 5090's **`~30K tok/s`** cold prefill throughput, external orchestrators get an exact physics-based rule of thumb:
+
+| Session Profile | Recommended Control Action | Empirical Basis on RTX 5090 |
 |---|---|---|
-| **Primary Metric** | Peak `T=0` single-request latency or streaming >32 GB checkpoints over RAM/SSD | **Full-stack multi-lane aggregate goodput** (`vision + <think> + T>0 sampling`) |
-| **Context & Slot Allocation** | Static `-np` / `--batch` slicing divides total context by concurrency | **Elastic NVFP4 VRAM pool (`862,464` KV tokens)** shared dynamically across `1–16` lanes (`512K` uncached verified @ `207.4 tok/s`, `2,570 MiB` VRAM free) |
-| **Prefill Acceleration vs. Capacity** | Static A16 prefill prioritizes max KV ceiling (`~1M`) over prefill compute | Default **SM120 `W4Fp4` + `GPack=8` tight sparse FA2** (`4K` peak **`30.3K tok/s`**, `16K` **`24.8–26.6K`**) + `LUMENFOLD_QWEN4_PREFILL_A16=1` opt-back |
-| **Multi-Lane Speculation** | Fixed draft length `k` or sharp collapse under concurrent load | **3-regime adaptive DFlash2 + lossless GPU `SuffixBatchTracker`**: `T=0.6` reaches `328–378 tok/s` (up to `97.1%` of greedy) |
-| **Hybrid-Attention Prefix Sharing** | Linear-attention state cannot retroactively rewind to arbitrary pages | **2-Hit automatic shared-prefix promotion + `36 GiB` DDR5**: 16K cold **`598.1 ms` → warm `47.85 ms` (`12.5×` speedup)** |
-
-> *Credit where due:* Projects such as `Wallawalla47/Infernix` push Windows native drivers, `Dense8`/2-bit drafting, and DDR5/NVMe expert streaming for 100B+ checkpoints remarkably far. Lumenfold optimizes the complementary architecture: **Linux/WSL2 headless API orchestration, SM120 `W4Fp4` prefill + `GPack=8` NVFP4 KV, non-degrading `4–8+` lane throughput, and 36 GiB DDR5 prefix virtualization.**
+| **Short idle session (`< 2K` tokens)** | **`DELETE` & cold-recompute later** | Cold prefilling `2K` takes only `~65 ms` — faster than serializing/deserializing `~55 MB` of GDN state with zero SSD wear |
+| **Medium session waiting on tool I/O (`2K–8K`)** | **`POST /park` (`target="host"`)** | Stays in pinned DDR5; `DDR5 → VRAM` thaw takes only **`~5.5 ms`** |
+| **Long paused session (`8K–100K+`)** | **`POST /park` (`target="disk"`)** | Measured on `8,358`-token `batch-8` (`102.4 MB`): `57.25 ms` NVMe→DDR5 (incl. xxHash64 verify) + `5.54 ms` DDR5→VRAM + `22.09 ms` TTFT = **`84.88 ms`** vs `280.33 ms` cold prefill (**`12.69×` TTFT / `3.3×` net**), scaling even better at `50K–100K+` |
+| **Active low-priority job blocking urgent work** | **`POST /park` (`preempt=true`)** | Preempting live `batch-9` and writing `55.5 MB` to NVMe completed in **`141.2 ms`**, closing client SSE cleanly with `finish_reason="cancelled"` |
 
 ---
 
-## 3. Balanced Context Hierarchy (`32 GB VRAM + 36 GiB Page-Locked DDR5`)
+## 3. SM120 (RTX 5090) Kernel & Execution Stack
 
-1. **`862,464` Pure-VRAM NVFP4 Tokens + `60 MiB` CUDA VMM (`6.01 GiB` Free After Startup)**
-   - **SM120 Tensor-Core NVFP4 FlashAttention-2** (hardware `cvt.rn.f16x2.e2m1x2` + `GPack=8` 8-token streaming sparse gather) + **FP8 QSA Indexer** cuts full-attention KV pages from `614 KB` to `491 KB`.
-   - Exact target-level derived-plane accounting (`Package::projected_derived_residency_bytes`) replaces generic `1.5×` W8 over-projection (`4,605 MiB`), unlocking **`862,464` KV tokens** (`13,476` pages at `chunk=4096`, or `932,416` at `chunk=2048`) with **`512K` (`523,342` tok)** end-to-end uncached verified at **`207.4 tok/s` decode** and **`2,570 MiB` VRAM still free**.
-   - A `24 KiB` L1-resident bitset O(1) free-page allocator + `64` warm VMM granules eliminates linear scans (`194K+` pages) and WSL2 `cuMemUnmap` jitter.
+![Lumenfold RTX 5090 Measured Performance Profile](assets/concurrency-scaling.svg)
 
-2. **Hybrid GDN 2-Hit Shared Prefix Cache (`47.85 ms` TTFT on 16K)**
-   - Because hybrid GDN recurrent states cannot rewind arbitrarily, Lumenfold uses a 2-hit promotion filter (`shared_prefix_seen`): request #1 records 64-token page hashes, request #2 sharing the prefix captures the hybrid GDN+KV snapshot at the deepest shared page boundary, and requests #3+ borrow all full pages zero-copy (anchored by `meet_held` BPE boundary matching). Measured across distractors on a `16,144`-token prompt: **`598.13 ms` cold → `47.85 ms` warm (`12.5×` TTFT speedup, `16,064` tokens reused)**.
+Lumenfold rebuilds the four critical hot paths for Blackwell (`sm_120a`) + CUDA 13.0:
 
-3. **On-Demand Admission + `36 GiB` DDR5 `ActiveSpill`**
-   - Under `--kv-admission ondemand`, `60 MiB` CUDA VMM auxiliary granules allocate on demand per sequence and overflow over PCIe 5.0 into `36 GiB` page-locked DDR5 (`0` preemptions and `0` growth refusals across the entire concurrency and `512K` stress suite).
+### 3.1 Pure-GPU Unconstrained DFlash2 CUDA Graphs (Zero `cudaLaunchHostFunc`)
+Previously, unconstrained DFlash2 CUDA Graphs still bound a non-null constraint structure, baking `D2H + cudaLaunchHostFunc(&fill) + 248KB×B H2D` mid-graph on every single speculative round.
+- Encoding `has_constraints` in `dflash_impl.h` `variant_key` bit 16 and initializing startup graphs with `constraints = nullptr` eliminated the host round-trip on all unconstrained requests while preserving exact grammar/schema dispatch whenever constraints are active.
+- This removed `0.8–1.3 ms/round` across single-stream decode and unlocked continuous batching up to **`2,919.7 / 5,325.7 / 6,351.7 / 8,962.5 tok/s`** steady overlap (**`2,896.9 / 5,256.3 / 6,018.7 / 8,335.6 tok/s`** E2E) at `C = 4 / 8 / 16 / 32`.
+
+### 3.2 SM120 Small-T Fusion (`hc-fused` + `tma_w4a16 SmallT` + Dense `W4FP4`)
+- **Queue-based `w8_hc_fused_kernel<T>` (strictly `T ∈ [2..8]`)**: fuses Hyper-Connection side-branch movement and projections to save `0.23–0.54 ms/round` during speculative verify windows while intentionally leaving `T=1` on the leaner unspeculated path (`raw-k0`: **`313.1–316.7 tok/s`** with default `DENSE_W4=1`, **`266.7 tok/s`** with `DENSE_W4=0`).
+- **`tma_w4a16` Small-T MoE**: adds `TT=4` micro-tiles, a 3-stage `Down` pipeline, and single-wave 64-thread combine with exact numerical parity against reference MoE kernels.
+- **Default dense trunk W4FP4 (`LUMENFOLD_QWEN4_DENSE_W4=1`)**: drives memory bandwidth per decode step down to the hardware floor.
+
+### 3.3 `SoloDraftPolicy` + Layer-35 Early Commit + SM120 PDL
+- **`SoloDraftPolicy` (`T ∈ [2..8]`)**: dynamically adjusts single-stream verification window size based on recent acceptance behavior and locks onto zero-sync fused graphs during consecutive full-accept streaks:
+  - `prose`: **`402.0 tok/s`** (`2.07 tok/rnd`, `5.1 ms`);
+  - `conv`: **`464.4 tok/s`** (`2.65 tok/rnd`, `5.5 ms`; warm steady rounds up to `476–543 tok/s`);
+  - `struct`: **`1,002.3 tok/s`** (`7.23 tok/rnd`, `7.2 ms`).
+- **Layer-35 early side-stream commit + SM120 PDL**: overlaps draft hidden-state preparation with tail trunk layers and chains `dflash2` kernels via SM120 Programmatic Dependent Launch (`pdl::wait_for_dependencies()` / `trigger_secondary_kernel()`).
+
+### 3.4 Native Pure-VRAM 1M Long-Context Pipeline (Zero YaRN, Zero CPU Offload)
+- **SM120 `W4Fp4` prefill + `nvfp4_compact_prefill_warp` (`GPack=8` compact sparse gather)** + **FP8 E4M3FN QSA indexer + 8-CTA cluster DSMEM Top-K**:
+  - **`16K`**: `30,879 tok/s` cold prefill (`412.5 tok/s` deep decode);
+  - **`131K`**: `29,453 tok/s` cold prefill (`369.5 tok/s` deep decode);
+  - **`500K`**: `23,755 tok/s` cold prefill (`248.5 tok/s` deep decode);
+  - **`1,048,576 (1M)`**: `17,144 tok/s` cold prefill (`270.9 tok/s` deep decode, peak `74.5 °C`, zero throttling).
 
 ---
 
-## 4. SM120 Kernel & Scheduling Highlights
+## 4. End-to-End Multi-Tenant Verification & Real Boundaries
 
-![RTX 5090 Uncached Decode & Prefill Scaling](assets/concurrency-scaling.svg)
+![Live Production Dogfooding: 24-Tenant Mixed Workload + Explicit Control Plane on One 5090](assets/multi-tenant-dogfood.svg)
 
-- **SM120 `W4Fp4` Prefill + `GPack=8` Tight Sparse Gather + `>32K` Two-Stage FP8 QSA Pruning:** Delivers **`29.9K (peak 30.3K) / 27.9K / 24.8K–26.6K / 24.6K / 19.0K / 16.4K / 7.5K tok/s`** uncached cold prefill across `4K / 8K / 16K / 32K / 64K / 128K / 512K`.
-- **Zero-Rebuild DFlash Graph Topology + Fused SM120 PDL Stack:** Full topology keying (`split_swa`, `qsa_sparse`, `qsa_pruned`, `bidir_wide_block`, `qsa_tile_iters`) achieves **`0` graph rebuilds across `1K..262K`**; combined with `w8_up_finish_small_t_kernel`, `w8_vocab_pipelined_kernel`, single-CTA fused MoE router, `kSparseMoeTrtllmMinTokens = 9`, 85-split decode, and 64-chunk split Top-K.
-- **3-Regime Adaptive DFlash2 + Lossless `SuffixBatchTracker`:** Locks `k=7` (1–2 lanes), adapts `{3,7}` (3–8 lanes), and drops to `k=0` (9–16 lanes); exact Top-K residual rejection sampling delivers `327.5–378.3 tok/s` at `T=0.6` (up to `97.1%` of greedy) and `335.7–369.1 tok/s` at `T=1.0`.
+Beyond synthetic sweeps, [`bench/dogfood_suite.py`](../bench/dogfood_suite.py) exercises the full stack as a live multi-tenant production server on one 5090 (`36.1 s` total, `17/17` control-plane assertions passed, peak `45.8 °C`):
+- **Real output verification**: generated a **543-line standalone Python LSM-Tree storage engine** in `7.20 s` (`687.14 tok/s`) whose WAL crash recovery and 500+ differential fuzz tests passed live under `python3` in `0.73 s`; ingested **218 real Lumenfold C++ source files (`105,001` tokens)** in `3.689 s` (`28,460 tok/s`) with Turn 2/3 cached TTFT dropping to **`72.6 ms / 47.9 ms`** (`3/3` cross-file technical Q&A exact); passed **`5/5` bounded production JSON schemas** (`598.6–712.2 tok/s`).
+- **24-tenant live orchestration**: 4 VIPs + 8 shared-prefix coding agents + 10 background batch jobs + 2 heavy 48K analysts verified strict saturation priority, sub-millisecond priority boost (`0.37 ms`), exact cancellation (`499`), conflict enforcement (`409`), explicit DDR5/NVMe parking, instant `96,384`-token KV reclaim, and verified NVMe thaw.
+
+### Known Architectural Boundaries
+1. **Strict target scope**: engineered exclusively for `RTX 5090 (sm_120a) + CUDA 13.0+ + Linux/WSL2 + Qwen4 (qwen4exp)`. Older GPUs, CUDA 12.x, and native Windows builds are unsupported.
+2. **Unbounded JSON arrays under strict `T=0.0` greedy decoding**: bounded schemas (`1C` `5/5`) and `T=0.6` sampling pass reliably, whereas unbounded arrays without `maxItems` at `T=0.0` can loop valid JSON rows until `max_tokens` truncation. Always specify `maxItems` or use `T > 0`.
+3. **WSL2 virtualization tax**: all numbers above were measured under WSL2 WDDM; bare-metal Linux can trim small-graph sync latency further.
 
 ---
 
-*See the root [`README.md`](../README.md) ([中文版](../README.zh-CN.md)) for full verified benchmark tables, build prerequisites, and [`bench/benchmark.py`](../bench/benchmark.py).*
+*For full benchmark tables, build/run instructions, and upstream attributions, see [`README.md`](../README.md) ([简体中文](../README.zh-CN.md)) and [`control-plane.md`](control-plane.md).*

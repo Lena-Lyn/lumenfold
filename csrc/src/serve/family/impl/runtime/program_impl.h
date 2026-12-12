@@ -1800,6 +1800,7 @@ void ProgramImplCore::evict_archived_prefixes() noexcept {
         } catch (...) {}
     }
     archived_prefixes.clear();
+    control_sessions_map.clear();
     prune_gpu_prefixes();
     drop_shared_prefixes();
 }
@@ -2100,7 +2101,12 @@ void ProgramImplCore::finish_terminal_sequence(SequenceState& sequence,
         release_sequence_growth_entitlement(sequence);
         unbind_sequence_kv(sequence);
         sequence.retained = true;
-        if (request.cache_prompt) { archive_sequence(sequence); }
+        if (!sequence.session_id.empty()) {
+            sequence.last_active_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count();
+        }
+        if (request.cache_prompt && sequence.session_id.empty()) { archive_sequence(sequence); }
     } else {
         release_ended_sequence(sequence);
     }
@@ -2135,6 +2141,9 @@ void ProgramImplCore::release_ended_sequence(SequenceState& sequence) noexcept {
     sequence.prefix_identity.clear();
     sequence.ledger_frontier    = 0;
     sequence.execution_frontier = 0;
+    sequence.session_id.clear();
+    sequence.session_priority   = 0;
+    sequence.last_active_ms     = 0;
     // Avoid stalling active concurrent decode rounds with glibc malloc_trim(0) /
     // cudaMemPoolTrimTo when other lanes are still in flight; trim once the engine goes idle.
     bool any_other_busy = false;
@@ -2195,6 +2204,9 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
     sequence.tail_hidden_valid       = false;
     sequence.retained                = false;
     sequence.rewrite_checkpoint      = {};
+    sequence.session_id.clear();
+    sequence.session_priority        = 0;
+    sequence.last_active_ms          = 0;
     request.pending                  = {};
 }
 
@@ -2887,7 +2899,7 @@ void ProgramImplCore::prepare_graphs() {
             schedule::DFlashBatchContext dflash_state{
                 execution_core(),     decoder->text_kv,    *dflash,          *io.dflash_decode,
                 *dflash_host_ingress, *dflash_host_egress, tail_hidden_store};
-            dflash_state.execution.constraints    = speculative_constraints.get();
+            dflash_state.execution.constraints    = nullptr;
             const GraphExecutionProfile code_warm = batch_one_profiles.front();
             const ops::GqaExecutionEnvelope code_warm_target{
                 1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -5720,6 +5732,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
 
         dflash_measurement_started = Clock::now();
         dflash_measurement_mixed = !prefill_lanes.empty();
+        bool any_constrained       = false;
         speculative_constraints->reset();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = sequences[lanes[row]];
@@ -5752,6 +5765,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
             dflash_host_ingress->lanes[row]    = static_cast<std::int32_t>(sequence.lane);
             dflash_host_ingress->sampling[row] = staged_sampling(request, sequence);
             dflash_host_ingress->lora_slots[row] = request.lora_slot;
+            if (request.constraint != nullptr) { any_constrained = true; }
             speculative_constraints->stage(row, request.constraint.get(), dflash_host_ingress->sampling[row]);
             // DSpark writes its block's own K / V at [frontier, frontier + 8) of the draft planes whatever k is
             // (dspark_round.h): those pages are mapped too (capped at the sequence capacity).
@@ -5773,7 +5787,8 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
                                                     *dflash_host_ingress,
                                                     *dflash_host_egress,
                                                     tail_hidden_store};
-        schedule_state.execution.constraints = speculative_constraints.get();
+        schedule_state.execution.constraints =
+            any_constrained ? speculative_constraints.get() : nullptr;
         if (!prefill_lanes.empty()) {
             schedule_state.mixed_target = [&](schedule::TextContext&, schedule::TargetVerifyFrameView frame,
                                                ops::GqaExecutionEnvelope) {

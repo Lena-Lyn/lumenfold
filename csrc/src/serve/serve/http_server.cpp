@@ -26,6 +26,7 @@
 #include <exception>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -542,7 +543,7 @@ void HttpServer::register_routes() {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
              {"Access-Control-Allow-Headers",
-              "Authorization, Content-Type, X-Request-Id, X-Client-Request-Id, X-Ispar-Attempt-Id"},
+              "Authorization, Content-Type, X-Request-Id, X-Client-Request-Id, X-Ispar-Attempt-Id, X-Session-Id"},
              {"Access-Control-Expose-Headers", "X-Request-Id, Retry-After, X-Station-Lane-Id"},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
@@ -582,7 +583,7 @@ void HttpServer::register_routes() {
             }
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (req.method == "POST") {
+        if (req.method == "POST" && req.path.rfind("/v1/control/", 0) != 0) {
             auto admission = admission_.acquire();
             if (!admission.accepted) {
                 ApiError error{.status = 429, .type = "rate_limit_error",
@@ -893,6 +894,38 @@ void HttpServer::register_routes() {
     server_.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
         handle_messages(req, res);
     });
+    server_.Get("/v1/control/telemetry",
+                [this](const httplib::Request& req, httplib::Response& res) {
+                    handle_control_telemetry(req, res);
+                });
+    server_.Get("/v1/control/sessions",
+                [this](const httplib::Request& req, httplib::Response& res) {
+                    handle_control_sessions(req, res);
+                });
+    server_.Post(R"(/v1/control/sessions/([^/]+)/park)",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_control_session_park(req, res);
+                 });
+    server_.Post(R"(/v1/control/sessions/([^/]+)/thaw)",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_control_session_thaw(req, res);
+                 });
+    server_.Delete(R"(/v1/control/sessions/([^/]+))",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       handle_control_session_evict(req, res);
+                   });
+    server_.Get("/v1/control/requests",
+                [this](const httplib::Request& req, httplib::Response& res) {
+                    handle_control_requests(req, res);
+                });
+    server_.Post(R"(/v1/control/requests/([^/]+)/priority)",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_control_request_priority(req, res);
+                 });
+    server_.Delete(R"(/v1/control/requests/([^/]+))",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       handle_control_request_cancel(req, res);
+                   });
 }
 
 nlohmann::json HttpServer::model_listing() const {
@@ -978,7 +1011,483 @@ void write_lane_status(httplib::Response& res, const LaneControlStatus& status) 
     }
     return true;
 }
+
+[[nodiscard]] nlohmann::json control_session_json(const sinfer::runtime::control::SessionSnapshot& s) {
+    nlohmann::json item = {{"session_id", s.session_id},
+                           {"state", s.state},
+                           {"token_count", s.token_count},
+                           {"vram_bytes", s.vram_bytes},
+                           {"host_bytes", s.host_bytes},
+                           {"disk_bytes", s.disk_bytes},
+                           {"last_active_ms", s.last_active_ms},
+                           {"priority", s.priority}};
+    item["active_request_id"] =
+        s.active_request_id ? nlohmann::json(*s.active_request_id) : nlohmann::json(nullptr);
+    return item;
+}
+
+[[nodiscard]] nlohmann::json control_request_json(const sinfer::runtime::control::RequestSnapshot& r) {
+    nlohmann::json item = {{"request_id", r.request_id},
+                           {"priority", r.priority},
+                           {"state", r.state},
+                           {"prompt_tokens", r.prompt_tokens},
+                           {"generated_tokens", r.generated_tokens}};
+    item["session_id"] =
+        r.session_id.empty() ? nlohmann::json(nullptr) : nlohmann::json(r.session_id);
+    return item;
+}
+
+[[nodiscard]] nlohmann::json control_telemetry_json(const sinfer::runtime::control::TelemetrySnapshot& t) {
+    return nlohmann::json{
+        {"kv_capacity_tokens", t.kv_capacity_tokens},
+        {"kv_used_tokens", t.kv_used_tokens},
+        {"kv_free_tokens", t.kv_free_tokens},
+        {"kv_page_size", t.kv_page_size},
+        {"vram_free_bytes", t.vram_free_bytes},
+        {"vram_total_bytes", t.vram_total_bytes},
+        {"host_enabled", t.host_enabled},
+        {"host_capacity_bytes", t.host_capacity_bytes},
+        {"host_used_bytes", t.host_used_bytes},
+        {"host_entries", t.host_entries},
+        {"host_offloads", t.host_offloads},
+        {"host_restores", t.host_restores},
+        {"disk_enabled", t.disk_enabled},
+        {"disk_capacity_bytes", t.disk_capacity_bytes},
+        {"disk_used_bytes", t.disk_used_bytes},
+        {"disk_entries", t.disk_entries},
+        {"disk_spills", t.disk_spills},
+        {"disk_restores", t.disk_restores},
+        {"max_num_seqs", t.max_num_seqs},
+        {"active_lanes", t.active_lanes},
+        {"queued_requests", t.queued_requests},
+        {"max_model_len", t.max_model_len},
+    };
+}
+
+void write_control_session_action(httplib::Response& res,
+                                  const sinfer::runtime::control::SessionActionResult& result) {
+    if (!result.ok) {
+        nlohmann::json body = {
+            {"error",
+             {{"message", result.error},
+              {"type", result.http_status == 409 ? "conflict"
+                       : result.http_status == 404 ? "not_found"
+                                                   : "invalid_request_error"},
+              {"code", result.error_code.empty() ? "control_error" : result.error_code}}}};
+        if (result.active_request_id) {
+            body["state"]             = "running";
+            body["active_request_id"] = *result.active_request_id;
+        }
+        res.status = result.http_status;
+        res.set_content(body.dump(), "application/json");
+        return;
+    }
+    res.status = result.http_status;
+    if (result.session) {
+        res.set_content(control_session_json(*result.session).dump(), "application/json");
+    } else {
+        res.set_content(R"({"ok":true})", "application/json");
+    }
+}
+
+[[nodiscard]] bool parse_control_json_body(const httplib::Request& req, nlohmann::json& out,
+                                           httplib::Response& res) {
+    if (req.body.empty()) {
+        out = nlohmann::json::object();
+        return true;
+    }
+    try {
+        out = nlohmann::json::parse(req.body);
+    } catch (const std::exception&) {
+        ApiError err{.status = 400, .message = "request body is not valid JSON"};
+        write_error(res, err);
+        return false;
+    }
+    if (!out.is_object()) {
+        ApiError err{.status = 400, .message = "request body must be a JSON object"};
+        write_error(res, err);
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool parse_control_request_id(const httplib::Request& req, std::uint64_t& id,
+                                            httplib::Response& res) {
+    if (req.matches.size() < 2) {
+        ApiError err{.status = 400, .message = "request_id is required", .param = "request_id"};
+        write_error(res, err);
+        return false;
+    }
+    const std::string text = req.matches[1].str();
+    const auto parsed      = std::from_chars(text.data(), text.data() + text.size(), id);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || id == 0) {
+        ApiError err{.status = 400, .message = "request_id must be a positive integer", .param = "request_id"};
+        write_error(res, err);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
+
+void HttpServer::handle_control_telemetry(const httplib::Request& req, httplib::Response& res) {
+    std::vector<GenerationService*> targets;
+    try {
+        targets = req.has_param("model") ? routed_management_services(req) : replicas_;
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    if (targets.empty()) {
+        write_error(res, ApiError{.status = 503, .type = "internal_error", .message = "no model is loaded"});
+        return;
+    }
+    sinfer::runtime::control::TelemetrySnapshot total = targets.front()->control_telemetry();
+    for (std::size_t i = 1; i < targets.size(); ++i) {
+        const auto part = targets[i]->control_telemetry();
+        total.kv_capacity_tokens += part.kv_capacity_tokens;
+        total.kv_used_tokens += part.kv_used_tokens;
+        total.kv_free_tokens += part.kv_free_tokens;
+        total.vram_free_bytes += part.vram_free_bytes;
+        total.vram_total_bytes += part.vram_total_bytes;
+        total.host_enabled = total.host_enabled || part.host_enabled;
+        total.host_capacity_bytes += part.host_capacity_bytes;
+        total.host_used_bytes += part.host_used_bytes;
+        total.host_entries += part.host_entries;
+        total.host_offloads += part.host_offloads;
+        total.host_restores += part.host_restores;
+        total.disk_enabled = total.disk_enabled || part.disk_enabled;
+        total.disk_capacity_bytes += part.disk_capacity_bytes;
+        total.disk_used_bytes += part.disk_used_bytes;
+        total.disk_entries += part.disk_entries;
+        total.disk_spills += part.disk_spills;
+        total.disk_restores += part.disk_restores;
+        total.max_num_seqs += part.max_num_seqs;
+        total.active_lanes += part.active_lanes;
+        total.queued_requests += part.queued_requests;
+    }
+    res.status = 200;
+    res.set_content(control_telemetry_json(total).dump(), "application/json");
+}
+
+void HttpServer::handle_control_sessions(const httplib::Request& req, httplib::Response& res) {
+    std::vector<GenerationService*> targets;
+    try {
+        targets = req.has_param("model") ? routed_management_services(req) : replicas_;
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    if (targets.empty()) {
+        write_error(res, ApiError{.status = 503, .type = "internal_error", .message = "no model is loaded"});
+        return;
+    }
+    std::vector<sinfer::runtime::control::SessionSnapshot> rows;
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        auto part = svc_ptr->control_sessions();
+        rows.insert(rows.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return a.session_id < b.session_id;
+    });
+    nlohmann::json list = nlohmann::json::array();
+    for (const auto& s : rows) { list.push_back(control_session_json(s)); }
+    res.status = 200;
+    res.set_content(nlohmann::json{{"sessions", std::move(list)}}.dump(), "application/json");
+}
+
+void HttpServer::handle_control_session_park(const httplib::Request& req, httplib::Response& res) {
+    if (req.matches.size() < 2 || req.matches[1].str().empty()) {
+        write_error(res, ApiError{.status = 400, .message = "session_id is required", .param = "session_id"});
+        return;
+    }
+    const std::string session_id = req.matches[1].str();
+    nlohmann::json body;
+    if (!parse_control_json_body(req, body, res)) { return; }
+    if (!body.contains("target") || !body.at("target").is_string()) {
+        write_error(res, ApiError{.status = 400, .message = "target must be 'host' or 'disk'", .param = "target"});
+        return;
+    }
+    const std::string target_str = body.at("target").get<std::string>();
+    sinfer::runtime::control::TierTarget target = sinfer::runtime::control::TierTarget::Host;
+    if (target_str == "host") {
+        target = sinfer::runtime::control::TierTarget::Host;
+    } else if (target_str == "disk") {
+        target = sinfer::runtime::control::TierTarget::Disk;
+    } else {
+        write_error(res, ApiError{.status = 400, .message = "target must be 'host' or 'disk'", .param = "target"});
+        return;
+    }
+    bool preempt = false;
+    if (body.contains("preempt") && !body.at("preempt").is_null()) {
+        if (!body.at("preempt").is_boolean()) {
+            write_error(res, ApiError{.status = 400, .message = "preempt must be a boolean", .param = "preempt"});
+            return;
+        }
+        preempt = body.at("preempt").get<bool>();
+    }
+
+    std::vector<GenerationService*> targets;
+    try {
+        targets = routed_management_services(req);
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    if (!req.has_param("model")) {
+        for (const auto& kv : extra_services_) { targets.push_back(kv.second); }
+    }
+    sinfer::runtime::control::SessionActionResult last{
+        404, false, "session not found", "session_not_found", {}, {}};
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        auto r = svc_ptr->park_control_session(session_id, target, preempt);
+        if (r.http_status != 404) {
+            last = std::move(r);
+            break;
+        }
+    }
+    write_control_session_action(res, last);
+}
+
+void HttpServer::handle_control_session_thaw(const httplib::Request& req, httplib::Response& res) {
+    if (req.matches.size() < 2 || req.matches[1].str().empty()) {
+        write_error(res, ApiError{.status = 400, .message = "session_id is required", .param = "session_id"});
+        return;
+    }
+    const std::string session_id = req.matches[1].str();
+    nlohmann::json body;
+    if (!parse_control_json_body(req, body, res)) { return; }
+    if (!body.contains("target") || !body.at("target").is_string()) {
+        write_error(res, ApiError{.status = 400, .message = "target must be 'host' or 'vram'", .param = "target"});
+        return;
+    }
+    const std::string target_str = body.at("target").get<std::string>();
+    sinfer::runtime::control::TierTarget target = sinfer::runtime::control::TierTarget::Host;
+    if (target_str == "host") {
+        target = sinfer::runtime::control::TierTarget::Host;
+    } else if (target_str == "vram") {
+        target = sinfer::runtime::control::TierTarget::Vram;
+    } else {
+        write_error(res, ApiError{.status = 400, .message = "target must be 'host' or 'vram'", .param = "target"});
+        return;
+    }
+
+    std::vector<GenerationService*> targets;
+    try {
+        targets = routed_management_services(req);
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    if (!req.has_param("model")) {
+        for (const auto& kv : extra_services_) { targets.push_back(kv.second); }
+    }
+    sinfer::runtime::control::SessionActionResult last{
+        404, false, "session not found", "session_not_found", {}, {}};
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        auto r = svc_ptr->thaw_control_session(session_id, target);
+        if (r.http_status != 404) {
+            last = std::move(r);
+            break;
+        }
+    }
+    write_control_session_action(res, last);
+}
+
+void HttpServer::handle_control_session_evict(const httplib::Request& req, httplib::Response& res) {
+    if (req.matches.size() < 2 || req.matches[1].str().empty()) {
+        write_error(res, ApiError{.status = 400, .message = "session_id is required", .param = "session_id"});
+        return;
+    }
+    const std::string session_id = req.matches[1].str();
+    const std::string tier_str   = req.has_param("tier") ? req.get_param_value("tier") : "all";
+    sinfer::runtime::control::TierTarget tier = sinfer::runtime::control::TierTarget::All;
+    if (tier_str == "all" || tier_str.empty()) {
+        tier = sinfer::runtime::control::TierTarget::All;
+    } else if (tier_str == "vram") {
+        tier = sinfer::runtime::control::TierTarget::Vram;
+    } else if (tier_str == "host") {
+        tier = sinfer::runtime::control::TierTarget::Host;
+    } else if (tier_str == "disk") {
+        tier = sinfer::runtime::control::TierTarget::Disk;
+    } else {
+        write_error(res, ApiError{.status = 400, .message = "tier must be vram, host, disk, or all", .param = "tier"});
+        return;
+    }
+    bool force = false;
+    if (req.has_param("force")) {
+        const std::string f = req.get_param_value("force");
+        if (f == "true" || f == "1") {
+            force = true;
+        } else if (f == "false" || f == "0" || f.empty()) {
+            force = false;
+        } else {
+            write_error(res, ApiError{.status = 400, .message = "force must be true or false", .param = "force"});
+            return;
+        }
+    }
+
+    std::vector<GenerationService*> targets;
+    try {
+        targets = routed_management_services(req);
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    if (!req.has_param("model")) {
+        for (const auto& kv : extra_services_) { targets.push_back(kv.second); }
+    }
+    sinfer::runtime::control::SessionActionResult last{
+        404, false, "session not found", "session_not_found", {}, {}};
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        auto r = svc_ptr->evict_control_session(session_id, tier, force);
+        if (r.http_status != 404) {
+            last = std::move(r);
+            break;
+        }
+    }
+    if (!last.ok) {
+        write_control_session_action(res, last);
+        return;
+    }
+    nlohmann::json out = {
+        {"deleted", true},
+        {"session_id", session_id},
+        {"tier", tier_str},
+        {"session", last.session ? control_session_json(*last.session) : nlohmann::json(nullptr)},
+    };
+    res.status = 200;
+    res.set_content(out.dump(), "application/json");
+}
+
+void HttpServer::handle_control_requests(const httplib::Request& req, httplib::Response& res) {
+    std::vector<GenerationService*> targets;
+    try {
+        targets = req.has_param("model") ? routed_management_services(req) : replicas_;
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    std::vector<sinfer::runtime::control::RequestSnapshot> rows;
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        auto part = svc_ptr->control_requests();
+        rows.insert(rows.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return sinfer::runtime::control::priority_arrival_before(
+            sinfer::runtime::control::PriorityArrivalKey{a.priority, a.request_id},
+            sinfer::runtime::control::PriorityArrivalKey{b.priority, b.request_id});
+    });
+    nlohmann::json list = nlohmann::json::array();
+    for (const auto& r : rows) { list.push_back(control_request_json(r)); }
+    res.status = 200;
+    res.set_content(nlohmann::json{{"requests", std::move(list)}}.dump(), "application/json");
+}
+
+void HttpServer::handle_control_request_priority(const httplib::Request& req, httplib::Response& res) {
+    std::uint64_t request_id = 0;
+    if (!parse_control_request_id(req, request_id, res)) { return; }
+    nlohmann::json body;
+    if (!parse_control_json_body(req, body, res)) { return; }
+    if (!body.contains("priority") || !body.at("priority").is_number_integer()) {
+        write_error(res, ApiError{.status = 400, .message = "priority must be a 32-bit integer", .param = "priority"});
+        return;
+    }
+    std::int32_t priority = 0;
+    if (body.at("priority").is_number_unsigned()) {
+        const std::uint64_t v = body.at("priority").get<std::uint64_t>();
+        if (v > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            write_error(res, ApiError{.status = 400, .message = "priority is out of range", .param = "priority"});
+            return;
+        }
+        priority = static_cast<std::int32_t>(v);
+    } else {
+        const std::int64_t v = body.at("priority").get<std::int64_t>();
+        if (v < std::numeric_limits<std::int32_t>::min() || v > std::numeric_limits<std::int32_t>::max()) {
+            write_error(res, ApiError{.status = 400, .message = "priority is out of range", .param = "priority"});
+            return;
+        }
+        priority = static_cast<std::int32_t>(v);
+    }
+
+    std::vector<GenerationService*> targets = replicas_;
+    for (const auto& kv : extra_services_) { targets.push_back(kv.second); }
+    if (targets.empty() && service_ != nullptr) { targets.push_back(service_); }
+    sinfer::runtime::control::PriorityUpdateResult last{
+        404, false, "request not found or already completed", "request_not_found", {}};
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        auto r = svc_ptr->set_control_request_priority(request_id, priority);
+        if (r.http_status != 404) {
+            last = std::move(r);
+            break;
+        }
+    }
+    if (!last.ok) {
+        write_error(res, ApiError{.status  = last.http_status,
+                                  .type    = last.http_status == 404 ? "not_found" : "invalid_request_error",
+                                  .message = last.error,
+                                  .code    = last.error_code});
+        return;
+    }
+    res.status = 200;
+    res.set_content(control_request_json(*last.request).dump(), "application/json");
+}
+
+void HttpServer::handle_control_request_cancel(const httplib::Request& req, httplib::Response& res) {
+    std::uint64_t request_id = 0;
+    if (!parse_control_request_id(req, request_id, res)) { return; }
+    const std::string park_str = req.has_param("park") ? req.get_param_value("park") : "none";
+    sinfer::runtime::control::TierTarget park = sinfer::runtime::control::TierTarget::None;
+    if (park_str == "none" || park_str.empty()) {
+        park = sinfer::runtime::control::TierTarget::None;
+    } else if (park_str == "host") {
+        park = sinfer::runtime::control::TierTarget::Host;
+    } else if (park_str == "disk") {
+        park = sinfer::runtime::control::TierTarget::Disk;
+    } else {
+        write_error(res, ApiError{.status = 400, .message = "park must be host, disk, or none", .param = "park"});
+        return;
+    }
+
+    std::vector<GenerationService*> targets = replicas_;
+    for (const auto& kv : extra_services_) { targets.push_back(kv.second); }
+    if (targets.empty() && service_ != nullptr) { targets.push_back(service_); }
+    sinfer::runtime::control::CancelRequestResult last{
+        404, false, "request not found or already completed", "request_not_found", request_id, "", "", false, {}};
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        auto r = svc_ptr->cancel_control_request(request_id, park);
+        if (r.http_status != 404) {
+            last = std::move(r);
+            break;
+        }
+    }
+    if (!last.ok) {
+        write_error(res, ApiError{.status  = last.http_status,
+                                  .type    = last.http_status == 409 ? "conflict"
+                                             : last.http_status == 404 ? "not_found"
+                                                                       : "invalid_request_error",
+                                  .message = last.error,
+                                  .code    = last.error_code});
+        return;
+    }
+    nlohmann::json out = {
+        {"cancelled", true},
+        {"request_id", last.request_id},
+        {"session_id", last.session_id.empty() ? nlohmann::json(nullptr) : nlohmann::json(last.session_id)},
+        {"previous_state", last.previous_state},
+        {"parked", last.parked},
+        {"session", last.session ? control_session_json(*last.session) : nlohmann::json(nullptr)},
+    };
+    res.status = 200;
+    res.set_content(out.dump(), "application/json");
+}
 
 void HttpServer::handle_lane_freeze(const httplib::Request& req, httplib::Response& res) {
     std::uint64_t id = 0;
@@ -1676,6 +2185,12 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             request.client_request_id = request_id_of(req);
         }
         request.ispar_attempt_id = optional_request_header(req, "X-Ispar-Attempt-Id");
+        if (request.session_id.empty()) {
+            const std::string hdr_sid = optional_request_header(req, "X-Session-Id");
+            if (!hdr_sid.empty() && hdr_sid.find('/') == std::string::npos) {
+                request.session_id = hdr_sid;
+            }
+        }
         if (limits.raw_chat) {
             // The renderer reads the body as sent (vLLM's request model, kwargs and all); --thinking-retention does
             // not apply: what the client sent back is what vLLM would have rendered.
@@ -2009,6 +2524,12 @@ void HttpServer::handle_completions(const httplib::Request& req, httplib::Respon
         limits.vllm_max_tokens    = options_.overlong_max_tokens == OverlongMaxTokens::Reject;
         request                   = parse_completion_request(body, limits);
         request.client_request_id = request_id_of(req);
+        if (request.session_id.empty()) {
+            const std::string hdr_sid = optional_request_header(req, "X-Session-Id");
+            if (!hdr_sid.empty() && hdr_sid.find('/') == std::string::npos) {
+                request.session_id = hdr_sid;
+            }
+        }
         t_routed_service          = &route_model(request.model, &request.lora_adapter, &req,
                                                  conversation_routing_key(request));
     } catch (const ApiException& e) {

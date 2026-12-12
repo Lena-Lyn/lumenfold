@@ -25,7 +25,8 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                Tensor* draft_dist_ids = nullptr,
                                Tensor* draft_dist_probs = nullptr,
                                Tensor* draft_chosen_prob = nullptr,
-                               float draw_temp_scale = -1.0F);
+                               float draw_temp_scale = -1.0F,
+                               Tensor* draft_conf = nullptr);
 
 void dflash_hc_mean_streams_launch(const Tensor& residual, std::int32_t streams,
                                    Tensor& hidden, cudaStream_t stream);

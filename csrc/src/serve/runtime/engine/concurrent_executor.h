@@ -5,10 +5,12 @@
 #include "core/device_memory_error.h"
 #include "core/engine_context.h"
 #include "api/types.h"
+#include "api/family/runtime.h"
 #include "api/lane_file_spill.h"
 #include "api/ops/lora_store.h"
 #include "runtime/contract/types.h"
 #include "runtime/engine/admission_policy.h"
+#include "runtime/engine/control_plane.h"
 #include "runtime/engine/kv_admission_policy.h"
 #include "runtime/engine/prefix_anchor.h"
 #include "runtime/engine/request_memory.h"
@@ -34,6 +36,7 @@
 #include "core/limits.h"
 #include <deque>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -42,6 +45,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <variant>
 #include <utility>
 #include <vector>
@@ -294,6 +298,498 @@ public:
         return submit_lane_op(LaneControlOp::Kind::Cancel, id, {});
     }
 
+    [[nodiscard]] static std::int64_t epoch_ms_now() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    [[nodiscard]] static control::SessionSnapshot
+    to_session_snapshot(const family::ControlProgramSession& src) {
+        control::SessionSnapshot out;
+        out.session_id     = src.session_id;
+        out.state          = src.state;
+        out.token_count    = src.token_count;
+        out.vram_bytes     = src.vram_bytes;
+        out.host_bytes     = src.host_bytes;
+        out.disk_bytes     = src.disk_bytes;
+        out.last_active_ms = src.last_active_ms;
+        out.priority       = src.priority;
+        return out;
+    }
+
+    [[nodiscard]] static family::ControlTierTarget
+    to_family_tier_target(control::TierTarget target) noexcept {
+        switch (target) {
+        case control::TierTarget::Host: return family::ControlTierTarget::Host;
+        case control::TierTarget::Disk: return family::ControlTierTarget::Disk;
+        case control::TierTarget::Vram: return family::ControlTierTarget::Vram;
+        case control::TierTarget::All:
+        case control::TierTarget::None:
+        default: return family::ControlTierTarget::All;
+        }
+    }
+
+    [[nodiscard]] control::TelemetrySnapshot control_telemetry(std::uint64_t logical_max_context) {
+        auto paused = pause_execution_promptly();
+        bool is_asleep = false;
+        std::uint32_t active = 0;
+        std::uint32_t queued = 0;
+        {
+            std::lock_guard lock(queue_mutex_);
+            is_asleep = asleep_;
+            queued    = static_cast<std::uint32_t>(pending_.size());
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                if (slots_[lane] != nullptr) { ++active; }
+            }
+        }
+        control::TelemetrySnapshot out;
+        if (!is_asleep) {
+            const auto prog = instance_.program->control_telemetry();
+            out.kv_capacity_tokens = prog.kv_capacity_tokens;
+            out.kv_used_tokens     = prog.kv_used_tokens;
+            out.kv_free_tokens     = prog.kv_free_tokens;
+            out.kv_page_size       = prog.kv_page_size;
+            out.vram_free_bytes    = prog.vram_free_bytes;
+            out.vram_total_bytes   = prog.vram_total_bytes;
+            out.host_enabled        = prog.host_enabled;
+            out.host_capacity_bytes = prog.host_capacity_bytes;
+            out.host_used_bytes     = prog.host_used_bytes;
+            out.host_entries        = prog.host_entries;
+            out.host_offloads       = prog.host_offloads;
+            out.host_restores       = prog.host_restores;
+            out.disk_enabled        = prog.disk_enabled;
+            out.disk_capacity_bytes = prog.disk_capacity_bytes;
+            out.disk_used_bytes     = prog.disk_used_bytes;
+            out.disk_entries        = prog.disk_entries;
+            out.disk_spills         = prog.disk_spills;
+            out.disk_restores       = prog.disk_restores;
+            out.max_num_seqs        = prog.max_num_seqs;
+            out.max_model_len       = logical_max_context != 0 ? logical_max_context : prog.max_model_len;
+        } else {
+            out.max_num_seqs  = max_concurrency_;
+            out.max_model_len = logical_max_context;
+        }
+        out.active_lanes    = active;
+        out.queued_requests = queued;
+        return out;
+    }
+
+    [[nodiscard]] std::vector<control::SessionSnapshot> control_sessions() {
+        auto paused = pause_execution_promptly();
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (asleep_) { return {}; }
+        }
+        const auto prog_sessions = instance_.program->control_sessions();
+        std::vector<control::SessionSnapshot> out;
+        out.reserve(prog_sessions.size() + max_concurrency_);
+        std::unordered_map<std::string, std::size_t> by_id;
+        for (const auto& s : prog_sessions) {
+            if (s.state == "active_vram") { continue; }
+            by_id.emplace(s.session_id, out.size());
+            out.push_back(to_session_snapshot(s));
+        }
+        std::unordered_map<std::string, std::uint64_t> active_vram_by_id;
+        for (const auto& s : prog_sessions) {
+            if (s.vram_bytes > 0) { active_vram_by_id[s.session_id] = s.vram_bytes; }
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& req = slots_[lane];
+            if (req == nullptr || req->session_id.empty()) { continue; }
+            auto it = by_id.find(req->session_id);
+            if (it == by_id.end()) {
+                by_id.emplace(req->session_id, out.size());
+                out.push_back(control::SessionSnapshot{.session_id = req->session_id});
+                it = by_id.find(req->session_id);
+            }
+            control::SessionSnapshot& snap = out[it->second];
+            snap.state             = "running";
+            snap.active_request_id = public_request_id(*req);
+            snap.priority          = req->priority.load(std::memory_order_acquire);
+            snap.last_active_ms    = epoch_ms_now();
+            snap.token_count       = std::max<std::uint32_t>(
+                snap.token_count,
+                req->prompt_summary.prompt_tokens + req->generated_count.load(std::memory_order_acquire));
+            if (auto vit = active_vram_by_id.find(req->session_id); vit != active_vram_by_id.end()) {
+                snap.vram_bytes = vit->second;
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            return a.session_id < b.session_id;
+        });
+        return out;
+    }
+
+    /// Queue-only inspection (`queue_mutex_` only, zero execution pause).
+    [[nodiscard]] std::vector<control::RequestSnapshot> control_requests() const {
+        std::vector<control::RequestSnapshot> out;
+        std::vector<control::PriorityArrivalKey> keys;
+        {
+            std::lock_guard lock(queue_mutex_);
+            out.reserve(live_requests_.size());
+            keys.reserve(live_requests_.size());
+            for (const auto& kv : live_requests_) {
+                const auto& req = kv.second;
+                if (req == nullptr) { continue; }
+                const std::int32_t prio = req->priority.load(std::memory_order_acquire);
+                control::RequestSnapshot item;
+                item.request_id       = public_request_id(*req);
+                item.session_id       = req->session_id;
+                item.priority         = prio;
+                item.state            = req->admitted_flag.load(std::memory_order_acquire) ? "running" : "queued";
+                item.prompt_tokens    = req->prompt_summary.prompt_tokens;
+                item.generated_tokens = req->generated_count.load(std::memory_order_acquire);
+                out.push_back(std::move(item));
+                keys.push_back(control::PriorityArrivalKey{prio, req->id});
+            }
+        }
+        std::vector<std::size_t> order(out.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return control::priority_arrival_before(keys[a], keys[b]);
+        });
+        std::vector<control::RequestSnapshot> sorted;
+        sorted.reserve(out.size());
+        for (const std::size_t idx : order) { sorted.push_back(std::move(out[idx])); }
+        return sorted;
+    }
+
+    /// Queue-only priority update (`queue_mutex_` only).
+    [[nodiscard]] control::PriorityUpdateResult
+    control_set_request_priority(std::uint64_t request_id, std::int32_t priority) {
+        control::PriorityUpdateResult out;
+        std::shared_ptr<Request> match;
+        {
+            std::lock_guard lock(queue_mutex_);
+            for (const auto& kv : live_requests_) {
+                const auto& req = kv.second;
+                if (req == nullptr) { continue; }
+                if (req->options.execution.logged_request_id == request_id) {
+                    match = req;
+                    break;
+                }
+                if (match == nullptr && logged_id_matches(*req, request_id)) {
+                    match = req;
+                }
+            }
+            if (match == nullptr) {
+                out.http_status = 404;
+                out.ok          = false;
+                out.error       = "request not found or already completed";
+                out.error_code  = "request_not_found";
+                return out;
+            }
+            match->priority.store(priority, std::memory_order_release);
+        }
+        queue_cv_.notify_all();
+        control::RequestSnapshot item;
+        item.request_id       = public_request_id(*match);
+        item.session_id       = match->session_id;
+        item.priority         = priority;
+        item.state            = match->admitted_flag.load(std::memory_order_acquire) ? "running" : "queued";
+        item.prompt_tokens    = match->prompt_summary.prompt_tokens;
+        item.generated_tokens = match->generated_count.load(std::memory_order_acquire);
+        out.request           = std::move(item);
+        return out;
+    }
+
+    [[nodiscard]] control::SessionActionResult
+    control_park_session(const std::string& session_id, control::TierTarget target, bool preempt) {
+        if (session_id.empty()) {
+            return {400, false, "session_id is required", "invalid_session_id", {}, {}};
+        }
+        if (target != control::TierTarget::Host && target != control::TierTarget::Disk) {
+            return {400, false, "park target must be 'host' or 'disk'", "invalid_target", {}, {}};
+        }
+        std::shared_future<control::SessionActionResult> deferred_future;
+        {
+            auto paused = pause_execution_promptly();
+            {
+                std::lock_guard lock(queue_mutex_);
+                if (asleep_ || stopping_ || failed_) {
+                    return {503, false, "inference engine is unavailable or asleep", "engine_unavailable", {}, {}};
+                }
+            }
+            std::optional<std::uint32_t> running_lane;
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                if (slots_[lane] != nullptr && slots_[lane]->session_id == session_id) {
+                    running_lane = lane;
+                    break;
+                }
+            }
+            if (running_lane) {
+                const auto& req = slots_[*running_lane];
+                if (!preempt) {
+                    return {409,
+                            false,
+                            "session is currently running; pass preempt=true to stop and park",
+                            "session_running",
+                            {},
+                            public_request_id(*req)};
+                }
+                if (req->decode_ready && instance_.program->control_needs_terminal_dflash_sync(*running_lane)) {
+                    if (req->pending_terminal_park.active && req->pending_terminal_park.promise) {
+                        return {409, false, "session park already in progress", "park_in_progress", {},
+                                public_request_id(*req)};
+                    }
+                    auto prom = std::make_shared<std::promise<control::SessionActionResult>>();
+                    deferred_future = prom->get_future().share();
+                    req->pending_terminal_park.active      = true;
+                    req->pending_terminal_park.target      = target;
+                    req->pending_terminal_park.promise     = std::move(prom);
+                } else {
+                    const auto fam_target = to_family_tier_target(target);
+                    auto prog_res = instance_.program->control_park_lane(
+                        *running_lane, session_id, fam_target,
+                        req->priority.load(std::memory_order_acquire), epoch_ms_now());
+                    if (!prog_res.ok) {
+                        return {prog_res.http_status, false, prog_res.error, prog_res.error_code, {},
+                                public_request_id(*req)};
+                    }
+                    req->cancelled.store(true, std::memory_order_release);
+                    if (prefill_lanes_.contains(*running_lane)) { release_prefill_owner(*running_lane); }
+                    complete_cancelled(req);
+                    remove_completed_slot(*running_lane);
+                    pages_released_ = true;
+                    publish_runtime_stats();
+                    queue_cv_.notify_all();
+                    control::SessionActionResult out;
+                    out.http_status = prog_res.http_status;
+                    out.ok          = prog_res.ok;
+                    if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
+                    return out;
+                }
+            } else {
+                const auto prog_res = instance_.program->control_park_session(
+                    session_id, to_family_tier_target(target));
+                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                    invalidate_lane_plans(lane);
+                }
+                if (prog_res.ok) {
+                    pages_released_ = true;
+                    publish_runtime_stats();
+                    queue_cv_.notify_all();
+                }
+                control::SessionActionResult out;
+                out.http_status = prog_res.http_status;
+                out.ok          = prog_res.ok;
+                out.error       = prog_res.error;
+                out.error_code  = prog_res.error_code;
+                if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
+                return out;
+            }
+        }
+        queue_cv_.notify_all();
+        return deferred_future.get();
+    }
+
+    [[nodiscard]] control::SessionActionResult
+    control_thaw_session(const std::string& session_id, control::TierTarget target) {
+        if (session_id.empty()) {
+            return {400, false, "session_id is required", "invalid_session_id", {}, {}};
+        }
+        if (target != control::TierTarget::Host && target != control::TierTarget::Vram) {
+            return {400, false, "thaw target must be 'host' or 'vram'", "invalid_target", {}, {}};
+        }
+        auto paused = pause_execution_promptly();
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (asleep_ || stopping_ || failed_) {
+                return {503, false, "inference engine is unavailable or asleep", "engine_unavailable", {}, {}};
+            }
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane] != nullptr && slots_[lane]->session_id == session_id) {
+                return {409,
+                        false,
+                        "session is currently running",
+                        "session_running",
+                        {},
+                        public_request_id(*slots_[lane])};
+            }
+        }
+        const auto prog_res = instance_.program->control_thaw_session(
+            session_id, to_family_tier_target(target));
+        if (prog_res.ok && target == control::TierTarget::Vram) {
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                invalidate_lane_plans(lane);
+            }
+        }
+        publish_runtime_stats();
+        control::SessionActionResult out;
+        out.http_status = prog_res.http_status;
+        out.ok          = prog_res.ok;
+        out.error       = prog_res.error;
+        out.error_code  = prog_res.error_code;
+        if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
+        return out;
+    }
+
+    [[nodiscard]] control::SessionActionResult
+    control_evict_session(const std::string& session_id, control::TierTarget tier, bool force) {
+        if (session_id.empty()) {
+            return {400, false, "session_id is required", "invalid_session_id", {}, {}};
+        }
+        auto paused = pause_execution_promptly();
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (asleep_ || stopping_ || failed_) {
+                return {503, false, "inference engine is unavailable or asleep", "engine_unavailable", {}, {}};
+            }
+        }
+        bool cancelled_running = false;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto req = slots_[lane];
+            if (req == nullptr || req->session_id != session_id) { continue; }
+            if (!force) {
+                return {409,
+                        false,
+                        "session is currently running; pass force=true or cancel request first",
+                        "session_running",
+                        {},
+                        public_request_id(*req)};
+            }
+            if (tier == control::TierTarget::Vram || tier == control::TierTarget::All) {
+                req->cancelled.store(true, std::memory_order_release);
+                instance_.program->abort_lane(lane);
+                if (prefill_lanes_.contains(lane)) { release_prefill_owner(lane); }
+                complete_cancelled(req);
+                remove_completed_slot(lane);
+                instance_.program->kv_settle();
+                pages_released_   = true;
+                cancelled_running = true;
+            } else {
+                return {409,
+                        false,
+                        "cannot keep running session while partially evicting host/disk; cancel or use tier=all",
+                        "session_running",
+                        {},
+                        public_request_id(*req)};
+            }
+        }
+        const auto prog_res = instance_.program->control_evict_session(
+            session_id, to_family_tier_target(tier));
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            invalidate_lane_plans(lane);
+        }
+        publish_runtime_stats();
+        queue_cv_.notify_all();
+        if (cancelled_running && !prog_res.ok && prog_res.http_status == 404) {
+            return {200, true, "", "", {}, {}};
+        }
+        control::SessionActionResult out;
+        out.http_status = prog_res.http_status;
+        out.ok          = prog_res.ok;
+        out.error       = prog_res.error;
+        out.error_code  = prog_res.error_code;
+        if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
+        return out;
+    }
+
+    [[nodiscard]] control::CancelRequestResult
+    control_cancel_request(std::uint64_t request_id, control::TierTarget park_target) {
+        if (park_target != control::TierTarget::None && park_target != control::TierTarget::Host &&
+            park_target != control::TierTarget::Disk) {
+            return {400, false, "park parameter must be 'host', 'disk', or 'none'",
+                    "invalid_park_target", request_id, "", "", false, {}};
+        }
+        std::shared_future<control::SessionActionResult> deferred_future;
+        std::string deferred_session;
+        std::uint64_t resolved_id = request_id;
+        {
+            auto paused = pause_execution_promptly();
+            std::shared_ptr<Request> pending_match;
+            {
+                std::lock_guard lock(queue_mutex_);
+                if (asleep_ || stopping_ || failed_) {
+                    return {503, false, "inference engine is unavailable or asleep",
+                            "engine_unavailable", request_id, "", "", false, {}};
+                }
+                for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+                    if (*it && logged_id_matches(**it, request_id)) {
+                        pending_match = *it;
+                        if (pending_match->options.execution.logged_request_id == request_id) {
+                            pending_.erase(it);
+                            break;
+                        }
+                    }
+                }
+                if (pending_match && pending_match->options.execution.logged_request_id != request_id) {
+                    const auto it = std::find(pending_.begin(), pending_.end(), pending_match);
+                    if (it != pending_.end()) { pending_.erase(it); }
+                }
+            }
+            if (pending_match) {
+                resolved_id = public_request_id(*pending_match);
+                pending_match->cancelled.store(true, std::memory_order_release);
+                clear_protection_if_head(pending_match);
+                complete_cancelled(pending_match);
+                publish_runtime_stats();
+                queue_cv_.notify_all();
+                return {200, true, "", "", resolved_id, pending_match->session_id, "queued", false, {}};
+            }
+
+            const auto hits = find_logged_lanes(request_id);
+            if (hits.empty()) {
+                return {404, false, "request not found or already completed", "request_not_found",
+                        request_id, "", "", false, {}};
+            }
+            const std::uint32_t lane = hits.front().lane;
+            const auto req           = hits.front().request;
+            resolved_id              = public_request_id(*req);
+
+            if (park_target == control::TierTarget::None) {
+                req->cancelled.store(true, std::memory_order_release);
+                instance_.program->abort_lane(lane);
+                if (prefill_lanes_.contains(lane)) { release_prefill_owner(lane); }
+                complete_cancelled(req);
+                remove_completed_slot(lane);
+                instance_.program->kv_settle();
+                pages_released_ = true;
+                publish_runtime_stats();
+                queue_cv_.notify_all();
+                return {200, true, "", "", resolved_id, req->session_id, "running", false, {}};
+            }
+
+            if (req->decode_ready && instance_.program->control_needs_terminal_dflash_sync(lane)) {
+                if (req->pending_terminal_park.active && req->pending_terminal_park.promise) {
+                    return {409, false, "session park already in progress", "park_in_progress",
+                            resolved_id, req->session_id, "running", false, {}};
+                }
+                auto prom = std::make_shared<std::promise<control::SessionActionResult>>();
+                deferred_future  = prom->get_future().share();
+                deferred_session = req->session_id;
+                req->pending_terminal_park.active  = true;
+                req->pending_terminal_park.target  = park_target;
+                req->pending_terminal_park.promise = std::move(prom);
+            } else {
+                const auto prog_res = instance_.program->control_park_lane(
+                    lane, req->session_id, to_family_tier_target(park_target),
+                    req->priority.load(std::memory_order_acquire), epoch_ms_now());
+                if (!prog_res.ok) {
+                    return {prog_res.http_status, false, prog_res.error, prog_res.error_code,
+                            resolved_id, req->session_id, "running", false, {}};
+                }
+                req->cancelled.store(true, std::memory_order_release);
+                if (prefill_lanes_.contains(lane)) { release_prefill_owner(lane); }
+                complete_cancelled(req);
+                remove_completed_slot(lane);
+                pages_released_ = true;
+                publish_runtime_stats();
+                queue_cv_.notify_all();
+                control::CancelRequestResult out{200, true, "", "", resolved_id,
+                                                 req->session_id, "running", true, {}};
+                if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
+                return out;
+            }
+        }
+        queue_cv_.notify_all();
+        const auto parked_res = deferred_future.get();
+        return {parked_res.http_status, parked_res.ok, parked_res.error, parked_res.error_code,
+                resolved_id, deferred_session, "running", parked_res.ok, parked_res.session};
+    }
+
     [[nodiscard]] bool any_active_lane() const {
         std::lock_guard lock(queue_mutex_);
         if (!pending_.empty()) { return true; }
@@ -413,6 +909,11 @@ public:
             request = std::make_shared<Request>(request_id, std::move(prompt), std::move(output),
                                                 prompt_summary, prepare_seconds, std::move(options),
                                                 pending_deadline, submitted, std::move(lifetime));
+            if (const auto* ctrl = control::ScopedSubmitControl::current(); ctrl != nullptr) {
+                request->priority.store(ctrl->priority, std::memory_order_relaxed);
+                request->session_id = ctrl->session_id;
+            }
+            request->submitted_epoch_ms = epoch_ms_now();
             request->place = reservation;
             for (SubmissionGroup* group = open_group_; group != nullptr && !grouped; group = group->previous_) {
                 if (&group->owner_ == this) {
@@ -437,6 +938,7 @@ public:
                                    "inference engine is unavailable");
             }
             pending_.push_back(request);
+            live_requests_.emplace(request->id, request);
         }
         queue_cv_.notify_one();
         return Submission(*this, std::move(request));
@@ -781,6 +1283,17 @@ private:
         std::string tool_content;
         std::optional<std::uint32_t> lane;
         std::atomic<bool> cancelled{false};
+        std::atomic<std::int32_t> priority{0};
+        std::string session_id;
+        std::int64_t submitted_epoch_ms = 0;
+        std::atomic<std::uint32_t> generated_count{0};
+        std::atomic<bool> admitted_flag{false};
+        struct PendingTerminalPark {
+            bool active = false;
+            control::TierTarget target = control::TierTarget::Host;
+            std::shared_ptr<std::promise<control::SessionActionResult>> promise;
+        };
+        PendingTerminalPark pending_terminal_park;
         bool decode_ready = false;
         /// The prompt's prefix-cache reuse, published under `mutex` when its prefill completes
         /// so the consumer thread can hand it to the sink before the first output.
@@ -921,7 +1434,10 @@ private:
             asleep  = !accepting_;
             refused = asleep || stopping_ || failed_;
             if (!refused) {
-                for (auto& request : requests) { pending_.push_back(std::move(request)); }
+                for (auto& request : requests) {
+                    if (request != nullptr) { live_requests_.emplace(request->id, request); }
+                    pending_.push_back(std::move(request));
+                }
             }
         }
         if (refused) {
@@ -992,6 +1508,10 @@ private:
                 release                    = true;
             }
         }
+        {
+            std::lock_guard lock(queue_mutex_);
+            live_requests_.erase(request->id);
+        }
         return release;
     }
 
@@ -1018,6 +1538,17 @@ private:
         request->spill_bytes  = 0;
     }
 
+    static void resolve_pending_terminal_park_error(Request& request, int status,
+                                                  const char* message, const char* code) noexcept {
+        if (request.pending_terminal_park.active && request.pending_terminal_park.promise) {
+            auto prom = std::move(request.pending_terminal_park.promise);
+            request.pending_terminal_park.active = false;
+            try {
+                prom->set_value({status, false, message, code, {}, {}});
+            } catch (...) {}
+        }
+    }
+
     void complete_error(const std::shared_ptr<Request>& request, std::exception_ptr error) {
         forget_lane_spill(request);
         release_planning_state(request);
@@ -1029,6 +1560,9 @@ private:
             request->error = std::move(error);
             request->done  = true;
         }
+        resolve_pending_terminal_park_error(*request, 409,
+                                            "request failed before parking completed",
+                                            "request_failed");
         if (mark_completed(request)) { release_request_capacity(request); }
         request->cv.notify_one();
     }
@@ -1088,11 +1622,23 @@ private:
             request->result = std::move(result);
             request->done   = true;
         }
+        if (request->lane && !request->session_id.empty()) {
+            instance_.program->control_update_session_priority(
+                request->session_id, request->priority.load(std::memory_order_acquire));
+        }
+        resolve_pending_terminal_park_error(
+            *request, 409,
+            reason == FinishReason::Cancelled ? "request cancelled before parking completed"
+                                              : "request finished before parking completed",
+            reason == FinishReason::Cancelled ? "request_cancelled" : "request_completed");
         if (mark_completed(request)) { release_request_capacity(request); }
         request->cv.notify_one();
     }
 
     void complete_cancelled(const std::shared_ptr<Request>& request) {
+        resolve_pending_terminal_park_error(*request, 409,
+                                            "request cancelled before parking completed",
+                                            "request_cancelled");
         (void)request->output.preview_terminal(FinishReason::Cancelled);
         append_output(request, request->output.commit_preview());
         complete_success(request, FinishReason::Cancelled);
@@ -1129,6 +1675,8 @@ private:
         }
         note_lora_version(*request);
         request->generated.push_back(token);
+        request->generated_count.store(static_cast<std::uint32_t>(request->generated.size()),
+                                       std::memory_order_release);
         request->generated_logprobs.push_back(logprob);
         instance_.program->resolve_prefill_lane(lane, decision.finished());
         request->budget->commit(1);
@@ -1280,10 +1828,17 @@ private:
             std::size_t waiting = 0;
             {
                 std::lock_guard lock(queue_mutex_);
-                std::vector<std::uint64_t> orders;
-                orders.reserve(pending_.size());
-                for (const auto& queued : pending_) { orders.push_back(queued->id); }
-                const std::size_t at = kv_requeue_position(orders, request->id);
+                const control::PriorityArrivalKey target_key{
+                    request->priority.load(std::memory_order_acquire), request->id};
+                std::size_t at = pending_.size();
+                for (std::size_t i = 0; i < pending_.size(); ++i) {
+                    const control::PriorityArrivalKey qk{
+                        pending_[i]->priority.load(std::memory_order_acquire), pending_[i]->id};
+                    if (control::priority_arrival_before(target_key, qk)) {
+                        at = i;
+                        break;
+                    }
+                }
                 pending_.insert(pending_.begin() + static_cast<std::ptrdiff_t>(at), request);
                 waiting = pending_.size();
             }
@@ -2361,6 +2916,7 @@ private:
             request->prefill_remaining      = summary.prompt_tokens - summary.reusable_prompt_tokens;
             request->backfill_epoch         = backfill_epoch;
             request->backfill_class         = backfill_class;
+            request->admitted_flag.store(true, std::memory_order_release);
             slots_[lane]                    = request;
             invalidate_lane_plans(lane);
 
@@ -2379,6 +2935,10 @@ private:
             const PrefillStepResult first = instance_.program->start_prefill_lane(
                 lane, selected_prompt ? std::move(*selected_prompt) : std::move(request->prompt),
                 std::move(selected_plan), transient, /*defer_first_chunk=*/true);
+            instance_.program->control_bind_lane_session(
+                lane, request->session_id,
+                request->priority.load(std::memory_order_acquire),
+                request->submitted_epoch_ms);
             admit_trace_step("start prefill", request->id, start_started);
             if (!first.complete && !prefill_lanes_.contains(lane)) {
                 // A fully cached prompt can still defer its first-token step (DFlash
@@ -2451,6 +3011,7 @@ private:
     }
 
     struct ArrivalWaiter {
+        std::int32_t priority = 0;
         std::uint64_t order = 0;
         std::shared_ptr<Request> request;
         bool frozen        = false;
@@ -2498,8 +3059,9 @@ private:
         for (const auto& request : pending_snapshot()) {
             if (request == nullptr) { continue; }
             ArrivalWaiter waiter;
-            waiter.order   = request->id;
-            waiter.request = request;
+            waiter.priority = request->priority.load(std::memory_order_acquire);
+            waiter.order    = request->id;
+            waiter.request  = request;
             waiters.push_back(std::move(waiter));
         }
         if constexpr (kLaneFileSpill) {
@@ -2511,15 +3073,20 @@ private:
                 }
                 if (lane_file_op_inflight(lane)) { continue; }
                 ArrivalWaiter waiter;
-                waiter.order   = request->id;
-                waiter.request = request;
-                waiter.frozen  = true;
-                waiter.lane    = lane;
+                waiter.priority = request->priority.load(std::memory_order_acquire);
+                waiter.order    = request->id;
+                waiter.request  = request;
+                waiter.frozen   = true;
+                waiter.lane     = lane;
                 waiters.push_back(std::move(waiter));
             }
         }
         std::stable_sort(waiters.begin(), waiters.end(),
-                         [](const ArrivalWaiter& a, const ArrivalWaiter& b) { return a.order < b.order; });
+                         [](const ArrivalWaiter& a, const ArrivalWaiter& b) {
+                             return control::priority_arrival_before(
+                                 control::PriorityArrivalKey{a.priority, a.order},
+                                 control::PriorityArrivalKey{b.priority, b.order});
+                         });
     }
 
     /// The file snapshot fits in free pages. A miss leaves the file where it is.
@@ -2695,7 +3262,7 @@ private:
                     any_coalescing = true;
                     probe          = WaiterProbe::Miss;
                 }
-                arrival.push_back(waiter.order);
+                arrival.push_back(static_cast<std::uint64_t>(i));
                 fits.push_back(probe == WaiterProbe::Hit ? std::uint8_t{1} : std::uint8_t{0});
                 if (probe != WaiterProbe::Hit) { continue; }
                 const std::size_t chosen = first_fitting_arrival(
@@ -3182,6 +3749,11 @@ private:
             accepted[row]       = decision.accepted_tokens;
             terminal[row]       = decision.finished() ? 1 : 0;
             finish_reasons[row] = decision.finish_reason;
+            if (request->pending_terminal_park.active && !terminal[row]) {
+                (void)request->output.preview_terminal(FinishReason::Cancelled);
+                terminal[row]       = 1;
+                finish_reasons[row] = FinishReason::Cancelled;
+            }
         }
 
         seg_timer_.preview += std::chrono::duration<double>(Clock::now() - t_preview).count();
@@ -3204,6 +3776,8 @@ private:
                 note_lora_version(*request);
                 request->generated.insert(request->generated.end(), row_tokens.begin(),
                                           row_tokens.end());
+                request->generated_count.store(static_cast<std::uint32_t>(request->generated.size()),
+                                               std::memory_order_release);
                 // A route without probabilities contributes NaN rather than nothing,
                 // so the two vectors stay the same length and a client reading them
                 // together cannot silently pair a token with another token's number.
@@ -3231,8 +3805,32 @@ private:
                 std::fprintf(stderr, "round-trace: decode-commit lane=%u tokens=%u\n", lane, accepted[row]);
             }
             if (terminal[row]) {
+                auto park_info = request->pending_terminal_park;
+                request->pending_terminal_park.active = false;
+                request->pending_terminal_park.promise.reset();
                 complete_success(request, finish_reasons[row]);
                 remove_completed_slot(lane);
+                if (park_info.active && park_info.promise) {
+                    try {
+                        const auto fam_target = to_family_tier_target(park_info.target);
+                        const auto prog_res   = instance_.program->control_park_lane(
+                            lane, request->session_id, fam_target,
+                            request->priority.load(std::memory_order_acquire), epoch_ms_now());
+                        control::SessionActionResult out;
+                        out.http_status = prog_res.http_status;
+                        out.ok          = prog_res.ok;
+                        out.error       = prog_res.error;
+                        out.error_code  = prog_res.error_code;
+                        if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
+                        park_info.promise->set_value(std::move(out));
+                    } catch (...) {
+                        try {
+                            park_info.promise->set_exception(std::current_exception());
+                        } catch (...) {}
+                    }
+                    invalidate_lane_plans(lane);
+                    pages_released_ = true;
+                }
             }
         }
         seg_timer_.append += std::chrono::duration<double>(Clock::now() - t_append).count();
@@ -4478,6 +5076,7 @@ private:
     // Declared before anything that holds a Request: a request's reserved places go back into it.
     std::size_t outstanding_       = 0;
     std::deque<std::shared_ptr<Request>> pending_;
+    std::unordered_map<std::uint64_t, std::shared_ptr<Request>> live_requests_;
     std::uint64_t next_request_id_ = 1;
     std::vector<std::shared_ptr<Request>> slots_;
     // Multi-prompt prefill (#80): several prompts can be staged at once and share a round.

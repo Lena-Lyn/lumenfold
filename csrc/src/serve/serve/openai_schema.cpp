@@ -830,10 +830,30 @@ std::string parse_json_response_format(const OJson& format, const std::string& p
     return spec["schema"].dump();
 }
 
+void parse_control_fields(const OJson& body, GenerationRequest& out) {
+    if (auto prio = get_int(body, "priority")) { out.priority = *prio; }
+    if (body.contains("session_id") && !body.at("session_id").is_null()) {
+        if (!body.at("session_id").is_string()) {
+            bad_request("session_id must be a string", "session_id");
+        }
+        std::string sid = body.at("session_id").get<std::string>();
+        if (sid.empty() || sid.size() > 128) {
+            bad_request("session_id must be 1 to 128 characters", "session_id");
+        }
+        for (const unsigned char ch : sid) {
+            if (ch < 0x21 || ch > 0x7e || ch == '/') {
+                bad_request("session_id must be visible ASCII without '/'", "session_id");
+            }
+        }
+        out.session_id = std::move(sid);
+    }
+}
+
 GenerationRequest parse_chat_completion_request(const OJson& body, const RequestLimits& limits) {
     require_object(body);
     GenerationRequest out;
     parse_output_features(body, out);
+    parse_control_fields(body, out);
     out.parallel_decoding = get_bool(body, "parallel_decoding", false);
     if (out.parallel_decoding && (!body.contains("response_format") ||
         !body["response_format"].is_object() || body["response_format"].value("type", "") != "json_schema")) {
@@ -1155,6 +1175,7 @@ GenerationRequest parse_completion_request(const OJson& body, const RequestLimit
     reject_unsupported_completion_features(body);
 
     GenerationRequest out;
+    parse_control_fields(body, out);
     if (!body.contains("model") || !body.at("model").is_string() ||
         body.at("model").get<std::string>().empty()) {
         bad_request("missing required field: model", "model");

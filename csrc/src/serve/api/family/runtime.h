@@ -58,6 +58,59 @@ struct GraphExecutionProfile {
     std::uint32_t topology_class = 0;
 };
 
+enum class ControlTierTarget : std::uint8_t {
+    Host,
+    Disk,
+    Vram,
+    All,
+};
+
+struct ControlHostDiskTelemetry {
+    std::uint32_t kv_page_size = 0;
+    std::uint64_t kv_capacity_tokens = 0;
+    std::uint64_t kv_used_tokens = 0;
+    std::uint64_t kv_free_tokens = 0;
+    std::uint64_t vram_free_bytes = 0;
+    std::uint64_t vram_total_bytes = 0;
+
+    bool host_enabled = false;
+    std::uint64_t host_capacity_bytes = 0;
+    std::uint64_t host_used_bytes = 0;
+    std::uint64_t host_entries = 0;
+    std::uint64_t host_offloads = 0;
+    std::uint64_t host_restores = 0;
+
+    bool disk_enabled = false;
+    std::uint64_t disk_capacity_bytes = 0;
+    std::uint64_t disk_used_bytes = 0;
+    std::uint64_t disk_entries = 0;
+    std::uint64_t disk_spills = 0;
+    std::uint64_t disk_restores = 0;
+
+    std::uint32_t max_num_seqs = 0;
+    std::uint64_t max_model_len = 0;
+};
+
+struct ControlProgramSession {
+    std::string session_id;
+    std::string state; // "retained_vram" | "parked_host" | "parked_disk"
+    std::uint32_t token_count = 0;
+    std::uint64_t vram_bytes = 0;
+    std::uint64_t host_bytes = 0;
+    std::uint64_t disk_bytes = 0;
+    std::int64_t last_active_ms = 0;
+    std::int32_t priority = 0;
+    std::optional<std::uint32_t> vram_lane;
+};
+
+struct ControlProgramResult {
+    int http_status = 200;
+    bool ok = true;
+    std::string error;
+    std::string error_code;
+    std::optional<ControlProgramSession> session;
+};
+
 namespace detail {
 template <class Variant>
 struct SequencePlanImpl;
@@ -344,6 +397,26 @@ public:
                                                                      std::span<const runtime::RoundBudget> budgets,
                                                                      std::uint32_t window);
     [[nodiscard]] void* pipeline_draft_import_buffer() const noexcept;
+
+    [[nodiscard]] ControlHostDiskTelemetry control_telemetry() noexcept;
+    [[nodiscard]] std::vector<ControlProgramSession> control_sessions() noexcept;
+    void control_bind_lane_session(std::uint32_t lane, std::string session_id,
+                                   std::int32_t priority, std::int64_t last_active_ms) noexcept;
+    void control_update_session_priority(const std::string& session_id,
+                                         std::int32_t priority) noexcept;
+    [[nodiscard]] bool control_needs_terminal_dflash_sync(std::uint32_t lane) const noexcept;
+    [[nodiscard]] ControlProgramResult control_park_lane(std::uint32_t lane,
+                                                         const std::string& session_id,
+                                                         ControlTierTarget target,
+                                                         std::int32_t priority,
+                                                         std::int64_t last_active_ms);
+    [[nodiscard]] ControlProgramResult control_park_session(const std::string& session_id,
+                                                            ControlTierTarget target);
+    [[nodiscard]] bool control_can_thaw_vram(const std::string& session_id) noexcept;
+    [[nodiscard]] ControlProgramResult control_thaw_session(const std::string& session_id,
+                                                            ControlTierTarget target);
+    [[nodiscard]] ControlProgramResult control_evict_session(const std::string& session_id,
+                                                             ControlTierTarget tier);
 
 
 private:

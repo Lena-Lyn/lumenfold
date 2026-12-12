@@ -62,6 +62,8 @@ struct ParkedImageEncode {
     sinfer::RequestOptions options;
     std::shared_ptr<void> adapter;
     int attempts = 0;
+    std::int32_t priority = 0;
+    std::string session_id;
 };
 
 struct RequestLifetime {
@@ -570,6 +572,8 @@ sinfer::GenerationResult wait_for_image_encode(sinfer::Engine& engine, PreparedR
             pace_image_encode_wait(prepared.lifetime->deadline, cancellation, attempt);
             sinfer::PreparedPrompt again = engine.continue_prompt(parked->prompt);
             sinfer::RequestOptions options = parked->options;
+            sinfer::runtime::control::ScopedSubmitControl submit_ctrl{
+                {parked->priority, parked->session_id}};
             prepared.generation            = engine.submit(std::move(again), std::move(options),
                                                            prepared.lifetime->deadline, parked->adapter);
             prepared.sampling              = prepared.generation.resolved_sampling();
@@ -974,6 +978,10 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
         // and unload. The engine owns this lease through completion or cancellation.
         auto adapter = lora_slots_.acquire(request.lora_adapter, prepared.lifetime->deadline, is_cancelled);
         request_options.execution.lora_slot = adapter.slot;
+        if (request.disable_prefix_cache) {
+            request_options.execution.allow_prefix_reuse = false;
+            request_options.execution.cache_prompt       = false;
+        }
         const auto acquisition_started = Clock::now();
         // Explicit tokens and raw text do not need structured message preparation.
         std::optional<sinfer::PromptInput> input;
@@ -1132,9 +1140,11 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
             continuation->prompt  = engine_->continue_prompt(prompt); // a copy: the submit takes `prompt`
             continuation->options = request_options;
             continuation->options.stop.thinking_guard = {};
-            continuation->adapter   = adapter.lifetime;
-            continuation->guard     = guard;
-            prepared.thinking_guard = std::move(continuation);
+            continuation->adapter    = adapter.lifetime;
+            continuation->guard      = guard;
+            continuation->priority   = request.priority;
+            continuation->session_id = request.session_id;
+            prepared.thinking_guard  = std::move(continuation);
         }
         if (prompt.summary().has_media &&
             prompt.summary().prompt_tokens <= engine_->options().max_context) {
@@ -1142,13 +1152,19 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
             // without turning the image into a text completion or closing the HTTP request.
             // A prompt already over the context is left for submit to refuse in its own words.
             auto parked      = std::make_shared<ParkedImageEncode>();
-            parked->prompt   = engine_->continue_prompt(prompt);
-            parked->options  = request_options;
-            parked->adapter  = adapter.lifetime;
+            parked->prompt     = engine_->continue_prompt(prompt);
+            parked->options    = request_options;
+            parked->adapter    = adapter.lifetime;
+            parked->priority   = request.priority;
+            parked->session_id = request.session_id;
             prepared.lifetime->parked_image = std::move(parked);
         }
-        prepared.generation = engine_->submit(std::move(prompt), std::move(request_options),
-                                              prepared.lifetime->deadline, std::move(adapter.lifetime));
+        {
+            sinfer::runtime::control::ScopedSubmitControl submit_ctrl{
+                {request.priority, request.session_id}};
+            prepared.generation = engine_->submit(std::move(prompt), std::move(request_options),
+                                                  prepared.lifetime->deadline, std::move(adapter.lifetime));
+        }
         prepared.sampling   = prepared.generation.resolved_sampling();
     } catch (const ApiException&) { throw; } catch (const sinfer::RequestError& exception) {
         throw_request_error(exception);
@@ -1573,6 +1589,8 @@ void GenerationService::answer_after_thinking_guard(PreparedRequest& prepared, s
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(prepared.output_budget - used);
     sinfer::GenerationHandle answer;
     try {
+        sinfer::runtime::control::ScopedSubmitControl submit_ctrl{
+            {context->priority, context->session_id}};
         answer = engine_->submit(engine_->continue_answer(context->prompt, tokens), std::move(options),
                                  Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms),
                                  context->adapter);
@@ -2811,8 +2829,9 @@ std::size_t GenerationService::resumable_requests() const {
 void GenerationService::warmup() {
     try {
         GenerationRequest request;
-        request.max_tokens     = 4;
-        request.max_tokens_set = true;
+        request.max_tokens           = 4;
+        request.max_tokens_set       = true;
+        request.disable_prefix_cache = true;
         // A base model would refuse the chat shape, so warm it the way it will be asked.
         if (!engine_->supports_chat()) {
             request.raw_prompt = "hi";

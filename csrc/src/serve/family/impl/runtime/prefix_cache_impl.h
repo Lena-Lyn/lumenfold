@@ -159,14 +159,34 @@ void upload_prefix_state(std::span<const std::span<std::byte>> image,
 } // namespace
 
 void ProgramImplCore::archive_sequence(const SequenceState& sequence) {
-    if (sequence.target_only || !sequence.retained || !sequence.cacheable || !sequence.kv || sequence.ledger.empty()) { return; }
+    archive_sequence_impl(sequence, false, nullptr);
+}
+
+void ProgramImplCore::archive_sequence_impl(const SequenceState& sequence, bool control_force,
+                                            std::shared_ptr<ArchivedSequence>* created_out) {
+    if (created_out != nullptr) { created_out->reset(); }
+    if (sequence.target_only || (!control_force && (!sequence.retained || !sequence.cacheable)) ||
+        !sequence.kv || sequence.ledger.empty()) {
+        return;
+    }
     // Computed under adapter bytes its slot no longer holds: nothing may reuse it.
     if (!adapter_kv_current(sequence.prefix_identity)) { return; }
     if (host_tier) {
         poll_host_copies();
         drain_host_losses();
         // The host tier may hold it already (a background copy of the finished turn).
-        if (!lane_has_current_snapshot(sequence.lane)) { (void)snapshot_lane(sequence.lane, 2); }
+        if (!lane_has_current_snapshot(sequence.lane)) {
+            const int reason = control_force ? HostTier::kCopyControlHost : 2;
+            if (!snapshot_lane(sequence.lane, reason, /*skip_disk=*/control_force,
+                               /*control_force=*/control_force)) {
+                return;
+            }
+        }
+        if (created_out != nullptr && host_tier_state &&
+            sequence.lane < host_tier_state->lane_snapshot.size()) {
+            *created_out = std::const_pointer_cast<ArchivedSequence>(
+                host_tier_state->lane_snapshot[sequence.lane].lock());
+        }
         return;
     }
     try {
@@ -246,6 +266,10 @@ void ProgramImplCore::archive_sequence(const SequenceState& sequence) {
         admit_trace_step("archive: allocate image", sequence.lane, step_started);
         step_started = std::chrono::steady_clock::now();
         image->state.copy_metadata(sequence);
+        if (control_force && image->state.ledger.size() > image->state.execution_frontier) {
+            image->state.ledger.resize(image->state.execution_frontier);
+            image->state.ledger_frontier = image->state.execution_frontier;
+        }
         if (!checkpoint) { image->state.rewrite_checkpoint = {}; }
         std::byte* cursor = image->storage.data;
         const auto take = [&](std::size_t size) {
@@ -289,12 +313,20 @@ void ProgramImplCore::archive_sequence(const SequenceState& sequence) {
         }
         // A page-locked image needs no wait: the stream orders its copies before the lane's next
         // round overwrites the state, and before any restore reads them. A heap image has been
-        // copied by now; the fence makes sure of it before the block can be freed.
-        if (!image->storage.pinned) { CUDA_CHECK(cudaStreamSynchronize(device.stream)); }
+        // copied by now; the fence makes sure of it before the block can be freed. Explicit control
+        // park always waits so VRAM can be reclaimed immediately on the CPU side.
+        if (!image->storage.pinned || control_force) {
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        }
         admit_trace_step("archive: copy image", sequence.lane, step_started);
         step_started = std::chrono::steady_clock::now();
-        if (archived_prefixes.insert(image->state.ledger, boundaries, image, bytes)) { ++host_archived; }
-        else { ++host_refused; }
+        if (archived_prefixes.insert(image->state.ledger, boundaries, image, bytes)) {
+            ++host_archived;
+            record_control_archive(image, control_force);
+            if (created_out != nullptr) { *created_out = image; }
+        } else {
+            ++host_refused;
+        }
         admit_trace_step("archive: index image", sequence.lane, step_started);
     } catch (const std::bad_alloc&) {
         // Retention is opportunistic. An unavailable host allocation must not

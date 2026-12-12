@@ -318,6 +318,9 @@ struct SequenceState {
     /// DSpark targets only (dspark_round.h): this request's draft acceptance by content kind; reset at every request
     /// start, never copied with the metadata. Every other target leaves it untouched.
     family::DSparkLaneStats dspark_stats{};
+    std::string session_id;
+    std::int32_t session_priority = 0;
+    std::int64_t last_active_ms = 0;
     void copy_metadata(const SequenceState& source) {
         execution_frontier = source.execution_frontier; ledger_frontier = source.ledger_frontier;
         ledger = source.ledger; cached_scores = source.cached_scores;
@@ -328,6 +331,9 @@ struct SequenceState {
         tail_hidden_valid = source.tail_hidden_valid; retained = source.retained;
         cacheable = source.cacheable; target_only = source.target_only;
         rewrite_checkpoint = source.rewrite_checkpoint;
+        session_id = source.session_id;
+        session_priority = source.session_priority;
+        last_active_ms = source.last_active_ms;
     }
 };
 
@@ -922,7 +928,7 @@ public:
     void background_offload() noexcept;
     [[nodiscard]] bool has_pending_background_offload() const noexcept;
     /// Copies a retained lane's conversation to the host tier; false when it did not fit.
-    bool snapshot_lane(std::uint32_t lane, int reason);
+    bool snapshot_lane(std::uint32_t lane, int reason, bool skip_disk = false, bool control_force = false);
     bool snapshot_shared_prefix(const std::shared_ptr<SharedPrefix>& entry);
     bool snapshot_sequence_to_host(
         const SequenceState& seq_state, std::span<const std::int32_t> text_ids,
@@ -931,21 +937,56 @@ public:
         bool has_checkpoint, std::uint32_t checkpoint_frontier,
         std::span<const KvWindowSlot> ckpt_window_slots, std::span<const Tensor> state_saved,
         std::uint32_t copy_lane, int reason, kvkeys::BoundaryKind boundary_kind,
-        std::uint64_t shared_hash, std::shared_ptr<const SharedPrefix> shared_pin = {});
+        std::uint64_t shared_hash, std::shared_ptr<const SharedPrefix> shared_pin = {},
+        bool skip_disk = false, bool control_force = false);
     [[nodiscard]] bool lane_has_current_snapshot(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool has_host_snapshot(const ArchivedSequence& image) noexcept;
     void restore_host_snapshot(SequenceState& sequence, const RequestPlanImpl& plan);
     /// The compute stream waits for a copy still reading or writing this lane's pages or state.
     void fence_lane_copies(std::uint32_t lane) noexcept;
+    void finish_lane_host_copies(std::uint32_t lane) noexcept;
     void poll_host_copies() noexcept;
     void flush_pending_disk_erases() noexcept;
     void drain_host_losses();
     [[nodiscard]] bool wait_for_host_room(std::chrono::steady_clock::time_point deadline) noexcept;
     [[nodiscard]] std::shared_ptr<family::detail::HostKvPool::Lease> lease_host_snapshot(const ArchivedSequence& image);
+    struct ControlSessionRecord {
+        std::string session_id;
+        std::int32_t priority = 0;
+        std::int64_t last_active_ms = 0;
+        std::shared_ptr<ArchivedSequence> pinned_archive;
+        std::weak_ptr<ArchivedSequence> weak_archive;
+    };
+    std::unordered_map<std::string, ControlSessionRecord> control_sessions_map;
+    void record_control_archive(const std::shared_ptr<ArchivedSequence>& image, bool pin_archive);
+    [[nodiscard]] std::shared_ptr<ArchivedSequence> find_control_archive(const std::string& session_id) noexcept;
+    void archive_sequence_impl(const SequenceState& sequence, bool control_force,
+                               std::shared_ptr<ArchivedSequence>* created_out = nullptr);
+    [[nodiscard]] std::uint64_t lane_vram_bytes(std::uint32_t lane) const noexcept;
+    [[nodiscard]] family::ControlHostDiskTelemetry control_telemetry() noexcept;
+    [[nodiscard]] std::vector<family::ControlProgramSession> control_sessions() noexcept;
+    void control_bind_lane_session(std::uint32_t lane, std::string session_id,
+                                   std::int32_t priority, std::int64_t last_active_ms) noexcept;
+    void control_update_session_priority(const std::string& session_id,
+                                         std::int32_t priority) noexcept;
+    [[nodiscard]] bool control_needs_terminal_dflash_sync(std::uint32_t lane) const noexcept;
+    [[nodiscard]] family::ControlProgramResult control_park_lane(std::uint32_t lane,
+                                                                 const std::string& session_id,
+                                                                 family::ControlTierTarget target,
+                                                                 std::int32_t priority,
+                                                                 std::int64_t last_active_ms);
+    [[nodiscard]] family::ControlProgramResult control_park_session(const std::string& session_id,
+                                                                    family::ControlTierTarget target);
+    [[nodiscard]] bool control_can_thaw_vram(const std::string& session_id) noexcept;
+    [[nodiscard]] family::ControlProgramResult control_thaw_session(const std::string& session_id,
+                                                                    family::ControlTierTarget target);
+    [[nodiscard]] family::ControlProgramResult control_evict_session(const std::string& session_id,
+                                                                     family::ControlTierTarget tier);
     /// Prompt tokens requests reused, by where they came from (HostKvStats).
     std::uint64_t reuse_tokens_gpu = 0, reuse_tokens_shared = 0, reuse_tokens_host = 0;
     std::uint64_t reuse_requests_gpu = 0, reuse_requests_shared = 0, reuse_requests_host = 0, reuse_requests_none = 0;
     std::uint64_t host_dropped_lanes = 0, host_archived = 0, host_refused = 0, host_superseded = 0;
+    std::uint64_t legacy_restores = 0;
     std::unordered_map<const GpuPrefixKey*, std::shared_ptr<GpuPrefix>> gpu_prefixes;
     void prune_gpu_prefixes();
     void capture_gpu_prefix(SequenceState& sequence, const std::shared_ptr<const GpuPrefixKey>& key,
@@ -1237,10 +1278,11 @@ struct ProgramImplCore::HostTier {
     std::size_t block_bytes = 0;
     /// Byte offset of each plane's 16 pages inside a chunk block.
     std::vector<std::size_t> text_offset, backend_offset;
-    static constexpr int kCopyBackground = 0;
-    static constexpr int kCopySpill      = 1;
-    static constexpr int kCopyTakeover   = 2;
-    static constexpr int kCopyRestore    = 3;
+    static constexpr int kCopyBackground  = 0;
+    static constexpr int kCopySpill       = 1;
+    static constexpr int kCopyTakeover    = 2;
+    static constexpr int kCopyRestore     = 3;
+    static constexpr int kCopyControlHost = 4;
     struct SharedCopyPin {
         std::shared_ptr<const SharedPrefix> entry;
         SharedCopyPin() noexcept = default;
@@ -1284,6 +1326,7 @@ struct ProgramImplCore::HostTier {
         std::uint64_t bytes = 0;
         std::weak_ptr<const ArchivedSequence> archived;
         SharedCopyPin shared_pin;
+        bool skip_disk = false;
     };
     struct DiskPut {
         kvtier::Ticket ticket = 0;
@@ -1309,6 +1352,7 @@ struct ProgramImplCore::HostTier {
     std::uint64_t clock = 0;
     std::vector<cudaEvent_t> spare_events;
     std::uint64_t spills = 0, spills_free = 0, offloads = 0, restores = 0, restored_tokens = 0;
+    std::uint64_t disk_spills = 0, disk_restores = 0;
     std::uint64_t offload_bytes = 0, restore_bytes = 0;
     LatencyHistogram offload_ms, restore_ms;
     struct ActiveSpill;

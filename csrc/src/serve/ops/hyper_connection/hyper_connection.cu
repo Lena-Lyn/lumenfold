@@ -15,12 +15,15 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace sinfer::ops {
 namespace {
@@ -1457,6 +1460,8 @@ void require_geometry(std::int32_t streams, std::int32_t hidden, std::int32_t lo
     }
 }
 
+void prewarm_hc_fused_device();
+
 } // namespace
 
 std::size_t hyper_connection_mix_workspace_capacity_bytes(std::int32_t streams,
@@ -1521,6 +1526,10 @@ std::size_t hyper_connection_mix_workspace_capacity_bytes(std::int32_t streams,
     }
     if (max_tokens > kW8DirectTokens || low_rank > 2 * kW8SliceK) {
         bytes += round_256(width * static_cast<std::size_t>(low_rank) * 2) + 256;
+    }
+    if (streams == 4 && hidden == 2048 && low_rank == 256 && min_tokens <= 8 && max_tokens >= 2) {
+        // Pre-warm fused device sync/attributes outside graph capture when sizing decode capacity.
+        prewarm_hc_fused_device();
     }
     return bytes;
 }
@@ -2741,6 +2750,836 @@ void launch_w8_decode_mix(const HyperConnectionWeights& weights, const Tensor& n
     }
 }
 
+// Single-kernel queue-based fused Hyper-Connection (Basalt hc_fused_a3b style, zero grid.sync())
+// for Qwen4-35B-A3B geometry (`streams=4, hidden=2048, low_rank=256, T=2..8`) with W8G32_F16S
+// weights (`T=1` stays on high-occupancy `w8_down_silu_t1_pair` + `w8_up_finish_decode`).
+// Overlaps half-stream down/inject projections and up-slice staging across all SMs,
+// keeping exact 8-bit W8G32 precision and CUDA-Graph-safe self-resetting L2 sync counters.
+constexpr int kHcFusedN      = 2048;
+constexpr int kHcFusedHC     = 4;
+constexpr int kHcFusedD      = kHcFusedN * kHcFusedHC;
+constexpr int kHcFusedLR     = 256;
+constexpr int kHcFusedCnHS   = 2 * kHcFusedHC;             // 8 half-streams
+constexpr int kHcFusedCnW    = kHcFusedN / 2;              // 1024 elements per half-stream
+constexpr int kHcFusedCnRG   = 32;                         // down rows per item
+constexpr int kHcFusedCnG    = kHcFusedLR / kHcFusedCnRG;  // 8 row groups
+constexpr int kHcFusedCnDown = kHcFusedCnG * kHcFusedCnHS; // 64 w_down items
+constexpr int kHcFusedCnInj  = kHcFusedCnHS;               // 8 w_inject items
+constexpr int kHcFusedMinNu  = kHcFusedN / 32;             // 64 min up slices (<= 32 cols/slice)
+constexpr int kHcFusedMaxNu  = kHcFusedN / 16;             // 128 max up slices
+constexpr int kHcFusedSlots  = 64;
+
+struct alignas(256) HcFusedCtr {
+    unsigned v;
+    unsigned pad[63];
+};
+struct HcFusedSync {
+    HcFusedCtr q;
+    HcFusedCtr down;
+    HcFusedCtr exit;
+};
+static_assert(sizeof(HcFusedSync) == 768);
+
+struct HcFusedParams {
+    const __nv_bfloat16* residual; // No __restrict__: may alias residual_out in combine_and_mix.
+    __nv_bfloat16* residual_out;   // No __restrict__: may alias residual in combine_and_mix.
+    const __nv_bfloat16* __restrict__ combine_block_output;
+    const float* __restrict__ combine_extra;
+    const float* __restrict__ combine_inject;
+    const float* __restrict__ gamma;
+    const std::uint8_t* __restrict__ down_codes;
+    const std::uint8_t* __restrict__ down_scales;
+    const std::uint8_t* __restrict__ up_codes;
+    const std::uint8_t* __restrict__ up_scales;
+    const __nv_bfloat16* __restrict__ inject_weight;
+    float* __restrict__ cnp;
+    float* __restrict__ cnp_inj;
+    float* __restrict__ cns;
+    __nv_bfloat16* __restrict__ mixed;
+    float* __restrict__ inject_out;
+    HcFusedSync* __restrict__ sync;
+    float eps;
+    int tokens;
+    int nb;
+    int nu;
+};
+
+template <int kMaxT>
+union HcFusedSmem {
+    static_assert(kMaxT == 4 || kMaxT == 8);
+    static constexpr int kXStride  = kHcFusedCnW + 8;
+    static constexpr int kLoStride = kHcFusedLR + 8;
+    struct {
+        alignas(16) std::uint8_t codes[kHcFusedCnRG * kHcFusedCnW];
+        alignas(16) std::uint16_t scales[kHcFusedCnRG * (kHcFusedCnW / 32)];
+        alignas(16) __nv_bfloat16 x_bf16[kMaxT * kXStride];
+        float ssp[kMaxT * 8];
+    } down;
+    struct {
+        alignas(16) __nv_bfloat16 w[kHcFusedHC * kHcFusedCnW];
+        alignas(16) float x_f32[kMaxT * kHcFusedCnW];
+        float ssp[kMaxT * 8];
+        float inj_half[kHcFusedHC][2][kMaxT];
+    } inj;
+    struct {
+        float red[2][4][16][9];
+    } red;
+    struct {
+        alignas(16) std::uint8_t codes[kHcFusedHC * 32 * kHcFusedLR];
+        alignas(16) std::uint16_t scales[kHcFusedHC * 32 * (kHcFusedLR / 32)];
+        alignas(16) float gamma[kHcFusedHC][32];
+        alignas(16) __nv_bfloat16 rp[kMaxT * kHcFusedHC * 32];
+        alignas(16) float px[kMaxT * kHcFusedHC * 32];
+        float rs[kMaxT][kHcFusedHC];
+        alignas(16) __nv_bfloat16 lo[kMaxT * kLoStride];
+        alignas(16) __nv_bfloat16 logits[kHcFusedHC][kMaxT][32];
+        alignas(16) __nv_bfloat16 mixed[kMaxT * 32];
+    } up;
+};
+
+__device__ __forceinline__ unsigned hc_ld_acquire_u32(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void hc_cta_signal_u32(unsigned* ctr, int tid) {
+    __syncthreads();
+    if (tid == 0) {
+        asm volatile("red.release.gpu.global.add.u32 [%0], 1;" : : "l"(ctr) : "memory");
+    }
+}
+
+__device__ __forceinline__ void hc_up_slice(int u, int nu, int& c0, int& nc) {
+    constexpr int kChunks8 = kHcFusedN / 8;
+    c0                     = (u * kChunks8 / nu) * 8;
+    const int c1           = ((u + 1) * kChunks8 / nu) * 8;
+    nc                     = c1 - c0;
+}
+
+__device__ __forceinline__ uint2 hc_load_rp4(const __nv_bfloat16* res_ptr,
+                                             const __nv_bfloat16* bo_ptr, const float* extra_ptr,
+                                             float combine_w, bool do_combine) {
+    const uint2 rv = *reinterpret_cast<const uint2*>(res_ptr);
+    if (!do_combine) { return rv; }
+    const uint2 bv = *reinterpret_cast<const uint2*>(bo_ptr);
+    float4 ex{};
+    if (extra_ptr != nullptr) { ex = *reinterpret_cast<const float4*>(extra_ptr); }
+    const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
+    const auto* bp  = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    const float2 r0 = __bfloat1622float2(rp[0]);
+    const float2 r1 = __bfloat1622float2(rp[1]);
+    const float2 b0 = __bfloat1622float2(bp[0]);
+    const float2 b1 = __bfloat1622float2(bp[1]);
+    const float e0  = extra_ptr != nullptr ? b0.x + ex.x : b0.x;
+    const float e1  = extra_ptr != nullptr ? b0.y + ex.y : b0.y;
+    const float e2  = extra_ptr != nullptr ? b1.x + ex.z : b1.x;
+    const float e3  = extra_ptr != nullptr ? b1.y + ex.w : b1.y;
+    uint2 out;
+    auto* op = reinterpret_cast<__nv_bfloat162*>(&out);
+    op[0]    = __floats2bfloat162_rn(r0.x + combine_w * e0, r0.y + combine_w * e1);
+    op[1]    = __floats2bfloat162_rn(r1.x + combine_w * e2, r1.y + combine_w * e3);
+    return out;
+}
+
+template <int kMaxT>
+__device__ __forceinline__ void hc_issue_down_weights(const HcFusedParams& p, int d, int tid,
+                                                      HcFusedSmem<kMaxT>& sh) {
+    const int g    = d >> 3;
+    const int hs   = d & 7;
+    const int row0 = g * kHcFusedCnRG;
+    const int col0 = hs * kHcFusedCnW;
+#pragma unroll
+    for (int iter = 0; iter < (kHcFusedCnRG * (kHcFusedCnW / 16)) / kThreads; ++iter) {
+        const int item  = tid + iter * kThreads;
+        const int r     = item >> 6;
+        const int chunk = item & 63;
+        const int dst_c = chunk ^ (r & 7);
+        cp_async<16, Cache::cg>(&sh.down.codes[r * kHcFusedCnW + dst_c * 16],
+                                p.down_codes +
+                                    static_cast<std::int64_t>(row0 + r) * kHcFusedD + col0 +
+                                    chunk * 16);
+    }
+    if (tid < kHcFusedCnRG * (kHcFusedCnW / 32 / 8)) {
+        const int r   = tid >> 2;
+        const int sc4 = tid & 3;
+        cp_async<16, Cache::ca>(&sh.down.scales[r * (kHcFusedCnW / 32) + sc4 * 8],
+                                p.down_scales +
+                                    (static_cast<std::int64_t>(row0 + r) * (kHcFusedD / 32) +
+                                     hs * (kHcFusedCnW / 32) + sc4 * 8) *
+                                        2);
+    }
+}
+
+template <int kMaxT>
+__device__ __forceinline__ void hc_issue_inj_weights(const HcFusedParams& p, int hs, int tid,
+                                                     HcFusedSmem<kMaxT>& sh) {
+    const int col0 = hs * kHcFusedCnW;
+#pragma unroll
+    for (int iter = 0; iter < (kHcFusedHC * (kHcFusedCnW / 8)) / kThreads; ++iter) {
+        const int item  = tid + iter * kThreads;
+        const int row   = item >> 7;
+        const int chunk = item & 127;
+        cp_async<16, Cache::cg>(&sh.inj.w[row * kHcFusedCnW + chunk * 8],
+                                p.inject_weight +
+                                    static_cast<std::int64_t>(row) * kHcFusedD + col0 + chunk * 8);
+    }
+}
+
+template <int kMaxT>
+__device__ __forceinline__ void hc_issue_up_weights(const HcFusedParams& p, int u, int nu, int tid,
+                                                    HcFusedSmem<kMaxT>& sh) {
+    int c0 = 0, nc = 0;
+    hc_up_slice(u, nu, c0, nc);
+    const int total_chunks = kHcFusedHC * nc * (kHcFusedLR / 16);
+    for (int item = tid; item < total_chunks; item += kThreads) {
+        const int r     = item >> 4;
+        const int chunk = item & 15;
+        const int s     = r / nc;
+        const int dd    = r - s * nc;
+        const int dst_c = chunk ^ (dd & 7);
+        cp_async<16, Cache::cg>(&sh.up.codes[r * kHcFusedLR + dst_c * 16],
+                                p.up_codes +
+                                    static_cast<std::int64_t>(s * kHcFusedN + c0 + dd) *
+                                        kHcFusedLR +
+                                    chunk * 16);
+    }
+    if (tid < kHcFusedHC * nc) {
+        const int s  = tid / nc;
+        const int dd = tid - s * nc;
+        cp_async<16, Cache::ca>(&sh.up.scales[tid * (kHcFusedLR / 32)],
+                                p.up_scales +
+                                    static_cast<std::int64_t>(s * kHcFusedN + c0 + dd) *
+                                        (kHcFusedLR / 32) * 2);
+        sh.up.gamma[s][dd] = __ldg(p.gamma + static_cast<std::int64_t>(s) * kHcFusedN + c0 + dd);
+    }
+}
+
+template <int kMaxT, bool kCombine, bool kAsFloat>
+__device__ __forceinline__ void hc_compute_cn_x(
+    const HcFusedParams& p, int hs, bool compute_ss, int tid, int warp, int lane,
+    typename std::conditional_t<kAsFloat, float, __nv_bfloat16>* x_dst, float* ssp_smem) {
+    constexpr int kXStride = kAsFloat ? kHcFusedCnW : HcFusedSmem<kMaxT>::kXStride;
+    const int c            = hs >> 1;
+    const int d_in_stream  = (hs & 1) * kHcFusedCnW + tid * 4;
+    const int col_in_res   = c * kHcFusedN + d_in_stream;
+    const float4 g4        = __ldg(reinterpret_cast<const float4*>(p.gamma + col_in_res));
+    uint2 rp[kMaxT];
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) {
+        if (t < p.tokens) {
+            const float cw             = kCombine ? p.combine_inject[t * kHcFusedHC + c] : 0.0F;
+            const __nv_bfloat16* res_t = p.residual + static_cast<std::int64_t>(t) * kHcFusedD + col_in_res;
+            const __nv_bfloat16* bo_t  = kCombine
+                                             ? (p.combine_block_output +
+                                                static_cast<std::int64_t>(t) * kHcFusedN + d_in_stream)
+                                             : nullptr;
+            const float* ex_t          = (kCombine && p.combine_extra != nullptr)
+                                             ? (p.combine_extra +
+                                                static_cast<std::int64_t>(t) * kHcFusedN + d_in_stream)
+                                             : nullptr;
+            rp[t]                      = hc_load_rp4(res_t, bo_t, ex_t, cw, kCombine);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) {
+        if (t < p.tokens) {
+            const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&rp[t]);
+            const float2 f0   = __bfloat1622float2(pairs[0]);
+            const float2 f1   = __bfloat1622float2(pairs[1]);
+            if (compute_ss) {
+                float sq = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+                warp_sum(sq);
+                if (lane == 0) { ssp_smem[t * 8 + warp] = sq; }
+            }
+            const float x0 = f0.x * g4.x;
+            const float x1 = f0.y * g4.y;
+            const float x2 = f1.x * g4.z;
+            const float x3 = f1.y * g4.w;
+            if constexpr (kAsFloat) {
+                *reinterpret_cast<float4*>(x_dst + t * kXStride + tid * 4) =
+                    make_float4(x0, x1, x2, x3);
+            } else {
+                uint2 x_out;
+                auto* op = reinterpret_cast<__nv_bfloat162*>(&x_out);
+                op[0]    = __floats2bfloat162_rn(x0, x1);
+                op[1]    = __floats2bfloat162_rn(x2, x3);
+                *reinterpret_cast<uint2*>(x_dst + t * kXStride + tid * 4) = x_out;
+            }
+        }
+    }
+}
+
+template <int kMaxT, bool kCombine>
+__device__ __forceinline__ void hc_run_down_item(const HcFusedParams& p, int d, int tid, int warp,
+                                                  int lane, HcFusedSmem<kMaxT>& sh) {
+    const int g             = d >> 3;
+    const int hs            = d & 7;
+    const int row0          = g * kHcFusedCnRG;
+    const bool compute_ss   = g == 0;
+    hc_compute_cn_x<kMaxT, kCombine, false>(p, hs, compute_ss, tid, warp, lane, sh.down.x_bf16,
+                                            sh.down.ssp);
+    cp_wait<0>();
+    __syncthreads();
+    if (compute_ss && tid < p.tokens) {
+        float ss = 0.0F;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { ss += sh.down.ssp[tid * 8 + w]; }
+        p.cns[tid * kHcFusedCnHS + hs] = ss;
+    }
+
+    const int gid    = lane >> 2;
+    const int lid    = lane & 3;
+    const int warp_m = warp >> 2;
+    const int warp_k = warp & 3;
+    const int r0     = warp_m * 16 + gid;
+    const int r1     = r0 + 8;
+    const int col2   = lid * 2;
+    const int t_b    = (lane & 7) < p.tokens ? (lane & 7) : 0;
+    const int k_base = warp_k * 256;
+    float acc[4]     = {};
+#pragma unroll
+    for (int sg = 0; sg < 8; ++sg) {
+        const int k32   = k_base + sg * 32;
+        const float sc0 = __half2float(__ushort_as_half(sh.down.scales[r0 * 32 + (k32 >> 5)]));
+        const float sc1 = __half2float(__ushort_as_half(sh.down.scales[r1 * 32 + (k32 >> 5)]));
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            const int chunk     = (k32 + kk) >> 4;
+            const int off0      = (chunk ^ (r0 & 7)) * 16 + col2;
+            const int off1      = (chunk ^ (r1 & 7)) * 16 + col2;
+            const unsigned a0   = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(&sh.down.codes[r0 * kHcFusedCnW + off0]),
+                sc0);
+            const unsigned a1   = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(&sh.down.codes[r1 * kHcFusedCnW + off1]),
+                sc1);
+            const unsigned a2   = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(&sh.down.codes[r0 * kHcFusedCnW + off0 + 8]),
+                sc0);
+            const unsigned a3   = detail::w8_small_t_bf16_pair_from_s8(
+                *reinterpret_cast<const std::uint16_t*>(&sh.down.codes[r1 * kHcFusedCnW + off1 + 8]),
+                sc1);
+            unsigned b0, b1;
+            ldmatrix_x2(
+                b0, b1,
+                smem_addr(&sh.down.x_bf16[t_b * HcFusedSmem<kMaxT>::kXStride + k32 + kk +
+                                          ((lane >> 3) & 1) * 8]));
+            mma_bf16(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int tl = 2 * lid + (e & 1);
+        if (tl < p.tokens) {
+            sh.red.red[warp_m][warp_k][gid + 8 * (e >> 1)][tl] = acc[e];
+        }
+    }
+    __syncthreads();
+    const int total_out = p.tokens * kHcFusedCnRG;
+    for (int idx = tid; idx < total_out; idx += kThreads) {
+        const int t   = idx >> 5;
+        const int r   = idx & 31;
+        const int wm  = r >> 4;
+        const int rl  = r & 15;
+        const float s = sh.red.red[wm][0][rl][t] + sh.red.red[wm][1][rl][t] +
+                        sh.red.red[wm][2][rl][t] + sh.red.red[wm][3][rl][t];
+        p.cnp[(t * kHcFusedCnHS + hs) * kHcFusedLR + row0 + r] = s;
+    }
+}
+
+template <int kMaxT, bool kCombine>
+__device__ __forceinline__ void hc_run_inj_item(const HcFusedParams& p, int hs, int tid, int warp,
+                                                 int lane, HcFusedSmem<kMaxT>& sh) {
+    hc_compute_cn_x<kMaxT, kCombine, true>(p, hs, false, tid, warp, lane, sh.inj.x_f32,
+                                           sh.inj.ssp);
+    cp_wait<0>();
+    __syncthreads();
+    const int row   = warp >> 1;
+    const int khalf = warp & 1;
+    const int k_off = khalf * 512;
+    float acc[kMaxT] = {};
+#pragma unroll
+    for (int iter = 0; iter < 4; ++iter) {
+        const int d    = k_off + iter * 128 + lane * 4;
+        const uint2 wv = *reinterpret_cast<const uint2*>(&sh.inj.w[row * kHcFusedCnW + d]);
+        const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        const float2 w0 = __bfloat1622float2(wp[0]);
+        const float2 w1 = __bfloat1622float2(wp[1]);
+#pragma unroll
+        for (int t = 0; t < kMaxT; ++t) {
+            if (t < p.tokens) {
+                const float4 xv = *reinterpret_cast<const float4*>(&sh.inj.x_f32[t * kHcFusedCnW + d]);
+                acc[t]          = fmaf(w0.x, xv.x, acc[t]);
+                acc[t]          = fmaf(w0.y, xv.y, acc[t]);
+                acc[t]          = fmaf(w1.x, xv.z, acc[t]);
+                acc[t]          = fmaf(w1.y, xv.w, acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) {
+        if (t < p.tokens) {
+            warp_sum(acc[t]);
+            if (lane == 0) { sh.inj.inj_half[row][khalf][t] = acc[t]; }
+        }
+    }
+    __syncthreads();
+    if (tid < p.tokens * kHcFusedHC) {
+        const int t   = tid >> 2;
+        const int r   = tid & 3;
+        p.cnp_inj[(t * kHcFusedCnHS + hs) * kHcFusedHC + r] =
+            sh.inj.inj_half[r][0][t] + sh.inj.inj_half[r][1][t];
+    }
+}
+
+template <int kMaxT, bool kCombine, bool kInject>
+__device__ __forceinline__ void hc_run_up_item(const HcFusedParams& p, int u, int nu, int tid,
+                                                int warp, int lane, HcFusedSync* sy,
+                                                HcFusedSmem<kMaxT>& sh) {
+    int c0 = 0, nc = 0;
+    hc_up_slice(u, nu, c0, nc);
+    __syncthreads(); // Ensure sh.up.gamma from issue_up_weights is visible.
+
+    const int n4       = nc >> 2;
+    const int pre_cnt  = p.tokens * kHcFusedHC * n4;
+    for (int idx = tid; idx < pre_cnt; idx += kThreads) {
+        const int t    = idx / (kHcFusedHC * n4);
+        const int rem  = idx - t * kHcFusedHC * n4;
+        const int s    = rem / n4;
+        const int d4   = rem - s * n4;
+        const int dd   = d4 * 4;
+        const float cw = kCombine ? p.combine_inject[t * kHcFusedHC + s] : 0.0F;
+        const __nv_bfloat16* res_t = p.residual + static_cast<std::int64_t>(t) * kHcFusedD +
+                                     static_cast<std::int64_t>(s) * kHcFusedN + c0 + dd;
+        const __nv_bfloat16* bo_t  = kCombine
+                                         ? (p.combine_block_output +
+                                            static_cast<std::int64_t>(t) * kHcFusedN + c0 + dd)
+                                         : nullptr;
+        const float* ex_t          = (kCombine && p.combine_extra != nullptr)
+                                         ? (p.combine_extra +
+                                            static_cast<std::int64_t>(t) * kHcFusedN + c0 + dd)
+                                         : nullptr;
+        const uint2 rp = hc_load_rp4(res_t, bo_t, ex_t, cw, kCombine);
+        if constexpr (kCombine) {
+            *reinterpret_cast<uint2*>(&sh.up.rp[(t * kHcFusedHC + s) * 32 + dd]) = rp;
+        }
+        const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&rp);
+        const float2 f0   = __bfloat1622float2(pairs[0]);
+        const float2 f1   = __bfloat1622float2(pairs[1]);
+        const float4 g4   = *reinterpret_cast<const float4*>(&sh.up.gamma[s][dd]);
+        *reinterpret_cast<float4*>(&sh.up.px[(t * kHcFusedHC + s) * 32 + dd]) =
+            make_float4(f0.x * g4.x, f0.y * g4.y, f1.x * g4.z, f1.y * g4.w);
+    }
+
+    constexpr unsigned kTargetDown = kInject ? (kHcFusedCnDown + kHcFusedCnInj) : kHcFusedCnDown;
+    if (tid == 0) {
+        while (hc_ld_acquire_u32(&sy->down.v) < kTargetDown) {}
+    }
+    __syncthreads();
+
+    if constexpr (kCombine) {
+        const int n8    = nc >> 3;
+        const int r_cnt = p.tokens * kHcFusedHC * n8;
+        for (int idx = tid; idx < r_cnt; idx += kThreads) {
+            const int t   = idx / (kHcFusedHC * n8);
+            const int rem = idx - t * kHcFusedHC * n8;
+            const int s   = rem / n8;
+            const int d8  = rem - s * n8;
+            const int dd  = d8 * 8;
+            *reinterpret_cast<uint4*>(p.residual_out + static_cast<std::int64_t>(t) * kHcFusedD +
+                                      static_cast<std::int64_t>(s) * kHcFusedN + c0 + dd) =
+                *reinterpret_cast<const uint4*>(&sh.up.rp[(t * kHcFusedHC + s) * 32 + dd]);
+        }
+    }
+
+    if (tid < p.tokens * kHcFusedHC) {
+        const int t    = tid >> 2;
+        const int s    = tid & 3;
+        const float ss = __ldcg(&p.cns[t * kHcFusedCnHS + 2 * s]) +
+                         __ldcg(&p.cns[t * kHcFusedCnHS + 2 * s + 1]);
+        sh.up.rs[t][s] = rsqrtf(ss / static_cast<float>(kHcFusedN) + p.eps);
+    }
+    float ps[kMaxT][kHcFusedHC];
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) {
+        if (t < p.tokens) {
+            const float* base = p.cnp + (t * kHcFusedCnHS) * kHcFusedLR + tid;
+#pragma unroll
+            for (int s = 0; s < kHcFusedHC; ++s) {
+                ps[t][s] = __ldcg(base + (2 * s) * kHcFusedLR) +
+                           __ldcg(base + (2 * s + 1) * kHcFusedLR);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) {
+        if (t < p.tokens) {
+            float dot = 0.0F;
+#pragma unroll
+            for (int s = 0; s < kHcFusedHC; ++s) { dot = fmaf(sh.up.rs[t][s], ps[t][s], dot); }
+            const float rounded = __bfloat162float(__float2bfloat16_rn(dot));
+            sh.up.lo[t * HcFusedSmem<kMaxT>::kLoStride + tid] =
+                __float2bfloat16_rn(silu(rounded * 0.25F));
+        }
+    }
+    if constexpr (kInject) {
+        if (u == 0 && tid < p.tokens * kHcFusedHC) {
+            const int t        = tid >> 2;
+            const int row      = tid & 3;
+            float dot          = 0.0F;
+            const float* ibase = p.cnp_inj + (t * kHcFusedCnHS) * kHcFusedHC + row;
+#pragma unroll
+            for (int s = 0; s < kHcFusedHC; ++s) {
+                const float share = __ldcg(ibase + (2 * s) * kHcFusedHC) +
+                                    __ldcg(ibase + (2 * s + 1) * kHcFusedHC);
+                dot = fmaf(sh.up.rs[t][s], share, dot);
+            }
+            p.inject_out[t * kHcFusedHC + row] = 2.0F * sigmoid(dot * 0.25F);
+        }
+    }
+    cp_wait<0>();
+    __syncthreads();
+
+    const int gid     = lane >> 2;
+    const int lid     = lane & 3;
+    const int s       = warp >> 1;
+    const int m       = warp & 1;
+    const int dd_base = 16 * m;
+    if (dd_base < nc) {
+        const int r0      = dd_base + gid;
+        const int r1      = r0 + 8;
+        const int d0_loc  = r0 < nc ? r0 : 0;
+        const int d1_loc  = r1 < nc ? r1 : 0;
+        const int row0_i  = s * nc + d0_loc;
+        const int row1_i  = s * nc + d1_loc;
+        const int col2    = lid * 2;
+        const int t_b     = (lane & 7) < p.tokens ? (lane & 7) : 0;
+        float acc[4]      = {};
+#pragma unroll
+        for (int g = 0; g < kHcFusedLR / 32; ++g) {
+            const int k32   = g * 32;
+            const float sc0 = __half2float(__ushort_as_half(sh.up.scales[row0_i * 8 + g]));
+            const float sc1 = __half2float(__ushort_as_half(sh.up.scales[row1_i * 8 + g]));
+#pragma unroll
+            for (int kk = 0; kk < 32; kk += 16) {
+                const int chunk   = (k32 + kk) >> 4;
+                const int off0    = (chunk ^ (d0_loc & 7)) * 16 + col2;
+                const int off1    = (chunk ^ (d1_loc & 7)) * 16 + col2;
+                const unsigned a0 = detail::w8_small_t_bf16_pair_from_s8(
+                    *reinterpret_cast<const std::uint16_t*>(&sh.up.codes[row0_i * kHcFusedLR + off0]),
+                    sc0);
+                const unsigned a1 = detail::w8_small_t_bf16_pair_from_s8(
+                    *reinterpret_cast<const std::uint16_t*>(&sh.up.codes[row1_i * kHcFusedLR + off1]),
+                    sc1);
+                const unsigned a2 = detail::w8_small_t_bf16_pair_from_s8(
+                    *reinterpret_cast<const std::uint16_t*>(&sh.up.codes[row0_i * kHcFusedLR + off0 + 8]),
+                    sc0);
+                const unsigned a3 = detail::w8_small_t_bf16_pair_from_s8(
+                    *reinterpret_cast<const std::uint16_t*>(&sh.up.codes[row1_i * kHcFusedLR + off1 + 8]),
+                    sc1);
+                unsigned b0, b1;
+                ldmatrix_x2(
+                    b0, b1,
+                    smem_addr(&sh.up.lo[t_b * HcFusedSmem<kMaxT>::kLoStride + k32 + kk +
+                                        ((lane >> 3) & 1) * 8]));
+                mma_bf16(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int dd = dd_base + gid + 8 * (e >> 1);
+            const int t  = 2 * lid + (e & 1);
+            if (dd < nc && t < p.tokens) {
+                sh.up.logits[s][t][dd] = __float2bfloat16_rn(acc[e]);
+            }
+        }
+    }
+    __syncthreads();
+    const int ep_cnt = p.tokens * nc;
+    for (int idx = tid; idx < ep_cnt; idx += kThreads) {
+        const int t  = idx / nc;
+        const int dd = idx - t * nc;
+        float sum    = 0.0F;
+#pragma unroll
+        for (int st = 0; st < kHcFusedHC; ++st) {
+            const float logit = __bfloat162float(sh.up.logits[st][t][dd]);
+            const float n_val = sh.up.px[(t * kHcFusedHC + st) * 32 + dd] * sh.up.rs[t][st];
+            sum               = fmaf(sigmoid(logit), n_val, sum);
+        }
+        sh.up.mixed[t * 32 + dd] = __float2bfloat16_rn(sum * 0.25F);
+    }
+    __syncthreads();
+    const int n8    = nc >> 3;
+    const int w_cnt = p.tokens * n8;
+    for (int idx = tid; idx < w_cnt; idx += kThreads) {
+        const int t  = idx / n8;
+        const int d8 = idx - t * n8;
+        *reinterpret_cast<uint4*>(p.mixed + static_cast<std::int64_t>(t) * kHcFusedN + c0 +
+                                  d8 * 8) =
+            *reinterpret_cast<const uint4*>(&sh.up.mixed[t * 32 + d8 * 8]);
+    }
+}
+
+template <int kMaxT, bool kCombine, bool kInject>
+__global__ void __launch_bounds__(kThreads, 1) w8_hc_fused_kernel(const __grid_constant__ HcFusedParams p) {
+    extern __shared__ __align__(16) unsigned char raw_smem[];
+    __shared__ int s_item;
+    auto& sh              = *reinterpret_cast<HcFusedSmem<kMaxT>*>(raw_smem);
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int lane        = tid & 31;
+    const int warp        = tid >> 5;
+    const int nb          = p.nb;
+    HcFusedSync* const sy = p.sync;
+    constexpr int kCnND   = kInject ? (kHcFusedCnDown + kHcFusedCnInj) : kHcFusedCnDown;
+    const int end_item    = kCnND + p.nu;
+
+    if (tid == 0) { s_item = static_cast<int>(atomicAdd(&sy->q.v, 1u)); }
+    __syncthreads();
+    int item    = s_item;
+    bool staged = false;
+    if (item < end_item) {
+        if (item < kHcFusedCnDown) {
+            hc_issue_down_weights<kMaxT>(p, item, tid, sh);
+        } else if (kInject && item < kCnND) {
+            hc_issue_inj_weights<kMaxT>(p, item - kHcFusedCnDown, tid, sh);
+        } else {
+            hc_issue_up_weights<kMaxT>(p, item - kCnND, p.nu, tid, sh);
+        }
+        cp_commit();
+        staged = true;
+    }
+    pdl::wait_for_dependencies();
+
+    while (item < end_item) {
+        if (item < kHcFusedCnDown) {
+            if (!staged) {
+                hc_issue_down_weights<kMaxT>(p, item, tid, sh);
+                cp_commit();
+            }
+            hc_run_down_item<kMaxT, kCombine>(p, item, tid, warp, lane, sh);
+            hc_cta_signal_u32(&sy->down.v, tid);
+        } else if (kInject && item < kCnND) {
+            if (!staged) {
+                hc_issue_inj_weights<kMaxT>(p, item - kHcFusedCnDown, tid, sh);
+                cp_commit();
+            }
+            hc_run_inj_item<kMaxT, kCombine>(p, item - kHcFusedCnDown, tid, warp, lane, sh);
+            hc_cta_signal_u32(&sy->down.v, tid);
+        } else {
+            if (!staged) {
+                hc_issue_up_weights<kMaxT>(p, item - kCnND, p.nu, tid, sh);
+                cp_commit();
+            }
+            hc_run_up_item<kMaxT, kCombine, kInject>(p, item - kCnND, p.nu, tid, warp, lane, sy,
+                                                     sh);
+        }
+        staged = false;
+        __syncthreads();
+        if (tid == 0) {
+            const unsigned q_cur = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
+            s_item = (q_cur >= static_cast<unsigned>(end_item))
+                         ? end_item
+                         : static_cast<int>(atomicAdd(&sy->q.v, 1u));
+        }
+        __syncthreads();
+        item = s_item;
+    }
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        if (atomicAdd(&sy->exit.v, 1u) == static_cast<unsigned>(nb - 1)) {
+            sy->q.v    = 0u;
+            sy->down.v = 0u;
+            sy->exit.v = 0u;
+            __threadfence();
+        }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+struct HcFusedDevState {
+    std::atomic<bool> ready{false};
+    bool ok = false;
+    int sms = 0;
+    HcFusedSync* sync = nullptr;
+    std::atomic<std::uint32_t> slot{0};
+};
+HcFusedDevState g_hc_fused_dev[16];
+std::mutex g_hc_fused_mu;
+
+bool ensure_hc_fused_device(cudaStream_t stream, int* sms_out = nullptr,
+                            HcFusedSync** sync_out = nullptr, bool allow_init = true) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    HcFusedDevState& d = g_hc_fused_dev[dev];
+    if (!d.ready.load(std::memory_order_acquire)) {
+        if (!allow_init) { return false; }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (stream != nullptr && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(g_hc_fused_mu);
+        if (!d.ready.load(std::memory_order_relaxed)) {
+            int sms = 0, optin = 0;
+            bool ok = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) ==
+                          cudaSuccess &&
+                      sms > 0 && static_cast<std::size_t>(optin) >= sizeof(HcFusedSmem<8>);
+            HcFusedSync* sync_ptr = nullptr;
+            if (ok) {
+                const std::size_t sync_bytes = static_cast<std::size_t>(kHcFusedSlots) * sizeof(HcFusedSync);
+                ok = cudaMalloc(reinterpret_cast<void**>(&sync_ptr), sync_bytes) == cudaSuccess &&
+                     cudaMemset(sync_ptr, 0, sync_bytes) == cudaSuccess;
+            }
+            const auto set_attr = [&](auto* fn, std::size_t smem) {
+                return cudaFuncSetAttribute(reinterpret_cast<const void*>(fn),
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(smem)) == cudaSuccess;
+            };
+            if (ok) {
+                ok = set_attr(w8_hc_fused_kernel<4, false, false>, sizeof(HcFusedSmem<4>)) &&
+                     set_attr(w8_hc_fused_kernel<4, false, true>, sizeof(HcFusedSmem<4>)) &&
+                     set_attr(w8_hc_fused_kernel<4, true, false>, sizeof(HcFusedSmem<4>)) &&
+                     set_attr(w8_hc_fused_kernel<4, true, true>, sizeof(HcFusedSmem<4>)) &&
+                     set_attr(w8_hc_fused_kernel<8, false, false>, sizeof(HcFusedSmem<8>)) &&
+                     set_attr(w8_hc_fused_kernel<8, false, true>, sizeof(HcFusedSmem<8>)) &&
+                     set_attr(w8_hc_fused_kernel<8, true, false>, sizeof(HcFusedSmem<8>)) &&
+                     set_attr(w8_hc_fused_kernel<8, true, true>, sizeof(HcFusedSmem<8>));
+            }
+            if (!ok && sync_ptr != nullptr) {
+                (void)cudaFree(sync_ptr);
+                sync_ptr = nullptr;
+            }
+            (void)cudaGetLastError();
+            d.sms  = sms;
+            d.sync = sync_ptr;
+            d.ok   = ok;
+            d.ready.store(true, std::memory_order_release);
+        }
+    }
+    if (!d.ok) { return false; }
+    if (sms_out != nullptr) { *sms_out = d.sms; }
+    if (sync_out != nullptr) {
+        const std::uint32_t slot = d.slot.fetch_add(1u, std::memory_order_relaxed) % kHcFusedSlots;
+        *sync_out = d.sync + slot;
+    }
+    return true;
+}
+
+void prewarm_hc_fused_device() { (void)ensure_hc_fused_device(nullptr, nullptr, nullptr, true); }
+
+bool try_launch_w8_hc_fused(
+    const __nv_bfloat16* combine_block_output, const float* combine_extra,
+    const float* combine_inject, const Tensor& residual, __nv_bfloat16* residual_out,
+    const HyperConnectionWeights& weights, std::int32_t streams, std::int32_t hidden,
+    std::int32_t low_rank, std::int32_t tokens, float eps, Tensor& mixed, Tensor* inject,
+    WorkspaceArena& workspace, cudaStream_t stream) {
+    if (streams != kHcFusedHC || hidden != kHcFusedN || low_rank != kHcFusedLR ||
+        tokens < 2 || tokens > 8 || !is_w8(weights.down) || !is_w8(weights.up) ||
+        weights.down.padded_shape[1] != kHcFusedD || weights.up.padded_shape[1] != kHcFusedLR ||
+        !w8_decode_mix_allowed()) {
+        return false;
+    }
+    const bool has_combine = combine_block_output != nullptr;
+    const bool has_inject  = inject != nullptr;
+    if ((reinterpret_cast<std::uintptr_t>(residual.data) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(weights.norm.data) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(mixed.data) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(weights.down.qdata) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(weights.down.scales) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(weights.up.qdata) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(weights.up.scales) & 15u) != 0) {
+        return false;
+    }
+    if (has_combine) {
+        if ((reinterpret_cast<std::uintptr_t>(combine_block_output) & 15u) != 0 ||
+            (combine_extra != nullptr && (reinterpret_cast<std::uintptr_t>(combine_extra) & 15u) != 0) ||
+            combine_inject == nullptr ||
+            (has_inject && combine_inject == static_cast<const float*>(inject->data))) {
+            return false;
+        }
+    }
+    if (has_inject && ((reinterpret_cast<std::uintptr_t>(weights.inject.qdata) & 15u) != 0)) {
+        return false;
+    }
+    const std::size_t cnp_bytes =
+        round_256(static_cast<std::size_t>(tokens) * kHcFusedCnHS * kHcFusedLR * sizeof(float));
+    const std::size_t inj_bytes =
+        has_inject
+            ? round_256(static_cast<std::size_t>(tokens) * kHcFusedCnHS * kHcFusedHC * sizeof(float))
+            : 0;
+    const std::size_t cns_bytes =
+        round_256(static_cast<std::size_t>(tokens) * kHcFusedCnHS * sizeof(float));
+    const std::size_t need_bytes = cnp_bytes + inj_bytes + cns_bytes + 3 * 256;
+    if (workspace.used() + need_bytes > workspace.capacity()) { return false; }
+
+    int nb            = 0;
+    HcFusedSync* sync = nullptr;
+    if (!ensure_hc_fused_device(stream, &nb, &sync, true)) { return false; }
+
+    auto scope         = workspace.scope();
+    DeviceSpan cnp_s   = workspace.alloc_bytes(cnp_bytes);
+    DeviceSpan inj_s   = has_inject ? workspace.alloc_bytes(inj_bytes) : DeviceSpan{};
+    DeviceSpan cns_s   = workspace.alloc_bytes(cns_bytes);
+
+    const int cn_nd = has_inject ? (kHcFusedCnDown + kHcFusedCnInj) : kHcFusedCnDown;
+    const int nu    = std::max(kHcFusedMinNu, std::min(kHcFusedMaxNu, nb - cn_nd));
+
+    HcFusedParams p{};
+    p.residual             = static_cast<const __nv_bfloat16*>(residual.data);
+    p.residual_out         = has_combine ? residual_out : nullptr;
+    p.combine_block_output = combine_block_output;
+    p.combine_extra        = combine_extra;
+    p.combine_inject       = combine_inject;
+    p.gamma                = static_cast<const float*>(weights.norm.data);
+    p.down_codes           = static_cast<const std::uint8_t*>(weights.down.qdata);
+    p.down_scales          = static_cast<const std::uint8_t*>(weights.down.scales);
+    p.up_codes             = static_cast<const std::uint8_t*>(weights.up.qdata);
+    p.up_scales            = static_cast<const std::uint8_t*>(weights.up.scales);
+    p.inject_weight        = has_inject ? static_cast<const __nv_bfloat16*>(weights.inject.qdata)
+                                        : nullptr;
+    p.cnp                  = static_cast<float*>(cnp_s.data);
+    p.cnp_inj              = has_inject ? static_cast<float*>(inj_s.data) : nullptr;
+    p.cns                  = static_cast<float*>(cns_s.data);
+    p.mixed                = static_cast<__nv_bfloat16*>(mixed.data);
+    p.inject_out           = has_inject ? static_cast<float*>(inject->data) : nullptr;
+    p.sync                 = sync;
+    p.eps                  = eps;
+    p.tokens               = tokens;
+    p.nb                   = nb;
+    p.nu                   = nu;
+
+    const auto launch = [&]<int kMaxT>() {
+        const pdl::LaunchConfig cfg{dim3(static_cast<unsigned>(nb)), dim3(kThreads),
+                                    sizeof(HcFusedSmem<kMaxT>), stream};
+        if (has_combine) {
+            if (has_inject) {
+                CUDA_CHECK(pdl::launch_dependent(cfg, w8_hc_fused_kernel<kMaxT, true, true>, p));
+            } else {
+                CUDA_CHECK(pdl::launch_dependent(cfg, w8_hc_fused_kernel<kMaxT, true, false>, p));
+            }
+        } else {
+            if (has_inject) {
+                CUDA_CHECK(pdl::launch_dependent(cfg, w8_hc_fused_kernel<kMaxT, false, true>, p));
+            } else {
+                CUDA_CHECK(pdl::launch_dependent(cfg, w8_hc_fused_kernel<kMaxT, false, false>, p));
+            }
+        }
+    };
+    if (tokens <= 4) { launch.template operator()<4>(); }
+    else { launch.template operator()<8>(); }
+    return true;
+}
+
 void launch_hyper_connection_mix_impl(
     const __nv_bfloat16* combine_block_output, const float* combine_extra,
     const float* combine_inject, const Tensor& residual, __nv_bfloat16* residual_out,
@@ -2770,6 +3609,12 @@ void launch_hyper_connection_mix_impl(
             throw std::invalid_argument("hyper_connection: inject requested without inject rows");
         }
         require_contiguous(*inject, DType::FP32, streams, tokens, "inject");
+    }
+
+    if (try_launch_w8_hc_fused(combine_block_output, combine_extra, combine_inject, residual,
+                               residual_out, weights, streams, hidden, low_rank, tokens, eps,
+                               mixed, inject, workspace, stream)) {
+        return;
     }
 
     static const std::int32_t down_mma_min = [] {

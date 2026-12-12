@@ -18,6 +18,7 @@
 // same way. The driver never reads the bytes.
 
 #include "api/types.h"
+#include "api/family/runtime.h"
 #include "api/lane_file_spill.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
@@ -593,6 +594,134 @@ public:
     }
     void reset_memory_peaks() noexcept {
         for (Stage* stage : stages_) { stage->program->reset_memory_peaks(); }
+    }
+    [[nodiscard]] sinfer::family::ControlHostDiskTelemetry control_telemetry() noexcept {
+        select(0);
+        auto out = stages_.front()->program->control_telemetry();
+        for (std::size_t s = 1; s < stages_.size(); ++s) {
+            select(s);
+            const auto part = stages_[s]->program->control_telemetry();
+            out.host_capacity_bytes += part.host_capacity_bytes;
+            out.host_used_bytes += part.host_used_bytes;
+            out.disk_capacity_bytes += part.disk_capacity_bytes;
+            out.disk_used_bytes += part.disk_used_bytes;
+        }
+        return out;
+    }
+    [[nodiscard]] std::vector<sinfer::family::ControlProgramSession> control_sessions() noexcept {
+        select(0);
+        auto out = stages_.front()->program->control_sessions();
+        if (stages_.size() == 1) { return out; }
+        for (std::size_t s = 1; s < stages_.size(); ++s) {
+            select(s);
+            const auto parts = stages_[s]->program->control_sessions();
+            for (const auto& part : parts) {
+                for (auto& dst : out) {
+                    if (dst.session_id == part.session_id) {
+                        dst.vram_bytes += part.vram_bytes;
+                        dst.host_bytes += part.host_bytes;
+                        dst.disk_bytes += part.disk_bytes;
+                        break;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    void control_bind_lane_session(std::uint32_t lane, std::string session_id,
+                                   std::int32_t priority, std::int64_t last_active_ms) noexcept {
+        for (Stage* stage : stages_) {
+            stage->program->control_bind_lane_session(lane, session_id, priority, last_active_ms);
+        }
+    }
+    void control_update_session_priority(const std::string& session_id,
+                                         std::int32_t priority) noexcept {
+        for (Stage* stage : stages_) {
+            stage->program->control_update_session_priority(session_id, priority);
+        }
+    }
+    [[nodiscard]] bool control_needs_terminal_dflash_sync(std::uint32_t lane) const noexcept {
+        for (Stage* stage : stages_) {
+            if (stage->program->control_needs_terminal_dflash_sync(lane)) { return true; }
+        }
+        return false;
+    }
+    [[nodiscard]] sinfer::family::ControlProgramResult control_park_lane(
+        std::uint32_t lane, const std::string& session_id, sinfer::family::ControlTierTarget target,
+        std::int32_t priority, std::int64_t last_active_ms) {
+        sinfer::family::ControlProgramResult primary{};
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            auto r = stages_[s]->program->control_park_lane(lane, session_id, target, priority, last_active_ms);
+            if (!r.ok && s == 0) { return r; }
+            if (s == 0) {
+                primary = std::move(r);
+            } else if (primary.session && r.session) {
+                primary.session->vram_bytes += r.session->vram_bytes;
+                primary.session->host_bytes += r.session->host_bytes;
+                primary.session->disk_bytes += r.session->disk_bytes;
+            }
+        }
+        return primary;
+    }
+    [[nodiscard]] sinfer::family::ControlProgramResult control_park_session(
+        const std::string& session_id, sinfer::family::ControlTierTarget target) {
+        sinfer::family::ControlProgramResult primary{};
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            auto r = stages_[s]->program->control_park_session(session_id, target);
+            if (!r.ok && s == 0) { return r; }
+            if (s == 0) {
+                primary = std::move(r);
+            } else if (primary.session && r.session) {
+                primary.session->vram_bytes += r.session->vram_bytes;
+                primary.session->host_bytes += r.session->host_bytes;
+                primary.session->disk_bytes += r.session->disk_bytes;
+            }
+        }
+        return primary;
+    }
+    [[nodiscard]] sinfer::family::ControlProgramResult control_thaw_session(
+        const std::string& session_id, sinfer::family::ControlTierTarget target) {
+        if (target == sinfer::family::ControlTierTarget::Vram && stages_.size() > 1) {
+            for (std::size_t s = 0; s < stages_.size(); ++s) {
+                select(s);
+                if (!stages_[s]->program->control_can_thaw_vram(session_id)) {
+                    return stages_[s]->program->control_thaw_session(session_id, target);
+                }
+            }
+        }
+        sinfer::family::ControlProgramResult primary{};
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            auto r = stages_[s]->program->control_thaw_session(session_id, target);
+            if (!r.ok) { return r; }
+            if (s == 0) {
+                primary = std::move(r);
+            } else if (primary.session && r.session) {
+                primary.session->vram_bytes += r.session->vram_bytes;
+                primary.session->host_bytes += r.session->host_bytes;
+                primary.session->disk_bytes += r.session->disk_bytes;
+            }
+        }
+        return primary;
+    }
+    [[nodiscard]] sinfer::family::ControlProgramResult control_evict_session(
+        const std::string& session_id, sinfer::family::ControlTierTarget tier) {
+        sinfer::family::ControlProgramResult primary{};
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            auto r = stages_[s]->program->control_evict_session(session_id, tier);
+            if (!r.ok && s == 0) { return r; }
+            if (s == 0) {
+                primary = std::move(r);
+            } else if (primary.session && r.session) {
+                primary.session->vram_bytes += r.session->vram_bytes;
+                primary.session->host_bytes += r.session->host_bytes;
+                primary.session->disk_bytes += r.session->disk_bytes;
+            }
+        }
+        return primary;
     }
 
     // ---- Steady-state pipeline (step C3): groups are independent rounds that flow through the

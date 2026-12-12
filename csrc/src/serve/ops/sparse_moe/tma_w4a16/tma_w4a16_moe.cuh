@@ -181,7 +181,7 @@ template <int KDim, int TT_, bool IsGateUp_, int Rows_ = 64, int CW_ = 4, int PW
 struct W4A16StageConfig {
     static constexpr int kK          = KDim;
     static constexpr int kTT         = TT_;
-    static constexpr int kNC         = TT_ / 8;
+    static constexpr int kNC         = (TT_ + 7) / 8;
     static constexpr bool kIsGateUp  = IsGateUp_;
     static constexpr int kRows       = Rows_;
     static constexpr int kBK         = 128;
@@ -200,7 +200,7 @@ struct W4A16StageConfig {
     static constexpr int kBarBytes   = 2 * kStages * 8; // full[kStages] + empty[kStages], 16B aligned
     static constexpr int kSmemBytes  = kBarBytes + kStages * kSlotBytes;
 
-    static_assert(TT_ == 8 || TT_ == 16);
+    static_assert(TT_ == 4 || TT_ == 8 || TT_ == 16);
     static_assert(Stages_ >= 2);
     static_assert(kRows == kPW * 32);
     static_assert(kRows == kCW * 16);

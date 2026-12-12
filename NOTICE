@@ -32,13 +32,21 @@ UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
        for local-only DFlash2.
      - Qwen4-35B-A3B-Dflash2 runtime & converter integration, symmetric
        block-causal draft fix, exact Top-16 stochastic draft sampling &
-       residual rejection sampling (T > 0), and concurrency-aware adaptive
-       draft routing (B <= 2 locked to k = max, B = 3..8 adaptive {3, max},
+       residual rejection sampling (T > 0), solo confidence-driven dynamic
+       verify window (`SoloDraftPolicy`), Layer-35 early side-stream commit,
+       pure-GPU unconstrained DFlash2 CUDA graphs, and concurrency-aware
+       adaptive routing (B <= 2 dynamic/max, B = 3..8 adaptive {3, max},
        B > spec_max_lanes target-only).
-     - Qwen4 decode kernel optimizations (fused projections, 0-spill
-       HyperConnection, 2D W8SmallT, non-cooperative GDN gating, TRT-LLM MoE
-       PDL + cached layouts, 16-thread direct HostBank loader, mixed prefill
-       micro-slicing).
+     - Qwen4 decode kernel optimizations (fused projections, non-cooperative
+       queue-based fused W8 HyperConnection, `tma_w4a16` `SmallT` `TT=4` +
+       3-stage `Down` + 64-thread combine, 2D W8SmallT, non-cooperative GDN
+       gating, TRT-LLM MoE PDL + cached layouts, 16-thread direct HostBank
+       loader, mixed prefill micro-slicing).
+     - Mechanisms-only Orchestration Control Plane (`/v1/control/{telemetry,
+       sessions,requests}`): live VRAM/DDR5/NVMe physical telemetry, strict
+       `(priority DESC, arrival_seq ASC)` scheduling, live priority mutation
+       and cancellation, and explicit `VRAM <-> DDR5 <-> NVMe <-> Evicted`
+       session `park`/`thaw`/`evict` without static per-lane context caps.
 
 2. NInfer (Neroued/ninfer)
    Portions of csrc/src/serve/ are originally derived from NInfer
@@ -95,6 +103,16 @@ UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
          `csrc/src/serve/ops/kernel/gqa_attention_nvfp4_fast.cuh`,
          `ops/kernel/gqa_attention_decode_bf16.cuh`,
          `ops/launcher/gqa_attention_nvfp4.cu`).
+       * Single-kernel queue-based fused W8 Hyper-Connection
+         (`hc_fused_a3b.cu`, `hc_fused.cu` ->
+         `csrc/src/serve/ops/hyper_connection/hyper_connection.cu`, zero
+         `grid.sync()`).
+       * Confidence-driven solo speculative verify window policy
+         (`draft_policy.cpp` -> `csrc/src/serve/family/impl/adaptive_dflash.h`
+         `SoloDraftPolicy`) and uncooled `1/Z` selector confidence /
+         untruncated draft sampling (`dense_ops.cu` `candidate_pick` ->
+         `csrc/src/serve/ops/kernel/dflash2.cuh`,
+         `csrc/src/serve/family/impl/runtime/dflash_impl.h`).
 
    Basalt MIT License Notice:
      MIT License

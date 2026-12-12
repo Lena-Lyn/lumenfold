@@ -5,6 +5,7 @@
 // streaming callbacks, and tool-call parsing) outside the target package.
 
 #include "api/engine.h"
+#include "runtime/engine/control_plane.h"
 #include "serve/decisions_schema.h"
 #include "serve/lora_slots.h"
 #include "serve/model_scheduler.h"
@@ -167,6 +168,8 @@ struct ThinkingGuardContinuation {
     sinfer::RequestOptions options;
     std::shared_ptr<void> adapter;
     sinfer::ThinkingGuard guard;
+    std::int32_t priority = 0;
+    std::string session_id;
 };
 
 // Preparation ends by synchronously submitting the owning prompt to the Engine FIFO. The returned
@@ -343,6 +346,37 @@ public:
     }
     [[nodiscard]] LaneControlStatus cancel_lane(std::uint64_t logged_request_id) {
         return engine_->cancel_lane(logged_request_id);
+    }
+    [[nodiscard]] sinfer::runtime::control::TelemetrySnapshot control_telemetry() const {
+        return sinfer::runtime::control::get_telemetry(*engine_);
+    }
+    [[nodiscard]] std::vector<sinfer::runtime::control::SessionSnapshot> control_sessions() const {
+        return sinfer::runtime::control::list_sessions(*engine_);
+    }
+    [[nodiscard]] std::vector<sinfer::runtime::control::RequestSnapshot> control_requests() const {
+        return sinfer::runtime::control::list_requests(*engine_);
+    }
+    [[nodiscard]] sinfer::runtime::control::PriorityUpdateResult
+    set_control_request_priority(std::uint64_t request_id, std::int32_t priority) {
+        return sinfer::runtime::control::set_request_priority(*engine_, request_id, priority);
+    }
+    [[nodiscard]] sinfer::runtime::control::CancelRequestResult
+    cancel_control_request(std::uint64_t request_id, sinfer::runtime::control::TierTarget park_target) {
+        return sinfer::runtime::control::cancel_request(*engine_, request_id, park_target);
+    }
+    [[nodiscard]] sinfer::runtime::control::SessionActionResult
+    park_control_session(const std::string& session_id, sinfer::runtime::control::TierTarget target,
+                         bool preempt) {
+        return sinfer::runtime::control::park_session(*engine_, session_id, target, preempt);
+    }
+    [[nodiscard]] sinfer::runtime::control::SessionActionResult
+    thaw_control_session(const std::string& session_id, sinfer::runtime::control::TierTarget target) {
+        return sinfer::runtime::control::thaw_session(*engine_, session_id, target);
+    }
+    [[nodiscard]] sinfer::runtime::control::SessionActionResult
+    evict_control_session(const std::string& session_id, sinfer::runtime::control::TierTarget tier,
+                          bool force) {
+        return sinfer::runtime::control::evict_session(*engine_, session_id, tier, force);
     }
     /// Requests currently inside this service (admission-counted).
     [[nodiscard]] std::size_t active_requests() const override;
