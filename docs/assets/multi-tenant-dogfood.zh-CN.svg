@@ -88,5 +88,5 @@
   <text x="782" y="408" font-size="10" fill="#334155" text-anchor="middle">2.26 秒跑完 SQL/运维/发票/发布</text>
   <text x="782" y="427" font-size="10" fill="#475569" text-anchor="middle">严格 Schema 校验 · 账目算术零误差</text>
 
-  <text x="480" y="482" font-size="10" fill="#475569" text-anchor="middle">实测说明：32 路模式下因预留 32 份 GDN/DFlash 状态，弹性 KV 池上限为 762,368 tokens（1 路模式下为完整 1,048,576 tokens）。</text>
+  <text x="480" y="482" font-size="10" fill="#475569" text-anchor="middle">实测突破：统一 32 路+视觉常开下弹性 KV 池达 1,196K（支持真 1M 且余 910 MiB）；开启 /v1/control/qos 后满载 VIP 解码 55.7→298.0 tok/s（5.35×）。</text>
 </svg>

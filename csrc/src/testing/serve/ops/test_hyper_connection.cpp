@@ -563,6 +563,140 @@ int run_graph_capture_case(int streams, int hidden, int rank, int tokens, std::u
     return failures;
 }
 
+int run_qwen4_multiscale_parity_case(int tokens, std::uint32_t seed, const char* label) {
+    constexpr int kStreams     = 4;
+    constexpr int kHidden      = 2048;
+    constexpr int kRank        = 256;
+    constexpr int kWidth       = kStreams * kHidden;
+    constexpr double kEps      = 1.0e-6;
+    constexpr float kScales[4] = {0.005f, 0.25f, 2.5f, 15.0f};
+
+    std::vector<float> residual(static_cast<std::size_t>(kWidth) * tokens), gamma(kWidth);
+    std::vector<float> down(static_cast<std::size_t>(kRank) * kWidth),
+        up(static_cast<std::size_t>(kWidth) * kRank);
+    std::vector<float> inject_w(static_cast<std::size_t>(kStreams) * kWidth);
+    std::vector<float> block_out(static_cast<std::size_t>(kHidden) * tokens);
+    std::vector<float> combine_inj(static_cast<std::size_t>(kStreams) * tokens);
+    fill_uniform(residual, seed, -1.0f, 1.0f);
+    for (int t = 0; t < tokens; ++t) {
+        for (int s = 0; s < kStreams; ++s) {
+            for (int d = 0; d < kHidden; ++d) {
+                residual[static_cast<std::size_t>(t) * kWidth + s * kHidden + d] *= kScales[s];
+            }
+        }
+    }
+    fill_uniform(gamma, seed + 1, 0.2f, 4.0f);
+    fill_uniform(down, seed + 2, -0.02f, 0.02f);
+    fill_uniform(up, seed + 3, -0.05f, 0.05f);
+    fill_uniform(inject_w, seed + 4, -0.02f, 0.02f);
+    fill_uniform(block_out, seed + 5, -0.5f, 0.5f);
+    fill_uniform(combine_inj, seed + 6, 0.1f, 1.9f);
+    round_to_bf16(residual);
+    round_to_bf16(down);
+    round_to_bf16(up);
+    round_to_bf16(inject_w);
+    round_to_bf16(block_out);
+
+    const Projection down_weight = make_projection(down, kRank, kWidth, true);
+    const Projection up_weight   = make_projection(up, kWidth, kRank, true);
+
+    const auto residual_bits   = encode_bf16(residual);
+    const auto block_bits      = encode_bf16(block_out);
+    const auto inject_w_bits   = encode_bf16(inject_w);
+    const std::size_t mixed_el = static_cast<std::size_t>(kHidden) * tokens;
+    const std::size_t inj_el   = static_cast<std::size_t>(kStreams) * tokens;
+
+    GuardedDeviceBuffer dev_gamma(gamma.size() * sizeof(float));
+    GuardedDeviceBuffer dev_down(down_weight.bytes.size());
+    GuardedDeviceBuffer dev_up(up_weight.bytes.size());
+    GuardedDeviceBuffer dev_inj_w(inject_w_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dev_blk(block_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dev_cinj(combine_inj.size() * sizeof(float));
+    GuardedDeviceBuffer dev_res_fused(residual_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dev_res_t1(residual_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dev_mixed_fused(mixed_el * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dev_mixed_t1(mixed_el * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dev_inj_fused(inj_el * sizeof(float));
+    GuardedDeviceBuffer dev_inj_t1(inj_el * sizeof(float));
+
+    dev_gamma.copy_from_host(gamma.data(), dev_gamma.bytes());
+    dev_down.copy_from_host(down_weight.bytes.data(), dev_down.bytes());
+    dev_up.copy_from_host(up_weight.bytes.data(), dev_up.bytes());
+    dev_inj_w.copy_from_host(inject_w_bits.data(), dev_inj_w.bytes());
+    dev_blk.copy_from_host(block_bits.data(), dev_blk.bytes());
+    dev_cinj.copy_from_host(combine_inj.data(), dev_cinj.bytes());
+    dev_res_fused.copy_from_host(residual_bits.data(), dev_res_fused.bytes());
+    dev_res_t1.copy_from_host(residual_bits.data(), dev_res_t1.bytes());
+
+    ops::HyperConnectionWeights weights{
+        Tensor(dev_gamma.data(), DType::FP32, {kWidth}),
+        device_projection(down_weight, dev_down, kRank, kWidth),
+        device_projection(up_weight, dev_up, kWidth, kRank),
+        bf16_weight(dev_inj_w.data(), dev_inj_w.bytes(), kStreams, kWidth)};
+
+    WorkspaceArena arena(
+        ops::hyper_connection_mix_workspace_capacity_bytes(kStreams, kHidden, kRank, 1, tokens));
+
+    Tensor blk_t(dev_blk.data(), DType::BF16, {kHidden, tokens});
+    Tensor cinj_t(dev_cinj.data(), DType::FP32, {kStreams, tokens});
+    Tensor res_fused_t(dev_res_fused.data(), DType::BF16, {kWidth, tokens});
+    Tensor mixed_fused_t(dev_mixed_fused.data(), DType::BF16, {kHidden, tokens});
+    Tensor inj_fused_t(dev_inj_fused.data(), DType::FP32, {kStreams, tokens});
+    Tensor res_t1_all(dev_res_t1.data(), DType::BF16, {kWidth, tokens});
+    Tensor mixed_t1_all(dev_mixed_t1.data(), DType::BF16, {kHidden, tokens});
+    Tensor inj_t1_all(dev_inj_t1.data(), DType::FP32, {kStreams, tokens});
+
+    int failures = 0;
+    const auto check_outputs = [&](const char* tag) {
+        failures += verify_pointwise((std::string(label) + " " + tag + " mixed vs T=1").c_str(),
+                                     from_device_bf16(dev_mixed_fused.data(), mixed_el),
+                                     from_device_bf16(dev_mixed_t1.data(), mixed_el),
+                                     mixed_criterion());
+        const auto got_inj = from_device<float>(dev_inj_fused.data(), inj_el);
+        const auto ref_inj = from_device<float>(dev_inj_t1.data(), inj_el);
+        failures += verify_pointwise((std::string(label) + " " + tag + " inject vs T=1").c_str(),
+                                     std::vector<double>(got_inj.begin(), got_inj.end()),
+                                     std::vector<double>(ref_inj.begin(), ref_inj.end()),
+                                     inject_criterion());
+    };
+    const auto run_t1_pass = [&](bool with_combine) {
+        for (int t = 0; t < tokens; ++t) {
+            Tensor res_1 = res_t1_all.slice(1, t, 1);
+            Tensor mix_1 = mixed_t1_all.slice(1, t, 1);
+            Tensor inj_1 = inj_t1_all.slice(1, t, 1);
+            if (with_combine) {
+                Tensor blk_1  = blk_t.slice(1, t, 1);
+                Tensor cinj_1 = cinj_t.slice(1, t, 1);
+                ops::hyper_connection_combine(blk_1, nullptr, cinj_1, res_1, nullptr);
+            }
+            ops::hyper_connection_mix(res_1, weights, kStreams, static_cast<float>(kEps), mix_1,
+                                      &inj_1, arena, nullptr);
+        }
+    };
+
+    ops::hyper_connection_mix(res_fused_t, weights, kStreams, static_cast<float>(kEps),
+                              mixed_fused_t, &inj_fused_t, arena, nullptr);
+    run_t1_pass(false);
+    cuda_synchronize();
+    check_outputs("mix");
+
+    ops::detail::hyper_connection_combine_and_mix(
+        blk_t, nullptr, cinj_t, res_fused_t, weights, kStreams, static_cast<float>(kEps),
+        mixed_fused_t, &inj_fused_t, arena, nullptr);
+    run_t1_pass(true);
+    cuda_synchronize();
+
+    failures += verify_exact(
+        (std::string(label) + " combine residual").c_str(),
+        from_device<std::uint16_t>(dev_res_fused.data(), residual_bits.size()),
+        from_device<std::uint16_t>(dev_res_t1.data(), residual_bits.size()));
+    check_outputs("combine");
+    failures += dev_res_fused.verify_guards("hc multiscale res_fused");
+    failures += dev_mixed_fused.verify_guards("hc multiscale mixed_fused");
+    failures += dev_inj_fused.verify_guards("hc multiscale inj_fused");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -661,6 +795,9 @@ int main() {
     failures += run_graph_capture_case(4, 2048, 256, 1, 150u, "hc W8 qwen4-35b graph T=1");
     failures += run_graph_capture_case(4, 2048, 256, 4, 151u, "hc W8 qwen4-35b graph T=4");
     failures += run_graph_capture_case(4, 2048, 256, 8, 152u, "hc W8 qwen4-35b graph T=8");
+    failures += run_qwen4_multiscale_parity_case(2, 160u, "hc W8 qwen4-35b multiscale T=2");
+    failures += run_qwen4_multiscale_parity_case(4, 161u, "hc W8 qwen4-35b multiscale T=4");
+    failures += run_qwen4_multiscale_parity_case(8, 162u, "hc W8 qwen4-35b multiscale T=8");
     if (failures != 0) {
         std::cerr << failures << " hyper_connection check(s) failed\n";
         return 1;

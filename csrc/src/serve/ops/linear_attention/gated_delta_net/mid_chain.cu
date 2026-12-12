@@ -204,6 +204,9 @@ void launch_inplace_fixed(const Tensor& qkv, const Tensor& conv_weight,
         scale,
         rms_eps,
         gate == GatedRmsGate::Sigmoid,
+        0,
+        0,
+        0,
     };
 
     const dim3 cluster_block(kMidWarpSize, kMidClusterWarps, 1);
@@ -282,11 +285,14 @@ void launch_snapshot_fixed(const Tensor& qkv, const Tensor& conv_weight, Tensor&
         heads,
         width,
         batch,
-        channels * 3,
-        static_cast<std::int64_t>(kStateDim) * kStateDim * value_heads,
+        conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+        ssm_states.nb[3] / static_cast<std::int64_t>(sizeof(GdnStateStorage)),
         scale,
         rms_eps,
         gate == GatedRmsGate::Sigmoid,
+        0,
+        0,
+        0,
     };
 
     const dim3 cluster_block(kMidWarpSize, kMidClusterWarps, 1);
@@ -356,11 +362,15 @@ void launch_record_fixed(const Tensor& qkv, const Tensor& conv_weight, const Ten
         heads,
         width,
         batch,
-        channels * 3,
-        static_cast<std::int64_t>(kStateDim) * kStateDim * value_heads,
+        conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+        ssm_states.nb[3] / static_cast<std::int64_t>(sizeof(GdnStateStorage)),
         scale,
         rms_eps,
         gate == GatedRmsGate::Sigmoid,
+        pending.present() ? pending.key.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)) : 0,
+        pending.present() ? pending.value.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+                          : 0,
+        pending.present() ? pending.gate.nb[3] / static_cast<std::int64_t>(sizeof(uint2)) : 0,
     };
 
     const dim3 cluster_block(kMidWarpSize, kMidClusterWarps, 1);

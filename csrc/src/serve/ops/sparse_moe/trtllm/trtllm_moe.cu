@@ -58,7 +58,7 @@ bool fused_finalize() {
         if (raw == nullptr) {
             raw = std::getenv("LUMENFOLD_TRTLLM_MOE_FUSED_FINALIZE");
         }
-        return raw == nullptr || std::string(raw) != "0";
+        return raw != nullptr && std::string(raw) == "1";
     }();
     return value;
 }

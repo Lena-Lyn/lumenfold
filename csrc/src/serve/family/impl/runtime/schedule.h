@@ -225,6 +225,7 @@ void ordinary_decode_batch_chained(OrdinaryBatchContext& state, std::int32_t bat
                                    DecodeGraphExecutable* executable);
 void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
                            ops::GqaExecutionEnvelope envelope, DecodeGraphExecutable* executable);
+void invalidate_ordinary_graphs_for_base_exec(const void* base_exec);
 
 // Executes one exact-B MTP verification/alignment/proposal transaction. Each row may carry a
 // different current and next proposal extent while the model traversal remains batched.
@@ -255,6 +256,8 @@ void capture_dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_s
 void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                          DFlashEnvelopes envelopes, ops::GqaExecutionEnvelope target_envelope,
                          DecodeGraphExecutable* executable);
+void invalidate_dflash_graphs_for_base_exec(const void* base_exec);
+void evict_dflash_graphs_under_pressure(int dev_id, std::size_t target_headroom_bytes);
 /// DSpark on a pipeline (dspark_round.h): on the drafter stage, the round's context append and
 /// proposal ahead of the first stage's launch; with k > 0 the verify ids [width * batch] and, at
 /// kDSparkDraftImportStride, their positions land in the pinned `draft_export` (complete after a stream synchronize).

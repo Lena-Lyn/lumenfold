@@ -170,9 +170,15 @@ struct MixedRoundResult {
     }
 };
 
-// Target-produced affine reservation curve for one Main KV physical-capacity axis. The byte
+// Target-produced reservation curve for one Main KV physical-capacity axis. The byte
 // values come from complete target physical layout plans, not from a model geometry formula in
 // the common runtime.
+struct ElasticCurveGranule {
+    std::uint32_t granule_pages = 1;
+    std::uint32_t offset_pages  = 0;
+    std::size_t page_bytes      = 0;
+};
+
 struct SequenceCapacityCurve {
     std::uint32_t main_page_tokens                   = 0;
     std::uint32_t minimum_main_page_groups           = 0;
@@ -182,6 +188,10 @@ struct SequenceCapacityCurve {
     /// Window KV: main pages every allocation is charged for an elastic window class, per lane (0 without
     /// one). A pipeline shares real KV between stages whose charges differ (runtime/engine/pipeline_kv_share.h).
     std::uint32_t window_lane_charge_pages           = 0;
+    /// Optional per-region VMM granule terms when elastic pools commit physical bytes in whole
+    /// granules instead of affine slop. When empty, the curve stays strictly linear in
+    /// `bytes_per_additional_main_page_group`.
+    std::vector<ElasticCurveGranule> elastic_terms;
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
     [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;

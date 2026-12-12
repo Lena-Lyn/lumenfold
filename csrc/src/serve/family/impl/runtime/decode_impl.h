@@ -316,4 +316,18 @@ void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
     }
 }
 
+void invalidate_ordinary_graphs_for_base_exec(const void* base_exec) {
+    if (base_exec == nullptr) { return; }
+    auto& reg = ordinary_logprob_graph_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (auto it = reg.entries.begin(); it != reg.entries.end();) {
+        if (*it && (*it)->base_exec == base_exec) {
+            (*it)->exec = DecodeGraphExecutable{};
+            it          = reg.entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 } // namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS::schedule

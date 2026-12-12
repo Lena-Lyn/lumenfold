@@ -112,8 +112,37 @@ inline std::size_t speculative_split_partial_row_bytes(std::int32_t token_domain
     return (bytes + 255) / 256 * 256;
 }
 
+inline constexpr std::int32_t kSpeculativeSortWindowRows = 8;
+
+struct SpeculativeSortRowLayout {
+    TensorRegion sort_keys_a;
+    TensorRegion sort_keys_b;
+    std::size_t bytes = 0;
+
+    void bind(DeviceSpan window_row_backing, SamplingWorkspace& dst) const {
+        dst.sort_keys_a = sort_keys_a.region.bytes
+            ? static_cast<unsigned long long*>(sort_keys_a.bind(window_row_backing).data)
+            : nullptr;
+        dst.sort_keys_b = sort_keys_b.region.bytes
+            ? static_cast<unsigned long long*>(sort_keys_b.bind(window_row_backing).data)
+            : nullptr;
+    }
+};
+
+inline SpeculativeSortRowLayout make_speculative_sort_row_layout(std::int32_t token_domain,
+                                                                 std::int32_t columns) {
+    SpeculativeSortRowLayout out;
+    if (token_domain <= kSamplerSortTile || columns <= 0) { return out; }
+    LayoutBuilder layout;
+    out.sort_keys_a = layout.add_tensor(DType::I64, {token_domain, columns}, 256, "sampling sort keys A");
+    out.sort_keys_b = layout.add_tensor(DType::I64, {token_domain, columns}, 256, "sampling sort keys B");
+    out.bytes = layout.finish(256, "speculative sort row");
+    return out;
+}
+
 inline SamplingWorkspaceLayout make_sampling_workspace_layout(std::int32_t token_domain,
-                                                              std::int32_t columns) {
+                                                              std::int32_t columns,
+                                                              bool include_sort_buffers = true) {
     SamplingWorkspaceLayout out;
     if (token_domain <= 0 || columns <= 0) { return out; }
 
@@ -125,8 +154,10 @@ inline SamplingWorkspaceLayout make_sampling_workspace_layout(std::int32_t token
 
     LayoutBuilder layout;
     if (token_domain > kSamplerSortTile) {
-        out.sort_keys_a = layout.add_tensor(DType::I64, {token_domain, columns}, 256, "sampling sort keys A");
-        out.sort_keys_b = layout.add_tensor(DType::I64, {token_domain, columns}, 256, "sampling sort keys B");
+        if (include_sort_buffers) {
+            out.sort_keys_a = layout.add_tensor(DType::I64, {token_domain, columns}, 256, "sampling sort keys A");
+            out.sort_keys_b = layout.add_tensor(DType::I64, {token_domain, columns}, 256, "sampling sort keys B");
+        }
         out.full_vocab_partials = layout.add_tensor(
             DType::I64, {div_up(token_domain, kSamplerFullVocabChunkItems), columns}, 256,
             "sampling full-vocabulary chunk partials");

@@ -117,6 +117,9 @@ struct MidChainAccess {
     float scale;
     float rms_eps;
     bool is_sigmoid;
+    std::int64_t pending_key_slot_stride   = 0;
+    std::int64_t pending_value_slot_stride = 0;
+    std::int64_t pending_gate_slot_stride  = 0;
 };
 
 __device__ __forceinline__ Bf16x4Pack load_bf16x4(const __nv_bfloat16* ptr) {
@@ -408,11 +411,26 @@ fold_pending_16warps(const MidChainAccess<MidChainMode::Record>& access, std::in
     const std::int32_t pending = access.pending_columns[init_slot];
     if (pending <= 0) { return; }
 
+    const std::int64_t k_slot_base =
+        access.pending_key_slot_stride != 0
+            ? static_cast<std::int64_t>(init_slot) * access.pending_key_slot_stride
+            : static_cast<std::int64_t>(init_slot) * access.pending_width * access.heads.H_qk *
+                  kStateDim;
+    const std::int64_t v_slot_base =
+        access.pending_value_slot_stride != 0
+            ? static_cast<std::int64_t>(init_slot) * access.pending_value_slot_stride
+            : static_cast<std::int64_t>(init_slot) * access.pending_width * access.heads.H_v *
+                  kStateDim;
+    const std::int64_t g_slot_base =
+        access.pending_gate_slot_stride != 0
+            ? static_cast<std::int64_t>(init_slot) * access.pending_gate_slot_stride
+            : static_cast<std::int64_t>(init_slot) * access.pending_width * access.heads.H_v;
+
     for (std::int32_t p = 0; p < pending; ++p) {
-        const std::int64_t col = static_cast<std::int64_t>(init_slot) * access.pending_width + p;
+        const std::int64_t token = static_cast<std::int64_t>(p);
         const Bf16x4Pack k_pack = load_bf16x4(
-            access.pending_key +
-            (col * access.heads.H_qk + h_qk) * kStateDim + dqk_base);
+            access.pending_key + k_slot_base +
+            (token * access.heads.H_qk + h_qk) * kStateDim + dqk_base);
         float key_val[kMidQkPerLane];
         bf16x4_to_floats(k_pack, key_val);
         normalize_qk_4<NormalizeQK>(key_val, lane);
@@ -420,10 +438,11 @@ fold_pending_16warps(const MidChainAccess<MidChainMode::Record>& access, std::in
         float v_local = 0.0f;
         if (lane < kMidDvPerWarp) {
             v_local = __bfloat162float(
-                access.pending_value[(col * access.heads.H_v + h_v) * kStateDim + dv_base + lane]);
+                access.pending_value[v_slot_base + (token * access.heads.H_v + h_v) * kStateDim +
+                                     dv_base + lane]);
         }
         const uint2 gb_bits = load_vec<uint2>(
-            access.pending_gate + col * access.heads.H_v + h_v);
+            access.pending_gate + g_slot_base + token * access.heads.H_v + h_v);
         apply_gdn_step(state, key_val, v_local, __uint_as_float(gb_bits.x),
                        __uint_as_float(gb_bits.y));
     }

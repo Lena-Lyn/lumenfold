@@ -286,6 +286,7 @@ PagedKVPool::PagedKVPool(DeviceSpan backing, const PagedKVPoolLayout& layout,
             region.overcommit       = spec_.overcommit;
             region.free_bytes_probe = elastic->free_bytes_probe;
             region.headroom_bytes   = elastic->headroom_bytes;
+            region.engine_scope     = elastic->engine_scope;
             group_page_bytes        = 0;
             for (const PagedKVPlaneLayout& plane : layout.planes) {
                 if (plane.spec.window > 0 || plane.region_index != group_idx) { continue; }
@@ -338,6 +339,7 @@ PagedKVPool::PagedKVPool(DeviceSpan backing, const PagedKVPoolLayout& layout,
         region.overcommit       = false;
         region.free_bytes_probe = elastic->free_bytes_probe;
         region.headroom_bytes   = elastic->headroom_bytes;
+        region.engine_scope     = elastic->engine_scope;
         for (const PagedKVPlaneLayout& plane : layout.planes) {
             if (plane.spec.window <= 0) { continue; }
             const auto& shape = plane.storage.shape;

@@ -71,6 +71,18 @@ void require_slots(const Tensor& tensor, std::int32_t batch, const char* name) {
             (std::string(name) + " must be contiguous I32 [B]").c_str());
 }
 
+void require_state_pool(const Tensor& states, std::int32_t v_heads, const char* what) {
+    require(states.data != nullptr && states.dtype == DType::BF16 &&
+                states.ne[0] == kStateDim && states.ne[1] == kStateDim &&
+                states.ne[2] == v_heads && states.ne[3] > 0,
+            what);
+    const Tensor expected(nullptr, DType::BF16, {kStateDim, kStateDim, v_heads, states.ne[3]});
+    require(states.nb[0] == expected.nb[0] && states.nb[1] == expected.nb[1] &&
+                states.nb[2] == expected.nb[2] && states.nb[3] >= expected.nb[3] &&
+                (states.nb[3] % static_cast<std::int64_t>(sizeof(std::uint16_t))) == 0,
+            what);
+}
+
 void validate_snapshot(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                        const Tensor& beta, float scale, const Tensor& states,
                        const Tensor& valid_columns, const Tensor& initial_state_slots,
@@ -91,9 +103,8 @@ void validate_snapshot(const Tensor& q, const Tensor& k, const Tensor& v, const 
                 beta.ne[3] == 1,
             "beta must be contiguous FP32 [value heads, W, B]");
     require_batched(out, DType::BF16, kStateDim, v_heads, width, batch, "out");
-    require(states.data != nullptr && states.is_contiguous() && states.ne[0] == kStateDim &&
-                states.ne[1] == kStateDim && states.ne[2] == v_heads && states.ne[3] > 0,
-            "the state pool must be contiguous [128, 128, value heads, slots]");
+    require_state_pool(states, v_heads,
+                       "the state pool must be BF16 [128, 128, value heads, slots] with packed inner slots");
     require_slots(initial_state_slots, batch, "initial_state_slots");
     require_slots(snapshot_base_slots, batch, "snapshot_base_slots");
     if (valid_columns.data != nullptr) { require_slots(valid_columns, batch, "valid_columns"); }
@@ -108,6 +119,15 @@ struct Range {
 Range range_of(const Tensor& tensor) {
     const auto begin = reinterpret_cast<std::uintptr_t>(tensor.data);
     return {begin, begin + tensor.bytes()};
+}
+
+Range state_pool_range_of(const Tensor& states) {
+    const auto begin = reinterpret_cast<std::uintptr_t>(states.data);
+    const std::size_t one_slot = states.slice(3, 0, 1).bytes();
+    const std::size_t span =
+        static_cast<std::size_t>(states.ne[3] - 1) * static_cast<std::size_t>(states.nb[3]) +
+        one_slot;
+    return {begin, begin + span};
 }
 
 void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -136,9 +156,8 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
                 beta.ne[3] == 1,
             "beta must be contiguous FP32 [value heads, W, B]");
     require_batched(out, DType::BF16, kStateDim, v_heads, width, batch, "out");
-    require(states.data != nullptr && states.is_contiguous() && states.ne[0] == kStateDim &&
-                states.ne[1] == kStateDim && states.ne[2] == v_heads && states.ne[3] > 0,
-            "the state pool must be contiguous [128, 128, value heads, slots]");
+    require_state_pool(states, v_heads,
+                       "the state pool must be BF16 [128, 128, value heads, slots] with packed inner slots");
     require_slots(initial_state_slots, batch, "initial_state_slots");
     if (valid_columns.data != nullptr) { require_slots(valid_columns, batch, "valid_columns"); }
     require_batched(key_record, DType::BF16, kStateDim, qk_heads, width, batch, "key record");
@@ -154,11 +173,11 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
             "scale must be 1/sqrt(128)");
 
     std::vector<Range> ranges;
-    for (const Tensor* tensor : {&q, &k, &v, &g, &beta, &states, &valid_columns,
-                                 &initial_state_slots, &key_record, &value_record, &gate_record,
-                                 &beta_record, &out}) {
+    for (const Tensor* tensor : {&q, &k, &v, &g, &beta, &valid_columns, &initial_state_slots,
+                                 &key_record, &value_record, &gate_record, &beta_record, &out}) {
         if (tensor->data != nullptr) { ranges.push_back(range_of(*tensor)); }
     }
+    ranges.push_back(state_pool_range_of(states));
     for (std::size_t lhs = 0; lhs < ranges.size(); ++lhs) {
         for (std::size_t rhs = lhs + 1; rhs < ranges.size(); ++rhs) {
             require(!(ranges[lhs].begin < ranges[rhs].end && ranges[rhs].begin < ranges[lhs].end),

@@ -926,6 +926,14 @@ void HttpServer::register_routes() {
                    [this](const httplib::Request& req, httplib::Response& res) {
                        handle_control_request_cancel(req, res);
                    });
+    server_.Get("/v1/control/qos",
+                [this](const httplib::Request& req, httplib::Response& res) {
+                    handle_control_qos_get(req, res);
+                });
+    server_.Post("/v1/control/qos",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_control_qos_post(req, res);
+                 });
 }
 
 nlohmann::json HttpServer::model_listing() const {
@@ -1062,6 +1070,88 @@ void write_lane_status(httplib::Response& res, const LaneControlStatus& status) 
         {"queued_requests", t.queued_requests},
         {"max_model_len", t.max_model_len},
     };
+}
+
+[[nodiscard]] nlohmann::json control_qos_json(const sinfer::runtime::control::QosSnapshot& q) {
+    nlohmann::json item = {
+        {"enabled", q.enabled},
+        {"background_decode_stride", q.background_decode_stride},
+        {"defer_background_prefill", q.defer_background_prefill},
+        {"active_vip_lanes", q.active_vip_lanes},
+        {"active_background_lanes", q.active_background_lanes},
+        {"vip_decode_rounds", q.vip_decode_rounds},
+        {"background_strided_rounds", q.background_strided_rounds},
+        {"background_prefill_deferred_rounds", q.background_prefill_deferred_rounds},
+    };
+    item["vip_priority_threshold"] =
+        q.vip_priority_threshold ? nlohmann::json(*q.vip_priority_threshold) : nlohmann::json(nullptr);
+    item["background_prefill_chunk_cap"] = q.background_prefill_chunk_cap
+                                               ? nlohmann::json(*q.background_prefill_chunk_cap)
+                                               : nlohmann::json(nullptr);
+    return item;
+}
+
+[[nodiscard]] bool parse_control_i32_field(const nlohmann::json& value, const char* param,
+                                           std::int32_t& out, httplib::Response& res) {
+    if (!value.is_number_integer()) {
+        write_error(res, ApiError{.status  = 400,
+                                  .message = std::string(param) + " must be a 32-bit integer",
+                                  .param   = param});
+        return false;
+    }
+    if (value.is_number_unsigned()) {
+        const auto v = value.get<std::uint64_t>();
+        if (v > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            write_error(res, ApiError{.status  = 400,
+                                      .message = std::string(param) + " is out of 32-bit integer range",
+                                      .param   = param});
+            return false;
+        }
+        out = static_cast<std::int32_t>(v);
+        return true;
+    }
+    const auto v = value.get<std::int64_t>();
+    if (v < std::numeric_limits<std::int32_t>::min() ||
+        v > std::numeric_limits<std::int32_t>::max()) {
+        write_error(res, ApiError{.status  = 400,
+                                  .message = std::string(param) + " is out of 32-bit integer range",
+                                  .param   = param});
+        return false;
+    }
+    out = static_cast<std::int32_t>(v);
+    return true;
+}
+
+[[nodiscard]] bool parse_control_positive_u32_field(const nlohmann::json& value, const char* param,
+                                                    std::uint32_t& out, httplib::Response& res) {
+    if (!value.is_number_integer()) {
+        write_error(res, ApiError{.status  = 400,
+                                  .message = std::string(param) + " must be a positive integer",
+                                  .param   = param});
+        return false;
+    }
+    std::uint64_t parsed = 0;
+    if (value.is_number_unsigned()) {
+        parsed = value.get<std::uint64_t>();
+    } else {
+        const auto v = value.get<std::int64_t>();
+        if (v <= 0) {
+            write_error(res, ApiError{.status  = 400,
+                                      .message = std::string(param) + " must be >= 1",
+                                      .param   = param});
+            return false;
+        }
+        parsed = static_cast<std::uint64_t>(v);
+    }
+    if (parsed == 0 ||
+        parsed > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        write_error(res, ApiError{.status  = 400,
+                                  .message = std::string(param) + " must be between 1 and UINT32_MAX",
+                                  .param   = param});
+        return false;
+    }
+    out = static_cast<std::uint32_t>(parsed);
+    return true;
 }
 
 void write_control_session_action(httplib::Response& res,
@@ -1487,6 +1577,160 @@ void HttpServer::handle_control_request_cancel(const httplib::Request& req, http
     };
     res.status = 200;
     res.set_content(out.dump(), "application/json");
+}
+
+void HttpServer::handle_control_qos_get(const httplib::Request& req, httplib::Response& res) {
+    std::vector<GenerationService*> targets;
+    try {
+        targets = req.has_param("model") ? routed_management_services(req) : replicas_;
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    if (targets.empty() && service_ != nullptr && !req.has_param("model")) {
+        targets.push_back(service_);
+    }
+    if (targets.empty()) {
+        write_error(res, ApiError{.status = 503, .type = "internal_error", .message = "no model is loaded"});
+        return;
+    }
+    sinfer::runtime::control::QosSnapshot snap = targets.front()->control_qos();
+    for (std::size_t i = 1; i < targets.size(); ++i) {
+        if (targets[i] == nullptr) { continue; }
+        const auto part = targets[i]->control_qos();
+        snap.active_vip_lanes += part.active_vip_lanes;
+        snap.active_background_lanes += part.active_background_lanes;
+        snap.vip_decode_rounds += part.vip_decode_rounds;
+        snap.background_strided_rounds += part.background_strided_rounds;
+        snap.background_prefill_deferred_rounds += part.background_prefill_deferred_rounds;
+    }
+    res.status = 200;
+    res.set_content(control_qos_json(snap).dump(), "application/json");
+}
+
+void HttpServer::handle_control_qos_post(const httplib::Request& req, httplib::Response& res) {
+    nlohmann::json body;
+    if (!parse_control_json_body(req, body, res)) { return; }
+
+    std::vector<GenerationService*> targets;
+    try {
+        targets = req.has_param("model") ? routed_management_services(req) : replicas_;
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    if (targets.empty() && service_ != nullptr && !req.has_param("model")) {
+        targets.push_back(service_);
+    }
+    if (targets.empty()) {
+        write_error(res, ApiError{.status = 503, .type = "internal_error", .message = "no model is loaded"});
+        return;
+    }
+
+    const auto current = targets.front()->control_qos();
+    sinfer::runtime::control::QosConfig next;
+    next.vip_priority_threshold       = current.vip_priority_threshold;
+    next.background_decode_stride     = std::max<std::uint32_t>(1U, current.background_decode_stride);
+    next.background_prefill_chunk_cap = current.background_prefill_chunk_cap;
+    next.defer_background_prefill     = current.defer_background_prefill;
+
+    bool has_explicit_non_null_threshold = false;
+    if (body.contains("vip_priority_threshold")) {
+        const auto& val = body.at("vip_priority_threshold");
+        if (val.is_null()) {
+            next.vip_priority_threshold.reset();
+        } else {
+            std::int32_t threshold = 0;
+            if (!parse_control_i32_field(val, "vip_priority_threshold", threshold, res)) { return; }
+            next.vip_priority_threshold     = threshold;
+            has_explicit_non_null_threshold = true;
+        }
+    }
+    if (body.contains("enabled")) {
+        const auto& val = body.at("enabled");
+        if (!val.is_boolean()) {
+            write_error(res, ApiError{.status = 400, .message = "enabled must be a boolean", .param = "enabled"});
+            return;
+        }
+        const bool want_enabled = val.get<bool>();
+        if (!want_enabled) {
+            if (has_explicit_non_null_threshold) {
+                write_error(res, ApiError{.status  = 400,
+                                          .message = "cannot set enabled=false together with non-null vip_priority_threshold",
+                                          .param   = "enabled"});
+                return;
+            }
+            next.vip_priority_threshold.reset();
+        } else if (!next.vip_priority_threshold.has_value()) {
+            write_error(res, ApiError{.status  = 400,
+                                      .message = "vip_priority_threshold is required when enabled=true",
+                                      .param   = "vip_priority_threshold"});
+            return;
+        }
+    }
+    if (body.contains("background_decode_stride")) {
+        const auto& val = body.at("background_decode_stride");
+        if (val.is_null()) {
+            next.background_decode_stride = 1U;
+        } else {
+            std::uint32_t stride = 1U;
+            if (!parse_control_positive_u32_field(val, "background_decode_stride", stride, res)) {
+                return;
+            }
+            next.background_decode_stride = stride;
+        }
+    }
+    if (body.contains("background_prefill_chunk_cap")) {
+        const auto& val = body.at("background_prefill_chunk_cap");
+        if (val.is_null()) {
+            next.background_prefill_chunk_cap.reset();
+        } else {
+            std::uint32_t cap = 0;
+            if (!parse_control_positive_u32_field(val, "background_prefill_chunk_cap", cap, res)) {
+                return;
+            }
+            next.background_prefill_chunk_cap = cap;
+        }
+    }
+    if (body.contains("defer_background_prefill")) {
+        const auto& val = body.at("defer_background_prefill");
+        if (val.is_null()) {
+            next.defer_background_prefill = false;
+        } else if (!val.is_boolean()) {
+            write_error(res, ApiError{.status  = 400,
+                                      .message = "defer_background_prefill must be a boolean",
+                                      .param   = "defer_background_prefill"});
+            return;
+        } else {
+            next.defer_background_prefill = val.get<bool>();
+        }
+    }
+
+    sinfer::runtime::control::QosSnapshot snap;
+    bool have_snap = false;
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        const auto r = svc_ptr->set_control_qos(next);
+        if (!r.ok) {
+            write_error(res, ApiError{.status  = r.http_status,
+                                      .type    = "invalid_request_error",
+                                      .message = r.error,
+                                      .code    = r.error_code});
+            return;
+        }
+        if (!have_snap) {
+            snap      = r.qos;
+            have_snap = true;
+        } else {
+            snap.active_vip_lanes += r.qos.active_vip_lanes;
+            snap.active_background_lanes += r.qos.active_background_lanes;
+            snap.vip_decode_rounds += r.qos.vip_decode_rounds;
+            snap.background_strided_rounds += r.qos.background_strided_rounds;
+            snap.background_prefill_deferred_rounds += r.qos.background_prefill_deferred_rounds;
+        }
+    }
+    res.status = 200;
+    res.set_content(control_qos_json(snap).dump(), "application/json");
 }
 
 void HttpServer::handle_lane_freeze(const httplib::Request& req, httplib::Response& res) {

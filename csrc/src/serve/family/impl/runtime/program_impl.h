@@ -263,45 +263,17 @@ DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint3
     return *it;
 }
 
-DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
-                                             const char* label, cudaStream_t stream) {
-    DecodeGraphTopology& topology   = select_graph_topology(family, profile.topology_class, label);
-    const std::size_t profile_index = static_cast<std::size_t>(&profile - family.profiles.data());
-    if (topology.installed_profile != profile_index) {
-        // A profile switch rebuilds the executable from its definition. Patching the shared
-        // executable in place (cudaGraphExecUpdate) was the residual corruption of
-        // 2026-08-29: under rapid batch recomposition (a saturated 16-lane box with the burst
-        // capped at 1) the in-place update misapplied parameters and 23 % of answers came out
-        // truncated or with a wrong token; rebuilding on every switch scored 99/100 on the
-        // same battery, at no measurable throughput cost (profile switches are rare against
-        // the rounds between them). LUMENFOLD_GRAPH_UPDATE_INPLACE=1 restores the old
-        // path for bisection.
-        // In-place CUDA graph executable update across frontier bands within the same
-        // batch-keyed topology class (falls back to instantiate on driver refusal).
-        static const bool update_in_place = [] {
-            const char* raw = std::getenv("LUMENFOLD_GRAPH_UPDATE_INPLACE");
-            return raw == nullptr || std::strcmp(raw, "0") != 0;
-        }();
-        if (update_in_place && topology.executable.ready()) {
-            if (topology.executable.update(profile.definition)) {
-                topology.executable.upload(stream); // refused update → fresh executable
-            }
-        } else {
-            // Mirror the family's own initialisation exactly: a fresh executable must be
-            // uploaded on the launch stream before its first launch (the upload commits its
-            // device allocation; launching an un-uploaded chained executable produced garbage
-            // egress on the first round after the switch).
-            topology.executable.instantiate(profile.definition);
-            topology.executable.upload(stream);
-        }
-        topology.installed_profile = profile_index;
-    }
-    return topology.executable;
+bool update_graph_in_place_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_GRAPH_UPDATE_INPLACE");
+        return raw == nullptr || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
 }
 
 template <class Prepare>
 void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
-                              Prepare&& prepare) {
+                              Prepare&& prepare, std::uint32_t eager_batch_limit) {
     if (family.profiles.empty()) {
         throw std::logic_error(std::string(label) + " CUDA Graph family has no profiles");
     }
@@ -321,8 +293,11 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         family.topologies.emplace_back();
         DecodeGraphTopology& topology = family.topologies.back();
         topology.topology_class       = profile.topology_class;
-        topology.executable.instantiate(profile.definition);
-        topology.installed_profile = i;
+        topology.batch_size           = profile.batch_size;
+        if (profile.batch_size <= eager_batch_limit) {
+            topology.executable.instantiate(profile.definition);
+            topology.installed_profile = i;
+        }
     }
 
     const auto install_and_upload = [&](DecodeGraphTopology& topology, std::size_t profile_index) {
@@ -336,6 +311,7 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
     };
 
     for (DecodeGraphTopology& topology : family.topologies) {
+        if (topology.batch_size > eager_batch_limit) { continue; }
         std::optional<std::size_t> first_profile;
         for (std::size_t i = 0; i < family.profiles.size(); ++i) {
             if (family.profiles[i].topology_class == topology.topology_class) {
@@ -359,6 +335,7 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         if (topology.installed_profile != *first_profile) {
             install_and_upload(topology, *first_profile);
         }
+        topology.last_use = 1;
     }
     // Instantiation is where a family's executables take their device memory, so the trace
     // shows what each family (and each round flavor) holds against the plan's allowance.
@@ -368,6 +345,289 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
 }
 
 } // namespace
+
+std::size_t ProgramImplCore::device_raw_free_bytes() const noexcept {
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return free_bytes;
+}
+
+void ProgramImplCore::evict_cold_decode_graphs(const DecodeGraphTopology* preserve,
+                                               std::size_t target_avail_bytes) noexcept {
+    bool synced = false;
+    while (device_raw_free_bytes() < target_avail_bytes) {
+        DecodeGraphTopology* victim = nullptr;
+        const auto find_victim = [&](bool only_wide, bool cold_only) {
+            const auto scan_family = [&](DecodeGraphFamily& fam) {
+                for (DecodeGraphTopology& t : fam.topologies) {
+                    if (&t == preserve || !t.executable.ready()) { continue; }
+                    if (only_wide && t.batch_size <= 2) { continue; }
+                    if (cold_only && t.last_use + 4 >= graph_topology_use_seq_) { continue; }
+                    if (victim == nullptr || t.last_use < victim->last_use) { victim = &t; }
+                }
+            };
+            const auto scan_flavors = [&](DecodeGraphFlavors& f) {
+                scan_family(f.rounds);
+                scan_family(f.base_rounds);
+            };
+            scan_flavors(ordinary_graphs);
+            scan_flavors(ordinary_chained_graphs);
+            scan_flavors(mtp_graphs);
+            scan_flavors(mtp_narrow_graphs);
+            for (DecodeGraphFlavors& df : dflash_graphs) { scan_flavors(df); }
+        };
+        find_victim(/*only_wide=*/true, /*cold_only=*/false);
+        if (victim == nullptr) {
+            const bool protect_warm =
+                preserve == nullptr && device_raw_free_bytes() >= (64ULL << 20);
+            find_victim(/*only_wide=*/false, /*cold_only=*/protect_warm);
+        }
+        if (victim == nullptr) { break; }
+        if (!synced) {
+            try { device.synchronize(); } catch (...) {}
+            synced = true;
+        }
+        schedule::invalidate_dflash_graphs_for_base_exec(&victim->executable);
+        schedule::invalidate_ordinary_graphs_for_base_exec(&victim->executable);
+        victim->executable = DecodeGraphExecutable{};
+        victim->installed_profile.reset();
+        victim->last_use = 0;
+    }
+}
+
+void ProgramImplCore::reclaim_graph_memory_under_pressure() noexcept {
+    try { device.synchronize(); } catch (...) {}
+    if (prefill_graphs) { prefill_graphs->evict_under_pressure(); }
+    constexpr std::size_t kPressureTargetHeadroomBytes = 256ULL << 20;
+    schedule::evict_dflash_graphs_under_pressure(device.device, kPressureTargetHeadroomBytes);
+    evict_cold_decode_graphs(nullptr, kPressureTargetHeadroomBytes);
+}
+
+DecodeGraphExecutable* ProgramImplCore::install_decode_graph(DecodeGraphFamily& family,
+                                                             DecodeGraphProfile& profile,
+                                                             const char* label) {
+    DecodeGraphTopology& topology   = select_graph_topology(family, profile.topology_class, label);
+    const std::size_t profile_index = static_cast<std::size_t>(&profile - family.profiles.data());
+    topology.last_use               = ++graph_topology_use_seq_;
+    if (topology.installed_profile == profile_index && topology.executable.ready()) {
+        return &topology.executable;
+    }
+    const bool update_in_place = update_graph_in_place_enabled();
+    const bool had_ready       = topology.executable.ready();
+    const bool elastic_mode    = has_any_elastic_slot_pool() ||
+                                 decoder->text_kv.pool().elastic_region() != nullptr;
+    const std::size_t kLazyDecodeGraphSoftFloorBytes =
+        (profile.batch_size <= 2 ? 128ULL : 256ULL) << 20;
+    const std::size_t kLazyDecodeGraphHardFloorBytes =
+        (profile.batch_size <= 2 ? 64ULL : 192ULL) << 20;
+    if (!had_ready && elastic_mode) {
+        if (device_raw_free_bytes() < kLazyDecodeGraphSoftFloorBytes) {
+            try { device.synchronize(); } catch (...) {}
+            evict_cold_decode_graphs(&topology, kLazyDecodeGraphSoftFloorBytes);
+            schedule::evict_dflash_graphs_under_pressure(device.device, kLazyDecodeGraphSoftFloorBytes);
+        }
+        if (device_raw_free_bytes() < kLazyDecodeGraphHardFloorBytes) {
+            topology.installed_profile.reset();
+            topology.last_use = 0;
+            return nullptr;
+        }
+    }
+    const auto apply_profile = [&] {
+        if (update_in_place && topology.executable.ready()) {
+            if (topology.executable.update(profile.definition)) {
+                topology.executable.upload(device.stream);
+            }
+        } else {
+            if (topology.executable.ready()) {
+                device.synchronize();
+                schedule::invalidate_dflash_graphs_for_base_exec(&topology.executable);
+                schedule::invalidate_ordinary_graphs_for_base_exec(&topology.executable);
+            }
+            topology.executable.instantiate(profile.definition);
+            topology.executable.upload(device.stream);
+        }
+        topology.installed_profile = profile_index;
+    };
+    try {
+        apply_profile();
+        return &topology.executable;
+    } catch (const std::exception&) {
+        (void)cudaGetLastError();
+        if (!elastic_mode) { throw; }
+        try {
+            device.synchronize();
+            schedule::invalidate_dflash_graphs_for_base_exec(&topology.executable);
+            schedule::invalidate_ordinary_graphs_for_base_exec(&topology.executable);
+            topology.executable = DecodeGraphExecutable{};
+            topology.installed_profile.reset();
+            evict_cold_decode_graphs(&topology, 256ULL << 20);
+            schedule::evict_dflash_graphs_under_pressure(device.device, 256ULL << 20);
+            if (device_raw_free_bytes() >= kLazyDecodeGraphHardFloorBytes) {
+                topology.executable.instantiate(profile.definition);
+                topology.executable.upload(device.stream);
+                topology.installed_profile = profile_index;
+                return &topology.executable;
+            }
+        } catch (const std::exception&) {
+            (void)cudaGetLastError();
+        }
+        topology.executable = DecodeGraphExecutable{};
+        topology.installed_profile.reset();
+        topology.last_use = 0;
+        return nullptr;
+    }
+}
+
+bool ProgramImplCore::evict_oldest_retained_lane() noexcept {
+    std::optional<std::uint32_t> best_lane;
+    bool best_holds_state         = false;
+    std::int32_t best_priority    = 0;
+    std::int64_t best_last_active = 0;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (!has_retained_lane(lane)) { continue; }
+        const Lifecycle st = requests[lane].lifecycle;
+        if (st == Lifecycle::Active || st == Lifecycle::Prefilling || st == Lifecycle::Pending) {
+            continue;
+        }
+        const bool holds_state = decoder->has_lane_state(
+            LinearStateSlots::current_state_slot(lane, max_concurrency));
+        const std::int32_t prio = sequences[lane].session_priority;
+        const std::int64_t ts   = sequences[lane].last_active_ms;
+        if (!best_lane ||
+            (holds_state != best_holds_state
+                 ? holds_state
+                 : (prio != best_priority ? prio < best_priority : ts < best_last_active))) {
+            best_lane        = lane;
+            best_holds_state = holds_state;
+            best_priority    = prio;
+            best_last_active = ts;
+        }
+    }
+    if (!best_lane) { return false; }
+    try { archive_sequence(sequences[*best_lane]); } catch (...) {}
+    evict_retained_lane(*best_lane);
+    return true;
+}
+
+bool ProgramImplCore::has_any_elastic_slot_pool() const noexcept {
+    return decoder->has_elastic_state() || gdn_pending_pool_ != nullptr ||
+           sampling_pool_ != nullptr;
+}
+
+bool ProgramImplCore::has_slot_resources(std::uint32_t lane) const noexcept {
+    const std::uint32_t state_slot = LinearStateSlots::current_state_slot(lane, max_concurrency);
+    return decoder->has_lane_state(state_slot) &&
+           (!gdn_pending_pool_ || gdn_pending_pool_->has_slot(lane)) &&
+           (!sampling_pool_ || sampling_pool_->has_slot(lane));
+}
+
+bool ProgramImplCore::can_acquire_slot_resources(std::uint32_t lane) const noexcept {
+    const std::uint32_t state_slot = LinearStateSlots::current_state_slot(lane, max_concurrency);
+    return decoder->can_acquire_lane_state(state_slot) &&
+           (!gdn_pending_pool_ || gdn_pending_pool_->can_acquire(lane)) &&
+           (!sampling_pool_ || sampling_pool_->can_acquire(lane));
+}
+
+bool ProgramImplCore::try_acquire_slot_resources(std::uint32_t slot) {
+    const bool dec_was      = decoder->has_lane_state(slot);
+    const bool pending_was  = slot < max_concurrency && gdn_pending_pool_
+                                  ? gdn_pending_pool_->has_slot(slot)
+                                  : true;
+    const bool sampling_was = slot < max_concurrency && sampling_pool_
+                                  ? sampling_pool_->has_slot(slot)
+                                  : true;
+    if (dec_was && pending_was && sampling_was) { return true; }
+    if (!decoder->try_acquire_lane_state(slot)) { return false; }
+    try {
+        if (slot < max_concurrency && gdn_pending_pool_ &&
+            !gdn_pending_pool_->try_acquire(slot)) {
+            if (!dec_was) { decoder->release_lane_state(slot); }
+            return false;
+        }
+        if (slot < max_concurrency && sampling_pool_ && !sampling_pool_->try_acquire(slot)) {
+            if (gdn_pending_pool_ && !pending_was) { gdn_pending_pool_->release(slot); }
+            if (!dec_was) { decoder->release_lane_state(slot); }
+            return false;
+        }
+    } catch (...) {
+        if (slot < max_concurrency && gdn_pending_pool_ && !pending_was) {
+            gdn_pending_pool_->release(slot);
+        }
+        if (!dec_was) { decoder->release_lane_state(slot); }
+        throw;
+    }
+    return true;
+}
+
+void ProgramImplCore::release_lane_slot_resources(std::uint32_t slot) noexcept {
+    decoder->release_lane_state(slot);
+    if (slot < max_concurrency) {
+        if (gdn_pending_pool_) { gdn_pending_pool_->release(slot); }
+        if (sampling_pool_) { sampling_pool_->release(slot); }
+    }
+}
+
+void ProgramImplCore::flush_lane_slot_releases() {
+    decoder->flush_state_releases();
+    if (gdn_pending_pool_) { gdn_pending_pool_->flush_releases(); }
+    if (sampling_pool_) { sampling_pool_->flush_releases(); }
+    decoder->flush_checkpoint_releases();
+}
+
+bool ProgramImplCore::acquire_lane_state_with_reclaim(std::uint32_t slot) {
+    if (!has_any_elastic_slot_pool()) { return true; }
+    if (try_acquire_slot_resources(slot)) { return true; }
+    try { flush_lane_slot_releases(); } catch (...) {}
+    if (try_acquire_slot_resources(slot)) { return true; }
+    reclaim_graph_memory_under_pressure();
+    if (try_acquire_slot_resources(slot)) { return true; }
+    while (evict_oldest_retained_lane()) {
+        try { flush_lane_slot_releases(); } catch (...) {}
+        if (try_acquire_slot_resources(slot)) { return true; }
+    }
+    return false;
+}
+
+void ProgramImplCore::ensure_lane_state(std::uint32_t lane) {
+    if (!acquire_lane_state_with_reclaim(
+            LinearStateSlots::current_state_slot(lane, max_concurrency))) {
+        throw std::bad_alloc();
+    }
+}
+
+bool ProgramImplCore::can_acquire_lane_state_after_retained_eviction(
+    std::uint32_t lane) const noexcept {
+    if (can_acquire_slot_resources(lane)) { return true; }
+    for (std::uint32_t other = 0; other < max_concurrency; ++other) {
+        if (other == lane || !sequences[other].retained) { continue; }
+        if (decoder->has_lane_state(
+                LinearStateSlots::current_state_slot(other, max_concurrency)) ||
+            (gdn_pending_pool_ && gdn_pending_pool_->has_slot(other)) ||
+            (sampling_pool_ && sampling_pool_->has_slot(other)) ||
+            decoder->has_checkpoint(other)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ProgramImplCore::release_prefill_scratch_if_idle() noexcept {
+    if (!decoder->has_elastic_state()) { return; }
+    const std::uint32_t scratch = LinearStateSlots::prefill_scratch_state_slot(max_concurrency);
+    if (!decoder->has_lane_state(scratch)) { return; }
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (requests[lane].lifecycle == Lifecycle::Prefilling &&
+            requests[lane].prefill && requests[lane].prefill->use_graph &&
+            requests[lane].prefill->cursor < requests[lane].prefill->prompt_tokens) {
+            return;
+        }
+    }
+    release_lane_slot_resources(scratch);
+}
 
 void ProgramImplCore::configure_stage(const SequencePlanImpl& plan) {
     if (plan.pipeline_stage_first == 0 && plan.pipeline_stage_last == 0) { return; }
@@ -520,6 +780,12 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
             const long mib  = raw != nullptr && *raw != '\0' ? std::strtol(raw, nullptr, 10) : 1024;
             return static_cast<std::size_t>(mib > 0 ? mib : 0) << 20;
         }(),
+        .state_headroom_bytes = [] {
+            const char* raw = std::getenv("LUMENFOLD_STATE_HEADROOM_MIB");
+            const long mib  = raw != nullptr && *raw != '\0' ? std::strtol(raw, nullptr, 10) : 256;
+            return static_cast<std::size_t>(mib > 0 ? mib : 0) << 20;
+        }(),
+        .engine_scope = this,
     };
     decoder = std::make_unique<family::DecoderState>(backing, plan.persistent.decoder, &elastic_kv);
     decoder->configure_checkpoints(plan.persistent.checkpoints, elastic_kv);
@@ -531,8 +797,30 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
                                " differs from the pool's " +
                                std::to_string(decoder->text_kv.pool().window_lane_charge_pages()));
     }
+    const std::size_t slot_headroom_bytes =
+        elastic_kv.state_headroom_bytes != 0 ? elastic_kv.state_headroom_bytes
+                                             : elastic_kv.headroom_bytes;
     if (plan.persistent.replay_records) {
-        replay_records.emplace(backing, *plan.persistent.replay_records);
+        if (plan.persistent.replay_records->pending_slot_stride_bytes != 0 &&
+            plan.persistent.replay_records->spec.pending_slots > 0) {
+            const auto& rl = *plan.persistent.replay_records;
+            gdn_pending_pool_ = std::make_unique<ElasticSlotPool>(ElasticSlotPoolSpec{
+                .device           = device.device,
+                .fence_stream     = device.stream,
+                .slot_count       = static_cast<std::uint32_t>(rl.spec.pending_slots),
+                .slot_bytes       = rl.pending_slot_stride_bytes,
+                .floor_slots      = rl.pending_floor_slots,
+                .overcommit       = rl.pending_floor_slots <
+                                        static_cast<std::uint32_t>(rl.spec.pending_slots),
+                .headroom_bytes   = slot_headroom_bytes,
+                .free_bytes_probe = elastic_kv.free_bytes_probe,
+                .engine_scope     = this,
+            });
+            const DeviceSpan pending_backing(gdn_pending_pool_->base(), gdn_pending_pool_->bytes());
+            replay_records.emplace(backing, pending_backing, rl);
+        } else {
+            replay_records.emplace(backing, *plan.persistent.replay_records);
+        }
         if (speculative_backend == SpeculativeBackend::DFlash) {
             dflash_record_storage = replay_records;
         }
@@ -586,14 +874,39 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         throw std::logic_error("DFlash decode frame does not match the sequence plan");
     }
     prefill_hidden                  = plan.persistent.prefill_hidden.bind(backing);
-    token_counts                    = plan.persistent.token_counts.bind(backing);
+    if (plan.persistent.sampling_slot_stride_bytes != 0 && plan.persistent.sampling_slots > 0) {
+        sampling_pool_ = std::make_unique<ElasticSlotPool>(ElasticSlotPoolSpec{
+            .device           = device.device,
+            .fence_stream     = device.stream,
+            .slot_count       = plan.persistent.sampling_slots,
+            .slot_bytes       = plan.persistent.sampling_slot_stride_bytes,
+            .floor_slots      = plan.persistent.sampling_floor_slots,
+            .overcommit       = plan.persistent.sampling_floor_slots <
+                                    plan.persistent.sampling_slots,
+            .headroom_bytes   = slot_headroom_bytes,
+            .free_bytes_probe = elastic_kv.free_bytes_probe,
+            .engine_scope     = this,
+        });
+        const DeviceSpan sampling_backing(sampling_pool_->base(), sampling_pool_->bytes());
+        token_counts = plan.persistent.token_counts.bind(sampling_backing);
+        logit_bias   = plan.persistent.logit_bias.bind(sampling_backing);
+        const auto widen_sampling = [&](Tensor& t) {
+            t = Tensor(t.data, t.dtype,
+                       {cfg.token_domain, static_cast<std::int32_t>(max_concurrency)});
+            t.nb[1] = static_cast<std::int64_t>(plan.persistent.sampling_slot_stride_bytes);
+        };
+        widen_sampling(token_counts);
+        widen_sampling(logit_bias);
+    } else {
+        token_counts = plan.persistent.token_counts.bind(backing);
+        logit_bias   = plan.persistent.logit_bias.bind(backing);
+    }
     token_bitmask                   = plan.persistent.token_bitmask.bind(backing);
     if (draft_window > 0) {
         speculative_constraints = std::make_unique<family::detail::SpeculativeConstraintRound>(
             plan.persistent.speculative_token_bitmask.bind(backing), draft_window + 1,
             (cfg.token_domain + 31) / 32, batch_capacity);
     }
-    logit_bias                      = plan.persistent.logit_bias.bind(backing);
     sampling_config                 = plan.persistent.sampling_config.bind(backing);
     tail_hidden_store               = plan.persistent.tail_hidden.bind(backing);
     rewrite_checkpoint_hidden_store = plan.persistent.rewrite_checkpoint_hidden.bind(backing);
@@ -658,7 +971,9 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         CUDA_CHECK(
             cudaMemsetAsync(io.mtp->position.data, 0, io.mtp->position.bytes(), device.stream));
     }
-    CUDA_CHECK(cudaMemsetAsync(token_counts.data, 0, token_counts.bytes(), device.stream));
+    if (!sampling_pool_) {
+        CUDA_CHECK(cudaMemsetAsync(token_counts.data, 0, token_counts.bytes(), device.stream));
+    }
     CUDA_CHECK(cudaMemsetAsync(sampling_config.data, 0, sampling_config.bytes(), device.stream));
     device.synchronize();
     trace_memory_phase("program state bound");
@@ -795,6 +1110,7 @@ bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::KeepExisting ||
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::ReclassifyExisting) &&
         !can_acquire_rewrite_checkpoint(lane)) { return false; }
+    if (!can_acquire_slot_resources(lane)) { return false; }
     const RequestControl& request = requests[lane];
     if (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Active ||
         request.lifecycle == Lifecycle::Pending) {
@@ -850,6 +1166,7 @@ bool ProgramImplCore::can_admit_lane_after_retained_eviction(
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::KeepExisting ||
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::ReclassifyExisting) &&
         !can_acquire_rewrite_checkpoint(lane)) { return false; }
+    if (!can_acquire_lane_state_after_retained_eviction(lane)) { return false; }
     const RequestControl& request = requests[lane];
     if (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Active ||
         request.lifecycle == Lifecycle::Pending) {
@@ -1134,6 +1451,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     request.lifecycle = Lifecycle::Empty;
     sequence.retained = false;
     try {
+        ensure_lane_state(lane);
         if (request_plan.reuse == ReusePath::FullReset) {
             sequence.kv.reset();
             ordered_reset(sequence);
@@ -2133,6 +2451,9 @@ void ProgramImplCore::release_ended_sequence(SequenceState& sequence) noexcept {
     sequence.mtp_kv_valid            = 0;
     sequence.dflash_context_frontier = 0;
     decoder->release_checkpoint(sequence.lane);
+    release_lane_slot_resources(
+        LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
+    release_prefill_scratch_if_idle();
     sequence.rewrite_checkpoint = {};
     // The task is over. Drop its tokens. The lane keeps the capacity it reserved
     // at startup, so the next request does not allocate those buffers again.
@@ -2157,6 +2478,7 @@ void ProgramImplCore::release_ended_sequence(SequenceState& sequence) noexcept {
         }
     }
     if (!any_other_busy) {
+        try { flush_lane_slot_releases(); } catch (...) {}
 #if defined(__linux__)
         // glibc keeps the request's freed heap in the arena, so RSS stays high after
         // the KV and the spill buffers are gone. Give that unused heap back.
@@ -2190,6 +2512,9 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
     request.save_gpu_prefix.reset();
     request.gpu_storage.reset();
     decoder->release_checkpoint(sequence.lane);
+    release_lane_slot_resources(
+        LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
+    release_prefill_scratch_if_idle();
     sequence.kv.reset();
     request.lifecycle           = Lifecycle::Empty;
     sequence.execution_frontier = 0;
@@ -2492,6 +2817,7 @@ void ProgramImplCore::prepare_graphs() {
         // The draft caches have a region only if they are ever built elastic.
         if (speculative_backend == SpeculativeBackend::Mtp) { settle(decoder->mtp_cache()); }
         if (speculative_backend == SpeculativeBackend::DFlash && dflash->full) { settle(&*dflash->full); }
+        try { flush_lane_slot_releases(); } catch (...) {}
         return elastic_kv_mapped_bytes(device.device);
     };
     const std::size_t elastic_before = settled_elastic_kv_bytes();
@@ -2547,8 +2873,10 @@ void ProgramImplCore::prepare_graphs() {
         }
         if (dflash && dflash->full) { zero_capture_pages(*dflash->full, dflash_capture_allocations, batch_size); }
         for (std::uint32_t row = 0; row < batch_size; ++row) {
-            decoder->reset_state_slot(
-                LinearStateSlots::current_state_slot(row, max_concurrency), device.stream);
+            const std::uint32_t slot = LinearStateSlots::current_state_slot(row, max_concurrency);
+            if (decoder->has_lane_state(slot)) {
+                decoder->reset_state_slot(slot, device.stream);
+            }
             if (dflash) {
                 zero_cyclic_lane(dflash->local, row);
                 const Tensor pending =
@@ -2582,7 +2910,10 @@ void ProgramImplCore::prepare_graphs() {
                 }
                 dflash_host_ingress->text_kv_table_rows[row]   = static_cast<std::int32_t>(row);
                 dflash_host_ingress->dflash_kv_table_rows[row] = static_cast<std::int32_t>(row);
-                dflash_host_ingress->lanes[row]                = static_cast<std::int32_t>(row);
+                const std::uint32_t slot =
+                    LinearStateSlots::current_state_slot(row, max_concurrency);
+                dflash_host_ingress->lanes[row] =
+                    static_cast<std::int32_t>(has_slot_resources(row) ? row : 0U);
                 dflash_host_ingress->sampling[row]             = {};
                 dflash_host_ingress->lora_slots[row] = -1;
             }
@@ -2611,7 +2942,10 @@ void ProgramImplCore::prepare_graphs() {
                 }
                 mtp_host_ingress->text_kv_table_rows[row] = static_cast<std::int32_t>(row);
                 mtp_host_ingress->mtp_kv_table_rows[row]  = static_cast<std::int32_t>(row);
-                mtp_host_ingress->lanes[row]              = static_cast<std::int32_t>(row);
+                const std::uint32_t slot =
+                    LinearStateSlots::current_state_slot(row, max_concurrency);
+                mtp_host_ingress->lanes[row] =
+                    static_cast<std::int32_t>(decoder->has_lane_state(slot) ? row : 0U);
                 mtp_host_ingress->rope_deltas[row]        = 0;
                 mtp_host_ingress->sampling[row]           = {};
                 mtp_host_ingress->lora_slots[row] = -1;
@@ -2627,7 +2961,10 @@ void ProgramImplCore::prepare_graphs() {
                 ordinary_host_ingress->rope_positions[row] =
                     checked_i32(frontier, "graph representative ordinary RoPE position");
                 ordinary_host_ingress->text_kv_table_rows[row] = static_cast<std::int32_t>(row);
-                ordinary_host_ingress->lanes[row]              = static_cast<std::int32_t>(row);
+                const std::uint32_t slot =
+                    LinearStateSlots::current_state_slot(row, max_concurrency);
+                ordinary_host_ingress->lanes[row] =
+                    static_cast<std::int32_t>(decoder->has_lane_state(slot) ? row : 0U);
                 ordinary_host_ingress->sampling[row]           = {};
                 ordinary_host_ingress->lora_slots[row]         = -1;
             }
@@ -2660,6 +2997,25 @@ void ProgramImplCore::prepare_graphs() {
         ops::ScopedLoraBaseRound base_round(true);
         warm();
     };
+
+    if (has_any_elastic_slot_pool()) {
+        for (std::uint32_t row = 0; row < batch_capacity; ++row) {
+            const std::uint32_t slot = LinearStateSlots::current_state_slot(row, max_concurrency);
+            if (!try_acquire_slot_resources(slot) && row == 0) {
+                throw std::bad_alloc();
+            }
+        }
+    }
+    const std::uint32_t eager_batch_limit = [&] {
+        const char* raw = std::getenv("LUMENFOLD_EAGER_DECODE_GRAPH_BATCH");
+        if (raw != nullptr && *raw != '\0') {
+            const unsigned long val = std::strtoul(raw, nullptr, 10);
+            if (val >= 1UL) { return std::min(batch_capacity, static_cast<std::uint32_t>(val)); }
+        }
+        const bool lazy =
+            decoder->has_elastic_state() || decoder->text_kv.pool().elastic_region() != nullptr;
+        return lazy ? std::min(batch_capacity, 2U) : batch_capacity;
+    }();
 
     if (speculative_backend == SpeculativeBackend::None) {
         const auto ordinary_profiles = ordinary_graph_profiles(capacity);
@@ -2952,13 +3308,13 @@ void ProgramImplCore::prepare_graphs() {
         DecodeGraphFamily& graphs = ordinary_graphs.of(kRoundFlavors[flavor]);
         if (!graphs.profiles.empty()) {
             instantiate_graph_family(graphs, flavor == 0 ? "ordinary" : "ordinary base",
-                                     device, prepare_representative);
+                                     device, prepare_representative, eager_batch_limit);
         }
         DecodeGraphFamily& chained = ordinary_chained_graphs.of(kRoundFlavors[flavor]);
         if (!chained.profiles.empty()) {
             instantiate_graph_family(chained,
                                      flavor == 0 ? "ordinary chained" : "ordinary chained base",
-                                     device, prepare_representative);
+                                     device, prepare_representative, eager_batch_limit);
         }
     }
     ops::detail::marlin_plane_freeze_scratch();
@@ -2976,12 +3332,12 @@ void ProgramImplCore::prepare_graphs() {
         for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
             instantiate_graph_family(mtp_graphs.of(kRoundFlavors[flavor]),
                                      flavor == 0 ? "MTP" : "MTP base", device,
-                                     prepare_representative);
+                                     prepare_representative, eager_batch_limit);
             DecodeGraphFamily& narrow_graphs = mtp_narrow_graphs.of(kRoundFlavors[flavor]);
             if (!narrow_graphs.profiles.empty()) {
                 instantiate_graph_family(narrow_graphs,
                                          flavor == 0 ? "MTP narrow" : "MTP narrow base", device,
-                                         prepare_narrow);
+                                         prepare_narrow, eager_batch_limit);
             }
         }
     }
@@ -3008,7 +3364,7 @@ void ProgramImplCore::prepare_graphs() {
                 if (!graphs.profiles.empty()) {
                     instantiate_graph_family(graphs,
                                              flavor == 0 ? "DFlash" : "DFlash base", device,
-                                             prepare_representative);
+                                             prepare_representative, eager_batch_limit);
                 }
             }
         }
@@ -3017,12 +3373,7 @@ void ProgramImplCore::prepare_graphs() {
 
     ordered_reset(sequence);
     clear_stable_controls();
-    for (Tensor& tensor : decoder->linear_attention.conv) {
-        CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), device.stream));
-    }
-    for (Tensor& tensor : decoder->linear_attention.recurrent) {
-        CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), device.stream));
-    }
+    decoder->zero_active_state_slots(device.stream);
     if (dflash) {
         const auto zero_cyclic_cache = [&](CyclicKVCache& cache) {
             for (std::uint32_t layer = 0; layer < cache.layer_count(); ++layer) {
@@ -3039,8 +3390,25 @@ void ProgramImplCore::prepare_graphs() {
         CUDA_CHECK(cudaMemsetAsync(dflash->pending_features.data, 0,
                                    dflash->pending_features.bytes(), device.stream));
     }
-    CUDA_CHECK(cudaMemsetAsync(token_counts.data, 0, token_counts.bytes(), device.stream));
+    if (!sampling_pool_) {
+        CUDA_CHECK(cudaMemsetAsync(token_counts.data, 0, token_counts.bytes(), device.stream));
+    } else {
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (sampling_pool_->has_slot(lane)) {
+                Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(lane), 1);
+                CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream));
+            }
+        }
+    }
     device.synchronize();
+    if (has_any_elastic_slot_pool()) {
+        for (std::uint32_t s = 0;
+             s <= static_cast<std::uint32_t>(LinearStateSlots::prefill_scratch_state_slot(max_concurrency));
+             ++s) {
+            release_lane_slot_resources(s);
+        }
+        flush_lane_slot_releases();
+    }
 
     const std::size_t elastic_after        = settled_elastic_kv_bytes();
     const DeviceFootprint footprint_after = sample_device_footprint();
@@ -3129,6 +3497,14 @@ void ProgramImplCore::prepare_graphs() {
             prefill_graphs->scratch_state_slot(),
             kNoRewriteCheckpointSlot);
         capture_card.set_gdn_state_action(schedule::GdnStateAction::UpdateInPlace, nullptr);
+        if (has_any_elastic_slot_pool()) {
+            const std::uint32_t slot0 = LinearStateSlots::current_state_slot(0, max_concurrency);
+            const std::uint32_t scratch =
+                static_cast<std::uint32_t>(prefill_graphs->scratch_state_slot());
+            if (!try_acquire_slot_resources(slot0) || !try_acquire_slot_resources(scratch)) {
+                throw std::bad_alloc();
+            }
+        }
         prepare_representative(1, 1);
         set_device_i32(io.text_kv_table_row, 0); // the bound dummy row
         // Capture the prefill graphs with the adapter kernels in them. A graph
@@ -3218,6 +3594,14 @@ void ProgramImplCore::prepare_graphs() {
             device.synchronize();
         }
         trace_memory_phase("prefill graphs captured");
+        if (has_any_elastic_slot_pool()) {
+            decoder->zero_active_state_slots(device.stream);
+            device.synchronize();
+            release_lane_slot_resources(LinearStateSlots::current_state_slot(0, max_concurrency));
+            release_lane_slot_resources(
+                static_cast<std::uint32_t>(prefill_graphs->scratch_state_slot()));
+            flush_lane_slot_releases();
+        }
     }
 
     for (PagedKVAllocation& allocation : dflash_capture_allocations) { allocation.unbind_row(); }
@@ -3440,8 +3824,16 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
     std::uint32_t processed_prompt_tokens = 0;
     const auto started                    = Clock::now();
     try {
+        const std::uint32_t qos_cap = runtime::ScopedQosPrefillCap::current();
         if (staged.vision && staged.cursor < staged.prompt_tokens) {
-            const auto nominal = std::min(prefill_chunk, staged.prompt_tokens - staged.cursor);
+            std::uint32_t encode_chunk = prefill_chunk;
+            if (qos_cap != 0) {
+                const std::uint32_t capped = std::min(prefill_chunk, std::max<std::uint32_t>(qos_cap, 1U));
+                if (staged.vision->chunk_length(staged.cursor, capped) != 0) {
+                    encode_chunk = capped;
+                }
+            }
+            const auto nominal = std::min(encode_chunk, staged.prompt_tokens - staged.cursor);
             if (!staged.vision->chunk_ready(staged.cursor, nominal)) {
                 mark_workspace_usage(workspace_plan.vision_encode);
                 const bool ready = schedule::advance_vision_encoding(*staged.vision, staged.cursor,
@@ -3460,6 +3852,12 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             const auto& boundary = is_rewrite_checkpoint_restore(staged.reuse)
                 ? sequence.rewrite_checkpoint_hidden : sequence.tail_hidden;
             score_prefill_hidden(sequence.lane, boundary, staged.base - 1);
+        }
+        if (staged.use_graph &&
+            !acquire_lane_state_with_reclaim(
+                static_cast<std::uint32_t>(
+                    LinearStateSlots::prefill_scratch_state_slot(max_concurrency)))) {
+            staged.use_graph = false;
         }
         schedule::PrefillContext schedule_state{
             {device, model, work, decoder->linear_attention,
@@ -3547,7 +3945,14 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
         }
 
         if (staged.cursor < staged.prompt_tokens) {
-            std::uint32_t nominal = std::min(prefill_chunk, staged.prompt_tokens - staged.cursor);
+            std::uint32_t effective_chunk = prefill_chunk;
+            if (qos_cap != 0 && !ops::batch_invariant()) {
+                const std::uint32_t capped = std::min(prefill_chunk, std::max<std::uint32_t>(qos_cap, 1U));
+                if (!staged.vision || staged.vision->chunk_length(staged.cursor, capped) != 0) {
+                    effective_chunk = capped;
+                }
+            }
+            std::uint32_t nominal = std::min(effective_chunk, staged.prompt_tokens - staged.cursor);
             // --batch-invariant: the same fixed cuts a shared round would make.
             if (ops::batch_invariant() && !staged.vision) { nominal = invariant_prefill_piece(staged); }
             if (const auto boundary = staged.chunk_boundary(); boundary && staged.cursor < *boundary) {
@@ -3795,6 +4200,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
         staged.prompt.release_all_media_payloads();
 
         request.prefill.reset();
+        release_prefill_scratch_if_idle();
         request.pending   = PendingCandidate{.kind          = PendingKind::Begin,
                                              .base_E        = 0,
                                              .base_S        = 0,
@@ -3897,17 +4303,20 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
-            executable = &install_graph_profile(graphs, profile, "ordinary batch", device.stream);
+            executable = install_decode_graph(graphs, profile, "ordinary batch");
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
             burst      = std::min(burst,
                                   profile.max_execution_frontier - maximum_frontier + 1);
-            if (burst > 1) {
+            if (executable != nullptr && burst > 1) {
                 DecodeGraphFamily& chained_graphs = ordinary_chained_graphs.of(base_round);
                 DecodeGraphProfile& chained_profile = select_graph_profile(
                     chained_graphs, static_cast<std::uint32_t>(lanes.size()),
                     maximum_frontier, "ordinary chained batch");
-                chained =
-                    &install_graph_profile(chained_graphs, chained_profile, "ordinary chained batch", device.stream);
+                chained = install_decode_graph(chained_graphs, chained_profile,
+                                               "ordinary chained batch");
+                if (chained == nullptr) { burst = 1; }
+            } else {
+                burst = 1;
             }
         }
 
@@ -4381,24 +4790,33 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
             prefill_chunk > decode_columns
                 ? prefill_chunk - decode_columns
                 : 1U;
+        const std::uint32_t qos_cap = runtime::ScopedQosPrefillCap::current();
         const std::uint32_t mixed_chunk_cap = [&]() noexcept -> std::uint32_t {
-            if (lanes.empty() || ops::batch_invariant() || pipeline_stage()) {
+            if (ops::batch_invariant() || pipeline_stage()) {
                 return base_mixed_cap;
             }
-            static const std::uint32_t env_cap = [] {
-                const char* raw = std::getenv("LUMENFOLD_MIXED_PREFILL_TOKENS");
-                if (raw == nullptr || *raw == '\0') { return std::uint32_t{512}; }
-                char* end = nullptr;
-                const unsigned long parsed = std::strtoul(raw, &end, 10);
-                if (end == raw || *end != '\0') { return std::uint32_t{512}; }
-                return static_cast<std::uint32_t>(parsed);
-            }();
-            if (env_cap == 0) { return base_mixed_cap; }
-            const std::uint32_t capped = std::min(base_mixed_cap, std::max<std::uint32_t>(env_cap, 64U));
-            if (staged.vision && staged.vision->chunk_length(staged.cursor, capped) == 0) {
+            std::uint32_t cap = base_mixed_cap;
+            if (!lanes.empty()) {
+                static const std::uint32_t env_cap = [] {
+                    const char* raw = std::getenv("LUMENFOLD_MIXED_PREFILL_TOKENS");
+                    if (raw == nullptr || *raw == '\0') { return std::uint32_t{512}; }
+                    char* end = nullptr;
+                    const unsigned long parsed = std::strtoul(raw, &end, 10);
+                    if (end == raw || *end != '\0') { return std::uint32_t{512}; }
+                    return static_cast<std::uint32_t>(parsed);
+                }();
+                if (env_cap != 0) {
+                    cap = std::min(cap, std::max<std::uint32_t>(env_cap, 64U));
+                }
+            }
+            if (qos_cap != 0) {
+                cap = std::min(cap, std::max<std::uint32_t>(qos_cap, 1U));
+            }
+            if (cap < base_mixed_cap && staged.vision &&
+                staged.vision->chunk_length(staged.cursor, cap) == 0) {
                 return base_mixed_cap;
             }
-            return capped;
+            return cap;
         }();
         // Every staged prompt draws from the same window: give each one its remaining
         // tokens in turn until the window is spent, so a round packs as many short prompts
@@ -4536,15 +4954,23 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
         // So decide the plan first, from state every stage shares, and let only the *mechanism*
         // vary.
         static const bool kNoMixedGraph = std::getenv("LUMENFOLD_NO_MIXED_GRAPH") != nullptr;
-        const std::uint32_t graph_cap =
+        const std::uint32_t graph_budget =
             prefill_chunk > static_cast<std::uint32_t>(batch_bucket)
-                ? ((prefill_chunk - static_cast<std::uint32_t>(batch_bucket)) / 128U) * 128U
+                ? std::min(prefill_chunk - static_cast<std::uint32_t>(batch_bucket),
+                           qos_cap != 0 ? qos_cap : prefill_chunk)
                 : 0U;
+        const std::uint32_t graph_cap = (graph_budget / 128U) * 128U;
         const std::uint32_t graph_nominal =
             std::min(graph_cap, staged.prompt_tokens - staged.cursor);
         const auto boundary = staged.chunk_boundary();
         // Target-only packs have no ordinary decode frame. Their lone-prompt graph
         // route is advance_prefill; a packed chunk stays eager even if it fills the window.
+        if (staged.use_graph &&
+            !acquire_lane_state_with_reclaim(
+                static_cast<std::uint32_t>(
+                    LinearStateSlots::prefill_scratch_state_slot(max_concurrency)))) {
+            staged.use_graph = false;
+        }
         const bool graph_planned = !kNoMixedGraph && !head && !flash && !target_only && staged_count == 1 &&
                                    splits[0] == 0 && staged.use_graph && prefill_graphs.has_value() &&
                                    batch_bucket == rows && graph_nominal > 0 &&
@@ -5125,6 +5551,7 @@ runtime::MixedRoundResult ProgramImplCore::consume_mixed_round(runtime::RoundHan
             column += processed;
         }
         if (prefill_request.target_only) finish_readout_prefills(prefill_lanes.first(result.prefill_count), result);
+        release_prefill_scratch_if_idle();
         return result;
     } catch (...) {
         try {
@@ -5210,9 +5637,8 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, narrow ? "MTP narrow batch" : "MTP batch");
-            executable = &install_graph_profile(family, profile,
-                                                narrow ? "MTP narrow batch" : "MTP batch",
-                                                device.stream);
+            executable = install_decode_graph(family, profile,
+                                              narrow ? "MTP narrow batch" : "MTP batch");
             envelopes  = mtp_gqa_envelopes(profile.max_execution_frontier, draft_window, capacity);
         }
 
@@ -5720,8 +6146,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile = select_graph_profile(
                 graphs, static_cast<std::uint32_t>(lanes.size()),
                 maximum_frontier, "DFlash batch");
-            executable      = &install_graph_profile(graphs, profile,
-                                                     "DFlash batch", device.stream);
+            executable      = install_decode_graph(graphs, profile, "DFlash batch");
             envelopes       = dflash_envelopes(profile.min_execution_frontier,
                                                profile.max_execution_frontier, active_dflash_window);
             target_envelope = {
@@ -6072,6 +6497,7 @@ bool ProgramImplCore::acquire_rewrite_checkpoint(SequenceState& sequence) {
     decoder->release_checkpoint(oldest->lane);
     oldest->rewrite_checkpoint = {};
     ++checkpoint_revisions[oldest->lane];
+    try { decoder->flush_checkpoint_releases(); } catch (...) {}
     return decoder->try_acquire_checkpoint(sequence.lane);
 }
 
@@ -6139,10 +6565,15 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     out.weights = ArenaMemorySummary{weights.capacity(), weights.used(), weights.peak_used()};
     out.sequence =
         ArenaMemorySummary{persistent.capacity(), persistent.used(), persistent.peak_used()};
-    const auto snapshot_bytes = decoder->checkpoint_mapped_bytes();
+    const auto snapshot_bytes = decoder->checkpoint_mapped_bytes() + decoder->state_mapped_bytes() +
+                                (gdn_pending_pool_ ? gdn_pending_pool_->mapped_bytes() : 0) +
+                                (sampling_pool_ ? sampling_pool_->mapped_bytes() : 0);
     out.sequence.capacity_bytes += snapshot_bytes;
     out.sequence.used_bytes += snapshot_bytes;
-    out.sequence.peak_used_bytes += decoder->checkpoint_peak_bytes();
+    out.sequence.peak_used_bytes +=
+        decoder->checkpoint_peak_bytes() + decoder->state_peak_bytes() +
+        (gdn_pending_pool_ ? gdn_pending_pool_->peak_bytes() : 0) +
+        (sampling_pool_ ? sampling_pool_->peak_bytes() : 0);
     // A classifier's snapshots and admitted requests share one state arena.
     auto add_state = [&](const GpuPrefixStorage* storage) {
         out.sequence.capacity_bytes += storage->memory.capacity();
@@ -6186,12 +6617,16 @@ PagedKVOccupancy ProgramImplCore::kv_occupancy() const noexcept {
 bool ProgramImplCore::kv_service_pressure() noexcept {
     decoder->text_kv.pool().flush_reserve_release();
     if (decoder->mtp_kv) { decoder->mtp_kv->pool().flush_reserve_release(); }
+    try { flush_lane_slot_releases(); } catch (...) {}
     // M3-C: an elastic window class flushes too, and compacts at this round boundary.
     if (ElasticKvRegion* region = decoder->text_kv.pool().window_elastic_region()) {
         region->flush_reserve_release();
         compact_window_kv();
     }
-    return kv_under_pressure();
+    release_prefill_scratch_if_idle();
+    const bool under_pressure = kv_under_pressure();
+    if (under_pressure) { reclaim_graph_memory_under_pressure(); }
+    return under_pressure;
 }
 
 void ProgramImplCore::kv_round_boundary() noexcept {
@@ -6206,13 +6641,22 @@ void ProgramImplCore::kv_round_boundary() noexcept {
 }
 
 bool ProgramImplCore::kv_under_pressure() const noexcept {
-    return (decoder->text_kv.pool().elastic_region() != nullptr ||
-            (decoder->mtp_kv && decoder->mtp_kv->pool().elastic_region() != nullptr)) &&
-           elastic_kv_device_pressure(device.device);
+    if (decoder->text_kv.pool().elastic_region() == nullptr &&
+        (!decoder->mtp_kv || decoder->mtp_kv->pool().elastic_region() == nullptr) &&
+        !has_any_elastic_slot_pool() && decoder->checkpoint_capacity() == 0) {
+        return false;
+    }
+    if (elastic_kv_device_pressure(device.device)) { return true; }
+    if (device_raw_free_bytes() < (192ULL << 20)) {
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (has_retained_lane(lane)) { return true; }
+        }
+    }
+    return false;
 }
 
 void ProgramImplCore::kv_settle() noexcept {
-    try { decoder->flush_checkpoint_releases(); } catch (...) {}
+    try { flush_lane_slot_releases(); } catch (...) {}
     decoder->text_kv.pool().wait_idle();
     if (decoder->mtp_kv) { decoder->mtp_kv->pool().wait_idle(); }
 }

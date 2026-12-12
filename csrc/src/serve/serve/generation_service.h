@@ -378,6 +378,13 @@ public:
                           bool force) {
         return sinfer::runtime::control::evict_session(*engine_, session_id, tier, force);
     }
+    [[nodiscard]] sinfer::runtime::control::QosSnapshot control_qos() {
+        return sinfer::runtime::control::get_qos(*engine_);
+    }
+    [[nodiscard]] sinfer::runtime::control::QosUpdateResult
+    set_control_qos(const sinfer::runtime::control::QosConfig& config) {
+        return sinfer::runtime::control::set_qos(*engine_, config);
+    }
     /// Requests currently inside this service (admission-counted).
     [[nodiscard]] std::size_t active_requests() const override;
     [[nodiscard]] std::size_t resumable_requests() const override;

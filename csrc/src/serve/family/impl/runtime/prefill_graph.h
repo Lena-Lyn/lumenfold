@@ -137,6 +137,17 @@ public:
     void set_free_bytes_probe(std::size_t (*probe)()) noexcept { free_bytes_probe_ = probe; }
     void set_eviction_idle(Clock::duration idle) noexcept { eviction_idle_ = idle; }
 
+    /// Reclaim all unpinned post-startup graphs immediately when VRAM pressure demands it.
+    std::size_t evict_under_pressure() noexcept {
+        std::size_t freed          = 0;
+        const Clock::time_point now = Clock::now();
+        while (evict_idle(now, nullptr, /*force=*/true, &freed)) {}
+        if (freed != 0) {
+            try { device_.synchronize(); } catch (...) {}
+        }
+        return freed;
+    }
+
     // The startup precapture is done: pin what it captured and budget everything after.
     void finish_startup() noexcept {
         for (auto& [key, entry] : buckets_) { entry.pinned = true; }
@@ -390,23 +401,22 @@ private:
     }
 
     // What the device can still give a graph: free memory (under --gpu-memory-limit-mib,
-    // the limit's) less what the elastic KV cache is entitled to map and has not.
+    // the limit's). Pressure eviction drops idle lazy graphs before KV expansion stalls.
     [[nodiscard]] std::size_t device_available_bytes() const noexcept {
-        const std::size_t free_bytes = free_bytes_probe_ != nullptr
-                                           ? free_bytes_probe_()
-                                           : device_budget_free_bytes(device_.device);
-        const std::size_t committed  = elastic_kv_unmapped_commitment(device_.device);
-        return free_bytes > committed ? free_bytes - committed : 0;
+        return free_bytes_probe_ != nullptr
+                   ? free_bytes_probe_()
+                   : device_budget_free_bytes(device_.device);
     }
 
-    // Evicts the least recently used graph captured after startup that has been idle
-    // for eviction_idle_, other than `keep`. False when there is none.
-    bool evict_idle(Clock::time_point now, const Key* keep = nullptr) {
+    // Evicts the least recently used graph captured after startup (`force` bypasses the idle
+    // grace period when the device needs memory immediately), other than `keep`.
+    bool evict_idle(Clock::time_point now, const Key* keep = nullptr, bool force = false,
+                    std::size_t* evicted_bytes = nullptr) {
         auto victim = buckets_.end();
         for (auto it = buckets_.begin(); it != buckets_.end(); ++it) {
             const Entry& entry = it->second;
             if (entry.pinned || (keep != nullptr && it->first == *keep) ||
-                now - entry.last_use < eviction_idle_) {
+                (!force && now - entry.last_use < eviction_idle_)) {
                 continue;
             }
             if (victim == buckets_.end() || entry.last_use < victim->second.last_use) {
@@ -424,6 +434,7 @@ private:
         buckets_.erase(victim);
         lazy_bytes_  -= std::min(lazy_bytes_, bytes);
         graph_bytes_ -= std::min(graph_bytes_, bytes);
+        if (evicted_bytes != nullptr) { *evicted_bytes += bytes; }
         ++evictions_;
         return true;
     }

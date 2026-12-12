@@ -32,6 +32,8 @@ struct LinearAttentionStatePoolLayout {
 
     std::vector<LayoutRegion> conv;
     std::vector<LayoutRegion> recurrent;
+    /// Nonzero when recurrent slots occupy VMM-aligned blocks (slot-major layout).
+    std::size_t recurrent_slot_stride_bytes = 0;
 };
 
 struct LinearAttentionStateAllLayersView {
@@ -44,6 +46,12 @@ struct LinearAttentionStateAllLayersView {
 
 [[nodiscard]] LinearAttentionStatePoolLayout
 plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec);
+
+/// Plan conv layers into `conv_builder` and single-slot recurrent layers into `recurrent_slot_builder`.
+[[nodiscard]] LinearAttentionStatePoolLayout
+plan_slot_major_recurrent_state_pool(LayoutBuilder& conv_builder,
+                                     LayoutBuilder& recurrent_slot_builder,
+                                     const LinearAttentionStatePoolSpec& spec);
 
 /**
  * Fixed-capacity physical storage for model-level Linear Attention state images.
@@ -62,6 +70,8 @@ struct LinearAttentionStatePool {
 
     LinearAttentionStatePool() = default;
     LinearAttentionStatePool(DeviceSpan backing, const LinearAttentionStatePoolLayout& layout);
+    LinearAttentionStatePool(DeviceSpan conv_backing, DeviceSpan recurrent_backing,
+                             const LinearAttentionStatePoolLayout& layout);
 
     [[nodiscard]] std::uint32_t layer_count() const noexcept;
     [[nodiscard]] std::int32_t slot_count() const noexcept;

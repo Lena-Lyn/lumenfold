@@ -45,11 +45,13 @@ CUmemAllocationProp allocation_prop(int device) {
 // The process-wide commitment ledger: each region's guaranteed cap, its entitlement and what
 // it has mapped, all in bytes. Outstanding is what it may still map that is spoken for.
 struct Commitment {
-    int device           = 0;
-    std::size_t cap      = 0;
-    std::size_t entitled = 0;
-    std::size_t mapped   = 0;
-    ElasticKvRegion* region = nullptr;
+    int device               = 0;
+    std::size_t cap          = 0;
+    std::size_t entitled     = 0;
+    std::size_t mapped       = 0;
+    ElasticKvRegion* region  = nullptr;
+    bool overcommit          = false;
+    const void* engine_scope = nullptr;
 
     [[nodiscard]] std::size_t outstanding() const noexcept {
         const std::size_t spoken_for = std::max(cap, entitled);
@@ -72,10 +74,16 @@ std::map<int, PressureClock::time_point>& pressure_marks() {
     return instance;
 }
 // Caller holds the ledger mutex.
-std::size_t outstanding_on(int device, const void* except) noexcept {
+std::size_t outstanding_on(int device, const void* except,
+                           const void* exclude_sibling_non_overcommit_scope = nullptr) noexcept {
     std::size_t bytes = 0;
     for (const auto& [key, entry] : ledger()) {
-        if (entry.device == device && key != except) { bytes += entry.outstanding(); }
+        if (entry.device != device || key == except) { continue; }
+        if (exclude_sibling_non_overcommit_scope != nullptr && !entry.overcommit &&
+            entry.engine_scope == exclude_sibling_non_overcommit_scope) {
+            continue;
+        }
+        bytes += entry.outstanding();
     }
     return bytes;
 }
@@ -456,7 +464,10 @@ ElasticKvRegion::ElasticKvRegion(ElasticKvRegionSpec spec) : impl_(std::make_uni
         const std::size_t cap_bytes    = cap_granules * impl.granule_bytes;
         const std::size_t free_bytes =
             impl.spec.free_bytes_probe != nullptr ? impl.spec.free_bytes_probe() : region_device_free_bytes(impl.spec.device);
-        const std::size_t spoken_for = elastic_kv_unmapped_commitment(impl.spec.device);
+        const std::lock_guard<std::mutex> lock(ledger_mutex());
+        const std::size_t spoken_for =
+            outstanding_on(impl.spec.device, impl_.get(),
+                           impl.spec.overcommit ? impl.spec.engine_scope : nullptr);
         if (cap_bytes > free_bytes - std::min(spoken_for, free_bytes)) {
             throw std::runtime_error(
                 "elastic kv region: a cap of " + std::to_string(cap_bytes >> 20) +
@@ -464,8 +475,13 @@ ElasticKvRegion::ElasticKvRegion(ElasticKvRegionSpec spec) : impl_(std::make_uni
                 " MiB already committed to other engines with " + std::to_string(free_bytes >> 20) +
                 " MiB free");
         }
-        const std::lock_guard<std::mutex> lock(ledger_mutex());
-        ledger()[impl_.get()] = Commitment{impl.spec.device, cap_bytes, 0, 0, this};
+        ledger()[impl_.get()] = Commitment{impl.spec.device,
+                                           cap_bytes,
+                                           0,
+                                           0,
+                                           this,
+                                           impl.spec.overcommit,
+                                           impl.spec.engine_scope};
     }
     driver_check(cuMemAddressReserve(&impl.va, impl.spec.bytes, granularity, 0, 0),
                  "cuMemAddressReserve");
@@ -603,6 +619,26 @@ std::uint32_t ElasticKvRegion::mapped_granules() const noexcept {
     return count;
 }
 
+bool ElasticKvRegion::can_entitle(std::uint32_t pages) const noexcept {
+    const Impl& impl = *impl_;
+    const std::size_t granules = (static_cast<std::size_t>(pages) + impl.spec.granule_pages - 1) /
+                                 impl.spec.granule_pages;
+    const std::size_t bytes = granules * impl.granule_bytes;
+    const std::lock_guard<std::mutex> lock(ledger_mutex());
+    const auto it = ledger().find(impl_.get());
+    if (it == ledger().end()) { return false; }
+    const Commitment& mine = it->second;
+    if (bytes <= mine.cap || bytes <= mine.entitled) { return true; }
+    if (!impl.spec.overcommit) { return false; }
+    const std::size_t others =
+        outstanding_on(impl.spec.device, impl_.get(), impl.spec.engine_scope);
+    const std::size_t growth = bytes > mine.mapped ? bytes - mine.mapped : 0;
+    const std::size_t slack  = std::max(2 * impl.granule_bytes, impl.spec.headroom_bytes);
+    const std::size_t free_bytes =
+        impl.spec.free_bytes_probe != nullptr ? impl.spec.free_bytes_probe() : region_device_free_bytes(impl.spec.device);
+    return others + growth + slack <= free_bytes;
+}
+
 bool ElasticKvRegion::try_entitle(std::uint32_t pages) noexcept {
     Impl& impl = *impl_;
     const std::size_t granules = (static_cast<std::size_t>(pages) + impl.spec.granule_pages - 1) /
@@ -621,7 +657,8 @@ bool ElasticKvRegion::try_entitle(std::uint32_t pages) noexcept {
         // Beyond the guarantee: every region's outstanding bytes, this growth on top of what is
         // already mapped here, and two granules of slack for the reserve maps in flight must
         // fit what the device has free right now.
-        const std::size_t others = outstanding_on(impl.spec.device, impl_.get());
+        const std::size_t others =
+            outstanding_on(impl.spec.device, impl_.get(), impl.spec.engine_scope);
         const std::size_t growth = bytes > mine.mapped ? bytes - mine.mapped : 0;
         // Two granules cover the reserve maps in flight; the spec's headroom is what the
         // engine keeps for graph captures and workspace growth.
@@ -781,6 +818,99 @@ std::size_t ElasticKvRegion::wake() {
         impl.post(Impl::Job{Impl::Job::Kind::Trim});
     }
     return mapped;
+}
+
+ElasticSlotPool::ElasticSlotPool(const ElasticSlotPoolSpec& spec)
+    : slot_count_(spec.slot_count), slot_bytes_(spec.slot_bytes),
+      floor_slots_(std::min(spec.floor_slots, spec.slot_count)),
+      overcommit_(spec.overcommit && floor_slots_ < slot_count_), acquired_(slot_count_, 0) {
+    if (slot_count_ == 0 || slot_bytes_ == 0 || floor_slots_ == 0) {
+        throw std::invalid_argument("Invalid elastic slot pool specification");
+    }
+    region_ = std::make_unique<ElasticKvRegion>(ElasticKvRegionSpec{
+        .device           = spec.device,
+        .fence_stream     = spec.fence_stream,
+        .bytes            = slot_bytes_ * static_cast<std::size_t>(slot_count_),
+        .page_count       = slot_count_,
+        .granule_pages    = 1,
+        .reserve_granules = 0,
+        .cap_pages        = floor_slots_,
+        .overcommit       = overcommit_,
+        .headroom_bytes   = spec.headroom_bytes,
+        .free_bytes_probe = spec.free_bytes_probe,
+        .engine_scope     = spec.engine_scope,
+        .planes           = {{.offset = 0, .page_bytes = slot_bytes_}},
+    });
+}
+
+void* ElasticSlotPool::base() const noexcept { return region_ ? region_->base() : nullptr; }
+
+std::size_t ElasticSlotPool::bytes() const noexcept { return region_ ? region_->bytes() : 0; }
+
+std::size_t ElasticSlotPool::mapped_bytes() const noexcept {
+    return region_ ? region_->mapped_bytes() : 0;
+}
+
+std::size_t ElasticSlotPool::peak_bytes() const noexcept {
+    return std::max(peak_bytes_, mapped_bytes());
+}
+
+bool ElasticSlotPool::has_slot(std::uint32_t slot) const noexcept {
+    return slot < acquired_.size() && acquired_[slot] != 0;
+}
+
+bool ElasticSlotPool::can_acquire(std::uint32_t slot) const noexcept {
+    if (slot >= acquired_.size()) { return false; }
+    if (acquired_[slot] != 0) { return true; }
+    return region_->can_entitle(acquired_count_ + 1U);
+}
+
+bool ElasticSlotPool::try_acquire(std::uint32_t slot) {
+    if (slot >= acquired_.size()) {
+        throw std::out_of_range("Elastic slot pool index out of range");
+    }
+    if (acquired_[slot] != 0) { return true; }
+    const std::uint32_t needed = acquired_count_ + 1U;
+    if (overcommit_ && !region_->try_entitle(needed)) { return false; }
+    try {
+        region_->acquire_page(static_cast<std::int32_t>(slot));
+        peak_bytes_ = std::max(peak_bytes_, region_->mapped_bytes());
+    } catch (const DeviceOutOfMemory&) {
+        region_->release_page(static_cast<std::int32_t>(slot));
+        if (overcommit_) {
+            region_->set_entitled_pages(acquired_count_);
+            region_->release_above_limit();
+        }
+        return false;
+    } catch (...) {
+        region_->release_page(static_cast<std::int32_t>(slot));
+        if (overcommit_) {
+            region_->set_entitled_pages(acquired_count_);
+            region_->release_above_limit();
+        }
+        throw;
+    }
+    acquired_[slot] = 1;
+    ++acquired_count_;
+    return true;
+}
+
+void ElasticSlotPool::release(std::uint32_t slot) noexcept {
+    if (slot >= acquired_.size() || acquired_[slot] == 0) { return; }
+    acquired_[slot] = 0;
+    --acquired_count_;
+    region_->release_page(static_cast<std::int32_t>(slot));
+    if (overcommit_) {
+        region_->set_entitled_pages(acquired_count_);
+        region_->release_above_limit();
+    }
+}
+
+void ElasticSlotPool::flush_releases() {
+    if (region_) {
+        region_->flush_reserve_release();
+        region_->wait_idle();
+    }
 }
 
 } // namespace sinfer

@@ -58,6 +58,11 @@ struct ElasticKvRegionSpec {
     std::size_t headroom_bytes     = 0;
     /// Tests: what the gate reads as free device bytes (default cudaMemGetInfo).
     std::size_t (*free_bytes_probe)() = nullptr;
+    /// Optional token grouping regions owned by the same engine instance. Sibling overcommitting
+    /// pools (`overcommit == true`, e.g., active lane state/checkpoints) ignore same-engine
+    /// non-overcommit pools' unmapped reservations when checking headroom, while other engines and
+    /// whole-device accounting (`elastic_kv_unmapped_commitment`) still see every region.
+    const void* engine_scope          = nullptr;
     std::vector<ElasticKvPlane> planes;
 };
 
@@ -134,6 +139,8 @@ public:
     /// device's free memory. Records the entitlement when it says yes; a no flags pressure on
     /// the device and asks the other regions there to release their reserves.
     [[nodiscard]] bool try_entitle(std::uint32_t pages) noexcept;
+    /// Side-effect-free probe of whether `try_entitle(pages)` currently fits within device headroom.
+    [[nodiscard]] bool can_entitle(std::uint32_t pages) const noexcept;
     /// Records the pool's entitlement without gating (decreases, and the per-round resync).
     void set_entitled_pages(std::uint32_t pages) noexcept;
     /// Another region on the device is short: give back every free granule, reserve included.
@@ -149,6 +156,51 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+};
+
+struct ElasticSlotPoolSpec {
+    int device                        = 0;
+    cudaStream_t fence_stream         = nullptr;
+    std::uint32_t slot_count          = 0;
+    std::size_t slot_bytes            = 0;
+    std::uint32_t floor_slots         = 0;
+    bool overcommit                   = false;
+    std::size_t headroom_bytes        = 0;
+    std::size_t (*free_bytes_probe)() = nullptr;
+    const void* engine_scope          = nullptr;
+};
+
+/// Slot-major VMM pool over `ElasticKvRegion` with guaranteed floor slots and dynamic overcommit.
+class ElasticSlotPool {
+public:
+    explicit ElasticSlotPool(const ElasticSlotPoolSpec& spec);
+
+    [[nodiscard]] void* base() const noexcept;
+    [[nodiscard]] std::size_t bytes() const noexcept;
+    [[nodiscard]] std::size_t slot_bytes() const noexcept { return slot_bytes_; }
+    [[nodiscard]] std::uint32_t slot_count() const noexcept { return slot_count_; }
+    [[nodiscard]] std::uint32_t floor_slots() const noexcept { return floor_slots_; }
+    [[nodiscard]] bool overcommit() const noexcept { return overcommit_; }
+    [[nodiscard]] std::size_t reservation_bytes() const noexcept {
+        return slot_bytes_ * static_cast<std::size_t>(floor_slots_);
+    }
+    [[nodiscard]] std::size_t mapped_bytes() const noexcept;
+    [[nodiscard]] std::size_t peak_bytes() const noexcept;
+    [[nodiscard]] bool has_slot(std::uint32_t slot) const noexcept;
+    [[nodiscard]] bool can_acquire(std::uint32_t slot) const noexcept;
+    [[nodiscard]] bool try_acquire(std::uint32_t slot);
+    void release(std::uint32_t slot) noexcept;
+    void flush_releases();
+
+private:
+    std::uint32_t slot_count_  = 0;
+    std::size_t slot_bytes_    = 0;
+    std::uint32_t floor_slots_ = 0;
+    bool overcommit_           = false;
+    std::unique_ptr<ElasticKvRegion> region_;
+    std::vector<std::uint8_t> acquired_;
+    std::uint32_t acquired_count_ = 0;
+    std::size_t peak_bytes_       = 0;
 };
 
 } // namespace sinfer

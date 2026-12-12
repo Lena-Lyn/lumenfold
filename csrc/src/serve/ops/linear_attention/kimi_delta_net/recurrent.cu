@@ -96,7 +96,7 @@ void kda_launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const T
                     static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
     const std::int64_t state_slot_stride =
-        static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2];
+        ssm_states.nb[3] / static_cast<std::int64_t>(sizeof(GdnStateStorage));
     const RecordAccess<Masked, ForgetGate::Diagonal> access{
         static_cast<const __nv_bfloat16*>(q.data),
         static_cast<const __nv_bfloat16*>(k.data),
@@ -134,6 +134,8 @@ void kda_launch_replay_fold_resolved(const GdnReplayRecords& records,
         static_cast<__nv_bfloat16*>(states.conv_layer0.data),
         states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(GdnStateStorage)),
         states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+        states.recurrent_layer0.nb[3] / static_cast<std::int64_t>(sizeof(GdnStateStorage)),
+        states.conv_layer0.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         records.spec.record_capacity,
         records.spec.width,
         records.spec.qk_heads,

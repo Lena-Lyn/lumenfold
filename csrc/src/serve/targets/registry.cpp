@@ -405,6 +405,19 @@ std::uint32_t resolve_automatic_context(DeviceContext& device, const EngineOptio
     };
 
     const auto minimum_context = std::min(native, kAutoContextProbe);
+    // The probe budget runs a little higher than the check after the weights
+    // are loaded. 48 MiB keeps the chosen length from missing that check by
+    // a few hundred kilobytes and aborting startup.
+    const auto reservation_fits = [&](std::uint32_t context) {
+        const runtime::SequenceCapacityCurve curve = plan_at(context);
+        const std::size_t slack = std::size_t{48} << 20;
+        return curve.minimum_device_reservation_bytes + headroom + slack <= budget_bytes;
+    };
+    if (reservation_fits(native)) {
+        std::fprintf(stderr, "engine: max context auto-resolved to %u tokens (native %u)\n", native,
+                     native);
+        return native;
+    }
     const runtime::SequenceCapacityCurve probe = plan_at(minimum_context);
     std::uint32_t candidate                    = native;
     if (budget_bytes > headroom + probe.minimum_device_reservation_bytes &&
@@ -420,14 +433,6 @@ std::uint32_t resolve_automatic_context(DeviceContext& device, const EngineOptio
     candidate = std::max(candidate, minimum_context);
     // Halving stopped at the first fit and left a card that can hold ~530k tokens
     // serving 266k. Search the longest context whose startup reservation still fits.
-    const auto reservation_fits = [&](std::uint32_t context) {
-        const runtime::SequenceCapacityCurve curve = plan_at(context);
-        // The probe budget runs a little higher than the check after the weights
-        // are loaded. 16 MiB keeps the chosen length from missing that check by
-        // a few hundred kilobytes and aborting startup.
-        const std::size_t slack = std::size_t{48} << 20;
-        return curve.minimum_device_reservation_bytes + headroom + slack <= budget_bytes;
-    };
     std::uint32_t low = minimum_context;
     std::uint32_t high = std::max(candidate, minimum_context);
     std::uint32_t best = minimum_context;

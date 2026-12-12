@@ -275,7 +275,8 @@ std::size_t sparse_moe_prefill_workspace_bytes(const SparseMoeGeometry& geometry
     if (max_tokens < 1) {
         throw std::invalid_argument("sparse_moe prefill: max_tokens must be at least 1");
     }
-    const std::int32_t capacity_tokens = std::min(max_tokens, kSparseMoePrefillSliceMax);
+    const std::int32_t capacity_tokens =
+        std::min(max_tokens, sparse_moe_prefill_slice_max(routed_trtllm));
     WorkspaceLayoutBuilder layout;
     (void)allocate_sparse_moe_prefill_workspace(layout, geometry, capacity_tokens, routed_trtllm,
                                                 routed_int8, routed_fp8);
@@ -326,9 +327,10 @@ SparseMoePrefillPlan resolve_sparse_moe_prefill_plan(const SparseMoeGeometry& ge
     if (tokens < (width_invariant ? 1 : minimum)) {
         throw std::invalid_argument("sparse_moe prefill: unsupported token count");
     }
-    const std::int32_t slice_tokens = std::min(tokens, kSparseMoePrefillSliceMax);
     const bool routed_trtllm =
         routed_gate_up == QType::NVFP4 && routed_down == QType::NVFP4;
+    const std::int32_t slice_tokens =
+        std::min(tokens, sparse_moe_prefill_slice_max(routed_trtllm));
     const bool routed_int8 = sparse_moe_routed_int8_profile(routed_gate_up, routed_down);
     const bool routed_fp8  = sparse_moe_routed_fp8_profile(routed_gate_up, routed_down);
     SparseMoePrefillPlan plan;

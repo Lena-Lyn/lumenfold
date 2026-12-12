@@ -88,5 +88,5 @@
   <text x="782" y="408" font-size="10" fill="#334155" text-anchor="middle">2.26s across SQL/runbook/invoice</text>
   <text x="782" y="427" font-size="10" fill="#475569" text-anchor="middle">Strict schema + exact math verified</text>
 
-  <text x="480" y="482" font-size="10" fill="#475569" text-anchor="middle">Honest capacity note: 32-lane mode exposes 762,368 elastic KV tokens (32× GDN/DFlash state reserve) vs 1,048,576 tokens in 1-lane mode.</text>
+  <text x="480" y="482" font-size="10" fill="#475569" text-anchor="middle">Unified 32-lane + vision pool provides 1,196K elastic KV (full 1M runs w/ 910 MiB free); /v1/control/qos lifts saturated VIP 55.7→298.0 tok/s (5.35×).</text>
 </svg>

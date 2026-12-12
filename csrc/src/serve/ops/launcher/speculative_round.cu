@@ -96,15 +96,12 @@ void speculative_accept_greedy_drafts_launch_typed(
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, cols);
+    const SamplingWorkspaceLayout layout =
+        make_sampling_workspace_layout(token_domain, cols, /*include_sort_buffers=*/false);
     const SamplingWorkspace scratch = layout.bind(workspace);
+    const SpeculativeSortRowLayout sort_layout =
+        make_speculative_sort_row_layout(token_domain, cols);
     const bool need_sort            = (tier == 0);
-    const auto* sorted              = need_sort
-        ? sampling_sort_launch(logits, token_domain, configs,
-                               static_cast<const int32_t*>(drafts.data),
-                               static_cast<const int32_t*>(current_extents.data),
-                               cols, batch, scratch, layout.bytes, stream)
-        : nullptr;
     // Untruncated stochastic rows of a target that opts in (split_routes): the split routes (exact split / coupled)
     // unless switched off; the wide kernel then skips them. Every other target launches exactly M7's kernels. Always
     // the same launches for a shape, so a captured graph keeps one node set. The chunk partials sit after the batch's
@@ -115,14 +112,47 @@ void speculative_accept_greedy_drafts_launch_typed(
     auto* const partials   = exact_split ? reinterpret_cast<unsigned long long*>(
                                              static_cast<unsigned char*>(workspace.data) + layout.bytes * batch)
                                          : nullptr;
+    const std::size_t sort_offset =
+        layout.bytes * static_cast<std::size_t>(batch) +
+        (exact_split ? partial_row_bytes * static_cast<std::size_t>(batch) : 0);
     const bool need_wide = (tier == 0) || (tier == 3 && !exact_split);
-    if (need_wide) {
+    if (need_sort && sort_layout.bytes != 0) {
+        DeviceSpan sort_backing{
+            static_cast<unsigned char*>(workspace.data) + sort_offset,
+            workspace.bytes > sort_offset ? workspace.bytes - sort_offset : 0};
+        SamplingWorkspace sort_scratch{};
+        sort_layout.bind(sort_backing, sort_scratch);
+        for (std::int32_t row_offset = 0; row_offset < batch;
+             row_offset += kSpeculativeSortWindowRows) {
+            const std::int32_t chunk = std::min(batch - row_offset, kSpeculativeSortWindowRows);
+            const auto* chunk_logits_ptr =
+                static_cast<const LogitT*>(logits.data) +
+                static_cast<std::size_t>(row_offset) * cols * physical_rows;
+            const Tensor chunk_logits(const_cast<LogitT*>(chunk_logits_ptr), logits.dtype,
+                                      {physical_rows, cols, chunk});
+            const auto* chunk_drafts = static_cast<const int32_t*>(drafts.data) +
+                                       static_cast<std::int64_t>(row_offset) * draft_count;
+            const auto* chunk_extents =
+                static_cast<const int32_t*>(current_extents.data) + row_offset;
+            const auto* sorted = sampling_sort_launch(
+                chunk_logits, token_domain, configs + row_offset, chunk_drafts, chunk_extents,
+                cols, chunk, sort_scratch, sort_layout.bytes, stream);
+            speculative_accept_wide_kernel<LogitT><<<chunk, kSamplerBlock, 0, stream>>>(
+                static_cast<const LogitT*>(logits.data), static_cast<const int32_t*>(drafts.data),
+                static_cast<const int32_t*>(current_extents.data), static_cast<int32_t*>(lengths.data),
+                static_cast<int32_t*>(anchors.data), static_cast<int32_t*>(licensed_tokens.data),
+                static_cast<int32_t*>(licensed_counts.data), static_cast<int32_t*>(accepted.data),
+                configs, token_domain, physical_rows, draft_count, sorted, sort_layout.bytes,
+                exact_split ? 1 : 0, d_ids, d_probs, d_chosen, d_top_k, row_offset);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else if (need_wide) {
     speculative_accept_wide_kernel<LogitT><<<batch, kSamplerBlock, 0, stream>>>(
         static_cast<const LogitT*>(logits.data), static_cast<const int32_t*>(drafts.data),
         static_cast<const int32_t*>(current_extents.data), static_cast<int32_t*>(lengths.data),
         static_cast<int32_t*>(anchors.data), static_cast<int32_t*>(licensed_tokens.data),
         static_cast<int32_t*>(licensed_counts.data), static_cast<int32_t*>(accepted.data), configs,
-        token_domain, physical_rows, draft_count, sorted, layout.bytes, exact_split ? 1 : 0,
+        token_domain, physical_rows, draft_count, nullptr, 0, exact_split ? 1 : 0,
         d_ids, d_probs, d_chosen, d_top_k);
     CUDA_CHECK(cudaGetLastError());
     }

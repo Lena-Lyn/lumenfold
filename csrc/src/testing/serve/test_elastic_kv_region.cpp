@@ -362,6 +362,65 @@ int pool_overcommit_cases(sinfer::DeviceContext& device) {
     return failures;
 }
 
+int sibling_slot_pool_cases(sinfer::DeviceContext& device) {
+    int failures = 0;
+    int scope_a = 1;
+    int scope_b = 2;
+    g_fake_free = 64 * kMiB;
+    sinfer::ElasticKvRegion kv_a({
+        .device           = device.device,
+        .fence_stream     = device.stream,
+        .bytes            = 32 * kMiB,
+        .page_count       = 16,
+        .granule_pages    = 1,
+        .reserve_granules = 0,
+        .cap_pages        = 16,
+        .overcommit       = false,
+        .free_bytes_probe = &fake_free,
+        .engine_scope     = &scope_a,
+        .planes           = {{0, 2 * kMiB}},
+    });
+    sinfer::ElasticSlotPool slots_a({
+        .device           = device.device,
+        .fence_stream     = device.stream,
+        .slot_count       = 4,
+        .slot_bytes       = 2 * kMiB,
+        .floor_slots      = 1,
+        .overcommit       = true,
+        .headroom_bytes   = 2 * kMiB,
+        .free_bytes_probe = &fake_free,
+        .engine_scope     = &scope_a,
+    });
+    sinfer::ElasticSlotPool slots_b({
+        .device           = device.device,
+        .fence_stream     = device.stream,
+        .slot_count       = 4,
+        .slot_bytes       = 2 * kMiB,
+        .floor_slots      = 1,
+        .overcommit       = true,
+        .headroom_bytes   = 2 * kMiB,
+        .free_bytes_probe = &fake_free,
+        .engine_scope     = &scope_b,
+    });
+    g_fake_free = 16 * kMiB;
+    failures += expect(slots_a.try_acquire(0), "floor slot acquires inside sibling pool");
+    failures += expect(slots_a.can_acquire(1),
+                       "sibling slot pool shares free VRAM past unmapped local KV cap");
+    failures += expect(slots_a.try_acquire(1), "sibling slot pool overcommits when VRAM is free");
+    failures += expect(slots_a.mapped_bytes() == 4 * kMiB, "two slot granules mapped");
+    failures += expect(slots_b.try_acquire(0), "external floor slot acquires within its own floor");
+    failures += expect(!slots_b.can_acquire(1),
+                       "external engine still sees full unmapped commitment of scope_a");
+    slots_b.release(0);
+    slots_a.release(1);
+    slots_a.release(0);
+    slots_b.flush_releases();
+    slots_a.flush_releases();
+    failures += expect(slots_a.mapped_bytes() == 0, "sibling slot pool unmaps released slots");
+    (void)kv_a;
+    return failures;
+}
+
 int foreign_device_release_cases() {
     int failures = 0;
     for (const int owner : {0, 1}) {
@@ -408,6 +467,7 @@ int main() {
         failures += pool_cap_cases(device);
         failures += overcommit_cases(device);
         failures += pool_overcommit_cases(device);
+        failures += sibling_slot_pool_cases(device);
         if (count >= 2) { failures += foreign_device_release_cases(); }
         if (failures == 0) { std::cout << "OK elastic kv region\n"; }
         return failures == 0 ? 0 : 1;

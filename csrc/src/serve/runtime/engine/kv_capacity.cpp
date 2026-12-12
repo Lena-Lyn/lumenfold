@@ -61,12 +61,49 @@ std::size_t SequenceCapacityCurve::reservation_bytes(std::uint32_t main_page_gro
         main_page_groups > maximum_main_page_groups) {
         throw std::invalid_argument("Main KV page count is outside the target capacity curve");
     }
+    if (elastic_terms.empty()) {
+        const std::size_t additional =
+            static_cast<std::size_t>(main_page_groups - minimum_main_page_groups);
+        return checked_add(minimum_device_reservation_bytes,
+                           checked_mul(additional, bytes_per_additional_main_page_group,
+                                       "sequence capacity increment overflows size_t"),
+                           "sequence capacity reservation overflows size_t");
+    }
+    const auto rounded_bytes = [](std::uint32_t pages, const ElasticCurveGranule& term) {
+        const std::uint64_t g = std::max<std::uint64_t>(term.granule_pages, 1ULL);
+        const std::uint64_t total_pages = static_cast<std::uint64_t>(pages) + term.offset_pages;
+        const std::uint64_t granules    = (total_pages + g - 1ULL) / g;
+        return checked_mul(static_cast<std::size_t>(granules),
+                           checked_mul(static_cast<std::size_t>(g), term.page_bytes,
+                                       "elastic granule bytes overflow size_t"),
+                           "elastic reservation overflows size_t");
+    };
+    std::size_t elastic_page_rate = 0;
+    std::size_t min_elastic       = 0;
+    std::size_t cur_elastic       = 0;
+    for (const ElasticCurveGranule& term : elastic_terms) {
+        elastic_page_rate = checked_add(elastic_page_rate, term.page_bytes,
+                                        "elastic page rate overflows size_t");
+        min_elastic       = checked_add(min_elastic, rounded_bytes(minimum_main_page_groups, term),
+                                        "elastic minimum overflows size_t");
+        cur_elastic       = checked_add(cur_elastic, rounded_bytes(main_page_groups, term),
+                                        "elastic current overflows size_t");
+    }
+    const std::size_t linear_rate =
+        bytes_per_additional_main_page_group > elastic_page_rate
+            ? bytes_per_additional_main_page_group - elastic_page_rate
+            : 0;
     const std::size_t additional =
         static_cast<std::size_t>(main_page_groups - minimum_main_page_groups);
-    return checked_add(minimum_device_reservation_bytes,
-                       checked_mul(additional, bytes_per_additional_main_page_group,
-                                   "sequence capacity increment overflows size_t"),
-                       "sequence capacity reservation overflows size_t");
+    const std::size_t non_elastic_delta =
+        checked_mul(additional, linear_rate, "sequence capacity linear delta overflows size_t");
+    if (minimum_device_reservation_bytes < min_elastic) {
+        throw std::logic_error("elastic reservation minimum exceeds curve minimum");
+    }
+    return checked_add(
+        checked_add(minimum_device_reservation_bytes - min_elastic, non_elastic_delta,
+                    "sequence capacity reservation overflows size_t"),
+        cur_elastic, "sequence capacity reservation overflows size_t");
 }
 
 std::uint32_t SequenceCapacityCurve::resolved_tokens(std::uint32_t main_page_groups) const {
@@ -113,16 +150,30 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
                 " bytes of automatic headroom, but only " +
                 std::to_string(available_runtime_bytes) + " bytes are available after weights");
         }
-        if (curve.bytes_per_additional_main_page_group == 0) {
-            pages = curve.maximum_main_page_groups;
-        } else if (curve.minimum_main_page_groups < curve.maximum_main_page_groups) {
-            const std::size_t additional =
-                (capacity_budget - curve.minimum_device_reservation_bytes) /
-                curve.bytes_per_additional_main_page_group;
-            const std::uint64_t candidate =
-                static_cast<std::uint64_t>(curve.minimum_main_page_groups) + additional;
-            pages = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(candidate, curve.maximum_main_page_groups));
+        if (curve.minimum_main_page_groups < curve.maximum_main_page_groups) {
+            if (!curve.elastic_terms.empty()) {
+                std::uint32_t lo = curve.minimum_main_page_groups;
+                std::uint32_t hi = curve.maximum_main_page_groups;
+                while (lo < hi) {
+                    const std::uint32_t mid = lo + (hi - lo + 1U) / 2U;
+                    if (curve.reservation_bytes(mid) <= capacity_budget) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1U;
+                    }
+                }
+                pages = lo;
+            } else if (curve.bytes_per_additional_main_page_group == 0) {
+                pages = curve.maximum_main_page_groups;
+            } else {
+                const std::size_t additional =
+                    (capacity_budget - curve.minimum_device_reservation_bytes) /
+                    curve.bytes_per_additional_main_page_group;
+                const std::uint64_t candidate =
+                    static_cast<std::uint64_t>(curve.minimum_main_page_groups) + additional;
+                pages = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(candidate, curve.maximum_main_page_groups));
+            }
         }
         break;
     default:

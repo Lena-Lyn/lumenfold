@@ -62,14 +62,45 @@ std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32
         max_batch < min_batch || max_drafts == std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument("speculative accept workspace: invalid draft interval");
     }
-    std::size_t row_bytes =
-        sampling_workspace_capacity_bytes(token_domain, min_drafts + 1, max_drafts + 1);
-    if (split_routes) { row_bytes += speculative_split_partial_row_bytes(token_domain, max_drafts + 1); }
+    const std::int32_t min_cols = min_drafts + 1;
+    const std::int32_t max_cols = max_drafts + 1;
+    auto per_row_bytes = [&](std::int32_t cols) -> std::size_t {
+        std::size_t b =
+            make_sampling_workspace_layout(token_domain, cols, /*include_sort_buffers=*/false).bytes;
+        if (split_routes) { b += speculative_split_partial_row_bytes(token_domain, cols); }
+        return b;
+    };
+    auto sort_row_bytes = [&](std::int32_t cols) -> std::size_t {
+        return make_speculative_sort_row_layout(token_domain, cols).bytes;
+    };
+    std::size_t row_bytes  = 0;
+    std::size_t sort_bytes = 0;
+    if (token_domain <= kSamplerTileItems) {
+        row_bytes = 0;
+    } else if (token_domain <= kSamplerSortTile) {
+        if (min_cols <= kSamplerMaxColumns) {
+            row_bytes = per_row_bytes(std::min(max_cols, kSamplerMaxColumns));
+        }
+    } else {
+        row_bytes  = per_row_bytes(max_cols);
+        sort_bytes = sort_row_bytes(max_cols);
+        if (min_cols <= kSamplerMaxColumns && max_cols > kSamplerMaxColumns) {
+            row_bytes  = std::max(row_bytes, per_row_bytes(kSamplerMaxColumns));
+            sort_bytes = std::max(sort_bytes, sort_row_bytes(kSamplerMaxColumns));
+        }
+    }
     if (row_bytes != 0 &&
         static_cast<std::size_t>(max_batch) > std::numeric_limits<std::size_t>::max() / row_bytes) {
         throw std::overflow_error("speculative accept workspace capacity overflows size_t");
     }
-    return row_bytes * static_cast<std::size_t>(max_batch);
+    const std::size_t rows_total = row_bytes * static_cast<std::size_t>(max_batch);
+    const std::size_t sort_window =
+        static_cast<std::size_t>(std::min(max_batch, kSpeculativeSortWindowRows));
+    if (sort_bytes != 0 &&
+        sort_window > (std::numeric_limits<std::size_t>::max() - rows_total) / sort_bytes) {
+        throw std::overflow_error("speculative accept workspace capacity overflows size_t");
+    }
+    return rows_total + sort_bytes * sort_window;
 }
 
 void speculative_prepare_verify_inputs(const Tensor& anchors, const Tensor& drafts,

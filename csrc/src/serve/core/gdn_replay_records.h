@@ -62,12 +62,26 @@ struct GdnReplayRecordLayout {
     TensorRegion pending_value;
     TensorRegion pending_gate;
     TensorRegion pending_columns;
+    /// Nonzero when deferred folds occupy slot-major VMM blocks (`[slot][layer]`).
+    std::size_t pending_slot_stride_bytes        = 0;
+    std::uint32_t pending_floor_slots            = 0;
+    std::size_t pending_key_layer_stride_bytes   = 0;
+    std::size_t pending_value_layer_stride_bytes = 0;
+    std::size_t pending_gate_layer_stride_bytes  = 0;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept;
+    [[nodiscard]] std::size_t pending_reservation_bytes() const noexcept {
+        return pending_slot_stride_bytes * static_cast<std::size_t>(pending_floor_slots);
+    }
 };
 
 [[nodiscard]] GdnReplayRecordLayout plan_gdn_replay_records(LayoutBuilder& builder,
                                                             const GdnReplayRecordSpec& spec);
+[[nodiscard]] GdnReplayRecordLayout
+plan_slot_major_gdn_replay_records(LayoutBuilder& builder, LayoutBuilder& pending_slot_builder,
+                                   const GdnReplayRecordSpec& spec,
+                                   std::uint32_t pending_floor_slots,
+                                   std::size_t pending_slot_alignment);
 
 /// One layer's deferred folds, read by that layer's verify. Empty when none are planned.
 struct GdnPendingFoldLayer {
@@ -106,12 +120,20 @@ struct GdnReplayRecords {
     Tensor pending_value;
     Tensor pending_gate;
     Tensor pending_columns;
+    std::size_t pending_key_layer_stride_bytes   = 0;
+    std::size_t pending_value_layer_stride_bytes = 0;
+    std::size_t pending_gate_layer_stride_bytes  = 0;
     GdnReplayRecordSpec spec;
 
     [[nodiscard]] bool defers_fold() const noexcept { return pending_columns.data != nullptr; }
+    [[nodiscard]] bool pending_is_slot_major() const noexcept {
+        return pending_key_layer_stride_bytes != 0;
+    }
 
     GdnReplayRecords() = default;
     GdnReplayRecords(DeviceSpan backing, const GdnReplayRecordLayout& layout);
+    GdnReplayRecords(DeviceSpan backing, DeviceSpan pending_backing,
+                     const GdnReplayRecordLayout& layout);
 
     [[nodiscard]] GdnReplayRecords with_width(std::int32_t width) const;
     [[nodiscard]] GdnReplayRecordLayer layer(std::int32_t layer, std::int32_t rows) const;

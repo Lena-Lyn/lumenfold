@@ -379,11 +379,13 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
     return false;
 }
 
-[[nodiscard]] bool write_object_file(const std::filesystem::path& final_path,
-                                     const kvtier::ObjectRef& object, const kvtier::Span& span,
-                                     std::uint64_t temp_id, bool try_direct,
-                                     std::atomic<bool>& direct_supported,
-                                     bool& out_used_direct) {
+[[nodiscard]] bool write_object_temp_file(const std::filesystem::path& final_path,
+                                          std::string& out_temp_path,
+                                          const kvtier::ObjectRef& object, const kvtier::Span& span,
+                                          std::uint64_t temp_id, bool try_direct,
+                                          std::atomic<bool>& direct_supported,
+                                          bool& out_used_direct) {
+    out_temp_path.clear();
     if (span.data == nullptr && object.bytes != 0) { return false; }
     if (span.bytes < object.bytes) { return false; }
 
@@ -469,12 +471,7 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
         return false;
     }
 
-    std::error_code error;
-    std::filesystem::rename(temp_path, final_path, error);
-    if (error) {
-        cleanup_temp();
-        return false;
-    }
+    out_temp_path = temp_path;
     return true;
 }
 
@@ -490,6 +487,7 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
         ScopedFd fd;
         bool opened_direct = false;
         if (!open_for_read(path, fd, attempt_direct, opened_direct)) {
+            if (errno == ENOENT || errno == ENOTDIR) { out_corrupted = true; }
             return IoStatus::Failed;
         }
 
@@ -524,7 +522,11 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
             const auto ptr_addr = reinterpret_cast<std::uintptr_t>(span.data);
             if ((ptr_addr % kSectorBytes) == 0 && (total_payload % kSectorBytes) == 0) {
                 const IoStatus pst = pread_all(fd.fd, span.data, total_payload, kHeaderV2Bytes);
-                if (pst != IoStatus::Ok) { return pst; }
+                if (pst == IoStatus::DirectUnsupported) { return IoStatus::DirectUnsupported; }
+                if (pst != IoStatus::Ok) {
+                    out_corrupted = true;
+                    return IoStatus::Failed;
+                }
             } else {
                 std::uint8_t* stage    = thread_staging_buffer(kIoChunkBytes);
                 auto* dst              = static_cast<std::uint8_t*>(span.data);
@@ -555,18 +557,26 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
         }
 
         // Legacy SGK1 fallback (unaligned 24-byte header).
-        if (hdr_n < kHeaderV1Bytes) { return IoStatus::Failed; }
-        kvtier::ObjectRef stored;
-        stored.key = wanted.key;
-        if (!decode_header_v1(hdr, stored) || stored.bytes != wanted.bytes) {
+        if (hdr_n < kHeaderV1Bytes) {
+            out_corrupted = true;
             return IoStatus::Failed;
         }
+        kvtier::ObjectRef stored;
+        stored.key = wanted.key;
+        if (!decode_header_v1(hdr, stored)) {
+            out_corrupted = true;
+            return IoStatus::Failed;
+        }
+        if (stored.bytes != wanted.bytes) { return IoStatus::Failed; }
         if (wanted.bytes == 0) { return IoStatus::Ok; }
         if (opened_direct) {
             // Unaligned offset (24) cannot safely pread under O_DIRECT: retry buffered.
             return IoStatus::DirectUnsupported;
         }
-        return pread_all(fd.fd, span.data, static_cast<std::size_t>(wanted.bytes), kHeaderV1Bytes);
+        const IoStatus pst =
+            pread_all(fd.fd, span.data, static_cast<std::size_t>(wanted.bytes), kHeaderV1Bytes);
+        if (pst != IoStatus::Ok && pst != IoStatus::DirectUnsupported) { out_corrupted = true; }
+        return pst;
     };
 
     IoStatus st = read_pass(try_direct);
@@ -584,6 +594,8 @@ struct FileKvStore::Impl {
         kvtier::ObjectRef ref;
         std::uint64_t disk_bytes = 0;
         std::uint32_t active_ops = 0;
+        std::uint64_t generation = 0;
+        bool corrupted           = false;
     };
 
     struct TicketState {
@@ -591,6 +603,7 @@ struct FileKvStore::Impl {
         bool is_put       = false;
         std::vector<kvtier::ObjectRef> objects;
         std::vector<kvtier::Span> spans;
+        std::vector<std::uint8_t> pinned_puts;
         std::atomic<std::size_t> remaining{0};
         std::atomic<bool> failed{false};
         std::atomic<bool> finished{false};
@@ -648,19 +661,24 @@ struct FileKvStore::Impl {
             if (!parse_hex_key(name, key)) { continue; }
             kvtier::ObjectRef ref;
             std::uint64_t dbytes = 0;
-            if (!inspect_existing_file(it->path(), key, ref, dbytes)) { continue; }
+            if (!inspect_existing_file(it->path(), key, ref, dbytes)) {
+                std::error_code rm_ec;
+                std::filesystem::remove(it->path(), rm_ec);
+                continue;
+            }
             const auto mtime = it->last_write_time(ec);
             items.push_back(Discovered{ref, dbytes, mtime});
         }
-        std::sort(items.begin(), items.end(), [](const Discovered& a, const Discovered& b) {
-            return a.mtime < b.mtime;
+        std::stable_sort(items.begin(), items.end(), [](const Discovered& a, const Discovered& b) {
+            if (a.mtime != b.mtime) { return a.mtime < b.mtime; }
+            return std::memcmp(a.ref.key.bytes.data(), b.ref.key.bytes.data(), 16) < 0;
         });
 
         std::lock_guard lock(index_mutex);
         for (const auto& item : items) {
             auto [it, inserted] = by_key.emplace(item.ref.key, lru.end());
             if (inserted) {
-                lru.push_back(Entry{item.ref, item.disk_bytes, 0});
+                lru.push_back(Entry{item.ref, item.disk_bytes, 0, ++next_entry_gen, false});
                 it->second = std::prev(lru.end());
                 used_bytes_ += item.disk_bytes;
             }
@@ -670,8 +688,7 @@ struct FileKvStore::Impl {
     }
 
     void evict_over_budget_locked(const std::unordered_set<kvtier::Key, kvtier::KeyHash>& pinned,
-                                  std::vector<kvtier::ObjectRef>& out_removed,
-                                  std::vector<std::filesystem::path>* out_paths = nullptr) {
+                                  std::vector<kvtier::ObjectRef>& out_removed) {
         if (budget_bytes_ == 0) { return; }
         auto it = lru.begin();
         while (used_bytes_ > budget_bytes_ && it != lru.end()) {
@@ -683,12 +700,8 @@ struct FileKvStore::Impl {
             const auto p                 = object_path(root, victim_key);
             used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(it->disk_bytes));
             out_removed.push_back(it->ref);
-            if (out_paths != nullptr) {
-                out_paths->push_back(p);
-            } else {
-                std::error_code ignored;
-                std::filesystem::remove(p, ignored);
-            }
+            std::error_code ignored;
+            std::filesystem::remove(p, ignored);
             by_key.erase(victim_key);
             it = lru.erase(it);
         }
@@ -696,13 +709,12 @@ struct FileKvStore::Impl {
 
     void set_budget(std::size_t new_budget) {
         std::vector<kvtier::ObjectRef> evicted;
-        std::vector<std::filesystem::path> paths;
         {
             std::lock_guard lock(index_mutex);
             budget_bytes_ = new_budget;
-            evict_over_budget_locked({}, evicted, &paths);
+            evict_over_budget_locked({}, evicted);
         }
-        unlink_and_notify(paths, evicted);
+        notify_removed(evicted);
     }
 
     [[nodiscard]] std::size_t budget() const noexcept {
@@ -730,7 +742,7 @@ struct FileKvStore::Impl {
         for (std::size_t i = 0; i < objects.size() && i < present.size(); ++i) {
             present[i] = 0;
             const auto it = by_key.find(objects[i].key);
-            if (it == by_key.end()) { continue; }
+            if (it == by_key.end() || it->second->corrupted) { continue; }
             if (it->second->ref.bytes != objects[i].bytes) { continue; }
             present[i] = 1;
         }
@@ -742,6 +754,7 @@ struct FileKvStore::Impl {
         ticket->is_put     = is_put;
         ticket->objects.assign(objects.begin(), objects.end());
         ticket->spans.assign(spans.begin(), spans.end());
+        if (is_put) { ticket->pinned_puts.assign(objects.size(), 0); }
         ticket->remaining.store(objects.size(), std::memory_order_relaxed);
 
         kvtier::Ticket id = 0;
@@ -790,7 +803,6 @@ struct FileKvStore::Impl {
 
     void erase(std::span<const kvtier::Key> keys) {
         std::vector<kvtier::ObjectRef> removed;
-        std::vector<std::filesystem::path> paths;
         {
             std::lock_guard lock(index_mutex);
             for (const kvtier::Key& key : keys) {
@@ -799,7 +811,8 @@ struct FileKvStore::Impl {
                     const auto entry_it = it->second;
                     used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(entry_it->disk_bytes));
                     removed.push_back(entry_it->ref);
-                    paths.push_back(object_path(root, key));
+                    std::error_code ignored;
+                    std::filesystem::remove(object_path(root, key), ignored);
                     lru.erase(entry_it);
                     by_key.erase(it);
                     continue;
@@ -809,11 +822,12 @@ struct FileKvStore::Impl {
                 std::uint64_t dbytes = 0;
                 if (inspect_existing_file(p, key, fallback, dbytes)) {
                     removed.push_back(fallback);
-                    paths.push_back(p);
+                    std::error_code ignored;
+                    std::filesystem::remove(p, ignored);
                 }
             }
         }
-        unlink_and_notify(paths, removed);
+        notify_removed(removed);
     }
 
     void set_listener(kvtier::Listener cb) {
@@ -827,87 +841,122 @@ private:
         return listener_;
     }
 
-    void unlink_and_notify(const std::vector<std::filesystem::path>& paths,
-                           const std::vector<kvtier::ObjectRef>& removed) const {
-        for (const auto& p : paths) {
-            std::error_code ignored;
-            std::filesystem::remove(p, ignored);
-        }
+    void notify_removed(const std::vector<kvtier::ObjectRef>& removed) const {
         if (removed.empty()) { return; }
         const kvtier::Listener cb = copy_listener();
         if (cb) { cb(removed, false); }
     }
 
-    void record_put(const kvtier::ObjectRef& obj, std::uint64_t disk_bytes, bool pin_active) {
-        std::lock_guard lock(index_mutex);
+    void record_put_locked(const kvtier::ObjectRef& obj, std::uint64_t disk_bytes, bool pin_active) {
         const auto existing = by_key.find(obj.key);
         if (existing != by_key.end()) {
             used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(existing->second->disk_bytes));
             existing->second->ref        = obj;
             existing->second->disk_bytes = disk_bytes;
+            existing->second->generation = ++next_entry_gen;
+            existing->second->corrupted  = false;
             if (pin_active) { ++existing->second->active_ops; }
             used_bytes_ += static_cast<std::size_t>(disk_bytes);
             lru.splice(lru.end(), lru, existing->second);
         } else {
-            lru.push_back(Entry{obj, disk_bytes, pin_active ? 1U : 0U});
+            lru.push_back(Entry{obj, disk_bytes, pin_active ? 1U : 0U, ++next_entry_gen, false});
             by_key.emplace(obj.key, std::prev(lru.end()));
             used_bytes_ += static_cast<std::size_t>(disk_bytes);
         }
     }
 
-    void finish_put_budget(std::span<const kvtier::ObjectRef> objects) {
-        std::vector<kvtier::ObjectRef> evicted;
-        std::vector<std::filesystem::path> paths;
+    [[nodiscard]] bool commit_put_temp_file(const std::string& temp_path,
+                                            const std::filesystem::path& final_path,
+                                            const kvtier::ObjectRef& obj,
+                                            std::uint64_t disk_bytes) {
+        bool committed = false;
         {
             std::lock_guard lock(index_mutex);
-            for (const auto& obj : objects) {
+            if (budget_bytes_ == 0 || disk_bytes <= budget_bytes_) {
+                std::error_code error;
+                std::filesystem::rename(temp_path, final_path, error);
+                if (!error) {
+                    record_put_locked(obj, disk_bytes, /*pin_active=*/true);
+                    committed = true;
+                }
+            }
+        }
+        if (!committed) {
+            std::error_code ignored;
+            std::filesystem::remove(temp_path, ignored);
+        }
+        return committed;
+    }
+
+    void finish_put_budget(const TicketState& ticket) {
+        std::vector<kvtier::ObjectRef> evicted;
+        {
+            std::lock_guard lock(index_mutex);
+            std::unordered_set<kvtier::Key, kvtier::KeyHash> keep;
+            for (std::size_t i = 0; i < ticket.objects.size(); ++i) {
+                if (i >= ticket.pinned_puts.size() || ticket.pinned_puts[i] == 0) { continue; }
+                const auto& obj = ticket.objects[i];
+                keep.insert(obj.key);
                 const auto it = by_key.find(obj.key);
                 if (it != by_key.end() && it->second->active_ops > 0) {
                     --it->second->active_ops;
                 }
             }
             if (budget_bytes_ > 0 && used_bytes_ > budget_bytes_) {
-                std::unordered_set<kvtier::Key, kvtier::KeyHash> keep;
-                for (const auto& obj : objects) { keep.insert(obj.key); }
-                evict_over_budget_locked(keep, evicted, &paths);
+                evict_over_budget_locked(keep, evicted);
             }
         }
-        unlink_and_notify(paths, evicted);
+        notify_removed(evicted);
     }
 
-    void mark_get_hit_and_touch(const kvtier::Key& key) {
-        std::lock_guard lock(index_mutex);
-        const auto it = by_key.find(key);
-        if (it != by_key.end()) {
-            if (it->second->active_ops > 0) { --it->second->active_ops; }
-            lru.splice(lru.end(), lru, it->second);
-        }
-    }
-
-    void release_get_pin(const kvtier::Key& key, bool remove_from_index) {
-        std::filesystem::path to_unlink;
+    void mark_get_hit_and_touch(const kvtier::Key& key, std::uint64_t pinned_gen) {
+        std::vector<kvtier::ObjectRef> evicted;
         {
             std::lock_guard lock(index_mutex);
             const auto it = by_key.find(key);
-            if (it == by_key.end()) { return; }
-            if (it->second->active_ops > 0) { --it->second->active_ops; }
-            if (remove_from_index && it->second->active_ops == 0) {
-                used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(it->second->disk_bytes));
-                lru.erase(it->second);
-                by_key.erase(it);
-                to_unlink = object_path(root, key);
+            if (it != by_key.end()) {
+                if (pinned_gen != 0 && it->second->active_ops > 0) { --it->second->active_ops; }
+                lru.splice(lru.end(), lru, it->second);
+            }
+            if (budget_bytes_ > 0 && used_bytes_ > budget_bytes_) {
+                evict_over_budget_locked({}, evicted);
             }
         }
-        if (!to_unlink.empty()) {
-            std::error_code ignored;
-            std::filesystem::remove(to_unlink, ignored);
-        }
+        notify_removed(evicted);
     }
 
-    void pin_for_get(const kvtier::Key& key) {
+    void release_get_pin(const kvtier::Key& key, std::uint64_t pinned_gen, bool remove_from_index) {
+        std::vector<kvtier::ObjectRef> removed;
+        {
+            std::lock_guard lock(index_mutex);
+            const auto it = by_key.find(key);
+            if (it != by_key.end()) {
+                if (pinned_gen != 0 && it->second->active_ops > 0) { --it->second->active_ops; }
+                if (remove_from_index && pinned_gen != 0 && it->second->generation == pinned_gen) {
+                    it->second->corrupted = true;
+                }
+                if (it->second->corrupted && it->second->active_ops == 0) {
+                    used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(it->second->disk_bytes));
+                    removed.push_back(it->second->ref);
+                    std::error_code ignored;
+                    std::filesystem::remove(object_path(root, key), ignored);
+                    lru.erase(it->second);
+                    by_key.erase(it);
+                }
+            }
+            if (budget_bytes_ > 0 && used_bytes_ > budget_bytes_) {
+                evict_over_budget_locked({}, removed);
+            }
+        }
+        notify_removed(removed);
+    }
+
+    [[nodiscard]] std::uint64_t pin_for_get(const kvtier::Key& key) {
         std::lock_guard lock(index_mutex);
         const auto it = by_key.find(key);
-        if (it != by_key.end()) { ++it->second->active_ops; }
+        if (it == by_key.end() || it->second->corrupted) { return 0; }
+        ++it->second->active_ops;
+        return it->second->generation;
     }
 
     void process_item(const std::shared_ptr<TicketState>& ticket, std::size_t index) {
@@ -928,20 +977,24 @@ private:
                     ok = false;
                 } else {
                     bool used_direct = false;
-                    ok = write_object_file(path, obj, span,
-                                           temp_seq.fetch_add(1, std::memory_order_relaxed),
-                                           try_direct, direct_supported, used_direct);
+                    std::string temp_path;
+                    ok = write_object_temp_file(path, temp_path, obj, span,
+                                                temp_seq.fetch_add(1, std::memory_order_relaxed),
+                                                try_direct, direct_supported, used_direct);
                     if (used_direct) { direct_observed.store(true, std::memory_order_relaxed); }
-                    if (ok) { record_put(obj, needed, /*pin_active=*/true); }
+                    if (ok) {
+                        ok = commit_put_temp_file(temp_path, path, obj, needed);
+                        if (ok) { ticket->pinned_puts[index] = 1; }
+                    }
                 }
             } else {
-                pin_for_get(obj.key);
-                bool corrupted = false;
+                const std::uint64_t pinned_gen = pin_for_get(obj.key);
+                bool corrupted                 = false;
                 ok = read_object_file(path, obj, span, try_direct, direct_supported, corrupted);
                 if (ok) {
-                    mark_get_hit_and_touch(obj.key);
+                    mark_get_hit_and_touch(obj.key, pinned_gen);
                 } else {
-                    release_get_pin(obj.key, corrupted);
+                    release_get_pin(obj.key, pinned_gen, corrupted);
                 }
             }
         } catch (...) {
@@ -963,7 +1016,7 @@ private:
                     }
                 }
             }
-            if (ticket->is_put) { finish_put_budget(ticket->objects); }
+            if (ticket->is_put) { finish_put_budget(*ticket); }
             ticket->result.store(final_status, std::memory_order_release);
             ticket->finished.store(true, std::memory_order_release);
         }
@@ -989,6 +1042,7 @@ private:
     std::unordered_map<kvtier::Key, std::list<Entry>::iterator, kvtier::KeyHash> by_key;
     std::size_t budget_bytes_ = 0;
     std::size_t used_bytes_   = 0;
+    std::uint64_t next_entry_gen = 0;
 
     std::mutex queue_mutex;
     std::condition_variable cv;

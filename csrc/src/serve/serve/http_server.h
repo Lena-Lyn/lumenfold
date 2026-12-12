@@ -141,6 +141,8 @@ private:
     void handle_control_requests(const httplib::Request& req, httplib::Response& res);
     void handle_control_request_priority(const httplib::Request& req, httplib::Response& res);
     void handle_control_request_cancel(const httplib::Request& req, httplib::Response& res);
+    void handle_control_qos_get(const httplib::Request& req, httplib::Response& res);
+    void handle_control_qos_post(const httplib::Request& req, httplib::Response& res);
     /// Prometheus text exposition of the same snapshot `/kv_stats` reads. Behind the API key
     /// when one is set: it names every attached model and its token counts, which is not
     /// something to hand an unauthenticated caller. A scraper sends the key like any client.

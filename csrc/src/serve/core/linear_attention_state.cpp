@@ -26,10 +26,10 @@ void validate_layer_slot(const LinearAttentionStatePool& pool, std::uint32_t lay
 }
 
 void validate_state_tensor(const Tensor& tensor, DType dtype,
-                           std::initializer_list<std::int32_t> shape, const char* label) {
+                           std::initializer_list<std::int32_t> shape, int outer_dim,
+                           const char* label) {
     const Tensor expected(nullptr, dtype, shape);
-    if (tensor.data == nullptr || tensor.dtype != dtype || !tensor.is_contiguous() ||
-        tensor.bytes() != expected.bytes()) {
+    if (tensor.data == nullptr || tensor.dtype != dtype) {
         throw std::logic_error(std::string("LinearAttentionStatePool ") + label +
                                " tensor is inconsistent");
     }
@@ -38,10 +38,23 @@ void validate_state_tensor(const Tensor& tensor, DType dtype,
             throw std::logic_error(std::string("LinearAttentionStatePool ") + label +
                                    " shape is inconsistent");
         }
+        if (dim < outer_dim) {
+            if (tensor.ne[dim] != 1 && tensor.nb[dim] != expected.nb[dim]) {
+                throw std::logic_error(std::string("LinearAttentionStatePool ") + label +
+                                       " inner stride is inconsistent");
+            }
+        }
+    }
+    const std::int64_t elem_size = static_cast<std::int64_t>(dtype_size(dtype));
+    if (tensor.nb[outer_dim] < expected.nb[outer_dim] ||
+        (elem_size > 0 && tensor.nb[outer_dim] % elem_size != 0)) {
+        throw std::logic_error(std::string("LinearAttentionStatePool ") + label +
+                               " slot stride is inconsistent");
     }
 }
 
-std::int64_t layer_stride_bytes(const std::vector<Tensor>& tensors, const char* label) {
+std::int64_t layer_stride_bytes(const std::vector<Tensor>& tensors, int outer_dim,
+                                const char* label) {
     if (tensors.empty()) {
         throw std::logic_error(std::string("LinearAttentionStatePool has no ") + label + " layers");
     }
@@ -55,7 +68,18 @@ std::int64_t layer_stride_bytes(const std::vector<Tensor>& tensors, const char* 
                                " layer stride is invalid");
     }
     const auto stride = static_cast<std::int64_t>(second - first);
-    if (static_cast<std::uint64_t>(stride) < tensors.front().bytes()) {
+    const std::size_t one_slot_bytes = tensors.front().slice(outer_dim, 0, 1).bytes();
+    const bool slot_major            = tensors.front().ne[outer_dim] > 1 &&
+                                       tensors.front().nb[outer_dim] > static_cast<std::int64_t>(one_slot_bytes);
+    if (slot_major) {
+        if (static_cast<std::uint64_t>(stride) < one_slot_bytes ||
+            static_cast<std::uint64_t>(tensors.size() - 1) * static_cast<std::uint64_t>(stride) +
+                    one_slot_bytes >
+                static_cast<std::uint64_t>(tensors.front().nb[outer_dim])) {
+            throw std::logic_error(std::string("LinearAttentionStatePool ") + label +
+                                   " layers overlap");
+        }
+    } else if (static_cast<std::uint64_t>(stride) < tensors.front().bytes()) {
         throw std::logic_error(std::string("LinearAttentionStatePool ") + label +
                                " layers overlap");
     }
@@ -70,28 +94,13 @@ std::int64_t layer_stride_bytes(const std::vector<Tensor>& tensors, const char* 
     return stride;
 }
 
-} // namespace
-
-LinearAttentionStatePoolLayout
-plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec) {
-    if (spec.layers == 0) {
-        // A pure-attention target has no linear mixer. That is a real model
-        // shape, not a misconfiguration: the pool is empty, occupies nothing,
-        // and every accessor below refuses because nothing may ask it for a
-        // layer that does not exist.
-        LinearAttentionStatePoolLayout empty;
-        empty.spec = spec;
-        return empty;
-    }
+void validate_spec(const LinearAttentionStatePoolSpec& spec) {
     if (spec.layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::overflow_error("LinearAttentionStatePool layer count exceeds int32");
     }
     validate_positive(spec.conv_channels,
                       "LinearAttentionStatePool conv_channels must be positive");
     validate_positive(spec.conv_width, "LinearAttentionStatePool conv_width must be positive");
-    // All three recurrent dimensions or none: a mixer either carries a recurrent state or it
-    // does not, and a spec that names two of the three has lost one of them somewhere rather
-    // than describing a model.
     if (spec.has_recurrent()) {
         validate_positive(spec.value_head_dim,
                           "LinearAttentionStatePool value_head_dim must be positive");
@@ -105,11 +114,21 @@ plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionSt
     if (spec.conv_dtype != DType::BF16 && spec.conv_dtype != DType::FP32) {
         throw std::invalid_argument("LinearAttentionStatePool conv_dtype must be BF16 or FP32");
     }
+}
+
+} // namespace
+
+LinearAttentionStatePoolLayout
+plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec) {
+    if (spec.layers == 0) {
+        LinearAttentionStatePoolLayout empty;
+        empty.spec = spec;
+        return empty;
+    }
+    validate_spec(spec);
 
     const Tensor conv_shape(nullptr, spec.conv_dtype,
                             {spec.conv_channels, spec.conv_width, spec.slot_count});
-    // Built only where there is one to build: a Tensor of zero extents is not a description of
-    // an empty region, it is a shape that does not exist, and constructing one throws.
     const Tensor recurrent_shape =
         spec.has_recurrent() ? Tensor(nullptr, DType::BF16,
                                       {spec.key_head_dim, spec.value_head_dim, spec.value_heads,
@@ -131,7 +150,40 @@ plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionSt
     return layout;
 }
 
+LinearAttentionStatePoolLayout
+plan_slot_major_recurrent_state_pool(LayoutBuilder& conv_builder,
+                                     LayoutBuilder& recurrent_slot_builder,
+                                     const LinearAttentionStatePoolSpec& spec) {
+    if (spec.layers == 0 || !spec.has_recurrent()) {
+        return plan_linear_attention_state_pool(conv_builder, spec);
+    }
+    validate_spec(spec);
+
+    const Tensor conv_shape(nullptr, spec.conv_dtype,
+                            {spec.conv_channels, spec.conv_width, spec.slot_count});
+    const Tensor recurrent_shape(nullptr, DType::BF16,
+                                 {spec.key_head_dim, spec.value_head_dim, spec.value_heads, 1});
+
+    LinearAttentionStatePoolLayout layout;
+    layout.spec = spec;
+    layout.conv.reserve(spec.layers);
+    layout.recurrent.reserve(spec.layers);
+    for (std::uint32_t layer = 0; layer < spec.layers; ++layer) {
+        layout.conv.push_back(conv_builder.add(
+            conv_shape.bytes(), kArenaAlign, "Linear Attention layer " + std::to_string(layer) + " conv"));
+        layout.recurrent.push_back(recurrent_slot_builder.add(
+            recurrent_shape.bytes(), kArenaAlign,
+            "Linear Attention slot recurrent layer " + std::to_string(layer)));
+    }
+    return layout;
+}
+
 LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
+                                                   const LinearAttentionStatePoolLayout& layout)
+    : LinearAttentionStatePool(backing, backing, layout) {}
+
+LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan conv_backing,
+                                                   DeviceSpan recurrent_backing,
                                                    const LinearAttentionStatePoolLayout& layout)
     : spec(layout.spec) {
     if (spec.layers == 0) {
@@ -148,13 +200,24 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
             "LinearAttentionStatePool layout layer counts are inconsistent");
     }
 
+    const bool slot_major           = layout.recurrent_slot_stride_bytes != 0;
+    const std::int32_t rec_slots    = slot_major ? 1 : spec.slot_count;
     const Tensor conv_shape(nullptr, spec.conv_dtype,
                             {spec.conv_channels, spec.conv_width, spec.slot_count});
     const Tensor recurrent_shape =
         spec.has_recurrent() ? Tensor(nullptr, DType::BF16,
                                       {spec.key_head_dim, spec.value_head_dim, spec.value_heads,
-                                       spec.slot_count})
+                                       rec_slots})
                              : Tensor{};
+    if (slot_major) {
+        if (!spec.has_recurrent() || layout.recurrent_slot_stride_bytes < recurrent_shape.bytes() ||
+            (layout.recurrent_slot_stride_bytes % kArenaAlign) != 0 ||
+            layout.recurrent_slot_stride_bytes >
+                static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw std::logic_error(
+                "LinearAttentionStatePool recurrent_slot_stride_bytes is invalid");
+        }
+    }
     conv.reserve(layout.conv.size());
     recurrent.reserve(layout.recurrent.size());
     for (std::size_t layer = 0; layer < layout.conv.size(); ++layer) {
@@ -162,7 +225,7 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
             throw std::logic_error(
                 "LinearAttentionStatePool layout tensor byte size is inconsistent");
         }
-        conv.emplace_back(layout.conv[layer].bind(backing).data, spec.conv_dtype,
+        conv.emplace_back(layout.conv[layer].bind(conv_backing).data, spec.conv_dtype,
                           std::initializer_list<std::int32_t>{spec.conv_channels, spec.conv_width,
                                                               spec.slot_count});
         if (!spec.has_recurrent()) { continue; }
@@ -171,9 +234,12 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
                 "LinearAttentionStatePool layout tensor byte size is inconsistent");
         }
         recurrent.emplace_back(
-            layout.recurrent[layer].bind(backing).data, DType::BF16,
+            layout.recurrent[layer].bind(recurrent_backing).data, DType::BF16,
             std::initializer_list<std::int32_t>{spec.key_head_dim, spec.value_head_dim,
-                                                spec.value_heads, spec.slot_count});
+                                                spec.value_heads, rec_slots ? spec.slot_count : 0});
+        if (slot_major) {
+            recurrent.back().nb[3] = static_cast<std::int64_t>(layout.recurrent_slot_stride_bytes);
+        }
     }
 }
 
@@ -186,12 +252,18 @@ std::int32_t LinearAttentionStatePool::slot_count() const noexcept {
 }
 
 std::int64_t LinearAttentionStatePool::conv_slot_stride_elements() const noexcept {
+    if (!conv.empty()) {
+        return conv.front().nb[2] / static_cast<std::int64_t>(dtype_size(spec.conv_dtype));
+    }
     return static_cast<std::int64_t>(spec.conv_channels) *
            static_cast<std::int64_t>(spec.conv_width);
 }
 
 std::int64_t LinearAttentionStatePool::recurrent_slot_stride_elements() const noexcept {
     if (!spec.has_recurrent()) { return 0; }
+    if (!recurrent.empty()) {
+        return recurrent.front().nb[3] / static_cast<std::int64_t>(dtype_size(DType::BF16));
+    }
     return static_cast<std::int64_t>(spec.key_head_dim) *
            static_cast<std::int64_t>(spec.value_head_dim) *
            static_cast<std::int64_t>(spec.value_heads);
@@ -204,11 +276,11 @@ LinearAttentionStateAllLayersView LinearAttentionStatePool::all_layers_view() co
     }
     for (std::size_t layer = 0; layer < conv.size(); ++layer) {
         validate_state_tensor(conv[layer], spec.conv_dtype,
-                              {spec.conv_channels, spec.conv_width, spec.slot_count}, "conv");
+                              {spec.conv_channels, spec.conv_width, spec.slot_count}, 2, "conv");
         if (!spec.has_recurrent()) { continue; }
         validate_state_tensor(
             recurrent[layer], DType::BF16,
-            {spec.key_head_dim, spec.value_head_dim, spec.value_heads, spec.slot_count},
+            {spec.key_head_dim, spec.value_head_dim, spec.value_heads, spec.slot_count}, 3,
             "recurrent");
     }
     return LinearAttentionStateAllLayersView{
@@ -216,9 +288,9 @@ LinearAttentionStateAllLayersView LinearAttentionStatePool::all_layers_view() co
         // A conv-only mixer has no recurrent image, and a null tensor is what says so. Every
         // reader of this view is a gated-delta kernel, which a short-conv target never reaches.
         .recurrent_layer0             = spec.has_recurrent() ? recurrent.front() : Tensor{},
-        .conv_layer_stride_bytes      = layer_stride_bytes(conv, "conv"),
+        .conv_layer_stride_bytes      = layer_stride_bytes(conv, 2, "conv"),
         .recurrent_layer_stride_bytes =
-            spec.has_recurrent() ? layer_stride_bytes(recurrent, "recurrent") : 0,
+            spec.has_recurrent() ? layer_stride_bytes(recurrent, 3, "recurrent") : 0,
         .spec                         = spec,
     };
 }

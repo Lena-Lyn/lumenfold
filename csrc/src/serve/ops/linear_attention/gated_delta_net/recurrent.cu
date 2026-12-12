@@ -73,7 +73,7 @@ void launch_recurrent_snapshot_fixed(const Tensor& q, const Tensor& k, const Ten
                     static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
     const std::int64_t state_slot_stride =
-        static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2];
+        ssm_states.nb[3] / static_cast<std::int64_t>(sizeof(GdnStateStorage));
     const SnapshotAccess<Batched, Masked, Gate> access{
         static_cast<const __nv_bfloat16*>(q.data),
         static_cast<const __nv_bfloat16*>(k.data),
@@ -108,7 +108,7 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
                     static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
     const std::int64_t state_slot_stride =
-        static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2];
+        ssm_states.nb[3] / static_cast<std::int64_t>(sizeof(GdnStateStorage));
     const RecordAccess<Masked> access{
         static_cast<const __nv_bfloat16*>(q.data),
         static_cast<const __nv_bfloat16*>(k.data),
@@ -133,6 +133,10 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
         static_cast<const std::int32_t*>(pending.columns.data),
         pending.present() ? pending.columns.ne[0] : 0,
         pending.present() ? pending.key.ne[2] : 0,
+        pending.present() ? pending.key.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)) : 0,
+        pending.present() ? pending.value.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+                          : 0,
+        pending.present() ? pending.gate.nb[3] / static_cast<std::int64_t>(sizeof(uint2)) : 0,
     };
     CUDA_CHECK(pdl::launch_dependent(
         {grid, block, 0, stream}, recurrent_record_kernel<Masked, ForgetGate::Scalar, true>,
@@ -152,6 +156,8 @@ FoldAccess<> record_fold_access(const GdnReplayRecords& records,
         static_cast<__nv_bfloat16*>(states.conv_layer0.data),
         states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(GdnStateStorage)),
         states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+        states.recurrent_layer0.nb[3] / static_cast<std::int64_t>(sizeof(GdnStateStorage)),
+        states.conv_layer0.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         records.spec.record_capacity,
         records.spec.width,
         records.spec.qk_heads,
@@ -302,6 +308,27 @@ void launch_replay_stash(const GdnReplayRecords& records, LinearAttentionStateAl
         reinterpret_cast<uint2*>(records.pending_gate.data),
         records.spec.pending_slots,
         records.pending_key.ne[2],
+        records.pending_is_slot_major()
+            ? static_cast<std::int64_t>(records.pending_key_layer_stride_bytes) /
+                  static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0,
+        records.pending_is_slot_major()
+            ? static_cast<std::int64_t>(records.pending_value_layer_stride_bytes) /
+                  static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0,
+        records.pending_is_slot_major()
+            ? static_cast<std::int64_t>(records.pending_gate_layer_stride_bytes) /
+                  static_cast<std::int64_t>(sizeof(uint2))
+            : 0,
+        records.pending_is_slot_major()
+            ? records.pending_key.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0,
+        records.pending_is_slot_major()
+            ? records.pending_value.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0,
+        records.pending_is_slot_major()
+            ? records.pending_gate.nb[3] / static_cast<std::int64_t>(sizeof(uint2))
+            : 0,
     };
     const dim3 block(kWarpSize, kNumWarps, 1);
     replay_stash_kernel<<<fold_grid(records, active_rows), block, 0, stream>>>(access);
@@ -321,6 +348,23 @@ void launch_replay_fold_pending(const GdnReplayRecords& records,
     access.width           = records.pending_key.ne[2];
     access.records_by_slot = true;
     access.publish_conv    = false;
+    if (records.pending_is_slot_major()) {
+        access.key_layer_stride =
+            static_cast<std::int64_t>(records.pending_key_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.value_layer_stride =
+            static_cast<std::int64_t>(records.pending_value_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.gate_layer_stride =
+            static_cast<std::int64_t>(records.pending_gate_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(uint2));
+        access.key_slot_stride =
+            records.pending_key.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.value_slot_stride =
+            records.pending_value.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.gate_slot_stride =
+            records.pending_gate.nb[3] / static_cast<std::int64_t>(sizeof(uint2));
+    }
     const dim3 block(kWarpSize, kNumWarps, 1);
     recurrent_fold_kernel<><<<fold_grid(records, active_rows), block, 0, stream>>>(access);
     CUDA_CHECK(cudaGetLastError());

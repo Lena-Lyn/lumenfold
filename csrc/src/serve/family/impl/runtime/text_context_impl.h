@@ -4351,21 +4351,35 @@ void TextContext::precapture_prefill_graphs(std::int32_t effective_chunk) {
         return family.ensure(key, [this, bucket] { prefill_graph_window(bucket); }) != nullptr;
     };
 
-    // Precapture every 128-token bucket in the dense band (<=2048), coarse 512-token buckets
-    // above 2048 up to max_bucket when running wide prefill chunks (e.g. 4096), plus max_bucket
-    // across the 32K, 128K, and 256K bands so short, medium, and long-context chunked prefills
-    // stay on captured CUDA graphs without bloating VRAM with intermediate 2K..4K buckets.
-    const std::int32_t dense_cap = std::min(max_bucket, std::int32_t{2048});
-    for (std::int32_t step = 128;; step += 128) {
-        const std::int32_t bucket = step < dense_cap ? step : dense_cap;
-        if (!capture_pair(bucket, family.context_band_for(static_cast<std::uint32_t>(bucket)))) {
-            return;
+    // Precapture core geometric buckets at startup (`128..4096`) and critical context bands
+    // (`32K, 128K, 256K`) pinned; intermediate sizes lazily populate the evictable LRU cache on
+    // demand (LUMENFOLD_PREFILL_DENSE_PIN=1 restores dense startup pinning).
+    static const bool dense_pin = [] {
+        const char* raw = std::getenv("LUMENFOLD_PREFILL_DENSE_PIN");
+        return raw != nullptr && raw[0] == '1';
+    }();
+    if (dense_pin) {
+        const std::int32_t dense_cap = std::min(max_bucket, std::int32_t{2048});
+        for (std::int32_t step = 128;; step += 128) {
+            const std::int32_t bucket = step < dense_cap ? step : dense_cap;
+            if (!capture_pair(bucket, family.context_band_for(static_cast<std::uint32_t>(bucket)))) {
+                return;
+            }
+            if (bucket == dense_cap) { break; }
         }
-        if (bucket == dense_cap) { break; }
-    }
-    if (max_bucket > dense_cap) {
-        for (std::int32_t step = dense_cap + 512;; step += 512) {
-            const std::int32_t bucket = step < max_bucket ? step : max_bucket;
+        if (max_bucket > dense_cap) {
+            for (std::int32_t step = dense_cap + 512;; step += 512) {
+                const std::int32_t bucket = step < max_bucket ? step : max_bucket;
+                if (!capture_pair(bucket,
+                                  family.context_band_for(static_cast<std::uint32_t>(bucket)))) {
+                    return;
+                }
+                if (bucket == max_bucket) { break; }
+            }
+        }
+    } else {
+        for (const std::int32_t target : {128, 256, 512, 1024, 1536, 2048, 3072, 4096}) {
+            const std::int32_t bucket = std::min(target, max_bucket);
             if (!capture_pair(bucket, family.context_band_for(static_cast<std::uint32_t>(bucket)))) {
                 return;
             }

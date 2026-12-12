@@ -255,3 +255,42 @@ Destroys session state immediately and reclaims physical capacity:
 ```bash
 curl -sS -X DELETE "http://127.0.0.1:8000/v1/control/sessions/agent-planner-42?tier=all" | jq .
 ```
+
+---
+
+## Deterministic In-Batch VIP QoS Isolation (`/v1/control/qos`)
+
+Default is **OFF** (`vip_priority_threshold: null`) with zero overhead and unchanged batch behavior. When configured by an external orchestrator, deterministic in-batch isolation protects high-priority streams (`priority >= vip_priority_threshold`) from batch-width decode slowdown and heavy background prefill bubbles without starvation or silent heuristics.
+
+### `GET /v1/control/qos`
+
+Returns active QoS configuration and live counters (`active_vip_lanes`, `active_background_lanes`, `vip_decode_rounds`, `background_strided_rounds`, `background_prefill_deferred_rounds`).
+
+### `POST /v1/control/qos`
+
+Updates QoS settings atomically (supports partial updates):
+
+```json
+{
+  "vip_priority_threshold": 50,
+  "background_decode_stride": 4,
+  "background_prefill_chunk_cap": 512,
+  "defer_background_prefill": false
+}
+```
+
+- `vip_priority_threshold` (`int32 | null`, default `null`): requests with `priority >= vip_priority_threshold` run in the VIP tier. Setting `null` or `"enabled": false` turns QoS isolation OFF.
+- `background_decode_stride` (`uint32 >= 1`, default `1`): while >=1 VIP lane is actively decoding, lower-priority decode lanes step once every `N` decode/mixed rounds (`N - 1` VIP-only isolated fast rounds, then 1 shared round so background lanes make guaranteed progress with zero starvation).
+- `background_prefill_chunk_cap` (`uint32 >= 1 | null`, default `null`): while >=1 VIP lane is actively decoding, caps non-VIP prefill chunks to at most this many tokens. Ignored for VIP prompts.
+- `defer_background_prefill` (`bool`, default `false`): when `true`, defers non-VIP prefills whenever at least one VIP lane is actively decoding.
+
+```bash
+# Enable VIP isolation + reset cleanly back to default OFF
+curl -sS -X POST http://127.0.0.1:8000/v1/control/qos \
+  -H 'Content-Type: application/json' \
+  -d '{"vip_priority_threshold": 50, "background_decode_stride": 4, "background_prefill_chunk_cap": 512, "defer_background_prefill": false}' | jq .
+
+curl -sS -X POST http://127.0.0.1:8000/v1/control/qos \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled": false, "background_decode_stride": null, "background_prefill_chunk_cap": null}' | jq .
+```

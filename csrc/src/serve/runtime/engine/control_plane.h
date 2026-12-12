@@ -1,6 +1,7 @@
 #pragma once
 
 #include "api/engine.h"
+#include "runtime/engine/kv_admission_policy.h"
 
 #include <cstdint>
 #include <memory>
@@ -127,6 +128,105 @@ struct CancelRequestResult {
     std::optional<SessionSnapshot> session;
 };
 
+using ScopedQosPrefillCap = sinfer::runtime::ScopedQosPrefillCap;
+
+struct QosConfig {
+    std::optional<std::int32_t> vip_priority_threshold;
+    std::uint32_t background_decode_stride = 1;
+    std::optional<std::uint32_t> background_prefill_chunk_cap;
+    bool defer_background_prefill = false;
+
+    [[nodiscard]] bool enabled() const noexcept {
+        return vip_priority_threshold.has_value();
+    }
+    [[nodiscard]] bool is_vip(std::int32_t priority) const noexcept {
+        return vip_priority_threshold && priority >= *vip_priority_threshold;
+    }
+};
+
+struct QosSnapshot {
+    bool enabled = false;
+    std::optional<std::int32_t> vip_priority_threshold;
+    std::uint32_t background_decode_stride = 1;
+    std::optional<std::uint32_t> background_prefill_chunk_cap;
+    bool defer_background_prefill = false;
+
+    std::uint32_t active_vip_lanes = 0;
+    std::uint32_t active_background_lanes = 0;
+    std::uint64_t vip_decode_rounds = 0;
+    std::uint64_t background_strided_rounds = 0;
+    std::uint64_t background_prefill_deferred_rounds = 0;
+};
+
+struct QosUpdateResult {
+    int http_status = 200;
+    bool ok = true;
+    std::string error;
+    std::string error_code;
+    QosSnapshot qos;
+};
+
+struct QosLaneState {
+    std::uint32_t lane = 0;
+    std::int32_t priority = 0;
+    bool decode_ready = false;
+    bool kv_stalled = false;
+    bool prefilling = false;
+};
+
+struct QosRoundDecision {
+    bool vip_active = false;
+    bool include_background_decode = true;
+    bool isolated_vip_round = false;
+    bool throttling_background = false;
+    bool defer_background_prefill = false;
+    std::uint32_t prefill_chunk_cap = 0;
+    std::uint32_t active_vip_lanes = 0;
+    std::uint32_t active_background_lanes = 0;
+    std::uint32_t runnable_vip_decode_lanes = 0;
+    std::uint32_t runnable_background_decode_lanes = 0;
+};
+
+[[nodiscard]] inline QosRoundDecision evaluate_qos_round(
+    const QosConfig& config,
+    std::span<const QosLaneState> lanes,
+    std::uint64_t decode_round_counter) noexcept {
+    QosRoundDecision out;
+    if (!config.enabled()) {
+        out.active_background_lanes = static_cast<std::uint32_t>(lanes.size());
+        for (const auto& lane : lanes) {
+            if (lane.decode_ready && !lane.kv_stalled) { ++out.runnable_background_decode_lanes; }
+        }
+        return out;
+    }
+    for (const auto& lane : lanes) {
+        const bool vip = config.is_vip(lane.priority);
+        if (vip) {
+            ++out.active_vip_lanes;
+            if (lane.decode_ready && !lane.kv_stalled) { ++out.runnable_vip_decode_lanes; }
+        } else {
+            ++out.active_background_lanes;
+            if (lane.decode_ready && !lane.kv_stalled) { ++out.runnable_background_decode_lanes; }
+        }
+    }
+    out.vip_active = out.runnable_vip_decode_lanes > 0;
+    if (!out.vip_active) {
+        return out;
+    }
+    const std::uint32_t stride = std::max<std::uint32_t>(1U, config.background_decode_stride);
+    out.throttling_background = (stride > 1U && out.runnable_background_decode_lanes > 0);
+    out.include_background_decode =
+        (stride <= 1U) || (((decode_round_counter + 1ULL) % static_cast<std::uint64_t>(stride)) == 0ULL);
+    out.isolated_vip_round =
+        !out.include_background_decode && out.runnable_background_decode_lanes > 0;
+    out.defer_background_prefill = config.defer_background_prefill;
+    if (!config.defer_background_prefill && config.background_prefill_chunk_cap &&
+        *config.background_prefill_chunk_cap > 0) {
+        out.prefill_chunk_cap = *config.background_prefill_chunk_cap;
+    }
+    return out;
+}
+
 struct PriorityArrivalKey {
     std::int32_t priority = 0;
     std::uint64_t arrival_seq = 0;
@@ -158,5 +258,7 @@ struct PriorityArrivalKey {
                                               const std::string& session_id,
                                               TierTarget tier = TierTarget::All,
                                               bool force = false);
+[[nodiscard]] QosSnapshot get_qos(const Engine& engine);
+[[nodiscard]] QosUpdateResult set_qos(const Engine& engine, const QosConfig& config);
 
 } // namespace sinfer::runtime::control

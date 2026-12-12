@@ -543,8 +543,11 @@ struct RecordAccess {
     const __nv_bfloat16* pending_value = nullptr;
     const uint2* pending_gate          = nullptr;
     const std::int32_t* pending_columns = nullptr;
-    std::int32_t pending_slots          = 0;
-    std::int32_t pending_width          = 0;
+    std::int32_t pending_slots             = 0;
+    std::int32_t pending_width             = 0;
+    std::int64_t pending_key_slot_stride   = 0;
+    std::int64_t pending_value_slot_stride = 0;
+    std::int64_t pending_gate_slot_stride  = 0;
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
         return make_coordinates(static_cast<std::int32_t>(blockIdx.y), 0,
@@ -564,16 +567,29 @@ struct RecordAccess {
             if (slot < 0 || slot >= pending_slots) { return; }
             const std::int32_t pending = pending_columns[slot];
             if (pending <= 0) { return; }
+            const std::int64_t k_slot_base =
+                pending_key_slot_stride != 0
+                    ? static_cast<std::int64_t>(slot) * pending_key_slot_stride
+                    : static_cast<std::int64_t>(slot) * pending_width * heads.H_qk * kStateDim;
+            const std::int64_t v_slot_base =
+                pending_value_slot_stride != 0
+                    ? static_cast<std::int64_t>(slot) * pending_value_slot_stride
+                    : static_cast<std::int64_t>(slot) * pending_width * heads.H_v * kStateDim;
+            const std::int64_t g_slot_base =
+                pending_gate_slot_stride != 0
+                    ? static_cast<std::int64_t>(slot) * pending_gate_slot_stride
+                    : static_cast<std::int64_t>(slot) * pending_width * heads.H_v;
             for (std::int32_t token = 0; token < pending; ++token) {
-                const std::int64_t column = static_cast<std::int64_t>(slot) * pending_width + token;
-                RawQkLane key = load_raw_qk_lane(
-                    pending_key + (column * heads.H_qk + coord.qk_head) * kStateDim, coord.dqk_base);
+                const std::int64_t t = static_cast<std::int64_t>(token);
+                RawQkLane key        = load_raw_qk_lane(
+                    pending_key + k_slot_base + (t * heads.H_qk + coord.qk_head) * kStateDim,
+                    coord.dqk_base);
                 normalize_qk_lane<true>(key.value, coord.lane);
                 const RawValueLane value = load_value_lane(
-                    pending_value + (column * heads.H_v + coord.value_head) * kStateDim, coord.lane,
-                    coord.dv_base);
+                    pending_value + v_slot_base + (t * heads.H_v + coord.value_head) * kStateDim,
+                    coord.lane, coord.dv_base);
                 const RawGatePair gate =
-                    load_record_gate(pending_gate, column * heads.H_v + coord.value_head);
+                    load_record_gate(pending_gate, g_slot_base + t * heads.H_v + coord.value_head);
                 apply_transition<Gate>(state, key.value, value.value, gate);
             }
             // The pool is writable; the record form only ever reads it, hence the const view.
@@ -691,6 +707,8 @@ struct FoldAccess {
     __nv_bfloat16* conv_layer0;
     std::int64_t recurrent_layer_stride;
     std::int64_t conv_layer_stride;
+    std::int64_t recurrent_slot_stride;
+    std::int64_t conv_slot_stride;
     std::int32_t record_capacity;
     std::int32_t width;
     std::int32_t qk_heads;
@@ -699,8 +717,14 @@ struct FoldAccess {
     GdnReplayFoldKernelRows rows;
     /// A deferred fold's records sit at the lane's slot rather than at the round's row, and
     /// its convolution history was published when the round was resolved.
-    bool records_by_slot = false;
-    bool publish_conv    = true;
+    bool records_by_slot               = false;
+    bool publish_conv                  = true;
+    std::int64_t key_layer_stride      = 0;
+    std::int64_t value_layer_stride    = 0;
+    std::int64_t gate_layer_stride     = 0;
+    std::int64_t key_slot_stride       = 0;
+    std::int64_t value_slot_stride     = 0;
+    std::int64_t gate_slot_stride      = 0;
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
         const std::int32_t batch       = static_cast<std::int32_t>(blockIdx.y);
@@ -729,35 +753,51 @@ struct FoldAccess {
         return rows.row[coord.batch].commit_columns;
     }
 
+    __device__ __forceinline__ std::int32_t outer_slot(const RecurrentCoordinates& coord) const {
+        return records_by_slot ? rows.row[coord.batch].linear_state_slot : coord.batch;
+    }
+
     __device__ __forceinline__ std::int64_t record_outer(const RecurrentCoordinates& coord) const {
-        return static_cast<std::int64_t>(coord.layer) * record_capacity +
-               (records_by_slot ? rows.row[coord.batch].linear_state_slot : coord.batch);
+        return static_cast<std::int64_t>(coord.layer) * record_capacity + outer_slot(coord);
     }
 
     __device__ __forceinline__ GdnStateStorage* state_read_base(const RecurrentCoordinates& coord) const {
-        const std::int64_t slot_stride =
-            static_cast<std::int64_t>(value_heads) * kStateDim * kStateDim;
         return recurrent_layer0 + static_cast<std::int64_t>(coord.layer) * recurrent_layer_stride +
-               static_cast<std::int64_t>(rows.row[coord.batch].linear_state_slot) * slot_stride +
+               static_cast<std::int64_t>(rows.row[coord.batch].linear_state_slot) *
+                   recurrent_slot_stride +
                static_cast<std::int64_t>(coord.value_head) * kStateDim * kStateDim;
     }
 
     __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates& coord,
                                                             std::int32_t token) const {
+        if (key_layer_stride != 0) {
+            return key_record + static_cast<std::int64_t>(coord.layer) * key_layer_stride +
+                   static_cast<std::int64_t>(outer_slot(coord)) * key_slot_stride +
+                   (static_cast<std::int64_t>(token) * qk_heads + coord.qk_head) * kStateDim;
+        }
         const std::int64_t column = record_outer(coord) * width + token;
         return key_record + (column * qk_heads + coord.qk_head) * kStateDim;
     }
 
     __device__ __forceinline__ const __nv_bfloat16* value_ptr(const RecurrentCoordinates& coord,
                                                               std::int32_t token) const {
+        if (value_layer_stride != 0) {
+            return value_record + static_cast<std::int64_t>(coord.layer) * value_layer_stride +
+                   static_cast<std::int64_t>(outer_slot(coord)) * value_slot_stride +
+                   (static_cast<std::int64_t>(token) * value_heads + coord.value_head) * kStateDim;
+        }
         const std::int64_t column = record_outer(coord) * width + token;
         return value_record + (column * value_heads + coord.value_head) * kStateDim;
     }
 
     __device__ __forceinline__ GateOf<Gate> load_gate(const RecurrentCoordinates& coord,
                                                       std::int32_t token) const {
-        const std::int64_t column = record_outer(coord) * width + token;
-        const std::int64_t offset = column * value_heads + coord.value_head;
+        const std::int64_t offset =
+            gate_layer_stride != 0
+                ? static_cast<std::int64_t>(coord.layer) * gate_layer_stride +
+                      static_cast<std::int64_t>(outer_slot(coord)) * gate_slot_stride +
+                      static_cast<std::int64_t>(token) * value_heads + coord.value_head
+                : (record_outer(coord) * width + token) * value_heads + coord.value_head;
         if constexpr (Gate == ForgetGate::Diagonal) {
             RawDiagonalGate out_gate;
             load_qk_lane(out_gate.channel, gate_record + offset * kStateDim, coord.dqk_base);
@@ -792,7 +832,7 @@ struct FoldAccess {
         __nv_bfloat16* history =
             conv_layer0 + static_cast<std::int64_t>(coord.layer) * conv_layer_stride +
             static_cast<std::int64_t>(rows.row[coord.batch].linear_state_slot) *
-                (3LL * conv_channels) +
+                conv_slot_stride +
             channel;
         const __nv_bfloat16* record =
             conv_record + record_outer(coord) * width * conv_channels + channel;
@@ -916,6 +956,12 @@ struct StashAccess {
     uint2* pending_gate;
     std::int32_t pending_slots;
     std::int32_t pending_width;
+    std::int64_t pending_key_layer_stride   = 0;
+    std::int64_t pending_value_layer_stride = 0;
+    std::int64_t pending_gate_layer_stride  = 0;
+    std::int64_t pending_key_slot_stride    = 0;
+    std::int64_t pending_value_slot_stride  = 0;
+    std::int64_t pending_gate_slot_stride   = 0;
 };
 
 /// The fold's grid, doing what the fold does except the recurrence: it publishes the
@@ -935,26 +981,42 @@ static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const std::int32_t slot = records.rows.row[coord.batch].linear_state_slot;
     const std::int64_t pending_outer =
         static_cast<std::int64_t>(coord.layer) * access.pending_slots + slot;
+    const std::int64_t dst_k_base =
+        access.pending_key_layer_stride != 0
+            ? static_cast<std::int64_t>(coord.layer) * access.pending_key_layer_stride +
+                  static_cast<std::int64_t>(slot) * access.pending_key_slot_stride
+            : pending_outer * access.pending_width * records.qk_heads * kStateDim;
+    const std::int64_t dst_v_base =
+        access.pending_value_layer_stride != 0
+            ? static_cast<std::int64_t>(coord.layer) * access.pending_value_layer_stride +
+                  static_cast<std::int64_t>(slot) * access.pending_value_slot_stride
+            : pending_outer * access.pending_width * records.value_heads * kStateDim;
+    const std::int64_t dst_g_base =
+        access.pending_gate_layer_stride != 0
+            ? static_cast<std::int64_t>(coord.layer) * access.pending_gate_layer_stride +
+                  static_cast<std::int64_t>(slot) * access.pending_gate_slot_stride
+            : pending_outer * access.pending_width * records.value_heads;
     const std::int32_t group = records.value_heads / records.qk_heads;
     const bool writes_key =
         coord.state_tile == 0 && coord.warp == 0 && static_cast<std::int32_t>(coord.value_head) % group == 0;
     for (std::int32_t token = 0; token < commit; ++token) {
-        const std::int64_t column = pending_outer * access.pending_width + token;
+        const std::int64_t t = static_cast<std::int64_t>(token);
         if (coord.lane < kDvPerWarp) {
-            access.pending_value[(column * records.value_heads + coord.value_head) * kStateDim +
+            access.pending_value[dst_v_base +
+                                 (t * records.value_heads + coord.value_head) * kStateDim +
                                  coord.dv_base + coord.lane] =
                 records.value_ptr(coord, token)[coord.dv_base + coord.lane];
         }
         if (writes_key) {
-            store_vec(access.pending_key + (column * records.qk_heads + coord.qk_head) * kStateDim +
-                          coord.dqk_base,
+            store_vec(access.pending_key + dst_k_base +
+                          (t * records.qk_heads + coord.qk_head) * kStateDim + coord.dqk_base,
                       load_vec<Bf16x4Pack>(records.key_ptr(coord, token) + coord.dqk_base));
         }
         if (coord.state_tile == 0 && coord.warp == 0 && coord.lane == 0) {
             const std::int64_t source =
                 (records.record_outer(coord) * records.width + token) * records.value_heads +
                 coord.value_head;
-            access.pending_gate[column * records.value_heads + coord.value_head] =
+            access.pending_gate[dst_g_base + t * records.value_heads + coord.value_head] =
                 records.gate_record[source];
         }
     }

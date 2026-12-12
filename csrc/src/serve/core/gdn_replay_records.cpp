@@ -103,7 +103,9 @@ void validate_layout(const GdnReplayRecordLayout& layout) {
     } else if (layout.beta.region.bytes != 0) {
         throw std::logic_error("GDN replay beta plane is planned for a scalar gate");
     }
-    const std::int32_t pending_outer = layout.spec.layers * layout.spec.pending_slots;
+    const bool pending_slot_major = layout.pending_slot_stride_bytes != 0;
+    const std::int32_t pending_outer =
+        pending_slot_major ? layout.spec.layers : (layout.spec.layers * layout.spec.pending_slots);
     if (layout.spec.pending_slots > 0) {
         require_region(layout.pending_key, DType::BF16,
                        {layout.spec.key_dim, layout.spec.qk_heads, layout.spec.width, pending_outer},
@@ -117,8 +119,20 @@ void validate_layout(const GdnReplayRecordLayout& layout) {
                        "pending gate");
         require_region(layout.pending_columns, DType::I32, {layout.spec.pending_slots, 1, 1, 1},
                        "pending columns");
+        if (pending_slot_major) {
+            const std::size_t slot_min =
+                layout.pending_key.region.bytes + layout.pending_value.region.bytes +
+                layout.pending_gate.region.bytes;
+            if (layout.pending_slot_stride_bytes < slot_min ||
+                (layout.pending_slot_stride_bytes % kRecordAlignment) != 0 ||
+                layout.pending_slot_stride_bytes >
+                    static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+                throw std::logic_error("GDN replay pending_slot_stride_bytes is invalid");
+            }
+        }
     } else if (layout.pending_key.region.bytes != 0 || layout.pending_value.region.bytes != 0 ||
-               layout.pending_gate.region.bytes != 0 || layout.pending_columns.region.bytes != 0) {
+               layout.pending_gate.region.bytes != 0 || layout.pending_columns.region.bytes != 0 ||
+               pending_slot_major) {
         throw std::logic_error("GDN replay pending planes are planned without pending lanes");
     }
 
@@ -126,8 +140,19 @@ void validate_layout(const GdnReplayRecordLayout& layout) {
                                              &layout.gate};
     if (layout.spec.diagonal_gate) { regions.push_back(&layout.beta); }
     if (layout.spec.pending_slots > 0) {
-        regions.insert(regions.end(), {&layout.pending_key, &layout.pending_value,
-                                       &layout.pending_gate, &layout.pending_columns});
+        if (pending_slot_major) {
+            regions.push_back(&layout.pending_columns);
+            std::vector<const TensorRegion*> slot_regions{
+                &layout.pending_key, &layout.pending_value, &layout.pending_gate};
+            for (std::size_t i = 0; i < slot_regions.size(); ++i) {
+                for (std::size_t j = 0; j < i; ++j) {
+                    require_disjoint(*slot_regions[i], *slot_regions[j]);
+                }
+            }
+        } else {
+            regions.insert(regions.end(), {&layout.pending_key, &layout.pending_value,
+                                           &layout.pending_gate, &layout.pending_columns});
+        }
     }
     for (std::size_t i = 0; i < regions.size(); ++i) {
         for (std::size_t j = 0; j < i; ++j) { require_disjoint(*regions[i], *regions[j]); }
@@ -174,6 +199,44 @@ GdnReplayRecordLayout plan_gdn_replay_records(LayoutBuilder& builder,
     return layout;
 }
 
+GdnReplayRecordLayout plan_slot_major_gdn_replay_records(LayoutBuilder& builder,
+                                                         LayoutBuilder& pending_slot_builder,
+                                                         const GdnReplayRecordSpec& spec,
+                                                         std::uint32_t pending_floor_slots,
+                                                         std::size_t pending_slot_alignment) {
+    if (spec.pending_slots <= 0 || pending_floor_slots == 0 ||
+        pending_floor_slots >= static_cast<std::uint32_t>(spec.pending_slots)) {
+        return plan_gdn_replay_records(builder, spec);
+    }
+    GdnReplayRecordSpec active_spec = spec;
+    active_spec.pending_slots       = 0;
+    GdnReplayRecordLayout layout    = plan_gdn_replay_records(builder, active_spec);
+    layout.spec                     = spec;
+    layout.pending_columns =
+        builder.add_tensor(DType::I32, {spec.pending_slots}, kRecordAlignment,
+                           "GDN deferred fold columns");
+    layout.pending_key = pending_slot_builder.add_tensor(
+        DType::BF16, {spec.key_dim, spec.qk_heads, spec.width, spec.layers}, kRecordAlignment,
+        "GDN deferred fold slot keys");
+    layout.pending_value = pending_slot_builder.add_tensor(
+        DType::BF16, {spec.value_dim, spec.value_heads, spec.width, spec.layers}, kRecordAlignment,
+        "GDN deferred fold slot values");
+    layout.pending_gate = pending_slot_builder.add_tensor(
+        DType::FP32, {2, spec.value_heads, spec.width, spec.layers}, kRecordAlignment,
+        "GDN deferred fold slot gates");
+    const std::size_t align = std::max(pending_slot_alignment, kRecordAlignment);
+    layout.pending_slot_stride_bytes =
+        pending_slot_builder.finish(align, "GDN deferred fold slot");
+    layout.pending_floor_slots = pending_floor_slots;
+    layout.pending_key_layer_stride_bytes =
+        Tensor(nullptr, DType::BF16, {spec.key_dim, spec.qk_heads, spec.width, 1}).bytes();
+    layout.pending_value_layer_stride_bytes =
+        Tensor(nullptr, DType::BF16, {spec.value_dim, spec.value_heads, spec.width, 1}).bytes();
+    layout.pending_gate_layer_stride_bytes =
+        Tensor(nullptr, DType::FP32, {2, spec.value_heads, spec.width, 1}).bytes();
+    return layout;
+}
+
 std::size_t GdnReplayRecordLayout::payload_bytes() const noexcept {
     return conv.region.bytes + key.region.bytes + value.region.bytes + gate.region.bytes +
            beta.region.bytes + pending_key.region.bytes + pending_value.region.bytes +
@@ -181,16 +244,35 @@ std::size_t GdnReplayRecordLayout::payload_bytes() const noexcept {
 }
 
 GdnReplayRecords::GdnReplayRecords(DeviceSpan backing, const GdnReplayRecordLayout& layout)
+    : GdnReplayRecords(backing, backing, layout) {}
+
+GdnReplayRecords::GdnReplayRecords(DeviceSpan backing, DeviceSpan pending_backing,
+                                   const GdnReplayRecordLayout& layout)
     : conv(layout.conv.bind(backing)), key(layout.key.bind(backing)),
       value(layout.value.bind(backing)), gate(layout.gate.bind(backing)),
       beta(layout.spec.diagonal_gate ? layout.beta.bind(backing) : Tensor{}),
-      pending_key(layout.spec.pending_slots > 0 ? layout.pending_key.bind(backing) : Tensor{}),
-      pending_value(layout.spec.pending_slots > 0 ? layout.pending_value.bind(backing) : Tensor{}),
-      pending_gate(layout.spec.pending_slots > 0 ? layout.pending_gate.bind(backing) : Tensor{}),
+      pending_key(layout.spec.pending_slots > 0 ? layout.pending_key.bind(pending_backing)
+                                                : Tensor{}),
+      pending_value(layout.spec.pending_slots > 0 ? layout.pending_value.bind(pending_backing)
+                                                  : Tensor{}),
+      pending_gate(layout.spec.pending_slots > 0 ? layout.pending_gate.bind(pending_backing)
+                                                 : Tensor{}),
       pending_columns(layout.spec.pending_slots > 0 ? layout.pending_columns.bind(backing)
                                                     : Tensor{}),
+      pending_key_layer_stride_bytes(layout.pending_key_layer_stride_bytes),
+      pending_value_layer_stride_bytes(layout.pending_value_layer_stride_bytes),
+      pending_gate_layer_stride_bytes(layout.pending_gate_layer_stride_bytes),
       spec(layout.spec) {
     validate_layout(layout);
+    if (layout.pending_slot_stride_bytes != 0 && layout.spec.pending_slots > 0) {
+        const auto rewrite_pending = [&](Tensor& t) {
+            t = Tensor(t.data, t.dtype, {t.ne[0], t.ne[1], t.ne[2], spec.pending_slots});
+            t.nb[3] = static_cast<std::int64_t>(layout.pending_slot_stride_bytes);
+        };
+        rewrite_pending(pending_key);
+        rewrite_pending(pending_value);
+        rewrite_pending(pending_gate);
+    }
 }
 
 GdnReplayRecords GdnReplayRecords::with_width(std::int32_t width) const {
@@ -221,13 +303,29 @@ GdnReplayRecordLayer GdnReplayRecords::layer(std::int32_t layer_index, std::int3
     const std::int32_t outer_begin = layer_index * spec.record_capacity;
     GdnPendingFoldLayer pending;
     if (defers_fold()) {
-        const std::int32_t pending_begin = layer_index * spec.pending_slots;
-        pending = GdnPendingFoldLayer{
-            .key     = pending_key.slice(3, pending_begin, spec.pending_slots),
-            .value   = pending_value.slice(3, pending_begin, spec.pending_slots),
-            .gate    = pending_gate.slice(3, pending_begin, spec.pending_slots),
-            .columns = pending_columns,
-        };
+        if (pending_is_slot_major()) {
+            const auto layer_pending = [&](const Tensor& t, std::size_t layer_stride) {
+                void* ptr = static_cast<unsigned char*>(t.data) +
+                            static_cast<std::size_t>(layer_index) * layer_stride;
+                Tensor slice(ptr, t.dtype, {t.ne[0], t.ne[1], t.ne[2], spec.pending_slots});
+                slice.nb[3] = t.nb[3];
+                return slice;
+            };
+            pending = GdnPendingFoldLayer{
+                .key     = layer_pending(pending_key, pending_key_layer_stride_bytes),
+                .value   = layer_pending(pending_value, pending_value_layer_stride_bytes),
+                .gate    = layer_pending(pending_gate, pending_gate_layer_stride_bytes),
+                .columns = pending_columns,
+            };
+        } else {
+            const std::int32_t pending_begin = layer_index * spec.pending_slots;
+            pending = GdnPendingFoldLayer{
+                .key     = pending_key.slice(3, pending_begin, spec.pending_slots),
+                .value   = pending_value.slice(3, pending_begin, spec.pending_slots),
+                .gate    = pending_gate.slice(3, pending_begin, spec.pending_slots),
+                .columns = pending_columns,
+            };
+        }
     }
     return GdnReplayRecordLayer{
         .conv    = conv.slice(2, outer_begin, rows).view({spec.conv_channels, spec.width, rows}),

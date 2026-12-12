@@ -4,12 +4,15 @@
 #include "family/impl/kv_tier/file_store.h"
 #include "family/impl/kv_tier/host_pool.h"
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -239,10 +242,154 @@ void checksum_and_lru_budget() {
     std::cout << "file KV store xxHash64 + LRU budget + parallel batch: OK\n";
 }
 
+void concurrent_soak_and_recovery() {
+    const auto root =
+        std::filesystem::temp_directory_path() / "lumenfold-file-kv-store-soak-test";
+    std::filesystem::remove_all(root);
+
+    // 1. Corrupt / truncated hex files and leftover .partial files are unlinked on reopen,
+    //    and missing files (unlinked externally) purge accounting cleanly on get().
+    {
+        auto store = std::make_unique<FileKvStore>(root.string(), 0, 4);
+        auto table = sinfer::family::detail::file_store_c_table(store.get());
+        CBackend backend(&table);
+
+        std::atomic<std::size_t> stored{0};
+        std::atomic<std::size_t> removed{0};
+        backend.set_listener([&](std::span<const kvtier::ObjectRef> objects, bool is_stored) {
+            if (is_stored) {
+                stored.fetch_add(objects.size(), std::memory_order_relaxed);
+            } else {
+                removed.fetch_add(objects.size(), std::memory_order_relaxed);
+            }
+        });
+
+        std::vector<std::uint8_t> buf_a(4096, 0x11);
+        std::vector<std::uint8_t> buf_b(4096, 0x22);
+        const kvtier::ObjectRef ref_a = object(kvtier::Kind::Chunk, 0xA1, buf_a.size());
+        const kvtier::ObjectRef ref_b = object(kvtier::Kind::Chunk, 0xB2, buf_b.size());
+        const kvtier::ObjectRef refs[] = {ref_a, ref_b};
+        const kvtier::Span spans[]     = {kvtier::Span{buf_a.data(), buf_a.size()},
+                                          kvtier::Span{buf_b.data(), buf_b.size()}};
+        assert(wait_poll(backend, backend.put(refs, spans)) == SINFER_KVTIER_DONE);
+        assert(stored.load() == 2);
+        assert(store->entry_count() == 2);
+
+        // Drop a leftover .partial file and a corrupt 32-hex object file alongside ref_a/ref_b.
+        {
+            FILE* fp = std::fopen((root / "obj" / "deadbeef.partial").c_str(), "wb");
+            assert(fp != nullptr);
+            std::fputs("stale", fp);
+            std::fclose(fp);
+        }
+        {
+            FILE* fp = std::fopen((root / "obj" / "ffffffffffffffffffffffffffffffff").c_str(), "wb");
+            assert(fp != nullptr);
+            std::fputs("BAD1", fp);
+            std::fclose(fp);
+        }
+
+        // Unlink ref_a directly from disk and verify get() catches ENOENT, purges entry & accounting.
+        std::filesystem::path ref_a_path;
+        for (const auto& entry : std::filesystem::directory_iterator(root / "obj")) {
+            if (entry.path().filename().string().rfind("a1a1", 0) == 0) {
+                ref_a_path = entry.path();
+                break;
+            }
+        }
+        assert(!ref_a_path.empty());
+        assert(std::filesystem::remove(ref_a_path));
+
+        std::vector<std::uint8_t> out_a(4096, 0);
+        std::vector<std::uint8_t> out_b(4096, 0);
+        const kvtier::Span outs[] = {kvtier::Span{out_a.data(), out_a.size()},
+                                     kvtier::Span{out_b.data(), out_b.size()}};
+        assert(wait_poll(backend, backend.get(refs, outs)) == SINFER_KVTIER_FAILED);
+        assert(removed.load() >= 1);
+        assert(store->entry_count() == 1);
+
+        std::uint8_t present[2] = {};
+        backend.contains(refs, present);
+        assert(present[0] == 0 && present[1] == 1);
+    }
+
+    // Reopen directory: startup scan must retain only ref_b and unlink leftover .partial / corrupt hex.
+    {
+        auto reopened = std::make_unique<FileKvStore>(root.string(), 0, 4);
+        assert(reopened->entry_count() == 1);
+        std::size_t file_count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(root / "obj")) {
+            (void)entry;
+            ++file_count;
+        }
+        assert(file_count == 1);
+    }
+
+    // 2. Concurrent multi-thread put/get/overwrite/erase soak under tight LRU budget.
+    std::filesystem::remove_all(root);
+    {
+        constexpr std::size_t kBudgetBytes = 256ULL << 10;
+        auto store = std::make_unique<FileKvStore>(root.string(), kBudgetBytes, 6);
+        auto table = sinfer::family::detail::file_store_c_table(store.get());
+        CBackend backend(&table);
+
+        constexpr int kThreads = 6;
+        constexpr int kIters   = 120;
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t] {
+                std::vector<std::uint8_t> payload(8192);
+                std::vector<std::uint8_t> readback(8192);
+                for (int iter = 0; iter < kIters; ++iter) {
+                    const std::uint8_t tag =
+                        static_cast<std::uint8_t>((iter % 2) == 0 ? (10 + (iter % 6))
+                                                                  : (40 + t * 8 + (iter % 8)));
+                    std::fill(payload.begin(), payload.end(),
+                              static_cast<std::uint8_t>((t * 31 + iter) & 0xffU));
+                    const kvtier::ObjectRef ref = object(kvtier::Kind::Chunk, tag, payload.size());
+                    const kvtier::Span in{payload.data(), payload.size()};
+                    const int pst = wait_poll(backend, backend.put(std::span(&ref, 1), std::span(&in, 1)));
+                    assert(pst == SINFER_KVTIER_DONE);
+
+                    const kvtier::Span out{readback.data(), readback.size()};
+                    const int gst = wait_poll(backend, backend.get(std::span(&ref, 1), std::span(&out, 1)));
+                    assert(gst == SINFER_KVTIER_DONE || gst == SINFER_KVTIER_FAILED);
+
+                    if ((iter % 3) == 0) {
+                        const kvtier::Key k = ref.key;
+                        backend.erase(std::span(&k, 1));
+                    }
+                    assert(store->used_bytes() <= kBudgetBytes);
+                }
+            });
+        }
+        for (auto& w : workers) { w.join(); }
+
+        // Erase all possible keys and verify zero leftover bytes, entries, or .partial files.
+        std::vector<kvtier::Key> all_keys;
+        for (int k = 0; k < 256; ++k) {
+            all_keys.push_back(object(kvtier::Kind::Chunk, static_cast<std::uint8_t>(k), 8192).key);
+        }
+        backend.erase(all_keys);
+        assert(store->entry_count() == 0);
+        assert(store->used_bytes() == 0);
+
+        for (const auto& entry : std::filesystem::directory_iterator(root / "obj")) {
+            (void)entry;
+            assert(false && "expected zero remaining files after full erase");
+        }
+    }
+
+    std::filesystem::remove_all(root);
+    std::cout << "file KV store concurrent soak + recovery + zero-drift erase: OK\n";
+}
+
 } // namespace
 
 int main() {
     roundtrip();
     checksum_and_lru_budget();
+    concurrent_soak_and_recovery();
     return 0;
 }

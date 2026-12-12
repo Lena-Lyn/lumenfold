@@ -8,6 +8,8 @@
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 using sinfer::family::detail::CBackend;
@@ -151,12 +153,44 @@ void backend() {
     std::cout << "C back end: OK\n";
 }
 
+void concurrent_tickets() {
+    auto pool = HostKvPool::create_unpinned(64, 64);
+    auto table = sinfer::family::detail::host_pool_c_table(pool.get());
+    CBackend backend(&table);
+    std::vector<std::uint8_t> data(128, 0x5A);
+
+    constexpr int kThreads = 4;
+    constexpr int kIters   = 40;
+    std::vector<std::vector<kvtier::Ticket>> per_thread(kThreads);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < kIters; ++i) {
+                const auto ref = chunk(static_cast<std::uint8_t>(t * 50 + (i % 40)), data.size());
+                const kvtier::Span in{data.data(), data.size()};
+                const auto tk = backend.put(std::span(&ref, 1), std::span(&in, 1));
+                assert(tk != 0);
+                assert(backend.poll(tk) != SINFER_KVTIER_PENDING);
+                per_thread[t].push_back(tk);
+            }
+        });
+    }
+    for (auto& w : workers) { w.join(); }
+
+    std::unordered_set<kvtier::Ticket> seen;
+    for (const auto& vec : per_thread) {
+        for (const auto tk : vec) { assert(seen.insert(tk).second); }
+    }
+    std::cout << "concurrent tickets: OK\n";
+}
+
 } // namespace
 
 int main() {
     keys();
     pool();
     backend();
+    concurrent_tickets();
     std::cout << "host KV pool: OK\n";
     return 0;
 }

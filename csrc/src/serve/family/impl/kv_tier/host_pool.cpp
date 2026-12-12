@@ -422,7 +422,7 @@ kvtier::Ticket HostKvPool::put(std::span<const kvtier::ObjectRef> objects, std::
         std::lock_guard lock(mutex_);
         external_[objects[i].key] = entry;
     }
-    return ok ? next_ticket_++ : 0;
+    return ok ? next_ticket_.fetch_add(1, std::memory_order_relaxed) : 0;
 }
 
 kvtier::Ticket HostKvPool::get(std::span<const kvtier::ObjectRef> objects, std::span<const kvtier::Span> spans) {
@@ -441,7 +441,7 @@ kvtier::Ticket HostKvPool::get(std::span<const kvtier::ObjectRef> objects, std::
             left -= n;
         }
     }
-    return next_ticket_++;
+    return next_ticket_.fetch_add(1, std::memory_order_relaxed);
 }
 
 int HostKvPool::poll(kvtier::Ticket ticket) { return ticket == 0 ? SINFER_KVTIER_FAILED : SINFER_KVTIER_DONE; }

@@ -592,6 +592,150 @@ void run_http_integration_tests(const char* artifact_path) {
     assert(final_tel.at("disk_used_bytes").get<std::uint64_t>() == 0);
     assert(final_tel.at("active_lanes").get<std::uint32_t>() == 0);
     assert(final_tel.at("queued_requests").get<std::uint32_t>() == 0);
+
+    // /v1/control/qos lifecycle & validation
+    {
+        auto g0 = client->Get("/v1/control/qos", auth);
+        assert(g0 && g0->status == 200);
+        const Json q0 = Json::parse(g0->body);
+        assert(!q0.at("enabled").get<bool>());
+        assert(q0.at("vip_priority_threshold").is_null());
+        assert(q0.at("background_decode_stride").get<std::uint32_t>() == 1);
+        assert(q0.at("background_prefill_chunk_cap").is_null());
+        assert(!q0.at("defer_background_prefill").get<bool>());
+
+        // Reject invalid parameters cleanly (HTTP 400)
+        assert(client->Post("/v1/control/qos", auth,
+                            Json{{"background_decode_stride", 0}}.dump(),
+                            "application/json")->status == 400);
+        assert(client->Post("/v1/control/qos", auth,
+                            Json{{"background_prefill_chunk_cap", 0}}.dump(),
+                            "application/json")->status == 400);
+        assert(client->Post("/v1/control/qos", auth,
+                            Json{{"enabled", true}}.dump(),
+                            "application/json")->status == 400);
+        assert(client->Post("/v1/control/qos", auth,
+                            Json{{"enabled", false}, {"vip_priority_threshold", 50}}.dump(),
+                            "application/json")->status == 400);
+
+        // Configure QoS policy and verify roundtrip + partial update + reset OFF
+        auto p1 = client->Post(
+            "/v1/control/qos", auth,
+            Json{{"vip_priority_threshold", 50},
+                 {"background_decode_stride", 4},
+                 {"background_prefill_chunk_cap", 256},
+                 {"defer_background_prefill", true}}
+                .dump(),
+            "application/json");
+        assert(p1 && p1->status == 200);
+        const Json q1 = Json::parse(p1->body);
+        assert(q1.at("enabled").get<bool>());
+        assert(q1.at("vip_priority_threshold").get<std::int32_t>() == 50);
+        assert(q1.at("background_decode_stride").get<std::uint32_t>() == 4);
+        assert(q1.at("background_prefill_chunk_cap").get<std::uint32_t>() == 256);
+        assert(q1.at("defer_background_prefill").get<bool>());
+
+        auto p2 = client->Post("/v1/control/qos", auth,
+                               Json{{"defer_background_prefill", false}}.dump(),
+                               "application/json");
+        assert(p2 && p2->status == 200);
+        const Json q2 = Json::parse(p2->body);
+        assert(q2.at("enabled").get<bool>());
+        assert(q2.at("vip_priority_threshold").get<std::int32_t>() == 50);
+        assert(q2.at("background_decode_stride").get<std::uint32_t>() == 4);
+        assert(q2.at("background_prefill_chunk_cap").get<std::uint32_t>() == 256);
+        assert(!q2.at("defer_background_prefill").get<bool>());
+
+        auto p3 = client->Post(
+            "/v1/control/qos", auth,
+            Json{{"enabled", false},
+                 {"background_decode_stride", nullptr},
+                 {"background_prefill_chunk_cap", nullptr},
+                 {"defer_background_prefill", false}}
+                .dump(),
+            "application/json");
+        assert(p3 && p3->status == 200);
+        const Json q3 = Json::parse(p3->body);
+        assert(!q3.at("enabled").get<bool>());
+        assert(q3.at("vip_priority_threshold").is_null());
+        assert(q3.at("background_decode_stride").get<std::uint32_t>() == 1);
+        assert(q3.at("background_prefill_chunk_cap").is_null());
+        assert(!q3.at("defer_background_prefill").get<bool>());
+    }
+}
+
+void test_qos_policy_and_scope() {
+    using sinfer::runtime::control::QosConfig;
+    using sinfer::runtime::control::QosLaneState;
+    using sinfer::runtime::control::ScopedQosPrefillCap;
+    using sinfer::runtime::control::evaluate_qos_round;
+
+    assert(ScopedQosPrefillCap::current() == 0);
+    {
+        ScopedQosPrefillCap outer(512);
+        assert(ScopedQosPrefillCap::current() == 512);
+        {
+            ScopedQosPrefillCap inner(128);
+            assert(ScopedQosPrefillCap::current() == 128);
+            {
+                ScopedQosPrefillCap passthrough(0);
+                assert(ScopedQosPrefillCap::current() == 0);
+            }
+            assert(ScopedQosPrefillCap::current() == 128);
+        }
+        assert(ScopedQosPrefillCap::current() == 512);
+    }
+    assert(ScopedQosPrefillCap::current() == 0);
+
+    QosConfig off;
+    const QosLaneState mixed_lanes[] = {
+        {0, 100, true, false, false},
+        {1, -10, true, false, false},
+        {2, -10, false, false, true},
+    };
+    const auto dec_off = evaluate_qos_round(off, mixed_lanes, 0);
+    assert(!dec_off.vip_active);
+    assert(dec_off.include_background_decode);
+    assert(!dec_off.isolated_vip_round);
+    assert(!dec_off.throttling_background);
+    assert(dec_off.prefill_chunk_cap == 0);
+
+    QosConfig cfg;
+    cfg.vip_priority_threshold       = 50;
+    cfg.background_decode_stride     = 4;
+    cfg.background_prefill_chunk_cap = 512;
+    cfg.defer_background_prefill     = false;
+
+    for (std::uint64_t r = 0; r < 8; ++r) {
+        const auto d = evaluate_qos_round(cfg, mixed_lanes, r);
+        assert(d.vip_active);
+        assert(d.throttling_background);
+        assert(d.prefill_chunk_cap == 512);
+        assert(d.active_vip_lanes == 1 && d.active_background_lanes == 2);
+        assert(d.runnable_vip_decode_lanes == 1 && d.runnable_background_decode_lanes == 1);
+        const bool expected_shared = ((r + 1) % 4) == 0;
+        assert(d.include_background_decode == expected_shared);
+        assert(d.isolated_vip_round == !expected_shared);
+    }
+
+    // Stalled or prefilling VIP lane does not isolate background decode.
+    const QosLaneState vip_not_decoding[] = {
+        {0, 50, false, false, true},
+        {1, 50, true, true, false},
+        {2, 0, true, false, false},
+    };
+    const auto dec_stalled = evaluate_qos_round(cfg, vip_not_decoding, 0);
+    assert(!dec_stalled.vip_active);
+    assert(dec_stalled.include_background_decode);
+    assert(!dec_stalled.isolated_vip_round);
+    assert(dec_stalled.prefill_chunk_cap == 0);
+
+    // defer_background_prefill overrides chunk cap with deferral when VIP decodes.
+    cfg.defer_background_prefill = true;
+    const auto dec_defer = evaluate_qos_round(cfg, mixed_lanes, 0);
+    assert(dec_defer.vip_active);
+    assert(dec_defer.defer_background_prefill);
+    assert(dec_defer.prefill_chunk_cap == 0);
 }
 
 } // namespace
@@ -601,6 +745,7 @@ int main() {
     test_scoped_submit_control();
     test_openai_control_parsing();
     test_file_kv_store_shared_chunk_erase();
+    test_qos_policy_and_scope();
 
     const char* artifact = std::getenv("LUMENFOLD_CONTROL_PLANE_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {

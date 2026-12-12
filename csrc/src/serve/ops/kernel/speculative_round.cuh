@@ -298,8 +298,8 @@ __global__ void speculative_accept_wide_kernel(
     const SamplingConfig* configs, int domain, int physical_rows, int k,
     const unsigned long long* sorted, size_t sorted_row_stride, int skip_untruncated = 0,
     const std::int32_t* draft_dist_ids = nullptr, const float* draft_dist_probs = nullptr,
-    const float* draft_chosen_prob = nullptr, int draft_top_k = 0) {
-    const int row = blockIdx.x, width = k + 1;
+    const float* draft_chosen_prob = nullptr, int draft_top_k = 0, int row_offset = 0) {
+    const int local_row = blockIdx.x, row = row_offset + local_row, width = k + 1;
     const SamplingConfig cfg = configs[row];
     if (!sampling_wide(cfg)) { return; }
     // Untruncated rows go to the split route below (speculative_exact_*_kernel) when the launcher runs it.
@@ -334,7 +334,7 @@ __global__ void speculative_accept_wide_kernel(
             }
         } else {
             const auto* keys = sorted ? reinterpret_cast<const unsigned long long*>(
-                reinterpret_cast<const char*>(sorted) + row * sorted_row_stride) + int64_t(col) * domain :
+                reinterpret_cast<const char*>(sorted) + local_row * sorted_row_stride) + int64_t(col) * domain :
                 sampling_sort_local(column, domain, cfg, scratch.filtered, row_drafts, col);
             const float x = draft >= 0 && draft < domain ? sampling_adjusted_logit(
                 logit_value(column[draft]), draft, cfg, row_drafts, col) : -CUDART_INF_F;

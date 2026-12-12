@@ -167,6 +167,8 @@ struct PagedKVElasticOptions {
     std::uint32_t reserve_granules = 1;
     std::uint32_t warm_granules    = 0;       ///< emptied granules kept warm when headroom allows (0 = reserve + 1)
     std::size_t headroom_bytes     = 0;       ///< overcommit: what the gate leaves free
+    std::size_t state_headroom_bytes = 0;     ///< overcommit headroom for active lane state slots (0 = headroom_bytes)
+    const void* engine_scope       = nullptr; ///< optional sibling scope for shared single-engine VRAM pools
 };
 
 [[nodiscard]] PagedKVPoolLayout plan_paged_kv_pool(LayoutBuilder& builder,

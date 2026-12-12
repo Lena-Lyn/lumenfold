@@ -22,6 +22,7 @@
 #include "api/ops/linear_pair.h"
 #include "api/ops/linear_swiglu.h"
 #include "core/decode_graph.h"
+#include "core/elastic_kv_region.h"
 #include "ops/common/sampling_workspace.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear/fp8/fp8_cublaslt.h"
@@ -1138,6 +1139,7 @@ struct DFlashVariantGraphEntry {
     std::uint32_t full_max       = 0;
     std::uint32_t target_min     = 0;
     std::uint32_t target_max     = 0;
+    std::uint64_t last_use       = 0;
     DecodeGraphDefinition def;
     DecodeGraphExecutable exec;
 };
@@ -1145,12 +1147,55 @@ struct DFlashVariantGraphEntry {
 struct DFlashVariantGraphRegistry {
     std::mutex mu;
     std::atomic<std::uint64_t> epoch{1};
+    std::uint64_t use_seq = 0;
     std::vector<std::shared_ptr<DFlashVariantGraphEntry>> entries;
 };
 
 inline DFlashVariantGraphRegistry& dflash_variant_graph_registry() {
     static DFlashVariantGraphRegistry* r = new DFlashVariantGraphRegistry();
     return *r;
+}
+
+inline std::size_t dflash_available_device_bytes(int dev_id) {
+    (void)dev_id;
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return free_bytes;
+}
+
+struct DFlashTlsVariantCache {
+    std::uint64_t epoch          = 0;
+    int dev_id                   = -1;
+    const void* base_exec        = nullptr;
+    const void* egress_ptr       = nullptr;
+    const void* ingress_ptr      = nullptr;
+    const void* host_egress_ptr  = nullptr;
+    const void* host_ingress_ptr = nullptr;
+    const void* dflash_ptr       = nullptr;
+    const void* work_ptr         = nullptr;
+    const void* constraints_ptr  = nullptr;
+    const void* replay_ptr       = nullptr;
+    const void* head_qdata       = nullptr;
+    int lora_active              = 0;
+    int variant_key              = 0;
+    std::int32_t batch_size      = 0;
+    std::uint32_t k              = 0;
+    std::uint32_t local_min      = 0;
+    std::uint32_t local_max      = 0;
+    std::uint32_t full_min       = 0;
+    std::uint32_t full_max       = 0;
+    std::uint32_t target_min     = 0;
+    std::uint32_t target_max     = 0;
+    std::shared_ptr<DFlashVariantGraphEntry> item;
+};
+
+inline DFlashTlsVariantCache& dflash_tls_variant_cache() {
+    thread_local DFlashTlsVariantCache cache{};
+    return cache;
 }
 
 inline void invalidate_dflash_solo_caches(int dev_id, const DFlashBatchContext& state);
@@ -1213,34 +1258,9 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
     const void* head_qdata       = state.execution.model.output_head.qdata;
     const int lora_flag          = ops::lora_active() ? 1 : 0;
 
-    struct TlsVariantCache {
-        std::uint64_t epoch          = 0;
-        int dev_id                   = -1;
-        const void* base_exec        = nullptr;
-        const void* egress_ptr       = nullptr;
-        const void* ingress_ptr      = nullptr;
-        const void* host_egress_ptr  = nullptr;
-        const void* host_ingress_ptr = nullptr;
-        const void* dflash_ptr       = nullptr;
-        const void* work_ptr         = nullptr;
-        const void* constraints_ptr  = nullptr;
-        const void* replay_ptr       = nullptr;
-        const void* head_qdata       = nullptr;
-        int lora_active              = 0;
-        int variant_key              = 0;
-        std::int32_t batch_size      = 0;
-        std::uint32_t k              = 0;
-        std::uint32_t local_min      = 0;
-        std::uint32_t local_max      = 0;
-        std::uint32_t full_min       = 0;
-        std::uint32_t full_max       = 0;
-        std::uint32_t target_min     = 0;
-        std::uint32_t target_max     = 0;
-        std::shared_ptr<DFlashVariantGraphEntry> item;
-    };
     auto& reg                    = dflash_variant_graph_registry();
     const std::uint64_t cur_epoch = reg.epoch.load(std::memory_order_acquire);
-    thread_local TlsVariantCache tls_var{};
+    DFlashTlsVariantCache& tls_var = dflash_tls_variant_cache();
     if (tls_var.item != nullptr && tls_var.epoch == cur_epoch && tls_var.dev_id == dev_id &&
         tls_var.base_exec == base_exec && tls_var.egress_ptr == egress_ptr &&
         tls_var.ingress_ptr == ingress_ptr && tls_var.host_egress_ptr == host_egress_ptr &&
@@ -1261,21 +1281,28 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
 
     std::lock_guard<std::mutex> lock(reg.mu);
     const std::uint64_t locked_epoch = reg.epoch.load(std::memory_order_acquire);
+    const auto same_static_identity = [&](const DFlashVariantGraphEntry& entry) {
+        return entry.device_id == dev_id && entry.base_exec == base_exec &&
+               entry.egress_ptr == egress_ptr && entry.ingress_ptr == ingress_ptr &&
+               entry.host_egress_ptr == host_egress_ptr &&
+               entry.host_ingress_ptr == host_ingress_ptr && entry.dflash_ptr == dflash_ptr &&
+               entry.work_ptr == work_ptr && entry.constraints_ptr == constraints_ptr &&
+               entry.replay_ptr == replay_ptr && entry.head_qdata == head_qdata &&
+               entry.lora_active == lora_flag && entry.variant_key == variant_key &&
+               entry.batch_size == batch_size && entry.k == k;
+    };
+    std::shared_ptr<DFlashVariantGraphEntry> same_topo_fallback;
+    std::size_t same_identity_buckets = 0;
     for (const auto& entry : reg.entries) {
-        if (entry && entry->device_id == dev_id && entry->base_exec == base_exec &&
-            entry->egress_ptr == egress_ptr && entry->ingress_ptr == ingress_ptr &&
-            entry->host_egress_ptr == host_egress_ptr &&
-            entry->host_ingress_ptr == host_ingress_ptr && entry->dflash_ptr == dflash_ptr &&
-            entry->work_ptr == work_ptr && entry->constraints_ptr == constraints_ptr &&
-            entry->replay_ptr == replay_ptr && entry->head_qdata == head_qdata &&
-            entry->lora_active == lora_flag && entry->variant_key == variant_key &&
-            entry->batch_size == batch_size && entry->k == k &&
-            entry->local_min == envelopes.local.min_context &&
+        if (!entry || !same_static_identity(*entry) || !entry->exec.ready()) { continue; }
+        ++same_identity_buckets;
+        if (entry->local_min == envelopes.local.min_context &&
             entry->local_max == envelopes.local.max_context &&
             entry->full_min == envelopes.full.min_context &&
             entry->full_max == envelopes.full.max_context &&
             entry->target_min == target_envelope.min_visible_keys &&
-            entry->target_max == target_envelope.max_visible_keys && entry->exec.ready()) {
+            entry->target_max == target_envelope.max_visible_keys) {
+            entry->last_use = ++reg.use_seq;
             tls_var = {locked_epoch,
                        dev_id,
                        base_exec,
@@ -1302,11 +1329,95 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
             entry->exec.launch(stream);
             return;
         }
+        if (same_topo_fallback == nullptr || entry->last_use < same_topo_fallback->last_use) {
+            same_topo_fallback = entry;
+        }
     }
+    constexpr std::size_t kVariantGraphBucketCacheFloorBytes = 512ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kMaxVariantBucketsPerKey           = 8;
+    const std::size_t kVariantGraphSoftFloorBytes =
+        (batch_size <= 2 ? 128ULL : 192ULL) * 1024ULL * 1024ULL;
+    const std::size_t kVariantGraphHardFloorBytes =
+        (batch_size <= 2 ? 64ULL : 192ULL) * 1024ULL * 1024ULL;
+    std::size_t avail_bytes = dflash_available_device_bytes(dev_id);
+    if (same_topo_fallback != nullptr &&
+        (avail_bytes < kVariantGraphBucketCacheFloorBytes ||
+         same_identity_buckets >= kMaxVariantBucketsPerKey)) {
+        same_topo_fallback->last_use = ++reg.use_seq;
+        state.execution.work.reset();
+        same_topo_fallback->def.capture(stream, body);
+        state.execution.work.reset();
+        if (same_topo_fallback->exec.update(same_topo_fallback->def)) {
+            same_topo_fallback->exec.upload(stream);
+        }
+        same_topo_fallback->local_min  = envelopes.local.min_context;
+        same_topo_fallback->local_max  = envelopes.local.max_context;
+        same_topo_fallback->full_min   = envelopes.full.min_context;
+        same_topo_fallback->full_max   = envelopes.full.max_context;
+        same_topo_fallback->target_min = target_envelope.min_visible_keys;
+        same_topo_fallback->target_max = target_envelope.max_visible_keys;
+        tls_var = {locked_epoch,
+                   dev_id,
+                   base_exec,
+                   egress_ptr,
+                   ingress_ptr,
+                   host_egress_ptr,
+                   host_ingress_ptr,
+                   dflash_ptr,
+                   work_ptr,
+                   constraints_ptr,
+                   replay_ptr,
+                   head_qdata,
+                   lora_flag,
+                   variant_key,
+                   batch_size,
+                   k,
+                   envelopes.local.min_context,
+                   envelopes.local.max_context,
+                   envelopes.full.min_context,
+                   envelopes.full.max_context,
+                   target_envelope.min_visible_keys,
+                   target_envelope.max_visible_keys,
+                   same_topo_fallback};
+        same_topo_fallback->exec.launch(stream);
+        return;
+    }
+    while (avail_bytes < kVariantGraphSoftFloorBytes) {
+        auto victim = reg.entries.end();
+        for (int pass = 0; pass < 2 && victim == reg.entries.end(); ++pass) {
+            for (auto it = reg.entries.begin(); it != reg.entries.end(); ++it) {
+                const auto& cand = *it;
+                if (!cand || cand->device_id != dev_id) { continue; }
+                if (pass == 0 && cand->batch_size <= 2) { continue; }
+                if (pass == 1 && cand->last_use + 4 >= reg.use_seq &&
+                    avail_bytes >= (64ULL << 20)) {
+                    continue;
+                }
+                if (victim == reg.entries.end() || cand->last_use < (*victim)->last_use) {
+                    victim = it;
+                }
+            }
+        }
+        if (victim == reg.entries.end()) { break; }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (tls_var.item.get() == victim->get()) { tls_var = {}; }
+        (*victim)->exec = DecodeGraphExecutable{};
+        reg.entries.erase(victim);
+        reg.epoch.fetch_add(1, std::memory_order_acq_rel);
+        avail_bytes = dflash_available_device_bytes(dev_id);
+    }
+    if (avail_bytes < kVariantGraphHardFloorBytes) {
+        state.execution.work.reset();
+        body();
+        state.execution.work.reset();
+        return;
+    }
+
     ops::detail::bf16_cublaslt_prewarm();
     ops::detail::fp8_cublaslt_prewarm();
     ops::detail::nvfp4_cublaslt_prewarm();
     auto built              = std::make_shared<DFlashVariantGraphEntry>();
+    built->last_use         = ++reg.use_seq;
     built->device_id        = dev_id;
     built->base_exec        = base_exec;
     built->egress_ptr       = egress_ptr;
@@ -1488,6 +1599,39 @@ inline DFlashSoloGraphRegistry& dflash_solo_graph_registry() {
     return *r;
 }
 
+struct DFlashTlsSoloCache {
+    std::uint64_t epoch          = 0;
+    int device_id                = -1;
+    const void* base_exec        = nullptr;
+    const void* egress_ptr       = nullptr;
+    const void* ingress_ptr      = nullptr;
+    const void* host_egress_ptr  = nullptr;
+    const void* host_ingress_ptr = nullptr;
+    const void* dflash_ptr       = nullptr;
+    const void* work_ptr         = nullptr;
+    const void* constraints_ptr  = nullptr;
+    const void* replay_ptr       = nullptr;
+    const void* head_qdata       = nullptr;
+    int lora_active              = 0;
+    ProposalHead proposal_head   = ProposalHead::Full;
+    DFlashSoloStage solo_stage   = DFlashSoloStage::Draft;
+    int variant_key              = 0;
+    std::uint32_t k              = 0;
+    std::uint32_t topology_class = 0;
+    std::uint32_t local_min      = 0;
+    std::uint32_t local_max      = 0;
+    std::uint32_t full_min       = 0;
+    std::uint32_t full_max       = 0;
+    std::uint32_t target_min     = 0;
+    std::uint32_t target_max     = 0;
+    std::shared_ptr<DFlashSoloGraphEntry> item;
+};
+
+inline std::array<DFlashTlsSoloCache, 2>& dflash_tls_solo_cache() {
+    thread_local std::array<DFlashTlsSoloCache, 2> tls_solo{};
+    return tls_solo;
+}
+
 inline void invalidate_dflash_solo_caches(int dev_id, const DFlashBatchContext& state) {
     const void* egress_ptr       = state.frame.egress.data;
     const void* dflash_ptr       = &state.dflash;
@@ -1583,38 +1727,10 @@ bool launch_or_update_solo_graph(DFlashBatchContext& state, DecodeGraphExecutabl
                c.topology_class == topology_class;
     };
 
-    struct TlsSoloCache {
-        std::uint64_t epoch          = 0;
-        int device_id                = -1;
-        const void* base_exec        = nullptr;
-        const void* egress_ptr       = nullptr;
-        const void* ingress_ptr      = nullptr;
-        const void* host_egress_ptr  = nullptr;
-        const void* host_ingress_ptr = nullptr;
-        const void* dflash_ptr       = nullptr;
-        const void* work_ptr         = nullptr;
-        const void* constraints_ptr  = nullptr;
-        const void* replay_ptr       = nullptr;
-        const void* head_qdata       = nullptr;
-        int lora_active              = 0;
-        ProposalHead proposal_head   = ProposalHead::Full;
-        DFlashSoloStage solo_stage   = DFlashSoloStage::Draft;
-        int variant_key              = 0;
-        std::uint32_t k              = 0;
-        std::uint32_t topology_class = 0;
-        std::uint32_t local_min      = 0;
-        std::uint32_t local_max      = 0;
-        std::uint32_t full_min       = 0;
-        std::uint32_t full_max       = 0;
-        std::uint32_t target_min     = 0;
-        std::uint32_t target_max     = 0;
-        std::shared_ptr<DFlashSoloGraphEntry> item;
-    };
-
     auto& reg                     = dflash_solo_graph_registry();
     const std::uint64_t cur_epoch = reg.epoch.load(std::memory_order_acquire);
-    thread_local std::array<TlsSoloCache, 2> tls_solo{};
-    TlsSoloCache& tls = tls_solo[solo_stage == DFlashSoloStage::Draft ? 0 : 1];
+    auto& tls_solo                = dflash_tls_solo_cache();
+    DFlashTlsSoloCache& tls       = tls_solo[solo_stage == DFlashSoloStage::Draft ? 0 : 1];
     if (tls.item != nullptr && tls.epoch == cur_epoch && same_static_identity(tls) &&
         tls.local_min == envelopes.local.min_context &&
         tls.local_max == envelopes.local.max_context &&
@@ -1689,12 +1805,7 @@ bool launch_or_update_solo_graph(DFlashBatchContext& state, DecodeGraphExecutabl
     constexpr std::size_t kSoloGraphSoftFloorBytes        = 192ULL * 1024ULL * 1024ULL;
     constexpr std::size_t kSoloGraphHardFloorBytes        = 64ULL * 1024ULL * 1024ULL;
     constexpr std::size_t kMaxSoloBucketsPerWidth         = 12;
-    std::size_t free_bytes                                = 0;
-    std::size_t total_bytes                               = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        free_bytes = kSoloGraphSoftFloorBytes;
-    }
+    std::size_t free_bytes                                = dflash_available_device_bytes(dev_id);
 
     if (same_topo_fallback != nullptr &&
         (free_bytes < kSoloGraphBucketCacheFloorBytes ||
@@ -1721,6 +1832,7 @@ bool launch_or_update_solo_graph(DFlashBatchContext& state, DecodeGraphExecutabl
         for (auto it = reg.entries.begin(); it != reg.entries.end(); ++it) {
             const auto& cand = *it;
             if (!cand || cand->device_id != dev_id ||
+                cand->last_use + 4 >= reg.use_seq ||
                 (cand->solo_stage == DFlashSoloStage::Verify &&
                  (cand->k == k_max || cand->k == k) &&
                  cand->local_max == envelopes.local.max_context)) {
@@ -1735,12 +1847,10 @@ bool launch_or_update_solo_graph(DFlashBatchContext& state, DecodeGraphExecutabl
         for (auto& slot : tls_solo) {
             if (slot.item.get() == victim->get()) { slot = {}; }
         }
+        (*victim)->exec = DecodeGraphExecutable{};
         reg.entries.erase(victim);
         reg.epoch.fetch_add(1, std::memory_order_acq_rel);
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            break;
-        }
+        free_bytes = dflash_available_device_bytes(dev_id);
     }
     if (free_bytes < kSoloGraphHardFloorBytes) {
         run_with_frame_width([&] {
@@ -2540,6 +2650,105 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                                  target_envelope, body);
     } else {
         run_prepared(state, executable, body);
+    }
+}
+
+void invalidate_dflash_graphs_for_base_exec(const void* base_exec) {
+    if (base_exec == nullptr) { return; }
+    {
+        auto& tls_var = dflash_tls_variant_cache();
+        if (tls_var.base_exec == base_exec) { tls_var = {}; }
+        auto& reg = dflash_variant_graph_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        bool erased = false;
+        reg.entries.erase(
+            std::remove_if(reg.entries.begin(), reg.entries.end(),
+                           [&](const std::shared_ptr<DFlashVariantGraphEntry>& entry) {
+                               if (entry && entry->base_exec == base_exec) {
+                                   entry->exec = DecodeGraphExecutable{};
+                                   erased      = true;
+                                   return true;
+                               }
+                               return false;
+                           }),
+            reg.entries.end());
+        if (erased) { reg.epoch.fetch_add(1, std::memory_order_acq_rel); }
+    }
+    {
+        for (auto& slot : dflash_tls_solo_cache()) {
+            if (slot.base_exec == base_exec) { slot = {}; }
+        }
+        auto& reg = dflash_solo_graph_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        bool erased = false;
+        reg.entries.erase(
+            std::remove_if(reg.entries.begin(), reg.entries.end(),
+                           [&](const std::shared_ptr<DFlashSoloGraphEntry>& entry) {
+                               if (entry && entry->base_exec == base_exec) {
+                                   entry->exec = DecodeGraphExecutable{};
+                                   erased      = true;
+                                   return true;
+                               }
+                               return false;
+                           }),
+            reg.entries.end());
+        if (erased) { reg.epoch.fetch_add(1, std::memory_order_acq_rel); }
+    }
+}
+
+void evict_dflash_graphs_under_pressure(int dev_id, std::size_t target_headroom_bytes) {
+    constexpr std::size_t kWarmGraphHardFloorBytes = 64ULL * 1024ULL * 1024ULL;
+    const auto evict_variant = [&](bool only_wide, bool cold_only) {
+        auto& reg = dflash_variant_graph_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        auto victim = reg.entries.end();
+        for (auto it = reg.entries.begin(); it != reg.entries.end(); ++it) {
+            const auto& cand = *it;
+            if (!cand || cand->device_id != dev_id) { continue; }
+            if (only_wide && cand->batch_size <= 2) { continue; }
+            if (cold_only && cand->last_use + 4 >= reg.use_seq) { continue; }
+            if (victim == reg.entries.end() || cand->last_use < (*victim)->last_use) {
+                victim = it;
+            }
+        }
+        if (victim == reg.entries.end()) { return false; }
+        auto& tls_var = dflash_tls_variant_cache();
+        if (tls_var.item.get() == victim->get()) { tls_var = {}; }
+        (*victim)->exec = DecodeGraphExecutable{};
+        reg.entries.erase(victim);
+        reg.epoch.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    };
+    const auto evict_solo = [&](bool cold_only) {
+        auto& reg = dflash_solo_graph_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        auto victim = reg.entries.end();
+        for (auto it = reg.entries.begin(); it != reg.entries.end(); ++it) {
+            const auto& cand = *it;
+            if (!cand || cand->device_id != dev_id) { continue; }
+            if (cold_only && cand->last_use + 4 >= reg.use_seq) { continue; }
+            if (victim == reg.entries.end() || cand->last_use < (*victim)->last_use) {
+                victim = it;
+            }
+        }
+        if (victim == reg.entries.end()) { return false; }
+        for (auto& slot : dflash_tls_solo_cache()) {
+            if (slot.item.get() == victim->get()) { slot = {}; }
+        }
+        (*victim)->exec = DecodeGraphExecutable{};
+        reg.entries.erase(victim);
+        reg.epoch.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    };
+    while (dflash_available_device_bytes(dev_id) < target_headroom_bytes) {
+        bool evicted = evict_variant(/*only_wide=*/true, /*cold_only=*/false);
+        if (!evicted) { evicted = evict_solo(/*cold_only=*/true); }
+        if (!evicted) { evicted = evict_variant(/*only_wide=*/false, /*cold_only=*/true); }
+        if (!evicted && dflash_available_device_bytes(dev_id) < kWarmGraphHardFloorBytes) {
+            evicted = evict_solo(/*cold_only=*/false);
+            if (!evicted) { evicted = evict_variant(/*only_wide=*/false, /*cold_only=*/false); }
+        }
+        if (!evicted) { break; }
     }
 }
 

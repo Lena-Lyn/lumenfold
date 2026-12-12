@@ -48,6 +48,27 @@ void require_contiguous_nonnull(const Tensor& t, const char* name) {
     }
 }
 
+void require_slot_major_nonnull(const Tensor& t, int outer_dim, std::size_t stride_align,
+                                  const char* name) {
+    if (t.data == nullptr) {
+        throw std::invalid_argument(std::string("gated_delta_net: ") + name +
+                                    " data must be non-null");
+    }
+    std::int64_t expected = static_cast<std::int64_t>(dtype_size(t.dtype));
+    for (int d = 0; d < outer_dim; ++d) {
+        if (t.ne[d] <= 0 || (t.ne[d] != 1 && t.nb[d] != expected)) {
+            throw std::invalid_argument(std::string("gated_delta_net: ") + name +
+                                        " must be contiguous within each slot");
+        }
+        expected *= t.ne[d];
+    }
+    if (t.nb[outer_dim] < expected ||
+        (t.nb[outer_dim] % static_cast<std::int64_t>(stride_align)) != 0) {
+        throw std::invalid_argument(std::string("gated_delta_net: ") + name +
+                                    " slot stride is invalid");
+    }
+}
+
 Geometry require_geometry(const Tensor& q, const Tensor& v) {
     const Geometry geometry{q.ne[1], v.ne[1], q.ne[2]};
     if (q.ne[0] != detail::gated_delta_net::kStateDim) {
@@ -156,7 +177,7 @@ Geometry validate_recurrent_snapshot(const Tensor& q, const Tensor& k, const Ten
     require_contiguous_nonnull(v, "v");
     require_contiguous_nonnull(g, "g");
     require_contiguous_nonnull(beta, "beta");
-    require_contiguous_nonnull(ssm_states, "ssm_states");
+    require_slot_major_nonnull(ssm_states, 3, sizeof(std::uint16_t), "ssm_states");
     if (masked) { require_contiguous_nonnull(valid_columns, "valid_columns"); }
     require_contiguous_nonnull(initial_state_slots, "initial_state_slots");
     require_contiguous_nonnull(snapshot_base_slots, "snapshot_base_slots");
@@ -473,8 +494,8 @@ void gdn_mid_chain_snapshot(const Tensor& qkv, const Tensor& conv_weight, Tensor
     require_dtype(ssm_states, DType::BF16, "ssm_states must be BF16");
     require_dtype(initial_state_slots, DType::I32, "initial_state_slots must be I32");
     require_dtype(snapshot_base_slots, DType::I32, "snapshot_base_slots must be I32");
-    require_contiguous_nonnull(conv_states, "conv_states");
-    require_contiguous_nonnull(ssm_states, "ssm_states");
+    require_slot_major_nonnull(conv_states, 2, sizeof(std::uint16_t), "conv_states");
+    require_slot_major_nonnull(ssm_states, 3, sizeof(std::uint16_t), "ssm_states");
     require_contiguous_nonnull(initial_state_slots, "initial_state_slots");
     require_contiguous_nonnull(snapshot_base_slots, "snapshot_base_slots");
     if (conv_states.ne[0] != channels || conv_states.ne[1] != 3 ||
@@ -521,8 +542,8 @@ void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Te
     require_dtype(key_record, DType::BF16, "key_record must be BF16");
     require_dtype(value_record, DType::BF16, "value_record must be BF16");
     require_dtype(gate_record, DType::FP32, "gate_record must be FP32");
-    require_contiguous_nonnull(conv_states, "conv_states");
-    require_contiguous_nonnull(ssm_states, "ssm_states");
+    require_slot_major_nonnull(conv_states, 2, sizeof(std::uint16_t), "conv_states");
+    require_slot_major_nonnull(ssm_states, 3, sizeof(std::uint16_t), "ssm_states");
     require_contiguous_nonnull(initial_state_slots, "initial_state_slots");
     require_contiguous_nonnull(key_record, "key_record");
     require_contiguous_nonnull(value_record, "value_record");
@@ -563,9 +584,9 @@ void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Te
         require_dtype(pending.value, DType::BF16, "pending.value must be BF16");
         require_dtype(pending.gate, DType::FP32, "pending.gate must be FP32");
         require_contiguous_nonnull(pending.columns, "pending.columns");
-        require_contiguous_nonnull(pending.key, "pending.key");
-        require_contiguous_nonnull(pending.value, "pending.value");
-        require_contiguous_nonnull(pending.gate, "pending.gate");
+        require_slot_major_nonnull(pending.key, 3, 8, "pending.key");
+        require_slot_major_nonnull(pending.value, 3, sizeof(std::uint16_t), "pending.value");
+        require_slot_major_nonnull(pending.gate, 3, 8, "pending.gate");
         require_shape(pending.columns, pending_slots, 1, 1, 1, "pending.columns");
         require_shape(pending.key, detail::gated_delta_net::kStateDim, qk_heads, pending_width,
                       pending_slots, "pending.key");

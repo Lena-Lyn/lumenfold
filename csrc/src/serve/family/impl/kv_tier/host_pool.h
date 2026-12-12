@@ -16,6 +16,7 @@
 
 #include "api/kv_tier.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -179,7 +180,7 @@ private:
     OwnerId next_owner_  = 1;
     std::uint64_t clock_ = 0;
     std::uint64_t evictions_ = 0, shared_objects_ = 0;
-    kvtier::Ticket next_ticket_ = 1;
+    std::atomic<kvtier::Ticket> next_ticket_{1};
     kvtier::Listener listener_;
 };
 

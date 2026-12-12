@@ -167,4 +167,29 @@ struct KvForcedPreemption {
     return out;
 }
 
+/// Thread-local RAII cap on a single prefill/mixed chunk (used by `/v1/control/qos`
+/// to bound background prefill chunk sizes while VIP lanes decode). Zero = unset.
+class ScopedQosPrefillCap {
+public:
+    explicit ScopedQosPrefillCap(std::uint32_t cap) noexcept
+        : previous_(tls_cap()) {
+        tls_cap() = cap;
+    }
+    ~ScopedQosPrefillCap() { tls_cap() = previous_; }
+    ScopedQosPrefillCap(const ScopedQosPrefillCap&)            = delete;
+    ScopedQosPrefillCap& operator=(const ScopedQosPrefillCap&) = delete;
+
+    [[nodiscard]] static std::uint32_t current() noexcept {
+        return tls_cap();
+    }
+
+private:
+    static std::uint32_t& tls_cap() noexcept {
+        thread_local std::uint32_t value = 0;
+        return value;
+    }
+
+    std::uint32_t previous_ = 0;
+};
+
 } // namespace sinfer::runtime

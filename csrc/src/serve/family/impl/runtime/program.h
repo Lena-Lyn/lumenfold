@@ -10,6 +10,7 @@
 // Qwen3.6 family runtime implementation; instantiated only by exact variants.
 
 #include "core/arena.h"
+#include "core/elastic_kv_region.h"
 #include "core/paged_kv_cache.h"
 #include "core/gdn_replay_records.h"
 #include "api/ops/lora_store.h"
@@ -265,6 +266,8 @@ struct DecodeGraphProfile {
 
 struct DecodeGraphTopology {
     std::uint32_t topology_class = 0;
+    std::uint32_t batch_size     = 1;
+    std::uint64_t last_use       = 0;
     DecodeGraphExecutable executable;
     std::optional<std::size_t> installed_profile;
 };
@@ -882,6 +885,8 @@ public:
     DeviceArena workspace_storage;
     WorkspaceArena work;
     std::unique_ptr<family::DecoderState> decoder;
+    std::unique_ptr<ElasticSlotPool> gdn_pending_pool_;
+    std::unique_ptr<ElasticSlotPool> sampling_pool_;
     std::optional<GdnReplayRecords> replay_records;
     /// Each lane's deferred GDN fold (replay_records->defers_fold()): the transitions its last
     /// round accepted and its next verify applies, as the device's pending_columns holds them
@@ -1136,8 +1141,27 @@ float* host_token_logprob = nullptr;
     family::DFlashDecodeEgress* dflash_host_egress   = nullptr;
 
     std::size_t workspace_logical_peak_bytes = 0;
+    std::uint64_t graph_topology_use_seq_    = 0;
 
 private:
+    [[nodiscard]] std::size_t device_raw_free_bytes() const noexcept;
+    void evict_cold_decode_graphs(const DecodeGraphTopology* preserve,
+                                  std::size_t target_avail_bytes) noexcept;
+    void reclaim_graph_memory_under_pressure() noexcept;
+    [[nodiscard]] DecodeGraphExecutable* install_decode_graph(DecodeGraphFamily& family,
+                                                              DecodeGraphProfile& profile,
+                                                              const char* label);
+    [[nodiscard]] bool has_any_elastic_slot_pool() const noexcept;
+    [[nodiscard]] bool has_slot_resources(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool can_acquire_slot_resources(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool try_acquire_slot_resources(std::uint32_t slot);
+    void release_lane_slot_resources(std::uint32_t slot) noexcept;
+    void flush_lane_slot_releases();
+    [[nodiscard]] bool acquire_lane_state_with_reclaim(std::uint32_t slot);
+    void ensure_lane_state(std::uint32_t lane);
+    [[nodiscard]] bool can_acquire_lane_state_after_retained_eviction(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool evict_oldest_retained_lane() noexcept;
+    void release_prefill_scratch_if_idle() noexcept;
     void clear_lane(SequenceState& sequence, RequestControl& request) noexcept;
     void release_ended_sequence(SequenceState& sequence) noexcept;
     void finish_terminal_sequence(SequenceState& sequence, RequestControl& request);

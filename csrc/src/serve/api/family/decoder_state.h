@@ -72,6 +72,9 @@ struct DecoderStateSpec {
     std::vector<std::int32_t> layer_windows;
     KvWindowClassSize window_class;
     LinearAttentionStatePoolSpec linear_attention;
+    /// Elastic active linear/PLE state slots: when non-zero and `elastic_kv` is true, active state
+    /// slots live in a slot-major `ElasticKvRegion` with this guaranteed physical slot floor.
+    std::uint32_t linear_state_floor_slots = 0;
     // Per-slot state of a layer prologue (n-gram memory); absent for targets without one.
     std::optional<NgramPleStatePoolSpec> ple;
 };
@@ -200,6 +203,18 @@ struct DecoderStateLayout {
     std::optional<PagedKVCacheLayout> mtp_kv;
     LinearAttentionStatePoolLayout linear_attention;
     std::optional<NgramPleStatePoolLayout> ple;
+    std::size_t state_slot_bytes    = 0;
+    std::uint32_t state_slots       = 0;
+    std::uint32_t state_floor_slots = 0;
+    bool state_overcommit           = false;
+
+    [[nodiscard]] std::uint32_t state_reserved_slots() const noexcept {
+        return state_floor_slots != 0 ? std::min(state_floor_slots, state_slots) : state_slots;
+    }
+
+    [[nodiscard]] std::size_t state_reservation_bytes() const noexcept {
+        return state_slot_bytes * state_reserved_slots();
+    }
 
     [[nodiscard]] std::size_t kv_payload_bytes() const noexcept;
 };
@@ -215,13 +230,20 @@ struct DecoderCheckpointLayout {
     std::size_t slot_bytes = 0;
     std::uint32_t lanes = 0;
     std::uint32_t capacity = 0;
+    std::uint32_t floor_capacity = 0;
+    bool overcommit = false;
+
+    [[nodiscard]] std::uint32_t reserved_capacity() const noexcept {
+        return floor_capacity != 0 ? std::min(floor_capacity, capacity) : capacity;
+    }
 
     [[nodiscard]] std::size_t reservation_bytes() const noexcept {
-        return slot_bytes * capacity;
+        return slot_bytes * reserved_capacity();
     }
 };
 
 class DecoderCheckpointStore;
+class DecoderStateSlotStore;
 
 struct DecoderState {
     PagedKVCache text_kv;
@@ -248,6 +270,18 @@ struct DecoderState {
     [[nodiscard]] std::size_t checkpoint_peak_bytes() const noexcept;
     void reset_checkpoint_peak() noexcept;
     [[nodiscard]] std::size_t checkpoint_reservation_bytes() const noexcept;
+    /// Elastic active lane state slot management (slots 0..slot_count-1 when slot-major VMM).
+    [[nodiscard]] bool has_elastic_state() const noexcept;
+    [[nodiscard]] bool has_lane_state(std::uint32_t slot) const noexcept;
+    [[nodiscard]] bool can_acquire_lane_state(std::uint32_t slot) const noexcept;
+    [[nodiscard]] bool try_acquire_lane_state(std::uint32_t slot);
+    void release_lane_state(std::uint32_t slot) noexcept;
+    [[nodiscard]] std::size_t state_mapped_bytes() const noexcept;
+    [[nodiscard]] std::size_t state_peak_bytes() const noexcept;
+    [[nodiscard]] std::size_t state_reservation_bytes() const noexcept;
+    void flush_state_releases();
+    void zero_active_state_slots(cudaStream_t stream);
+
     /// Turn checkpoints the store can hold at once; zero when a lane has no state to keep.
     [[nodiscard]] std::uint32_t checkpoint_capacity() const noexcept;
     void flush_checkpoint_releases();
@@ -261,6 +295,7 @@ struct DecoderState {
 
 private:
     std::unique_ptr<DecoderCheckpointStore> checkpoints_;
+    std::unique_ptr<DecoderStateSlotStore> state_slots_;
 };
 
 } // namespace sinfer::family

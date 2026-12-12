@@ -34,7 +34,7 @@
   <text x="34" y="80" font-size="11" font-weight="600" fill="#475569">Policy Layer · External Orchestrators (Humans / Cloud SOTA / Agent Frameworks)</text>
 
   <rect x="20" y="198" width="900" height="110" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.3" stroke-dasharray="6,4"/>
-  <text x="34" y="214" font-size="11" font-weight="600" fill="#1d4ed8">Control &amp; Execution Plane · Lumenfold Engine (RTX 5090 SM120 / CUDA 13.0+ / Qwen4-35B-A3B-NVFP4 + DFlash2)</text>
+  <text x="34" y="214" font-size="11" font-weight="600" fill="#1d4ed8">Control &amp; Execution Plane · Lumenfold Engine (RTX 5090 SM120 / CUDA 13.0+ / Qwen4-35B-A3B-NVFP4 + DFlash2 + Vision)</text>
 
   <rect x="20" y="340" width="900" height="142" rx="10" fill="#f8fafc" stroke="#16a34a" stroke-width="1.3" stroke-dasharray="6,4"/>
   <text x="34" y="356" font-size="11" font-weight="600" fill="#15803d">Elastic Multi-Tier Pool · Utilizing One Consumer 5090 PC End-to-End (Borrow &amp; Reclaim on Demand)</text>
@@ -42,10 +42,10 @@
   <!-- 2. Connectors & Arrows -->
   <!-- Top <-> Mid -->
   <path d="M52,153 L52,187" fill="none" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
-  <text x="66" y="177" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="start">↓ Commands: OpenAI API (priority, session_id) + /park /thaw /evict</text>
+  <text x="66" y="177" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="start">↓ Commands: OpenAI API (priority, session_id) + /park /thaw /evict /qos</text>
 
   <path d="M888,193 L888,159" fill="none" stroke="#9333ea" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
-  <text x="874" y="177" font-size="10.5" font-weight="600" fill="#6b21a8" text-anchor="end">↑ Ground Truth: /v1/control/{telemetry, sessions, requests}</text>
+  <text x="874" y="177" font-size="10.5" font-weight="600" fill="#6b21a8" text-anchor="end">↑ Ground Truth: /v1/control/{telemetry, sessions, requests, qos}</text>
 
   <!-- Mid -> Bottom vertical connectors -->
   <path d="M134,313 L134,329" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
@@ -79,26 +79,26 @@
 
   <!-- Mid Layer Boxes (y=224..294, h=70) -->
   <rect x="35" y="224" width="274" height="70" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="172" y="245" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Deterministic Priority Queue</text>
-  <text x="172" y="264" font-size="10" fill="#1e40af" text-anchor="middle">Strict (priority DESC, arrival_seq ASC)</text>
-  <text x="172" y="281" font-size="10" fill="#475569" text-anchor="middle">Live boost 0.37ms · cancel 499 · 0 hot locks</text>
+  <text x="172" y="245" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Priority Queue &amp; In-Batch QoS</text>
+  <text x="172" y="264" font-size="10" fill="#1e40af" text-anchor="middle">Strict (priority DESC, seq ASC) + /qos</text>
+  <text x="172" y="281" font-size="10" fill="#475569" text-anchor="middle">VIP isolation 5.35× · boost 0.37ms · 499</text>
 
   <rect x="333" y="224" width="274" height="70" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
   <text x="470" y="245" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">SM120 Kernels &amp; Dynamic Spec</text>
-  <text x="470" y="264" font-size="10" fill="#b45309" text-anchor="middle">SoloDraftPolicy T=2..8 · hc-fused · SmallT</text>
-  <text x="470" y="281" font-size="10" fill="#78350f" text-anchor="middle">0 HostFunc · 1,002 single / 8,963 C=32 tok/s</text>
+  <text x="470" y="264" font-size="10" fill="#b45309" text-anchor="middle">SoloDraftPolicy · exact hc-fused · SmallT</text>
+  <text x="470" y="281" font-size="10" fill="#78350f" text-anchor="middle">0 HostFunc · 325.8 k0 / 9,728 C=32 tok/s</text>
 
   <rect x="631" y="224" width="274" height="70" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
-  <text x="768" y="245" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">Explicit Tier Migration</text>
-  <text x="768" y="264" font-size="10" fill="#6b21a8" text-anchor="middle">park(host|disk, preempt) · thaw · DELETE</text>
-  <text x="768" y="281" font-size="10" fill="#475569" text-anchor="middle">No static per-lane cap · native 1M ceiling</text>
+  <text x="768" y="245" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">VMM Slot Pools &amp; Tiering</text>
+  <text x="768" y="264" font-size="10" fill="#6b21a8" text-anchor="middle">On-demand VMM lane slots · park/thaw/DELETE</text>
+  <text x="768" y="281" font-size="10" fill="#475569" text-anchor="middle">Full native 1,048,576 (1M) @ 32 lanes + vision</text>
 
   <!-- Bottom Layer Boxes (y=368..468, h=100; x=37, 261, 485, 709; w=194) -->
   <rect x="37" y="368" width="194" height="100" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
   <text x="134" y="390" font-size="12" font-weight="700" fill="#14532d" text-anchor="middle">L1 Elastic VRAM</text>
   <text x="134" y="409" font-size="10.5" font-weight="600" fill="#166534" text-anchor="middle">RTX 5090 32 GB GDDR7</text>
-  <text x="134" y="431" font-size="10" fill="#1e293b" text-anchor="middle">762K (32-lane) – 1,048K (1-lane)</text>
-  <text x="134" y="450" font-size="10" fill="#166534" text-anchor="middle">30.9K tok/s prefill @ 16K</text>
+  <text x="134" y="431" font-size="10" fill="#1e293b" text-anchor="middle">1,196K NVFP4 KV @ 32 lanes+vision</text>
+  <text x="134" y="450" font-size="10" fill="#166534" text-anchor="middle">Full 1M leaves 910 MiB free · 30.9K/s</text>
 
   <rect x="261" y="368" width="194" height="100" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
   <text x="358" y="390" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">L2 Pinned RAM</text>

@@ -286,6 +286,72 @@ TensorLayout add_tensor(LayoutBuilder& builder, DType dtype,
     return builder.add_tensor(dtype, shape, kArenaAlign, label);
 }
 
+void append_pool_elastic_terms(const PagedKVPoolLayout& pool, std::uint32_t offset_pages,
+                               std::vector<runtime::ElasticCurveGranule>& out) {
+    std::size_t primary_per_page = 0;
+    std::vector<std::size_t> aux_per_page(pool.aux_elastic.size(), 0);
+    for (const auto& plane : pool.planes) {
+        if (plane.spec.window > 0 || plane.spec.leading_extent <= 0 || plane.spec.head_extent <= 0) {
+            continue;
+        }
+        const auto stride = static_cast<std::size_t>(
+            Tensor(nullptr, plane.spec.dtype,
+                   {plane.spec.leading_extent, static_cast<std::int32_t>(kPagedKVPageSize),
+                    plane.spec.head_extent, 1})
+                .bytes());
+        if (plane.region_index >= 0) {
+            aux_per_page[static_cast<std::size_t>(plane.region_index)] += stride;
+        } else {
+            primary_per_page += stride;
+        }
+    }
+    if (primary_per_page != 0) {
+        out.push_back(runtime::ElasticCurveGranule{
+            .granule_pages = std::max(pool.elastic_granule_pages, 1U),
+            .offset_pages  = offset_pages,
+            .page_bytes    = primary_per_page,
+        });
+    }
+    for (std::size_t r = 0; r < pool.aux_elastic.size(); ++r) {
+        if (aux_per_page[r] == 0) { continue; }
+        out.push_back(runtime::ElasticCurveGranule{
+            .granule_pages = std::max(pool.aux_elastic[r].granule_pages, 1U),
+            .offset_pages  = offset_pages,
+            .page_bytes    = aux_per_page[r],
+        });
+    }
+}
+
+std::vector<runtime::ElasticCurveGranule>
+collect_kv_elastic_terms(const family::DecoderStateLayout& decoder, std::uint32_t main_page_groups) {
+    std::vector<runtime::ElasticCurveGranule> terms;
+    if (decoder.text_kv.pool.spec.elastic) {
+        append_pool_elastic_terms(decoder.text_kv.pool, 0U, terms);
+    }
+    if (decoder.mtp_kv && decoder.mtp_kv->pool.spec.elastic) {
+        const std::uint32_t offset = decoder.mtp_kv->pool.spec.physical_page_cap > main_page_groups
+                                         ? decoder.mtp_kv->pool.spec.physical_page_cap - main_page_groups
+                                         : 0U;
+        append_pool_elastic_terms(decoder.mtp_kv->pool, offset, terms);
+    }
+    return terms;
+}
+
+std::size_t eval_kv_elastic_terms(const std::vector<runtime::ElasticCurveGranule>& terms,
+                                  std::uint32_t main_page_groups) {
+    std::size_t bytes = 0;
+    for (const auto& term : terms) {
+        const std::uint64_t g = std::max<std::uint64_t>(term.granule_pages, 1ULL);
+        const std::uint64_t granules =
+            (static_cast<std::uint64_t>(main_page_groups) + term.offset_pages + g - 1ULL) / g;
+        bytes = checked_add(bytes,
+                            static_cast<std::size_t>(granules) * static_cast<std::size_t>(g) *
+                                term.page_bytes,
+                            "elastic KV reservation");
+    }
+    return bytes;
+}
+
 /// A speculative round's verify writes the PLE state after each of its columns, so a round
 /// that rejects some can commit the state its last accepted column left.
 std::optional<NgramPleStatePoolSpec> speculative_ple_spec(std::optional<NgramPleStatePoolSpec> spec,
@@ -434,6 +500,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                              };
                          }
                      }(),
+                     .linear_state_floor_slots =
+                         (!family::visit_schedule<Variant>() && plan.elastic_kv) ? 2U : 0U,
                      .ple = speculative_ple_spec(
                          ResidualHooks<Variant>::ple_state_spec(plan.geometry, linear_state_slots),
                          plan),
@@ -467,32 +535,40 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                        plan.speculative_max_lanes)
             : decode_batch_capacity(plan.max_concurrency, plan.speculative_backend);
     if (plan.speculative_backend != SpeculativeBackend::None && geometry_gdn_layers(plan.geometry) > 0) {
-        out.replay_records = plan_gdn_replay_records(
-            builder, GdnReplayRecordSpec{
-                         .layers          = geometry_gdn_layers(plan.geometry),
-                         .record_capacity = static_cast<std::int32_t>(replay_batch_cap),
-                         .width           = static_cast<std::int32_t>(plan.draft_window + 1U),
-                         .conv_channels   = plan.geometry.convolution_dim(),
-                         .qk_heads        = plan.geometry.gdn_key_heads,
-                         .value_heads     = plan.geometry.gdn_value_heads,
-                         .key_dim         = plan.geometry.gdn_key_head_dim,
-                         .value_dim       = plan.geometry.gdn_value_head_dim,
-                         // A per-channel forget gate records a plane where a per-head one
-                         // records a pair; the spec says which, and the fold reads it back.
-                         .diagonal_gate =
-                             family::linear_mixer_gate_is_per_channel(schedule::kLinearMixer),
-                         // MTP and DFlash defer each round's fold into the lane's next verify
-                         // (gated delta net only; DFlash on one device, not across pipeline
-                         // stages): LUMENFOLD_DEFER_GDN_FOLD=0 folds every round instead.
-                         .pending_slots =
-                             (plan.speculative_backend == SpeculativeBackend::Mtp ||
-                              (plan.speculative_backend == SpeculativeBackend::DFlash &&
-                               plan.pipeline_stage_first == 0 && plan.pipeline_stage_last == 0)) &&
-                                     !family::linear_mixer_gate_is_per_channel(schedule::kLinearMixer) &&
-                                     deferred_gdn_fold_enabled()
-                                 ? static_cast<std::int32_t>(plan.max_concurrency)
-                                 : 0,
-                     });
+        const std::int32_t pending_slots =
+            (plan.speculative_backend == SpeculativeBackend::Mtp ||
+             (plan.speculative_backend == SpeculativeBackend::DFlash &&
+              plan.pipeline_stage_first == 0 && plan.pipeline_stage_last == 0)) &&
+                    !family::linear_mixer_gate_is_per_channel(schedule::kLinearMixer) &&
+                    deferred_gdn_fold_enabled()
+                ? static_cast<std::int32_t>(plan.max_concurrency)
+                : 0;
+        const GdnReplayRecordSpec replay_spec{
+            .layers          = geometry_gdn_layers(plan.geometry),
+            .record_capacity = static_cast<std::int32_t>(replay_batch_cap),
+            .width           = static_cast<std::int32_t>(plan.draft_window + 1U),
+            .conv_channels   = plan.geometry.convolution_dim(),
+            .qk_heads        = plan.geometry.gdn_key_heads,
+            .value_heads     = plan.geometry.gdn_value_heads,
+            .key_dim         = plan.geometry.gdn_key_head_dim,
+            .value_dim       = plan.geometry.gdn_value_head_dim,
+            // A per-channel forget gate records a plane where a per-head one
+            // records a pair; the spec says which, and the fold reads it back.
+            .diagonal_gate =
+                family::linear_mixer_gate_is_per_channel(schedule::kLinearMixer),
+            // MTP and DFlash defer each round's fold into the lane's next verify
+            // (gated delta net only; DFlash on one device, not across pipeline
+            // stages): LUMENFOLD_DEFER_GDN_FOLD=0 folds every round instead.
+            .pending_slots = pending_slots,
+        };
+        if (plan.elastic_kv && pending_slots > 2) {
+            LayoutBuilder pending_slot_builder;
+            out.replay_records = plan_slot_major_gdn_replay_records(
+                builder, pending_slot_builder, replay_spec, /*pending_floor_slots=*/2U,
+                kElasticKvGranuleBytes);
+        } else {
+            out.replay_records = plan_gdn_replay_records(builder, replay_spec);
+        }
     }
     // A visit-schedule target's verify records, planned so --kv-capacity auto counts them (were a DeviceBuffer).
     if constexpr (family::visit_schedule<Variant>()) {
@@ -514,7 +590,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             DFlashPersistentLayout& dflash = out.dflash.emplace();
             dflash.geometry = plan.geometry.dflash;
             const DType draft_kv_dtype =
-                plan.kv_dtype == DType::FP8_E4M3FN ? DType::FP8_E4M3FN : DType::BF16;
+                (plan.kv_dtype == DType::FP8_E4M3FN || plan.kv_dtype == DType::NVFP4)
+                    ? DType::FP8_E4M3FN
+                    : DType::BF16;
             dflash.local = plan_cyclic_kv_cache(
                 builder, plan.geometry.dflash.local_layers, plan.geometry.dflash.local_capacity,
                 plan.geometry.dflash.kv_heads, plan.geometry.dflash.head_dim,
@@ -592,10 +670,26 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto i32 = [&](std::size_t n, const char* label) {
         return add_tensor(builder, DType::I32, {static_cast<std::int32_t>(n)}, label);
     };
-    out.token_counts =
-        add_tensor(builder, DType::I32,
-                   {plan.geometry.token_domain, static_cast<std::int32_t>(plan.max_concurrency)},
-                   "sampling token counts");
+    if (plan.elastic_kv && plan.max_concurrency > 2) {
+        LayoutBuilder sampling_slot_builder;
+        out.token_counts = add_tensor(sampling_slot_builder, DType::I32,
+                                      {plan.geometry.token_domain, 1}, "sampling token counts");
+        out.logit_bias   = add_tensor(sampling_slot_builder, DType::FP32,
+                                      {plan.geometry.token_domain, 1}, "sampling logit bias");
+        out.sampling_slot_stride_bytes =
+            sampling_slot_builder.finish(kElasticKvGranuleBytes, "elastic sampling slot");
+        out.sampling_slots       = plan.max_concurrency;
+        out.sampling_floor_slots = 2U;
+    } else {
+        out.token_counts =
+            add_tensor(builder, DType::I32,
+                       {plan.geometry.token_domain, static_cast<std::int32_t>(plan.max_concurrency)},
+                       "sampling token counts");
+        out.logit_bias = add_tensor(
+            builder, DType::FP32,
+            {plan.geometry.token_domain, static_cast<std::int32_t>(plan.max_concurrency)},
+            "sampling logit bias");
+    }
     out.token_bitmask = add_tensor(builder, DType::I32,
         {(plan.geometry.token_domain + 31) / 32, static_cast<std::int32_t>(plan.max_concurrency)},
         "sampling allowed tokens");
@@ -604,9 +698,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             {(plan.geometry.token_domain + 31) / 32, static_cast<int32_t>(plan.draft_window + 1),
              static_cast<int32_t>(decode_batch_capacity(plan.max_concurrency, plan.speculative_backend))}, "speculative allowed tokens");
     }
-    out.logit_bias = add_tensor(builder, DType::FP32,
-        {plan.geometry.token_domain, static_cast<std::int32_t>(plan.max_concurrency)},
-        "sampling logit bias");
     const auto config_words = static_cast<std::int32_t>(
         (sizeof(ops::SamplingConfig) + sizeof(std::int32_t) - 1) / sizeof(std::int32_t));
     out.sampling_config = add_tensor(
@@ -637,61 +728,47 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     // mapped only while a lane holds one; the count does not depend on the KV capacity, so the
     // memory curve stays affine.
     // LUMENFOLD_CONVERSATION_CHECKPOINTS=N keeps fewer (at least one) where memory is short.
-    out.checkpoints.capacity = plan.max_concurrency;
+    out.checkpoints.capacity       = plan.max_concurrency;
+    out.checkpoints.floor_capacity = plan.max_concurrency;
+    out.checkpoints.overcommit     = false;
     if (out.checkpoints.slot_bytes) {
         static const std::uint32_t limit = [] {
             const char* raw = std::getenv("LUMENFOLD_CONVERSATION_CHECKPOINTS");
             return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 0U;
         }();
         if (limit != 0) {
-            out.checkpoints.capacity = std::min(limit, plan.max_concurrency);
+            out.checkpoints.capacity       = std::min(limit, plan.max_concurrency);
+            out.checkpoints.floor_capacity = out.checkpoints.capacity;
         } else if (out.checkpoints.slot_bytes > (16ULL << 20)) {
-            // Large hybrid/recurrent checkpoint slots (32-42+ MiB each): scale up to 8 resident
-            // VRAM checkpoints; Host KV Tier preserves overflow turn history in DDR5 RAM and
-            // seamlessly spills older retained checkpoints when active demand exceeds 8 lanes.
-            const std::uint32_t default_cap = std::min<std::uint32_t>(plan.max_concurrency, 8U);
-            out.checkpoints.capacity = default_cap;
+            if (plan.elastic_kv) {
+                // Large hybrid/recurrent checkpoint slots: virtual capacity covers all lanes while
+                // physically guaranteeing 1 slot (`42 MiB`). Additional slots are entitled on
+                // demand when surplus VRAM is available and spill cleanly to Host DDR5 under pressure.
+                out.checkpoints.capacity       = plan.max_concurrency;
+                out.checkpoints.floor_capacity = 1U;
+                out.checkpoints.overcommit     = out.checkpoints.capacity > 1U;
+            } else {
+                const std::uint32_t default_cap = std::min<std::uint32_t>(plan.max_concurrency, 8U);
+                out.checkpoints.capacity       = default_cap;
+                out.checkpoints.floor_capacity = default_cap;
+            }
         }
     }
     out.kv_payload_bytes =
         out.decoder.kv_payload_bytes() + (out.dflash ? out.dflash->kv_payload_bytes() : 0);
-    // The reservation charges the planes' exact bytes, which grow linearly with the page
-    // count as the capacity curve requires; the padded span the region reserves (each plane
-    // on a mapping quantum) is virtual and at most one granule wider. The region commits its
-    // cap in whole granules, though, up to one granule past the cap's pages, so that last
-    // granule is charged too: one granule less a page, a constant that keeps the curve affine.
-    const auto elastic_pool_reservation_bytes = [](const PagedKVPoolLayout& pool, std::uint32_t cap_pages) {
-        std::size_t primary_per_page = 0;
-        std::vector<std::size_t> aux_per_page(pool.aux_elastic.size(), 0);
-        for (const auto& plane : pool.planes) {
-            if (plane.spec.window > 0 || plane.spec.leading_extent <= 0 || plane.spec.head_extent <= 0) {
-                continue;
-            }
-            const auto stride = static_cast<std::size_t>(
-                Tensor(nullptr, plane.spec.dtype,
-                       {plane.spec.leading_extent, static_cast<std::int32_t>(kPagedKVPageSize),
-                        plane.spec.head_extent, 1})
-                    .bytes());
-            if (plane.region_index >= 0) {
-                aux_per_page[static_cast<std::size_t>(plane.region_index)] += stride;
-            } else {
-                primary_per_page += stride;
-            }
-        }
-        std::size_t bytes = 0;
-        if (primary_per_page != 0) {
-            const std::uint32_t granule = std::max(pool.elastic_granule_pages, 1U);
-            bytes += primary_per_page * (static_cast<std::size_t>(cap_pages) + granule - 1U);
-        }
-        for (std::size_t r = 0; r < pool.aux_elastic.size(); ++r) {
-            if (aux_per_page[r] == 0) { continue; }
-            const std::uint32_t granule = std::max(pool.aux_elastic[r].granule_pages, 1U);
-            bytes += aux_per_page[r] * (static_cast<std::size_t>(cap_pages) + granule - 1U);
-        }
-        return bytes;
-    };
+    // Exact granule-rounded reservation for every elastic KV pool (primary + aux_elastic + MTP),
+    // plus any elastic active-state floor when slot-major active state slots are active.
+    const auto kv_elastic_terms = collect_kv_elastic_terms(out.decoder, plan.main_page_groups);
+    const std::size_t pending_floor_bytes =
+        out.replay_records ? out.replay_records->pending_reservation_bytes() : 0;
+    const std::size_t slot_floor_bytes = checked_add(
+        checked_add(out.decoder.state_reservation_bytes(), pending_floor_bytes,
+                    "elastic gdn pending floor"),
+        out.sampling_reservation_bytes(), "elastic sampling floor");
+    out.elastic_plane_bytes     = checked_add(
+        eval_kv_elastic_terms(kv_elastic_terms, plan.main_page_groups),
+        slot_floor_bytes, "elastic state floor");
     if (out.decoder.text_kv.pool.spec.elastic) {
-        out.elastic_plane_bytes = elastic_pool_reservation_bytes(out.decoder.text_kv.pool, plan.main_page_groups);
         // M3-C: an elastic window class's floor (whole granules) is held for the engine's life;
         // its other pages come out of the main pages above through the ledger. A constant.
         const auto& text_pool = out.decoder.text_kv.pool;
@@ -720,12 +797,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 kv_window_main_equivalent(text_pool.spec.window_lane_charge, window_stride, main_stride);
             out.kv_window_page_charge_pages = kv_window_main_equivalent(1, window_stride, main_stride);
         }
-    }
-    if (out.decoder.mtp_kv && out.decoder.mtp_kv->pool.spec.elastic) {
-        out.elastic_plane_bytes = checked_add(
-            out.elastic_plane_bytes,
-            elastic_pool_reservation_bytes(out.decoder.mtp_kv->pool, mtp_physical_pages),
-            "MTP elastic KV planes");
     }
     return out;
 }
@@ -1567,14 +1638,28 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             const std::uint64_t flat_per_lane_mib =
                 std::max<std::uint64_t>(48ULL, ordinary_mib + (include_zero ? 32ULL : 16ULL));
             const std::uint64_t wide_prefill_mib = impl->prefill_chunk > 2048U ? 64ULL : 0ULL;
-            const std::uint64_t sublinear_mib = impl->adaptive_dflash
-                ? (384ULL + wide_prefill_mib + ordinary_mib + 14ULL * spec_batch_cap +
-                   6ULL * (batch_cap - spec_batch_cap))
-                : include_zero
-                    ? (320ULL + wide_prefill_mib + ordinary_mib + 10ULL * spec_batch_cap +
-                       6ULL * (batch_cap - spec_batch_cap))
-                    : (272ULL + wide_prefill_mib + ordinary_mib + 10ULL * spec_batch_cap);
-            const std::uint64_t total_mib = std::min(flat_per_lane_mib * batch_cap, sublinear_mib);
+            const auto dflash_curve_mib = [&](std::uint64_t cap, std::uint64_t spec_cap) {
+                return impl->adaptive_dflash
+                    ? (384ULL + wide_prefill_mib + ordinary_mib + 14ULL * spec_cap +
+                       6ULL * (cap - spec_cap))
+                    : include_zero
+                        ? (320ULL + wide_prefill_mib + ordinary_mib + 10ULL * spec_cap +
+                           6ULL * (cap - spec_cap))
+                        : (272ULL + wide_prefill_mib + ordinary_mib + 10ULL * spec_cap);
+            };
+            const std::uint64_t sublinear_mib = dflash_curve_mib(batch_cap, spec_batch_cap);
+            // Elastic engines instantiate only batch_size <= 2 eagerly and capture/evict wider
+            // decode topologies lazily via LRU, so reserve eager cost plus a working-set margin.
+            const bool lazy_elastic_graphs =
+                impl->elastic_kv && !family::visit_schedule<Variant>() && batch_cap > 2ULL;
+            const std::uint64_t total_mib = lazy_elastic_graphs
+                ? std::min<std::uint64_t>(
+                      std::min<std::uint64_t>(flat_per_lane_mib * batch_cap, sublinear_mib),
+                      std::min<std::uint64_t>(
+                          flat_per_lane_mib * 2ULL,
+                          dflash_curve_mib(2ULL, std::min<std::uint64_t>(spec_batch_cap, 2ULL))) +
+                          160ULL)
+                : std::min<std::uint64_t>(flat_per_lane_mib * batch_cap, sublinear_mib);
             const std::size_t single_flavor =
                 checked_mul(total_mib, kMiB, "DFlash exact-b graph allowance");
             impl->graph_allowance_bytes = checked_mul(
@@ -1802,14 +1887,37 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
           .minimum_device_reservation_bytes     = planner->minimum->device_reservation_bytes,
           .bytes_per_additional_main_page_group = 0,
           .window_lane_charge_pages             = planner->minimum->persistent.kv_window_lane_charge_pages,
+          .elastic_terms                        = collect_kv_elastic_terms(
+              planner->minimum->persistent.decoder, minimum_pages),
     };
     if (minimum_pages < maximum_pages) {
         auto adjacent = build_sequence_candidate(inputs, minimum_pages + 1U);
-        if (adjacent->device_reservation_bytes < planner->minimum->device_reservation_bytes) {
-            throw std::logic_error("Sequence layout has a negative KV capacity stride");
+        if (planner->curve.elastic_terms.empty()) {
+            if (adjacent->device_reservation_bytes < planner->minimum->device_reservation_bytes) {
+                throw std::logic_error("Sequence layout has a negative KV capacity stride");
+            }
+            planner->curve.bytes_per_additional_main_page_group =
+                adjacent->device_reservation_bytes - planner->minimum->device_reservation_bytes;
+        } else {
+            const std::size_t min_elastic =
+                eval_kv_elastic_terms(planner->curve.elastic_terms, minimum_pages);
+            const std::size_t adj_elastic =
+                eval_kv_elastic_terms(planner->curve.elastic_terms, minimum_pages + 1U);
+            const std::size_t min_non_elastic =
+                planner->minimum->device_reservation_bytes - min_elastic;
+            const std::size_t adj_non_elastic =
+                adjacent->device_reservation_bytes - adj_elastic;
+            if (adj_non_elastic < min_non_elastic) {
+                throw std::logic_error("Sequence layout has a negative linear KV capacity stride");
+            }
+            std::size_t elastic_page_rate = 0;
+            for (const auto& term : planner->curve.elastic_terms) {
+                elastic_page_rate =
+                    checked_add(elastic_page_rate, term.page_bytes, "elastic KV page rate");
+            }
+            planner->curve.bytes_per_additional_main_page_group = checked_add(
+                adj_non_elastic - min_non_elastic, elastic_page_rate, "KV capacity marginal stride");
         }
-        planner->curve.bytes_per_additional_main_page_group =
-            adjacent->device_reservation_bytes - planner->minimum->device_reservation_bytes;
     }
     return planner;
 }

@@ -193,3 +193,42 @@ curl -sS -X POST http://127.0.0.1:8000/v1/control/sessions/agent-planner-42/thaw
 ```bash
 curl -sS -X DELETE "http://127.0.0.1:8000/v1/control/sessions/agent-planner-42?tier=all" | jq .
 ```
+
+---
+
+## 确定性批内 VIP QoS 隔离（`/v1/control/qos`）
+
+默认完全关闭（`vip_priority_threshold: null`），对未配置 QoS 的推理流 **零额外开销**。开启后，按调度器显式下发的阈值将高优先级请求（`priority >= vip_priority_threshold`）与普通后台请求在连续批内隔离，避免被满载大 batch 或后台长 Prefill 拖慢，同时保证低优先级永不饿死：
+
+### `GET /v1/control/qos`
+
+查询当前 QoS 策略及实时统计（`active_vip_lanes`、`active_background_lanes`、`vip_decode_rounds`、`background_strided_rounds`、`background_prefill_deferred_rounds`）。
+
+### `POST /v1/control/qos`
+
+支持增量部分更新或全量下发：
+
+```json
+{
+  "vip_priority_threshold": 50,
+  "background_decode_stride": 4,
+  "background_prefill_chunk_cap": 512,
+  "defer_background_prefill": false
+}
+```
+
+- `vip_priority_threshold`（`int32 | null`，默认 `null`）：`priority >= threshold` 进入 VIP 快车道；设为 `null` 或 `enabled: false` 关闭隔离。
+- `background_decode_stride`（`uint32 >= 1`，默认 `1`）：当存在活跃 decode 的 VIP Lane 时，后台低优 Lane 每 `N` 轮 decode/mixed 步进 1 次（前 `N - 1` 轮为 VIP 独占小 batch 极速 decode，第 `N` 轮合批推进，零饿死）。
+- `background_prefill_chunk_cap`（`uint32 >= 1 | null`，默认 `null`）：存在活跃 decode 的 VIP Lane 时，限制后台低优请求的 prefill chunk 上限，避免长 Prefill 插入毛刺；VIP 请求自身不受此上限限制。
+- `defer_background_prefill`（`bool`，默认 `false`）：为 `true` 且存在活跃 decode 的 VIP Lane 时，暂停后台低优请求的 prefill 接入与步进。
+
+```bash
+# 启用 VIP 隔离并验证后一键恢复默认关闭
+curl -sS -X POST http://127.0.0.1:8000/v1/control/qos \
+  -H 'Content-Type: application/json' \
+  -d '{"vip_priority_threshold": 50, "background_decode_stride": 4, "background_prefill_chunk_cap": 512}' | jq .
+
+curl -sS -X POST http://127.0.0.1:8000/v1/control/qos \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled": false, "background_decode_stride": null, "background_prefill_chunk_cap": null}' | jq .
+```

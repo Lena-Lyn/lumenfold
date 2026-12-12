@@ -237,16 +237,42 @@ public:
         if (plan.capacity == 0 || plan.capacity > plan.lanes) {
             throw std::invalid_argument("Invalid conversation checkpoint capacity");
         }
+        const std::uint32_t floor_cap = plan.reserved_capacity();
         if (plan.slot_bytes) {
             region = std::make_unique<ElasticKvRegion>(ElasticKvRegionSpec{
                 .device = options.device, .fence_stream = options.fence_stream,
-                .bytes = plan.reservation_bytes(), .page_count = plan.capacity,
-                .granule_pages = 1, .reserve_granules = 0, .cap_pages = plan.capacity,
+                .bytes = plan.slot_bytes * plan.capacity, .page_count = plan.capacity,
+                .granule_pages = 1, .reserve_granules = 0, .cap_pages = floor_cap,
+                .overcommit = plan.overcommit && floor_cap < plan.capacity,
+                .headroom_bytes = options.state_headroom_bytes != 0 ? options.state_headroom_bytes
+                                                                    : options.headroom_bytes,
                 .free_bytes_probe = options.free_bytes_probe,
+                .engine_scope = options.engine_scope,
                 .planes = {{.offset = 0, .page_bytes = plan.slot_bytes}}});
         }
         for (auto page = plan.capacity; page > 0; --page) { free.push_back(page - 1); }
     }
+};
+
+class DecoderStateSlotStore {
+public:
+    DecoderStateLayout layout;
+    ElasticSlotPool pool;
+
+    DecoderStateSlotStore(const DecoderStateLayout& plan, const PagedKVElasticOptions& options)
+        : layout(plan), pool(ElasticSlotPoolSpec{
+                            .device           = options.device,
+                            .fence_stream     = options.fence_stream,
+                            .slot_count       = plan.state_slots,
+                            .slot_bytes       = plan.state_slot_bytes,
+                            .floor_slots      = plan.state_reserved_slots(),
+                            .overcommit       = plan.state_overcommit,
+                            .headroom_bytes   = options.state_headroom_bytes != 0
+                                                    ? options.state_headroom_bytes
+                                                    : options.headroom_bytes,
+                            .free_bytes_probe = options.free_bytes_probe,
+                            .engine_scope     = options.engine_scope,
+                        }) {}
 };
 
 DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderStateSpec& spec) {
@@ -267,7 +293,24 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
                                    spec.elastic_kv, spec.mtp_physical_page_cap, spec.elastic_kv_overcommit,
                                    0, 0, {}, spec.indexer_dtype);
     }
-    layout.linear_attention = plan_linear_attention_state_pool(builder, spec.linear_attention);
+    const bool elastic_state =
+        spec.elastic_kv && spec.linear_state_floor_slots > 0 &&
+        spec.linear_attention.layers > 0 && spec.linear_attention.has_recurrent() &&
+        spec.linear_attention.slot_count > static_cast<std::int32_t>(spec.linear_state_floor_slots);
+    if (elastic_state) {
+        LayoutBuilder recurrent_slot_builder;
+        layout.linear_attention = plan_slot_major_recurrent_state_pool(
+            builder, recurrent_slot_builder, spec.linear_attention);
+        const std::size_t slot_bytes =
+            recurrent_slot_builder.finish(kElasticKvGranuleBytes, "elastic recurrent state slot");
+        layout.state_slot_bytes                   = slot_bytes;
+        layout.state_slots                        = static_cast<std::uint32_t>(spec.linear_attention.slot_count);
+        layout.state_floor_slots                  = std::min(spec.linear_state_floor_slots, layout.state_slots);
+        layout.state_overcommit                   = layout.state_floor_slots < layout.state_slots;
+        layout.linear_attention.recurrent_slot_stride_bytes = slot_bytes;
+    } else {
+        layout.linear_attention = plan_linear_attention_state_pool(builder, spec.linear_attention);
+    }
     if (spec.ple) { layout.ple = plan_ngram_ple_state_pool(builder, *spec.ple); }
     return layout;
 }
@@ -384,7 +427,21 @@ std::size_t DecoderStateLayout::kv_payload_bytes() const noexcept {
 
 DecoderState::DecoderState(DeviceSpan backing, const DecoderStateLayout& layout,
                            const PagedKVElasticOptions* elastic)
-    : text_kv(backing, layout.text_kv, elastic), linear_attention(backing, layout.linear_attention) {
+    : text_kv(backing, layout.text_kv, elastic) {
+    if (layout.state_slot_bytes != 0) {
+        if (elastic == nullptr) {
+            throw std::invalid_argument("Elastic decoder state requires PagedKVElasticOptions");
+        }
+        state_slots_ = std::make_unique<DecoderStateSlotStore>(layout, *elastic);
+        const DeviceSpan recurrent_backing{
+            static_cast<std::byte*>(state_slots_->pool.base()),
+            state_slots_->pool.bytes()};
+        linear_attention =
+            LinearAttentionStatePool(backing, recurrent_backing, layout.linear_attention);
+    } else {
+        linear_attention = LinearAttentionStatePool(backing, layout.linear_attention);
+    }
+    if (layout.ple) { ple = NgramPleStatePool(backing, *layout.ple); }
     if (layout.mtp_kv) {
         if (elastic != nullptr && layout.mtp_kv->pool.spec.elastic) {
             PagedKVElasticOptions mtp_elastic = *elastic;
@@ -394,7 +451,6 @@ DecoderState::DecoderState(DeviceSpan backing, const DecoderStateLayout& layout,
             mtp_kv.emplace(backing, *layout.mtp_kv, nullptr);
         }
     }
-    if (layout.ple) { ple = NgramPleStatePool(backing, *layout.ple); }
 }
 
 DecoderState::~DecoderState() = default;
@@ -419,6 +475,11 @@ bool DecoderState::try_acquire_checkpoint(std::uint32_t lane) {
     if (store.slots[lane]) { return true; }
     if (store.free.empty()) { return false; }
     const auto page = store.free.back();
+    const std::uint32_t needed_pages =
+        store.layout.capacity - static_cast<std::uint32_t>(store.free.size()) + 1U;
+    if (store.region && store.layout.overcommit && !store.region->try_entitle(needed_pages)) {
+        return false;
+    }
     DeviceSpan backing;
     try {
         if (store.region) {
@@ -430,11 +491,23 @@ bool DecoderState::try_acquire_checkpoint(std::uint32_t lane) {
         store.slots[lane] = std::make_unique<DecoderCheckpointStore::Slot>(page, backing, store.layout);
     } catch (const DeviceOutOfMemory&) {
         store.slots[lane].reset();
-        if (store.region) { store.region->release_page(static_cast<std::int32_t>(page)); }
+        if (store.region) {
+            store.region->release_page(static_cast<std::int32_t>(page));
+            if (store.layout.overcommit) {
+                store.region->set_entitled_pages(needed_pages - 1U);
+                store.region->release_above_limit();
+            }
+        }
         return false;
     } catch (...) {
         store.slots[lane].reset();
-        if (store.region) { store.region->release_page(static_cast<std::int32_t>(page)); }
+        if (store.region) {
+            store.region->release_page(static_cast<std::int32_t>(page));
+            if (store.layout.overcommit) {
+                store.region->set_entitled_pages(needed_pages - 1U);
+                store.region->release_above_limit();
+            }
+        }
         throw;
     }
     store.free.pop_back();
@@ -445,8 +518,15 @@ bool DecoderState::try_acquire_checkpoint(std::uint32_t lane) {
 }
 
 bool DecoderState::can_acquire_checkpoint(std::uint32_t lane) const noexcept {
-    return checkpoints_ && lane < checkpoints_->slots.size() &&
-           (checkpoints_->slots[lane] || !checkpoints_->free.empty());
+    if (!checkpoints_ || lane >= checkpoints_->slots.size()) { return false; }
+    if (checkpoints_->slots[lane]) { return true; }
+    if (checkpoints_->free.empty()) { return false; }
+    if (checkpoints_->region && checkpoints_->layout.overcommit) {
+        const std::uint32_t needed_pages =
+            checkpoints_->layout.capacity - static_cast<std::uint32_t>(checkpoints_->free.size()) + 1U;
+        return checkpoints_->region->can_entitle(needed_pages);
+    }
+    return true;
 }
 
 std::uint64_t DecoderState::checkpoint_revision() const noexcept {
@@ -462,6 +542,12 @@ void DecoderState::release_checkpoint(std::uint32_t lane) noexcept {
     store.slots[lane].reset();
     if (store.region) { store.region->release_page(static_cast<std::int32_t>(page)); }
     store.free.push_back(page);
+    if (store.region && store.layout.overcommit) {
+        const std::uint32_t active_pages =
+            store.layout.capacity - static_cast<std::uint32_t>(store.free.size());
+        store.region->set_entitled_pages(active_pages);
+        store.region->release_above_limit();
+    }
     ++store.revision;
 }
 
@@ -503,6 +589,67 @@ void DecoderState::flush_checkpoint_releases() {
     if (checkpoints_ && checkpoints_->region) {
         checkpoints_->region->flush_reserve_release();
         checkpoints_->region->wait_idle();
+    }
+}
+
+bool DecoderState::has_elastic_state() const noexcept { return state_slots_ != nullptr; }
+
+bool DecoderState::has_lane_state(std::uint32_t slot) const noexcept {
+    if (!state_slots_) { return true; }
+    return state_slots_->pool.has_slot(slot);
+}
+
+bool DecoderState::can_acquire_lane_state(std::uint32_t slot) const noexcept {
+    if (!state_slots_) { return true; }
+    return state_slots_->pool.can_acquire(slot);
+}
+
+bool DecoderState::try_acquire_lane_state(std::uint32_t slot) {
+    if (!state_slots_) { return true; }
+    return state_slots_->pool.try_acquire(slot);
+}
+
+void DecoderState::release_lane_state(std::uint32_t slot) noexcept {
+    if (!state_slots_) { return; }
+    state_slots_->pool.release(slot);
+}
+
+std::size_t DecoderState::state_mapped_bytes() const noexcept {
+    return state_slots_ ? state_slots_->pool.mapped_bytes() : 0;
+}
+
+std::size_t DecoderState::state_peak_bytes() const noexcept {
+    return state_slots_ ? state_slots_->pool.peak_bytes() : 0;
+}
+
+std::size_t DecoderState::state_reservation_bytes() const noexcept {
+    return state_slots_ ? state_slots_->layout.state_reservation_bytes() : 0;
+}
+
+void DecoderState::flush_state_releases() {
+    if (state_slots_) { state_slots_->pool.flush_releases(); }
+}
+
+void DecoderState::zero_active_state_slots(cudaStream_t stream) {
+    if (!state_slots_) {
+        for (Tensor& tensor : linear_attention.conv) {
+            CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), stream));
+        }
+        for (Tensor& tensor : linear_attention.recurrent) {
+            CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), stream));
+        }
+        return;
+    }
+    for (Tensor& tensor : linear_attention.conv) {
+        CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), stream));
+    }
+    for (std::uint32_t slot = 0; slot < state_slots_->pool.slot_count(); ++slot) {
+        if (!state_slots_->pool.has_slot(slot)) { continue; }
+        for (std::uint32_t layer = 0; layer < linear_attention.layer_count(); ++layer) {
+            const Tensor rec =
+                linear_attention.recurrent_slot(layer, static_cast<std::int32_t>(slot));
+            CUDA_CHECK(cudaMemsetAsync(rec.data, 0, rec.bytes(), stream));
+        }
     }
 }
 

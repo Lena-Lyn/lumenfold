@@ -341,6 +341,7 @@ void ProgramImplCore::restore_archived_sequence(SequenceState& sequence, const R
     }
     const auto& image = *plan.archived;
     clear_lane(sequence, requests[sequence.lane]);
+    ensure_lane_state(sequence.lane);
     sequence.copy_metadata(image.state);
     reserve_sequence_kv(sequence, plan.text_kv_page_entitlement, plan.backend_kv_page_entitlement);
     const auto planes = [](const std::vector<std::byte*>& views) {
@@ -363,7 +364,7 @@ void ProgramImplCore::restore_archived_sequence(SequenceState& sequence, const R
     }
     upload_prefix_state(image.current, prefix_state_tensors(sequence, false), device.stream);
     if (sequence.rewrite_checkpoint.valid) {
-        if (decoder->try_acquire_checkpoint(sequence.lane)) {
+        if (acquire_rewrite_checkpoint(sequence)) {
             upload_prefix_state(image.checkpoint, prefix_state_tensors(sequence, true), device.stream);
         } else {
             sequence.rewrite_checkpoint = {};
@@ -434,6 +435,7 @@ void ProgramImplCore::capture_gpu_prefix(SequenceState& sequence,
 void ProgramImplCore::restore_gpu_prefix(SequenceState& sequence, const RequestPlanImpl& plan) {
     const auto image = plan.device_prefix;
     clear_lane(sequence, requests[sequence.lane]);
+    ensure_lane_state(sequence.lane);
     sequence.copy_metadata(image->state);
     SequenceKVBundle bundle;
     auto owner = std::shared_ptr<const PagedKVAllocation>(image->pages, &image->pages->text);
@@ -855,6 +857,7 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
 void ProgramImplCore::restore_shared_prefix(SequenceState& sequence, const RequestPlanImpl& plan) {
     SharedPrefix& entry = *plan.shared_prefix;
     clear_lane(sequence, requests[sequence.lane]);
+    ensure_lane_state(sequence.lane);
     sequence.copy_metadata(entry.state);
     SequenceKVBundle bundle;
     bundle.text = decoder->text_kv.pool().fork_prefix(entry.pages, entry.tokens,

@@ -209,6 +209,8 @@ public:
     virtual runtime::control::SessionActionResult control_park_session(const std::string&, runtime::control::TierTarget, bool) = 0;
     virtual runtime::control::SessionActionResult control_thaw_session(const std::string&, runtime::control::TierTarget) = 0;
     virtual runtime::control::SessionActionResult control_evict_session(const std::string&, runtime::control::TierTarget, bool) = 0;
+    virtual runtime::control::QosSnapshot control_qos() = 0;
+    virtual runtime::control::QosUpdateResult control_set_qos(const runtime::control::QosConfig&) = 0;
 };
 
 void register_engine_control_proxy(const Engine* key, const std::shared_ptr<EngineControlProxy>& proxy);
@@ -401,6 +403,13 @@ public:
     runtime::control::SessionActionResult
     control_evict_session(const std::string& sid, runtime::control::TierTarget tier, bool force) override {
         return with_exec([&](auto& exec) { return exec.control_evict_session(sid, tier, force); });
+    }
+    runtime::control::QosSnapshot control_qos() override {
+        return with_exec([&](auto& exec) { return exec.control_qos(); });
+    }
+    runtime::control::QosUpdateResult
+    control_set_qos(const runtime::control::QosConfig& config) override {
+        return with_exec([&](auto& exec) { return exec.control_set_qos(config); });
     }
 };
 
@@ -1150,6 +1159,14 @@ SessionActionResult thaw_session(const Engine& engine, const std::string& sessio
 SessionActionResult evict_session(const Engine& engine, const std::string& session_id,
                                   TierTarget tier, bool force) {
     return require_engine_control_proxy(engine)->control_evict_session(session_id, tier, force);
+}
+
+QosSnapshot get_qos(const Engine& engine) {
+    return require_engine_control_proxy(engine)->control_qos();
+}
+
+QosUpdateResult set_qos(const Engine& engine, const QosConfig& config) {
+    return require_engine_control_proxy(engine)->control_set_qos(config);
 }
 
 } // namespace runtime::control

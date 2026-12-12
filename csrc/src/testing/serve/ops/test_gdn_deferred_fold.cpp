@@ -60,16 +60,24 @@ void upload(const Tensor& tensor, const std::vector<T>& host, const char* label)
 /// One engine's worth of device state: records (with deferred fold planes) and a state pool.
 struct Engine {
     DeviceBuffer record_storage;
+    DeviceBuffer pending_storage;
     DeviceBuffer state_storage;
     GdnReplayRecords records;
     LinearAttentionStatePool states;
 
     Engine(const GdnReplayRecordLayout& record_layout, std::size_t record_bytes,
-           const LinearAttentionStatePoolLayout& state_layout, std::size_t state_bytes)
-        : record_storage(record_bytes), state_storage(state_bytes),
-          records({record_storage.p, record_bytes}, record_layout),
+           std::size_t pending_bytes, const LinearAttentionStatePoolLayout& state_layout,
+           std::size_t state_bytes)
+        : record_storage(record_bytes),
+          pending_storage(pending_bytes > 0 ? pending_bytes : 256),
+          state_storage(state_bytes),
+          records(pending_bytes > 0
+                      ? GdnReplayRecords({record_storage.p, record_bytes},
+                                         {pending_storage.p, pending_bytes}, record_layout)
+                      : GdnReplayRecords({record_storage.p, record_bytes}, record_layout)),
           states({state_storage.p, state_bytes}, state_layout) {
         record_storage.fill(0xff);
+        if (pending_bytes > 0) { pending_storage.fill(0xff); }
         cuda_check(cudaMemset(records.pending_columns.data, 0, records.pending_columns.bytes()),
                    "zero pending columns");
     }
@@ -85,7 +93,7 @@ int expect_same(const std::string& label, const void* lhs, const void* rhs, std:
     return 1;
 }
 
-int run_case(std::int32_t value_heads, std::uint32_t seed) {
+int run_case(std::int32_t value_heads, std::uint32_t seed, bool slot_major) {
     const std::int32_t width         = 4;
     const std::int32_t conv_channels = (2 * kQkHeads + value_heads) * kStateDim;
     const std::int32_t slot_count    = kLanes + 1;
@@ -108,8 +116,16 @@ int run_case(std::int32_t value_heads, std::uint32_t seed) {
         .pending_slots   = kLanes,
     };
     LayoutBuilder record_builder;
-    const GdnReplayRecordLayout record_layout = plan_gdn_replay_records(record_builder, spec);
-    const std::size_t record_bytes            = record_builder.finish(256);
+    LayoutBuilder pending_slot_builder;
+    const GdnReplayRecordLayout record_layout =
+        slot_major ? plan_slot_major_gdn_replay_records(record_builder, pending_slot_builder,
+                                                        spec, /*pending_floor_slots=*/2U,
+                                                        /*pending_slot_alignment=*/65536U)
+                   : plan_gdn_replay_records(record_builder, spec);
+    const std::size_t record_bytes = record_builder.finish(256);
+    const std::size_t pending_bytes =
+        slot_major ? record_layout.pending_slot_stride_bytes * static_cast<std::size_t>(kLanes)
+                   : 0;
     LayoutBuilder state_builder;
     const LinearAttentionStatePoolLayout state_layout = plan_linear_attention_state_pool(
         state_builder, {.layers         = static_cast<std::uint32_t>(kLayers),
@@ -122,9 +138,9 @@ int run_case(std::int32_t value_heads, std::uint32_t seed) {
                         .conv_dtype     = DType::BF16});
     const std::size_t state_bytes = state_builder.finish(256);
 
-    Engine now(record_layout, record_bytes, state_layout, state_bytes);   // fold at once
-    Engine later(record_layout, record_bytes, state_layout, state_bytes); // stash, then verify
-    Engine settled(record_layout, record_bytes, state_layout, state_bytes); // stash, then settle
+    Engine now(record_layout, record_bytes, pending_bytes, state_layout, state_bytes);   // fold at once
+    Engine later(record_layout, record_bytes, pending_bytes, state_layout, state_bytes); // stash, then verify
+    Engine settled(record_layout, record_bytes, pending_bytes, state_layout, state_bytes); // stash, then settle
 
     // Round one's records and the states it started from, identical in all three.
     const auto conv_records  = bf16_values(now.records.conv.numel(), seed, 0.08F);
@@ -250,8 +266,10 @@ int main() {
         return 77;
     }
     int failures = 0;
-    failures += run_case(32, 4401U);
-    failures += run_case(48, 4421U);
+    failures += run_case(32, 4401U, false);
+    failures += run_case(32, 4401U, true);
+    failures += run_case(48, 4421U, false);
+    failures += run_case(48, 4421U, true);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn deferred fold\n";
     return failures == 0 ? 0 : 1;
 }
