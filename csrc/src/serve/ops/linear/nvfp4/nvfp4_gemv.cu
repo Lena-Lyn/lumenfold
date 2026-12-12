@@ -6,10 +6,19 @@
 
 #include <cuda_bf16.h>
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace sinfer::ops::detail {
 namespace {
+
+bool generic_multiwarp_gemv_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("LUMENFOLD_NVFP4_MULTIWARP_GEMV");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
 
 template <class Geometry>
 void launch_exact(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
@@ -41,8 +50,22 @@ void launch_generic(const Tensor& x, const Weight& weight, Tensor& out, cudaStre
         throw std::invalid_argument("nvfp4 linear decode: invalid generic problem");
     }
     const Nvfp4ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data), weight.n};
-    const int blocks                   = weight.n / Schedule::kRowsPerCta;
     const float inverse_weight_divisor = 1.0F / weight.weight_scale_divisor;
+    if constexpr ((K % 2048) == 0) {
+        if (weight.n <= 2560 && generic_multiwarp_gemv_enabled()) {
+            using MultiSchedule = typename Nvfp4MultiWarpDecodeSchedule<K>::Type;
+            const int blocks    = weight.n / MultiSchedule::kRowsPerCta;
+            nvfp4_gemv_kernel<Geometry, MultiSchedule>
+                <<<blocks, MultiSchedule::kThreads, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data),
+                    static_cast<const std::uint8_t*>(weight.qdata),
+                    static_cast<const std::uint8_t*>(weight.scales), inverse_weight_divisor,
+                    Nvfp4IdentityEpilogue{}, output);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    const int blocks = weight.n / Schedule::kRowsPerCta;
     nvfp4_gemv_kernel<Geometry, Schedule><<<blocks, Schedule::kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), inverse_weight_divisor,

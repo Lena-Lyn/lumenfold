@@ -6,6 +6,8 @@
 #include "core/device.h"
 #include "core/device_footprint.h"
 #include "core/engine_context.h"
+#include "core/pdl.cuh"
+#include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/plane_storage.h"
 #include <atomic>
 #include "ops/linear/w8a8/w8fp8_plane.h"
@@ -222,74 +224,86 @@ __global__ void w4fp4_act_quant_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-// cutlass-path activation quantization: folded per-token scale, atom SF.
+// Single-pass CUTLASS activation quantization: per-16-group UE4M3 scales in Sm1xx atom
+// layout + hardware PTX cvt.rn.satfinite.e2m1x2.f32 packing, with zeroed tail atom rows
+// emitted in-kernel (no cudaMemsetAsync) and warp-coalesced 4-byte SF writes.
 __global__ void w4fp4_act_quant_atom_kernel(const __nv_bfloat16* __restrict__ x,
                                             std::uint8_t* __restrict__ codes,
-                                            std::uint8_t* __restrict__ sf_atom,
-                                            int hidden) {
-    __shared__ float red[kThreads];
-    const int token = static_cast<int>(blockIdx.x);
-    const int tid   = static_cast<int>(threadIdx.x);
-    const __nv_bfloat16* row = x + static_cast<std::int64_t>(token) * hidden;
-    const int groups         = hidden / 16;
+                                            std::uint8_t* __restrict__ sf_atom, int hidden,
+                                            int tokens, int tokens_padded) {
+    constexpr int kWarpsPerCta = 4;
+    const int warp             = static_cast<int>(threadIdx.x) >> 5;
+    const int lane             = static_cast<int>(threadIdx.x) & 31;
+    const int token            = static_cast<int>(blockIdx.y) * kWarpsPerCta + warp;
+    const int groups           = hidden / 16;
+    const int k4_total         = (groups + 3) / 4;
+    const int k4               = static_cast<int>(blockIdx.x) * 8 + (lane >> 2);
+    const bool active          = token < tokens_padded && k4 < k4_total;
 
-    float local = 0.0f;
-    for (int g = tid; g < groups; g += kThreads) {
-        const uint4 v0 = *reinterpret_cast<const uint4*>(row + g * 16);
-        const uint4 v1 = *reinterpret_cast<const uint4*>(row + g * 16 + 8);
+    pdl::wait_for_dependencies();
+
+    std::uint32_t sf_byte = 0u;
+    if (active) {
+        const int g = k4 * 4 + (lane & 3);
+        if (token < tokens && g < groups) {
+            const __nv_bfloat16* src = x + static_cast<std::int64_t>(token) * hidden + g * 16;
+            float2 values[8];
+            if ((reinterpret_cast<std::uintptr_t>(src) & 15) == 0) {
+                const uint4 packed0 = *reinterpret_cast<const uint4*>(src);
+                const uint4 packed1 = *reinterpret_cast<const uint4*>(src + 8);
+                const std::uint32_t words[8] = {
+                    packed0.x, packed0.y, packed0.z, packed0.w,
+                    packed1.x, packed1.y, packed1.z, packed1.w,
+                };
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const float2 a = __bfloat1622float2(
-                *reinterpret_cast<const __nv_bfloat162*>(&(&v0.x)[w]));
-            const float2 b = __bfloat1622float2(
-                *reinterpret_cast<const __nv_bfloat162*>(&(&v1.x)[w]));
-            local = fmaxf(local, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)),
-                                       fmaxf(fabsf(b.x), fabsf(b.y))));
+                for (int p = 0; p < 8; ++p) {
+                    values[p] =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[p]));
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    values[p] =
+                        make_float2(__bfloat162float(src[2 * p]), __bfloat162float(src[2 * p + 1]));
+                }
+            }
+
+            float gmax = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                gmax = fmaxf(gmax, fmaxf(fabsf(values[p].x), fabsf(values[p].y)));
+            }
+
+            // Ceiling UE4M3 scale avoids clipping group peaks > 6 * q_scale while clamping to
+            // E4M3FN max finite 0x7E (448.0f), never emitting NaN sentinel 0x7F.
+            const int sf_up = ue4m3_encode_up(gmax * (1.0f / 6.0f));
+            const int sf    = sf_up > 0x7E ? 0x7E : sf_up;
+            sf_byte         = static_cast<std::uint32_t>(sf);
+
+            std::uint32_t codes_lo = 0u;
+            std::uint32_t codes_hi = 0u;
+            if (sf != 0) {
+                const float q_scale = ue4m3_decode(sf);
+                const float inv     = q_scale > 0.0f ? (1.0f / q_scale) : 0.0f;
+#pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    values[p].x *= inv;
+                    values[p].y *= inv;
+                }
+                pack_nvfp4_e2m1x16(values, codes_lo, codes_hi);
+            }
+
+            auto* out_codes = codes + static_cast<std::int64_t>(token) * (hidden / 2) + g * 8;
+            *reinterpret_cast<uint2*>(out_codes) = make_uint2(codes_lo, codes_hi);
         }
     }
-    red[tid] = local;
-    __syncthreads();
-#pragma unroll
-    for (int step = kThreads / 2; step > 0; step >>= 1) {
-        if (tid < step) { red[tid] = fmaxf(red[tid], red[tid + step]); }
-        __syncthreads();
-    }
-    const float tokmax = red[0] > 0.0f ? red[0] : 1.0f;
-    const float scale  = tokmax / kFp4Range;
 
-    auto* out_codes = codes + static_cast<std::int64_t>(token) * (hidden / 2);
-    for (int g = tid; g < groups; g += kThreads) {
-        const uint4 v0 = *reinterpret_cast<const uint4*>(row + g * 16);
-        const uint4 v1 = *reinterpret_cast<const uint4*>(row + g * 16 + 8);
-        float vals[16];
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const float2 a = __bfloat1622float2(
-                *reinterpret_cast<const __nv_bfloat162*>(&(&v0.x)[w]));
-            const float2 b = __bfloat1622float2(
-                *reinterpret_cast<const __nv_bfloat162*>(&(&v1.x)[w]));
-            vals[2 * w]         = a.x;
-            vals[2 * w + 1]     = a.y;
-            vals[8 + 2 * w]     = b.x;
-            vals[8 + 2 * w + 1] = b.y;
-        }
-        float gmax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) { gmax = fmaxf(gmax, fabsf(vals[i])); }
-        const int sf_byte  = ue4m3_encode_up(gmax / (6.0f * scale));
-        const float sf_dec = ue4m3_decode(sf_byte);
-        const float inv    = sf_dec > 0.0f ? 1.0f / (scale * sf_dec) : 0.0f;
-        sf_atom[sf_atom_offset(token, g, groups)] =
-            static_cast<std::uint8_t>(ue4m3_encode_rn(sf_dec * scale));
-        std::uint8_t packed[8];
-#pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            const int lo = e2m1_encode(vals[2 * p] * inv);
-            const int hi = e2m1_encode(vals[2 * p + 1] * inv);
-            packed[p]    = static_cast<std::uint8_t>(lo | (hi << 4));
-        }
-        *reinterpret_cast<std::uint64_t*>(out_codes + g * 8) =
-            *reinterpret_cast<const std::uint64_t*>(packed);
+    // Coalesce 4 adjacent K-group scale bytes into one 32-bit atom write.
+    const std::uint32_t s_pair = sf_byte | (__shfl_xor_sync(0xffffffffu, sf_byte, 1) << 8);
+    const std::uint32_t s_hi   = __shfl_xor_sync(0xffffffffu, s_pair, 2);
+    if (active && (lane & 3) == 0) {
+        *reinterpret_cast<std::uint32_t*>(sf_atom + sf_atom_offset(token, k4 * 4, k4_total * 4)) =
+            s_pair | (s_hi << 16);
     }
 }
 
@@ -347,6 +361,14 @@ PrefillQuantMode w8_prefill_quant_mode() noexcept {
     const int cc = w8_device_compute_capability();
     return (cc / 10 >= 12 && fp4_tensor_cores(cc)) ? PrefillQuantMode::Fp4
                                                   : PrefillQuantMode::Fp8;
+}
+
+bool w4fp4_dense_decode_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("LUMENFOLD_QWEN4_DENSE_W4");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
 }
 
 std::size_t w4fp4_plane_bytes() noexcept {
@@ -453,11 +475,19 @@ W4Fp4AtomActivations w4fp4_act_quant_atom(const Tensor& x, void* workspace,
     const std::int32_t tokens = x.ne[1];
     auto* codes = static_cast<std::uint8_t*>(workspace);
     auto* sf    = codes + align16(static_cast<std::size_t>(hidden / 2) * tokens);
-    const std::size_t sf_bytes = w4fp4_sf_atom_bytes(tokens, hidden);
-    CUDA_CHECK(cudaMemsetAsync(sf, 0, sf_bytes, stream));
-    w4fp4_act_quant_atom_kernel<<<tokens, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), codes, sf, hidden);
-    CUDA_CHECK(cudaGetLastError());
+    if (tokens > 0 && hidden > 0) {
+        const std::int32_t groups        = hidden / 16;
+        const std::int32_t k4_total      = (groups + 3) / 4;
+        const std::int32_t tokens_padded = (tokens + 127) / 128 * 128;
+        constexpr int kCtaThreads        = 128;
+        constexpr int kWarpsPerCta       = 4;
+        const dim3 grid(static_cast<unsigned>((k4_total + 7) / 8),
+                        static_cast<unsigned>((tokens_padded + kWarpsPerCta - 1) / kWarpsPerCta));
+        CUDA_CHECK(pdl::launch_dependent({grid, dim3(kCtaThreads), 0, stream},
+                                         w4fp4_act_quant_atom_kernel,
+                                         static_cast<const __nv_bfloat16*>(x.data), codes, sf,
+                                         hidden, tokens, tokens_padded));
+    }
     return {codes, sf};
 }
 

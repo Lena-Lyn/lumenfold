@@ -6,9 +6,10 @@
 // than the attention budget costs a budget-sized attention. llama.cpp's `build_qsa_top_k`
 // (study/llama.cpp-master/src/models/qwen4exp.cpp:469) is the oracle.
 //
-// Each physical page stores every raw token key followed by one pooled key per complete
-// block. Pooling never overwrites raw keys: speculative rollback may rewrite a suffix that
-// starts inside a previously completed block, which must then be folded again.
+// Each physical page stores pooled block keys and group-32 BF16 scales (without permanent raw
+// history keys); incomplete open blocks sit in the tiny `idx_tail` per-slot running ring (or the
+// page's boundary fallback slot), preserving speculative rollback, checkpoints, forks, and
+// host-tier portability at 4x smaller QSA VRAM footprint.
 //
 // A block is complete as soon as its last position is cached, so `qsa_indexer_append` folds it
 // in the same launch that writes the raw keys.
@@ -24,18 +25,28 @@
 
 namespace sinfer::ops {
 
-// Per page (stored in DType::FP8_E4M3FN, 192 bytes/token = 12,288 bytes/page):
-//   [    0,  8192): 64 raw keys x 128 FP8 E4M3 elements (rollback preservation)
-//   [ 8192,  8704): 64 raw keys x 4 group-32 BF16 scales
-//   [ 8704, 10752): 16 pooled block keys x 128 FP8 E4M3 elements
-//   [10752, 10880): 16 pooled block keys x 4 group-32 BF16 scales
-//   [10880, 11136): 16 aligned int32[4] mRoPE block positions
-//   [11136, 11392): 128 BF16 per-dim page lower bounds (min over the 16 pooled block keys)
-//   [11392, 11648): 128 BF16 per-dim page upper bounds (max over the 16 pooled block keys)
-//   [11648, 11656): uint64 page-bounds validity tag (0 on open/un-folded partial pages)
-// Padding to 192 bytes/token keeps page stride 12,288 B (2^12 x 3) -> 512 pages/granule
-// isolated inside an aux elastic region, halving QSA KV memory vs BF16.
-inline constexpr std::int32_t kQsaIndexerStorageHeadDim = 192;
+// Per page (stored in DType::FP8_E4M3FN, 48 bytes/token = 3,072 bytes/page):
+//   [    0,  2048): 16 pooled block keys x 128 FP8 E4M3 elements (contiguous per page)
+//   [ 2048,  2176): 16 pooled block keys x 4 group-32 BF16 scales
+//   [ 2176,  3072): boundary fallback partial-block tail ([0..2] BF16 keys + int4 MRoPE/pos)
+// Padding to 48 bytes/token keeps page stride 3,072 B (2^10 x 3) -> 2,048 pages/granule
+// (`72 MiB` granule across 12 layers, identical to 192 B/tok) while eliminating permanent
+// `8,704 B/page` raw history keys and bounds (`-1,728 MiB` @ 1M across 12 QSA layers).
+inline constexpr std::int32_t kQsaIndexerStorageHeadDim         = 48;
+inline constexpr std::int32_t kQsaIndexerPageSize               = 64;
+inline constexpr std::int32_t kQsaIndexerBlocksPerPage          = 16;
+inline constexpr std::int32_t kQsaIndexerPooledKeysPageOffset   = 0;
+inline constexpr std::int32_t kQsaIndexerPooledScalesPageOffset = 2048;
+inline constexpr std::int32_t kQsaIndexerPageTailFallbackOffset = 2176;
+
+/// Running circular partial-block raw buffer (`idx_tail`) depth per active lane/slot:
+/// covers speculative verify rollback windows (`<= 16`) + partial block `[0..2]` without aliasing.
+inline constexpr std::int32_t kQsaIndexerTailRingTokens     = 32;
+/// BF16 elements per token in `indexer_tail`: `head_dim` BF16 values + 16 B (`int4` coords+pos).
+[[nodiscard]] inline constexpr std::int32_t qsa_indexer_tail_row_bf16_elems(
+    std::int32_t head_dim) noexcept {
+    return head_dim + 8;
+}
 
 struct QsaIndexerGeometry {
     std::int32_t head_dim   = 0; // indexer key/query width
@@ -115,5 +126,31 @@ void qsa_tile_union(const Tensor& mask, Tensor& blocks, Tensor& counts, cudaStre
 /// Transient bytes `qsa_indexer_select` needs for `rows` queries over a `keys`-long history.
 [[nodiscard]] std::size_t qsa_indexer_select_workspace_capacity_bytes(
     std::int32_t rows, std::int32_t keys, const QsaIndexerGeometry& geometry);
+
+/// Compact selected block-ID stride (`I32` elements per query row, aligned to 16 B).
+/// Holds up to `top_k / block + 1` selected QSA block IDs (at most 513 for Qwen4Exp -> 516).
+[[nodiscard]] inline constexpr std::int32_t qsa_compact_selected_stride(
+    const QsaIndexerGeometry& geometry) noexcept {
+    const std::int32_t raw = geometry.top_k / geometry.block + 1;
+    return ((raw + 3) / 4) * 4;
+}
+
+/// Persistent workspace bytes for compact selected block IDs `[stride, rows]` + counts `[rows]`.
+[[nodiscard]] std::size_t qsa_compact_selection_bytes(std::int32_t rows,
+                                                      const QsaIndexerGeometry& geometry);
+
+/// Transient workspace bytes `qsa_indexer_select_compact` needs for `rows` over `keys`.
+[[nodiscard]] std::size_t qsa_indexer_select_compact_workspace_capacity_bytes(
+    std::int32_t rows, std::int32_t keys, const QsaIndexerGeometry& geometry);
+
+/// Selects the visible blocks of every query row into compact ascending IDs:
+///   selected_blocks I32 [qsa_compact_selected_stride(geometry), rows]
+///   selected_counts I32 [rows]
+/// Avoids materializing the dense `words x rows` bitmask and `qsa_tile_union`.
+void qsa_indexer_select_compact(const Tensor& q, const Tensor& positions, const Tensor& table_rows,
+                                std::int32_t columns_per_row, const QsaIndexerGeometry& geometry,
+                                PagedKVBatchLayerView cache, std::int32_t keys,
+                                WorkspaceArena& workspace, Tensor& selected_blocks,
+                                Tensor& selected_counts, cudaStream_t stream);
 
 } // namespace sinfer::ops

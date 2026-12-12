@@ -45,3 +45,6 @@ Third-party code under third_party/ (each with its own license):
   cpp-httplib (MIT), nlohmann/json (MIT), utf8proc (MIT-style).
 The NVFP4 GEMM instantiation recipe follows flashinfer
 (Apache-2.0) and builds against cutlass (BSD-3-Clause) headers.
+Additional MIT-licensed kernel and runtime components adapted from Basalt
+(jesdga95/basalt) and Ignis (gpillon/ignis) are attributed with full license
+text in the repository root NOTICE (Section 5).

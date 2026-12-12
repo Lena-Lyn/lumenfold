@@ -199,12 +199,66 @@ void check_hybrid(bool mixture = false, bool hyper_connected = false) {
     }
 }
 
+void check_qwen4_native_context() {
+    using Json  = nlohmann::json;
+    using Qwen4 = sinfer::targets::qwen4exp::Package;
+    const auto make_case = [](int layers, int hidden, int hc_low_rank, int experts) {
+        Json layer_types = Json::array();
+        for (int i = 0; i < layers; ++i) {
+            layer_types.push_back((i % 4 == 3) ? "full_attention" : "linear_attention");
+        }
+        return Json{
+            {"identity", {{"model_id", "qwen4-check"}, {"weights_id", "w8-hc-v1"},
+                           {"architecture", "qwen4exp"}}},
+            {"geometry", {{"hidden", hidden}, {"residual", hidden * 4}, {"layers", layers},
+                           {"intermediate", 512}, {"output_rows", 1024}, {"token_domain", 1024},
+                           {"query_heads", 16}, {"kv_heads", 2}, {"head_dim", 256},
+                           {"rotary_dim", 64}, {"rope_theta", 10000000.0},
+                           {"max_context", 262144}, {"rms_epsilon", 1e-6},
+                           {"attention_scale", 0.0625}, {"gdn_scale", 0.08838835},
+                           {"gdn_key_heads", 16}, {"gdn_key_head_dim", 128},
+                           {"gdn_value_heads", 32}, {"gdn_value_head_dim", 128},
+                           {"gdn_conv_kernel", 4}, {"draft_vocab", 0}, {"mtp_layers", 0},
+                           {"experts", experts}, {"experts_per_token", 8},
+                           {"shared_intermediate", 512}, {"routed_scale", 1.0},
+                           {"hc_streams", 4}, {"hc_low_rank", hc_low_rank},
+                           {"indexer_heads", 4}, {"indexer_head_dim", 128},
+                           {"indexer_top_k", 2048}, {"indexer_block", 4},
+                           {"ple_ngram", 2}, {"ple_layer", 2}, {"ple_heads_per_ngram", 8},
+                           {"ple_head_dim", 32}, {"ple_conv_kernel", 3}, {"ple_table_rows", 1024},
+                           {"ple_eos_token", 1023}, {"ple_image_token", 1022}}},
+            {"layer_types", std::move(layer_types)},
+            {"objects", Json::array({{{"name", "text/layers/2/mlp/down"}, {"kind", "tensor"},
+                                      {"shape", {128, 256}}, {"format", "BF16"},
+                                      {"layout", "contiguous-le-v1"}, {"offset", 4096},
+                                      {"bytes", 128 * 256 * 2}}})},
+        };
+    };
+    {
+        auto fixture = sinfer::test::artifact_fixture::write_fixture(
+            make_case(40, 2048, 256, 256), "checkpoint_qwen4_35b_native_1m");
+        const sinfer::artifact::Reader reader(fixture.path);
+        const auto geometry = Qwen4::declared_geometry(reader);
+        assert(geometry.max_context == 1048576);
+        assert(geometry.rope_yarn_factor == 0.0F);
+    }
+    {
+        auto fixture = sinfer::test::artifact_fixture::write_fixture(
+            make_case(48, 2560, 320, 512), "checkpoint_qwen4_flash_next_256k");
+        const sinfer::artifact::Reader reader(fixture.path);
+        const auto geometry = Qwen4::declared_geometry(reader);
+        assert(geometry.max_context == 262144);
+        assert(geometry.rope_yarn_factor == 0.0F);
+    }
+}
+
 int main() {
     check_encoder();
     check_glm();
     check_hybrid<sinfer::targets::qwen3_5::Package>();
     check_hybrid<sinfer::targets::qwen3_5_moe::Package>(true);
     check_hybrid<sinfer::targets::qwen4exp::Package>(true, true);
+    check_qwen4_native_context();
     check_family<sinfer::targets::qwen3::Package>();
     check_family<sinfer::targets::llama::Package>();
     check_family<sinfer::targets::qwen3_5::Package>();

@@ -28,12 +28,27 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 namespace sinfer::ops {
 
 namespace {
+std::int32_t w8a8_proj_min_tokens() noexcept {
+    static const std::int32_t env_override = [] {
+        const char* raw = std::getenv("LUMENFOLD_FP4_PROJ_MIN_T");
+        if (raw != nullptr && *raw != '\0') {
+            const int v = std::atoi(raw);
+            if (v >= detail::kW8A8LinearMinTokens) { return v; }
+        }
+        return 0;
+    }();
+    if (detail::w8_prefill_quant_mode() == detail::PrefillQuantMode::Fp4) {
+        return env_override > 0 ? env_override : detail::kW8A8LinearMinTokens;
+    }
+    return detail::kW8A8MinTokens;
+}
 // A parent split by row range straight into its outputs: the K-quants and block-scaled FP8
 // both project any range, so the fused ops need no registered shape for either.
 bool row_projectable(QType qtype) {
@@ -53,11 +68,28 @@ bool w8_row_projected(QType qtype, std::int32_t parent_rows, std::int32_t input_
     return qtype == QType::W8G32_F16S && !w8_fused_admits(parent_rows, input_rows);
 }
 std::size_t row_projectable_workspace_capacity_bytes(QType qtype, std::int32_t rows, std::int32_t k,
-                                                     std::int32_t max_tokens) {
+                                                     std::int32_t max_tokens,
+                                                     LinearPolicy policy = LinearPolicy::A16Only) {
     if (qtype == QType::BF16_CTRL) { return 0; }
     if (qtype == QType::W8G32_F16S) {
-        // Row ranges run at A16; the widest range is the parent itself.
-        return linear_workspace_capacity_bytes(qtype, rows, k, LinearPolicy::A16Only, 1, max_tokens);
+        const std::size_t a16 =
+            linear_workspace_capacity_bytes(qtype, rows, k, LinearPolicy::A16Only, 1, max_tokens);
+        const bool is_fp4        = detail::w8_prefill_quant_mode() == detail::PrefillQuantMode::Fp4;
+        const std::int32_t min_t = is_fp4 ? detail::kW8A8LinearMinTokens : detail::kW8A8MinTokens;
+        if (policy == LinearPolicy::AllowA8 && max_tokens >= min_t &&
+            detail::w8a8_gemm_store_admits(rows, k, max_tokens)) {
+            const std::size_t a8 = max_tokens >= detail::kW8A8MinTokens
+                                       ? detail::w8a8_act_quant_bytes(k, max_tokens)
+                                       : 0;
+            const std::size_t fp4 =
+                is_fp4
+                    ? std::max(detail::w4fp4_cutlass_workspace_bytes(rows, k, max_tokens, false),
+                               detail::w4fp4_cutlass_workspace_bytes(
+                                   rows, k, std::min(max_tokens, 256), true))
+                    : 0;
+            return std::max({a16, a8, fp4});
+        }
+        return a16;
     }
     return detail::fp8_block::is_fp8_block_qtype(qtype)
                ? detail::fp8_block::projections_workspace_capacity_bytes(rows, k, max_tokens)
@@ -347,6 +379,34 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         if (qkv.ne[0] + z.ne[0] != weight.n) {
             throw std::invalid_argument("gdn_input_proj: row-projected parent rows must equal qkv + z rows");
         }
+        const bool fp4_mode = detail::w8_prefill_quant_mode() == detail::PrefillQuantMode::Fp4;
+        const bool fp4_direct_ok =
+            !fp4_mode || cols <= 256 ||
+            ((qkv.ne[0] % 128 == 0) && (z.ne[0] % 128 == 0) &&
+             qkv.is_contiguous() && z.is_contiguous() &&
+             (reinterpret_cast<std::uintptr_t>(qkv.data) & 15u) == 0 &&
+             (reinterpret_cast<std::uintptr_t>(z.data) & 15u) == 0);
+        if (weight.qtype == QType::W8G32_F16S && policy == LinearPolicy::AllowA8 &&
+            cols >= w8a8_proj_min_tokens() && workspace != nullptr &&
+            detail::w8a8_gemm_store_admits(weight.n, weight.k, cols) &&
+            (qkv.ne[0] % 32 == 0) && (z.ne[0] % 32 == 0) && fp4_direct_ok) {
+            require_matrix(x, weight.k, cols, "x");
+            require_matrix(qkv, qkv.ne[0], cols, "qkv");
+            require_matrix(z, z.ne[0], cols, "z");
+            require_single_parent_nonoverlap(x, qkv, z);
+            detail::w8a8_gemm_split2(x, weight, qkv, z, *workspace, stream);
+            return;
+        }
+        if (weight.qtype == QType::W8G32_F16S && weight.layout == QuantLayout::RowSplit &&
+            weight.n == 16384 && weight.k == 2560 && qkv.ne[0] == 10240 && z.ne[0] == 6144) {
+            require_matrix(x, weight.k, cols, "x");
+            require_matrix(qkv, 10240, cols, "qkv");
+            require_matrix(z, 6144, cols, "z");
+            require_single_parent_nonoverlap(x, qkv, z);
+            require_w8_rowsplit(weight, 16384, "query/key/value/z weight");
+            detail::w8_gdn_input_dispatch(x, weight, qkv, z, stream);
+            return;
+        }
         linear_projections(x, {{weight, qkv, LinearPolicy::A16Only, 0},
                               {weight, z, LinearPolicy::A16Only, qkv.ne[0]}}, workspace, stream);
         return;
@@ -413,7 +473,7 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     require_w8_rowsplit(weight, kRows, "query/key/value/z weight");
     // lumenfold vendor patch (PATCHES.md #17): large-T prefill under AllowA8
     // runs the W8A8-int IMMA path (split2 epilogue writes qkv/z directly).
-    if (policy == LinearPolicy::AllowA8 && cols >= detail::kW8A8MinTokens &&
+    if (policy == LinearPolicy::AllowA8 && cols >= w8a8_proj_min_tokens() &&
         workspace != nullptr) {
         detail::w8a8_gemm_split2(x, weight, qkv, z, *workspace, stream);
         return;
@@ -963,7 +1023,8 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
         throw std::invalid_argument("gdn_input_proj workspace: invalid token interval");
     }
     if (row_projectable(parent_qtype) || w8_row_projected(parent_qtype, parent_rows, input_rows)) {
-        return row_projectable_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows, max_tokens);
+        return row_projectable_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows,
+                                                        max_tokens, policy);
     }
     if (parent_qtype == QType::NVFP4) {
         const bool registered = parent_rows == detail::Nvfp4GdnInputGeometry::kOutputRows &&
@@ -996,16 +1057,22 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
             {input_rows, qkv_rows, z_rows, parent_rows, input_rows, min_tokens});
         (void)detail::w8_gdn_input_resolve_plan(
             {input_rows, qkv_rows, z_rows, parent_rows, input_rows, max_tokens});
-        if (policy == LinearPolicy::AllowA8 && max_tokens >= detail::kW8A8MinTokens) {
-            // lumenfold patch (PATCHES.md #25): the cutlass fp4 path needs its
-            // atom-SF quant buffers plus the [tokens, parent] stage.
-            if (detail::w8_prefill_quant_mode() != detail::PrefillQuantMode::Fp4) {
-                return detail::w8a8_act_quant_bytes(input_rows, max_tokens);
+        {
+            const bool is_fp4 = detail::w8_prefill_quant_mode() == detail::PrefillQuantMode::Fp4;
+            const std::int32_t min_t =
+                is_fp4 ? detail::kW8A8LinearMinTokens : detail::kW8A8MinTokens;
+            if (policy == LinearPolicy::AllowA8 && max_tokens >= min_t) {
+                if (!is_fp4) { return detail::w8a8_act_quant_bytes(input_rows, max_tokens); }
+                const std::size_t a8 = max_tokens >= detail::kW8A8MinTokens
+                                           ? detail::w8a8_act_quant_bytes(input_rows, max_tokens)
+                                           : 0;
+                const std::size_t fp4 = std::max(
+                    detail::w4fp4_cutlass_workspace_bytes(parent_rows, input_rows, max_tokens,
+                                                          false),
+                    detail::w4fp4_cutlass_workspace_bytes(parent_rows, input_rows,
+                                                          std::min(max_tokens, 256), true));
+                return a8 > fp4 ? a8 : fp4;
             }
-            const std::size_t a8 = detail::w8a8_act_quant_bytes(input_rows, max_tokens);
-            const std::size_t fp4 = detail::w4fp4_cutlass_workspace_bytes(
-                parent_rows, input_rows, max_tokens, true);
-            return a8 > fp4 ? a8 : fp4;
         }
         return 0;
     }
@@ -1507,7 +1574,8 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
         const std::int32_t widest = batch_size * max_width;
         return composed_snapshot_capacity(
             parent_rows, widest,
-            row_projectable_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows, widest));
+            row_projectable_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows, widest,
+                                                     policy));
     }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16S &&
         parent_rows == detail::Fp8GdnInputGeometry::kOutputRows &&
@@ -1598,7 +1666,7 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     require_record_capacity_domain(batch_size, min_width, max_width);
     if (row_projectable(parent_qtype) || w8_row_projected(parent_qtype, parent_rows, input_rows)) {
         return row_projectable_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows,
-                                                          batch_size * max_width);
+                                                          batch_size * max_width, policy);
     }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16S &&
         parent_rows == detail::Fp8GdnInputGeometry::kOutputRows &&

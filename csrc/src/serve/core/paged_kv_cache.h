@@ -36,8 +36,12 @@ struct PagedKVLayerView {
     Tensor k_scale_pages;
     Tensor v_scale_pages;
     // Model-specific indexer state, sharing K/V pages and block tables.
-    // QSA: BF16 keys. GLM: three FP32 components (key, gate, pooled key).
+    // QSA: pooled FP8 block keys + group scales (`kQsaIndexerStorageHeadDim` B/tok).
+    // GLM: three FP32 components (key, gate, pooled key).
     Tensor indexer_pages;
+    // Optional per-slot running partial-block key buffer (`idx_tail`), BF16
+    // `[head_dim + 8, kQsaIndexerTailRingTokens, slots]` when provided by the runtime.
+    Tensor indexer_tail;
     Tensor block_table;
     std::int32_t head_dim     = 0;
     std::int32_t num_kv_heads = 0;
@@ -58,6 +62,7 @@ struct PagedKVBatchLayerView {
     Tensor k_scale_pages;
     Tensor v_scale_pages;
     Tensor indexer_pages; // see PagedKVLayerView
+    Tensor indexer_tail;  // see PagedKVLayerView
     Tensor block_tables;
     std::int32_t head_dim     = 0;
     std::int32_t num_kv_heads = 0;

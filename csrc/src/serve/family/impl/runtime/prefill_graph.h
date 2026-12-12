@@ -162,12 +162,13 @@ public:
     }
     [[nodiscard]] void* capture_dflash_sink() const noexcept { return capture_dflash_sink_; }
 
-    // Context-length bands for prefill graphs so short and medium prompts do not inherit
-    // full-kv_capacity QSA tile unrolls. 2048 stays within qsa_selection_is_dense, skipping
-    // QSA select and tile-union completely.
+    // Context-length bands for prefill graphs so short, medium, and long prompts do not inherit
+    // full-kv_capacity QSA indexer scans. 2048 stays within qsa_selection_is_dense, skipping
+    // QSA select completely; 512K and 768K prevent 262K..500K prefills from scanning 1M+ blocks.
     [[nodiscard]] static constexpr std::uint32_t
     prefill_context_band_for(std::uint32_t visible_tokens, std::uint32_t kv_capacity) noexcept {
-        constexpr std::array<std::uint32_t, 4> kBands{2048U, 32768U, 131072U, 262144U};
+        constexpr std::array<std::uint32_t, 7> kBands{
+            2048U, 32768U, 65536U, 131072U, 262144U, 524288U, 786432U};
         for (const std::uint32_t band : kBands) {
             if (band <= kv_capacity && visible_tokens <= band) { return band; }
         }

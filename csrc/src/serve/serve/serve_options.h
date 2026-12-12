@@ -144,6 +144,9 @@ struct ServeOptions {
     // --prefix-cache-host-gb N: page-locked host memory per GPU for conversations the KV pool
     // takes back (EngineOptions::prefix_cache_host_bytes); unset keeps the 512 MiB archive.
     std::optional<std::size_t> prefix_cache_host_bytes;
+    // --prefix-cache-disk-gb N / --prefix-cache-disk-dir DIR: NVMe disk cache tier behind host RAM.
+    std::optional<std::size_t> prefix_cache_disk_bytes;
+    std::string prefix_cache_disk_dir;
     SpeculativeOptions speculative;
     bool enable_vision      = false;
     bool use_cuda_graph     = true;

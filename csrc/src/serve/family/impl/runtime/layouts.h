@@ -112,6 +112,8 @@ struct SequencePlanningInputs {
     const void* pipeline_import_pinned     = nullptr;
     std::uint32_t pipeline_boundary_columns = 0;
     std::optional<std::size_t> prefix_cache_host_bytes; ///< EngineOptions::prefix_cache_host_bytes
+    std::optional<std::size_t> prefix_cache_disk_bytes; ///< EngineOptions::prefix_cache_disk_bytes
+    std::string prefix_cache_disk_dir;                  ///< EngineOptions::prefix_cache_disk_dir
     /// --media-live-mib. Charged against free elastic pages for an image encode, not at startup.
     std::size_t media_live_bytes = 0;
     /// Which weights these are (artifact path, size and modification time): part of the host KV
@@ -173,6 +175,8 @@ struct SequencePlanImpl<SINFER_FAMILY_VARIANT> {
     std::size_t graph_allowance_bytes            = 0;
     std::size_t device_reservation_bytes         = 0;
     std::optional<std::size_t> prefix_cache_host_bytes; ///< EngineOptions::prefix_cache_host_bytes
+    std::optional<std::size_t> prefix_cache_disk_bytes; ///< EngineOptions::prefix_cache_disk_bytes
+    std::string prefix_cache_disk_dir;                  ///< EngineOptions::prefix_cache_disk_dir
     std::uint64_t weights_identity = 0;                 ///< SequencePlanningInputs::weights_identity
     std::size_t media_live_bytes   = 0;                 ///< SequencePlanningInputs::media_live_bytes
 };

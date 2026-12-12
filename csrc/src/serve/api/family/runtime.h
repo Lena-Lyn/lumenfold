@@ -13,8 +13,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace sinfer {
 struct DeviceContext;
@@ -136,6 +138,7 @@ public:
     RequestBasePlan& operator=(const RequestBasePlan&) = delete;
 
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
+    [[nodiscard]] std::span<const std::uint64_t> shared_prefix_page_hashes() const noexcept;
 
 public:
     explicit RequestBasePlan(std::unique_ptr<detail::RequestBasePlanImpl<Variant>> impl) noexcept;
@@ -153,12 +156,25 @@ public:
     RequestPlan& operator=(const RequestPlan&) = delete;
 
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
+    [[nodiscard]] std::span<const std::uint64_t> shared_prefix_page_hashes() const noexcept;
 
 public:
     // Family-private construction/storage seam. This header is repository-internal; exact
     // packages expose only the completed alias and never inspect this pointer.
     explicit RequestPlan(std::unique_ptr<detail::RequestPlanImpl<Variant>> impl) noexcept;
     std::unique_ptr<detail::RequestPlanImpl<Variant>> impl_;
+};
+
+struct InFlightPrefillPrefix {
+    std::uint32_t cursor          = 0;
+    std::uint32_t prompt_tokens   = 0;
+    std::uint32_t shared_capture  = 0;
+    std::uint32_t min_tokens      = 0;
+    std::uint32_t page_tokens     = 0;
+    std::int32_t lora_slot        = -1;
+    std::uint64_t lora_generation = 0;
+    std::span<const TokenId> tokens;
+    std::span<const std::uint64_t> page_hashes;
 };
 
 template <class Variant>
@@ -237,6 +253,14 @@ public:
     /// retained fork borrows them). Admission calls it when a head is short and no retained lane
     /// is left to evict, which is otherwise the only thing that drops them.
     void drop_shared_prefixes() noexcept;
+    [[nodiscard]] bool drop_oldest_shared_prefix() noexcept;
+    [[nodiscard]] std::uint32_t shared_prefix_min_tokens() const noexcept;
+    [[nodiscard]] std::optional<InFlightPrefillPrefix> prefill_prefix_state(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool promote_shared_prefix_capture(std::uint32_t lane, std::uint32_t boundary_tokens,
+                                                     std::uint64_t boundary_hash) noexcept;
+    [[nodiscard]] std::vector<std::span<const TokenId>> non_lane_prefix_tokens();
+    [[nodiscard]] std::size_t shared_prefix_count() const noexcept;
+    [[nodiscard]] bool has_pending_background_offload() const noexcept;
     [[nodiscard]] HostKvStats host_kv_stats() const noexcept;
     TokenScoreDelta logprob_delta(std::uint32_t lane, std::size_t first, std::size_t end, bool prompt) const;
     void cache_logprobs(std::uint32_t lane, const GenerationResult& result);

@@ -1,9 +1,16 @@
 #pragma once
 
 #include "core/pdl.cuh"
+#include "ops/common/memory.cuh"
+#include "ops/common/mma.cuh"
 #include "ops/kernel/sampling_device.cuh"
+#include "ops/linear/w8/w8_small_t_mma.cuh"
 
+#include <cub/block/block_merge_sort.cuh>
+#include <cub/warp/warp_merge_sort.cuh>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <math_constants.h>
 
 #include <climits>
 #include <cmath>
@@ -192,6 +199,7 @@ __global__ void __launch_bounds__(256)
             values_out[at]     = value;
         });
     }
+    __threadfence();
     __syncthreads();
     pdl::trigger_dependents();
 }
@@ -288,7 +296,11 @@ __global__ void __launch_bounds__(256)
         is_last = last ? 1 : 0;
     }
     __syncthreads();
-    if (!is_last) { return; }
+    if (!is_last) {
+        __threadfence();
+        pdl::trigger_dependents();
+        return;
+    }
 
 #pragma unroll
     for (int i = 0; i < MaxK; ++i) {
@@ -323,6 +335,7 @@ __global__ void __launch_bounds__(256)
             values_out[at]     = value;
         });
     }
+    __threadfence();
     __syncthreads();
     pdl::trigger_dependents();
 }
@@ -394,34 +407,80 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                                    const SamplingConfig* __restrict__ sampling,
                                    std::int32_t* __restrict__ draft_dist_ids,
                                    float* __restrict__ draft_dist_probs,
-                                   float* __restrict__ draft_chosen_prob) {
+                                   float* __restrict__ draft_chosen_prob,
+                                   float draw_temp_scale) {
     __shared__ float scores[32];
+    __shared__ float4 lm_lo[128];
+    __shared__ float4 lm_hi[128];
     __shared__ int previous;
     const int lane_index = static_cast<int>(blockIdx.x);
-    const int warp       = static_cast<int>(threadIdx.x) >> 5;
-    const int lane       = static_cast<int>(threadIdx.x) & 31;
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
     const auto clamp     = [vocab](int token) { return token < 0 ? 0 : (token >= vocab ? vocab - 1 : token); };
-    if (threadIdx.x == 0) previous = anchors[lane_index];
+    if (tid == 0) previous = anchors[lane_index];
     __syncthreads();
     const bool use_stochastic = sampling != nullptr && frontiers != nullptr &&
-                                sampling[lane_index].temperature > 0.0F;
+                                sampling[lane_index].temperature > 0.0F && draw_temp_scale > 0.0F;
     const SamplingConfig cfg = sampling != nullptr ? sampling[lane_index] : SamplingConfig{};
     const int base_frontier  = frontiers != nullptr ? frontiers[lane_index] : 0;
+    const bool cache_lm      = (dims & 7) == 0 && dims <= 1024;
+    const int dvec           = dims >> 3;
     for (int position = 0; position < positions; ++position) {
-        const int column         = lane_index * positions + position;
-        const long long col_off  = static_cast<long long>(column) * k;
+        const int column        = lane_index * positions + position;
+        const long long col_off = static_cast<long long>(column) * k;
+        const int before        = clamp(previous);
+        const __nv_bfloat16* left = predecessor + static_cast<long long>(before) * dims;
+        const __nv_bfloat16* mid  = hidden + static_cast<long long>(column) * dims;
+        if (cache_lm) {
+            const auto* l4 = reinterpret_cast<const uint4*>(left);
+            const auto* m4 = reinterpret_cast<const uint4*>(mid);
+            for (int dv = tid; dv < dvec; dv += blockDim.x) {
+                const uint4 lv  = l4[dv];
+                const uint4 mv  = m4[dv];
+                const auto* lp  = reinterpret_cast<const __nv_bfloat162*>(&lv);
+                const auto* mp  = reinterpret_cast<const __nv_bfloat162*>(&mv);
+                const float2 p0 = __bfloat1622float2(lp[0]);
+                const float2 q0 = __bfloat1622float2(mp[0]);
+                const float2 p1 = __bfloat1622float2(lp[1]);
+                const float2 q1 = __bfloat1622float2(mp[1]);
+                const float2 p2 = __bfloat1622float2(lp[2]);
+                const float2 q2 = __bfloat1622float2(mp[2]);
+                const float2 p3 = __bfloat1622float2(lp[3]);
+                const float2 q3 = __bfloat1622float2(mp[3]);
+                lm_lo[dv] = make_float4(p0.x * q0.x, p0.y * q0.y, p1.x * q1.x, p1.y * q1.y);
+                lm_hi[dv] = make_float4(p2.x * q2.x, p2.y * q2.y, p3.x * q3.x, p3.y * q3.y);
+            }
+            __syncthreads();
+        }
         if (warp < k) {
-            const int before    = clamp(previous);
-            const int candidate = clamp(ids[col_off + warp]);
-            const __nv_bfloat16* left  = predecessor + static_cast<long long>(before) * dims;
-            const __nv_bfloat16* mid   = hidden + static_cast<long long>(column) * dims;
+            const int candidate        = clamp(ids[col_off + warp]);
             const __nv_bfloat16* right = successor + static_cast<long long>(candidate) * dims;
-            float sum = 0.0F;
-            if ((dims & 7) == 0) {
+            float sum                  = 0.0F;
+            if (cache_lm) {
+                const auto* r4 = reinterpret_cast<const uint4*>(right);
+                for (int dv = lane; dv < dvec; dv += 32) {
+                    const float4 a0 = lm_lo[dv];
+                    const float4 a1 = lm_hi[dv];
+                    const uint4 rv  = r4[dv];
+                    const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
+                    const float2 r0 = __bfloat1622float2(rp[0]);
+                    const float2 r1 = __bfloat1622float2(rp[1]);
+                    const float2 r2 = __bfloat1622float2(rp[2]);
+                    const float2 r3 = __bfloat1622float2(rp[3]);
+                    sum = fmaf(a0.x, r0.x, sum);
+                    sum = fmaf(a0.y, r0.y, sum);
+                    sum = fmaf(a0.z, r1.x, sum);
+                    sum = fmaf(a0.w, r1.y, sum);
+                    sum = fmaf(a1.x, r2.x, sum);
+                    sum = fmaf(a1.y, r2.y, sum);
+                    sum = fmaf(a1.z, r3.x, sum);
+                    sum = fmaf(a1.w, r3.y, sum);
+                }
+            } else if ((dims & 7) == 0) {
                 const auto* l4 = reinterpret_cast<const uint4*>(left);
                 const auto* m4 = reinterpret_cast<const uint4*>(mid);
                 const auto* r4 = reinterpret_cast<const uint4*>(right);
-                const int dvec = dims >> 3;
                 for (int dv = lane; dv < dvec; dv += 32) {
                     const uint4 lv = l4[dv];
                     const uint4 mv = m4[dv];
@@ -434,8 +493,8 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                         const float2 lf = __bfloat1622float2(lp[i]);
                         const float2 mf = __bfloat1622float2(mp[i]);
                         const float2 rf = __bfloat1622float2(rp[i]);
-                        sum = fmaf(lf.x * mf.x, rf.x, sum);
-                        sum = fmaf(lf.y * mf.y, rf.y, sum);
+                        sum             = fmaf(lf.x * mf.x, rf.x, sum);
+                        sum             = fmaf(lf.y * mf.y, rf.y, sum);
                     }
                 }
             } else {
@@ -445,128 +504,853 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                 }
             }
 #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, offset); }
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            }
             if (lane == 0) scores[warp] = values[col_off + warp] + sum;
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
+        if (warp == 0) {
+            const int cand_id = (lane < k) ? ids[col_off + lane] : -1;
+            const float s_val = (lane < k) ? scores[lane] : -CUDART_INF_F;
             if (!use_stochastic) {
-                int best = 0;
-                for (int j = 1; j < k; ++j) {
-                    if (scores[j] > scores[best]) best = j;
-                }
-                const int token = ids[col_off + best];
-                drafts[column]  = token;
-                previous        = token;
-                if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 0.0F; }
-                if (draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
-                    for (int j = 0; j < k; ++j) {
-                        draft_dist_ids[col_off + j]   = ids[col_off + j];
-                        draft_dist_probs[col_off + j] = 0.0F;
+                if (lane == 0) {
+                    int best = 0;
+                    for (int j = 1; j < k; ++j) {
+                        if (scores[j] > scores[best]) best = j;
                     }
-                }
-            } else {
-                int ord[32];
-                int valid = 0;
-                for (int j = 0; j < k; ++j) {
-                    const float s = scores[j];
-                    const int id  = ids[col_off + j];
-                    if (isfinite(s) && id >= 0) {
-                        ord[valid++] = j;
-                    }
-                }
-                if (valid == 0) {
-                    const int token = ids[col_off];
+                    const int token = ids[col_off + best];
                     drafts[column]  = token;
                     previous        = token;
                     if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 0.0F; }
-                    if (draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
-                        for (int j = 0; j < k; ++j) {
-                            draft_dist_ids[col_off + j]   = ids[col_off + j];
-                            draft_dist_probs[col_off + j] = 0.0F;
-                        }
+                }
+                if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                    draft_dist_ids[col_off + lane]   = cand_id;
+                    draft_dist_probs[col_off + lane] = 0.0F;
+                }
+            } else {
+                const bool valid = (lane < k) && isfinite(s_val) && (cand_id >= 0);
+                float best_s     = valid ? s_val : -CUDART_INF_F;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    best_s = fmaxf(best_s, __shfl_xor_sync(0xffffffffu, best_s, off));
+                }
+                if (!isfinite(best_s)) {
+                    if (lane == 0) {
+                        const int token = ids[col_off];
+                        drafts[column]  = token;
+                        previous        = token;
+                        if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 0.0F; }
                     }
-                } else {
-                    for (int a = 1; a < valid; ++a) {
-                        const int key_j = ord[a];
-                        const float ks  = scores[key_j];
-                        const int kid   = ids[col_off + key_j];
-                        int b           = a - 1;
-                        while (b >= 0) {
-                            const float bs = scores[ord[b]];
-                            const int bid  = ids[col_off + ord[b]];
-                            if (ks > bs || (ks == bs && kid < bid)) {
-                                ord[b + 1] = ord[b];
-                                --b;
-                            } else {
-                                break;
+                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                        draft_dist_ids[col_off + lane]   = cand_id;
+                        draft_dist_probs[col_off + lane] = 0.0F;
+                    }
+                } else if (cfg.top_k == 1) {
+                    const float e = (valid && s_val == best_s) ? 1.0F : 0.0F;
+                    scores[lane]  = e;
+                    __syncwarp();
+                    int chosen = 0;
+                    if (lane == 0) {
+                        int best_id = INT_MAX;
+                        for (int j = 0; j < k; ++j) {
+                            if (scores[j] > 0.0F) {
+                                const int id = ids[col_off + j];
+                                if (id < best_id) {
+                                    best_id = id;
+                                    chosen  = j;
+                                }
                             }
                         }
-                        ord[b + 1] = key_j;
+                        const int token = ids[col_off + chosen];
+                        drafts[column]  = token;
+                        previous        = token;
+                        if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 1.0F; }
                     }
-                    const double max_s = static_cast<double>(scores[ord[0]]);
-                    const double inv_t = 1.0 / static_cast<double>(cfg.temperature);
-                    const int eff_k    = (cfg.top_k > 0 && cfg.top_k < valid) ? cfg.top_k : valid;
-                    double unnorm[32];
-                    double sum_minp = 0.0;
-                    for (int r = 0; r < eff_k; ++r) {
-                        const double e = exp((static_cast<double>(scores[ord[r]]) - max_s) * inv_t);
-                        unnorm[r]      = e;
-                        if (cfg.min_p <= 0.0F || e >= static_cast<double>(cfg.min_p) * unnorm[0]) {
-                            sum_minp += e;
-                        }
+                    chosen = __shfl_sync(0xffffffffu, chosen, 0);
+                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                        draft_dist_ids[col_off + lane]   = cand_id;
+                        draft_dist_probs[col_off + lane] = (lane == chosen) ? 1.0F : 0.0F;
                     }
-                    const double minp_floor =
-                        (cfg.min_p > 0.0F) ? static_cast<double>(cfg.min_p) * unnorm[0] : -1.0;
-                    const bool top_p_active = (cfg.top_p > 0.0F && cfg.top_p < 1.0F);
-                    const double top_p_goal = static_cast<double>(cfg.top_p) * sum_minp;
-                    double cum              = 0.0;
-                    int support             = 0;
-                    for (int r = 0; r < eff_k; ++r) {
-                        if (minp_floor >= 0.0 && unnorm[r] < minp_floor) { break; }
-                        cum += unnorm[r];
-                        support = r + 1;
-                        if (top_p_active && cum >= top_p_goal) { break; }
+                } else {
+                    // Untruncated cooled softmax across valid shortlist/selector candidates (adapted
+                    // from basalt dense_ops.cu candidate_pick, MIT): avoids top_p/min_p pruning at
+                    // cooled draft temperature and eliminates serial FP64 exp stalls on SM120.
+                    const float inv_t =
+                        1.0F / (cfg.temperature * draw_temp_scale);
+                    const float e =
+                        valid ? ((s_val == best_s) ? 1.0F : expf((s_val - best_s) * inv_t)) : 0.0F;
+                    float zt = e;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        zt += __shfl_xor_sync(0xffffffffu, zt, off);
                     }
-                    if (support < 1) { support = 1; }
-                    double ssum = 0.0;
-                    for (int r = 0; r < support; ++r) { ssum += unnorm[r]; }
-                    const double inv_sum = ssum > 0.0 ? (1.0 / ssum) : 0.0;
-                    float q_probs[32];
-                    for (int j = 0; j < k; ++j) { q_probs[j] = 0.0F; }
-                    for (int r = 0; r < support; ++r) {
-                        q_probs[ord[r]] = static_cast<float>(unnorm[r] * inv_sum);
+                    const float qp = (zt > 0.0F) ? (e / zt) : ((lane == 0) ? 1.0F : 0.0F);
+                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                        draft_dist_ids[col_off + lane]   = cand_id;
+                        draft_dist_probs[col_off + lane] = qp;
                     }
-                    if (!(q_probs[ord[0]] > 0.0F)) { q_probs[ord[0]] = 1.0F; }
-                    const float u =
-                        sampling_uniform(cfg.seed, base_frontier + position + 1, kDFlashSamplePurposeDraft, 0u);
-                    float acc  = 0.0F;
-                    int chosen = ord[0];
-                    for (int r = 0; r < support; ++r) {
-                        const int cand = ord[r];
-                        const float p  = q_probs[cand];
-                        if (p > 0.0F) { chosen = cand; }
-                        acc += p;
-                        if (u < acc && p > 0.0F) {
-                            chosen = cand;
-                            break;
-                        }
-                    }
-                    const int token = ids[col_off + chosen];
-                    drafts[column]  = token;
-                    previous        = token;
-                    if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = q_probs[chosen]; }
-                    if (draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                    scores[lane] = e;
+                    __syncwarp();
+                    if (lane == 0) {
+                        const float u =
+                            sampling_uniform(cfg.seed, base_frontier + position + 1,
+                                             kDFlashSamplePurposeDraft, 0u) *
+                            zt;
+                        float acc   = 0.0F;
+                        int chosen  = 0;
+                        bool found  = false;
                         for (int j = 0; j < k; ++j) {
-                            draft_dist_ids[col_off + j]   = ids[col_off + j];
-                            draft_dist_probs[col_off + j] = q_probs[j];
+                            const float ej = scores[j];
+                            if (ej > 0.0F) {
+                                if (!found) { chosen = j; }
+                                acc += ej;
+                                if (!found && u < acc) {
+                                    chosen = j;
+                                    found  = true;
+                                    break;
+                                }
+                            }
+                        }
+                        const int token = ids[col_off + chosen];
+                        drafts[column]  = token;
+                        previous        = token;
+                        if (draft_chosen_prob != nullptr) {
+                            const float ce = scores[chosen];
+                            draft_chosen_prob[column] = (zt > 0.0F) ? (ce / zt) : 1.0F;
                         }
                     }
                 }
             }
         }
-        __syncthreads();
+        if (position + 1 < positions) { __syncthreads(); }
     }
 }
+
+__global__ void dflash_prepare_commit_kernel(
+    const uint4* __restrict__ source, const std::int32_t* __restrict__ lanes,
+    const std::int32_t* __restrict__ frontiers, const std::int32_t* __restrict__ valid_columns,
+    uint4* __restrict__ destination, std::int32_t* __restrict__ positions,
+    std::int32_t* __restrict__ counts, std::int32_t vectors_per_column, std::int32_t width,
+    std::int64_t source_column_stride, std::int64_t source_lane_stride) {
+    const std::int32_t column = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t batch  = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t raw    = valid_columns[batch];
+    const std::int32_t count  = raw < 0 ? 0 : (raw > width ? width : raw);
+    const bool live           = column < count;
+    const std::int64_t source_base = static_cast<std::int64_t>(lanes[batch]) * source_lane_stride +
+                                     static_cast<std::int64_t>(column) * source_column_stride;
+    const std::int64_t destination_base =
+        (static_cast<std::int64_t>(batch) * width + column) * vectors_per_column;
+    const uint4 zero{};
+    for (std::int32_t vector = static_cast<std::int32_t>(threadIdx.x); vector < vectors_per_column;
+         vector += static_cast<std::int32_t>(blockDim.x)) {
+        destination[destination_base + vector] = live ? source[source_base + vector] : zero;
+    }
+    if (threadIdx.x == 0) {
+        const std::int32_t clamped = live ? column : (count > 0 ? count - 1 : 0);
+        positions[column + width * batch] = frontiers[batch] + clamped;
+        if (column == 0) { counts[batch] = count; }
+    }
+}
+
+__global__ void dflash_clamp_committed_counts_kernel(const std::int32_t* __restrict__ raw_counts,
+                                                     const std::int32_t* __restrict__ accepted_drafts,
+                                                     std::int32_t* __restrict__ committed_counts,
+                                                     std::int32_t batch) {
+    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= batch) { return; }
+    const std::int32_t accepted = accepted_drafts[row] < 0 ? 0 : accepted_drafts[row];
+    const std::int32_t raw      = raw_counts[row] < 0 ? 0 : raw_counts[row];
+    const std::int32_t want     = accepted + 1;
+    committed_counts[row]       = want < raw ? want : raw;
+}
+
+__global__ void __launch_bounds__(256) dflash_shortlist_append_kernel(
+    const std::int32_t* __restrict__ tokens, const std::int32_t* __restrict__ counts,
+    std::int32_t row_stride, std::int32_t batch_or_count, bool use_counts,
+    const std::uint32_t* __restrict__ base_bits, std::int32_t token_domain,
+    std::int32_t* __restrict__ ring, std::int32_t ring_cap, std::uint32_t* __restrict__ cursor) {
+    if (ring_cap <= 0 || ring_cap > 1024) { return; }
+    __shared__ std::int32_t s_ring[1024];
+    __shared__ std::uint32_t s_cur;
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < 1024; i += 256) {
+        s_ring[i] = (i < ring_cap) ? ring[i] : -1;
+    }
+    if (tid == 0) { s_cur = *cursor; }
+    __syncthreads();
+
+    const auto push_one = [&](std::int32_t tok) {
+        if (tok < 0 || tok >= token_domain) { return; }
+        if (((__ldg(&base_bits[tok >> 5]) >> (tok & 31)) & 1U) != 0U) { return; }
+        bool found = false;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (s_ring[k * 256 + tid] == tok) { found = true; }
+        }
+        if (__syncthreads_or(found) == 0) {
+            const std::uint32_t slot = s_cur % static_cast<std::uint32_t>(ring_cap);
+            if (tid == 0) {
+                s_ring[slot] = tok;
+                ring[slot]   = tok;
+                ++s_cur;
+            }
+            __syncthreads();
+        }
+    };
+
+    if (use_counts) {
+        for (std::int32_t r = 0; r < batch_or_count; ++r) {
+            const std::int32_t cnt = counts != nullptr ? counts[r] : 0;
+            const std::int32_t lim = cnt < row_stride ? cnt : row_stride;
+            for (std::int32_t c = 0; c < lim; ++c) {
+                push_one(tokens[static_cast<std::int64_t>(r) * row_stride + c]);
+            }
+        }
+    } else {
+        for (std::int32_t i = 0; i < batch_or_count; ++i) {
+            push_one(tokens[i]);
+        }
+    }
+    if (tid == 0) { *cursor = s_cur; }
+}
+
+// Fused W8G32 RowSplit linear + top-k draft head (adapted from basalt src/kernels/cuda/head_topk.cu,
+// MIT, which builds on NInfer's fp8_mma_linear_topk_kernel / grouped_ksplit_topk_kernel / merge, Apache-2.0).
+// Decodes int8 weights with group-32 FP16 scales to BF16 via w8_small_t_bf16_pair_from_s8, then
+// accumulates exact FP32 m16n8k16 MMA and reduces top-K without materializing [vocab, cols] logits.
+namespace head_topk {
+
+inline constexpr int kRowsPerProducer   = 64;
+inline constexpr int kMaxChunk          = 128;
+inline constexpr int kMergeThreads      = 256;
+inline constexpr int kMergeItems        = 2;
+inline constexpr int kSlicedRows        = 128;
+inline constexpr int kSlicedTileRows    = 16;
+inline constexpr int kSlicedWarps       = 8;
+inline constexpr int kSlicedTileK       = 64;
+inline constexpr int kSlicedBlockK      = kSlicedWarps * kSlicedTileK;
+inline constexpr int kSlicedMaxColumns  = 24;
+
+template <int MaxK>
+inline constexpr int kMergeFanIn = (MaxK <= 16) ? 32 : 16;
+
+struct Greater {
+    __device__ __forceinline__ bool operator()(std::uint64_t l, std::uint64_t r) const {
+        return l > r;
+    }
+};
+
+__device__ __forceinline__ int swizzle_xor_64(int row, int col) {
+    return col ^ ((row & 7) << 3);
+}
+
+__device__ __forceinline__ std::uint32_t ordered_score_bits(float v) {
+    if (isnan(v)) { v = -CUDART_INF_F; }
+    if (v == 0.0F) { v = 0.0F; }
+    const std::uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000U) != 0U ? ~b : (b ^ 0x80000000U);
+}
+
+__device__ __forceinline__ std::uint64_t order_key(float v, std::int32_t id) {
+    return (static_cast<std::uint64_t>(ordered_score_bits(v)) << 32) |
+           static_cast<std::uint32_t>(0xffffffffU - static_cast<std::uint32_t>(id));
+}
+
+__device__ __forceinline__ float score_of(std::uint64_t key) {
+    const std::uint32_t o = static_cast<std::uint32_t>(key >> 32);
+    return __uint_as_float((o & 0x80000000U) != 0U ? (o ^ 0x80000000U) : ~o);
+}
+
+__device__ __forceinline__ std::int32_t id_of(std::uint64_t key) {
+    return key == 0ULL ? -1
+                       : static_cast<std::int32_t>(0xffffffffU - static_cast<std::uint32_t>(key));
+}
+
+__device__ __forceinline__ int head_row(const std::int32_t* __restrict__ ids, int pos,
+                                        int valid_rows) {
+    if (pos >= valid_rows) { return -1; }
+    return ids != nullptr ? ids[pos] : pos;
+}
+
+using WarpSort  = cub::WarpMergeSort<std::uint64_t, 2, 32>;
+using MergeSort = cub::BlockMergeSort<std::uint64_t, kMergeThreads, kMergeItems>;
+
+template <int TileColumns, int kBlockK>
+struct Schedule {
+    static constexpr int kColumnWarps = TileColumns == 120 ? 3 : TileColumns <= 48 ? TileColumns / 8 : 2;
+    static constexpr int kWarps       = 4 * kColumnWarps;
+    static constexpr int kThreads     = kWarps * 32;
+};
+
+template <int TileColumns, int kBlockK>
+struct alignas(16) MmaMainloop {
+    __nv_bfloat16 weights[kRowsPerProducer][kBlockK];
+    __nv_bfloat16 activations[TileColumns][kBlockK];
+    std::uint8_t codes[kRowsPerProducer][kBlockK];
+};
+
+template <int TileColumns, int kBlockK>
+struct MmaReduction {
+    float scores[TileColumns][kRowsPerProducer];
+    typename WarpSort::TempStorage sort[Schedule<TileColumns, kBlockK>::kWarps];
+};
+
+template <int TileColumns, int kBlockK>
+struct alignas(16) MmaShared {
+    std::int32_t row_ids_cache[kRowsPerProducer];
+    union alignas(16) Payload {
+        MmaMainloop<TileColumns, kBlockK> mainloop;
+        MmaReduction<TileColumns, kBlockK> reduction;
+    } payload;
+};
+
+template <int TileColumns, int kBlockK, int MaxK>
+__global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void dflash_head_topk_mma_kernel(
+    const __nv_bfloat16* __restrict__ hidden, int first_col, int hidden_dim,
+    const std::uint8_t* __restrict__ weight_codes, const __half* __restrict__ scales, int padded_k,
+    const std::int32_t* __restrict__ row_ids, int valid_rows, int req_k,
+    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
+    const int kKTiles                  = hidden_dim / kBlockK;
+    constexpr int kBlockRows           = kRowsPerProducer;
+    constexpr int kSortItems           = 2;
+    constexpr int kWarps               = Schedule<TileColumns, kBlockK>::kWarps;
+    constexpr int kThreads             = Schedule<TileColumns, kBlockK>::kThreads;
+    constexpr int kColumnWarps         = Schedule<TileColumns, kBlockK>::kColumnWarps;
+    constexpr int kWarpColumns         = TileColumns / kColumnWarps;
+    constexpr int kTokenMmas           = kWarpColumns / 8;
+    static_assert(TileColumns % 8 == 0 && TileColumns <= 128 && (kBlockK % 64) == 0);
+    extern __shared__ __align__(16) unsigned char shared_bytes[];
+    auto& shared         = *reinterpret_cast<MmaShared<TileColumns, kBlockK>*>(shared_bytes);
+    auto& mainloop       = shared.payload.mainloop;
+    const int producer   = static_cast<int>(blockIdx.x);
+    const int col_begin  = static_cast<int>(blockIdx.y) * TileColumns;
+    const int live_cols  = min(TileColumns, columns - col_begin);
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int warp_row   = warp / kColumnWarps;
+    const int warp_col   = warp - warp_row * kColumnWarps;
+    const int gid        = lane >> 2;
+    const int lid        = lane & 3;
+    const int a_matrix   = lane >> 3;
+    const int a_rowoff   = (lane & 7) + ((a_matrix & 1) << 3);
+    const int a_coloff   = (a_matrix >> 1) << 3;
+    const int b_row      = lane & 7;
+    const int b_coloff   = ((lane >> 3) & 1) << 3;
+    const int row_begin  = producer * kBlockRows;
+    const int n_scale_groups = padded_k >> 5;
+
+    if (tid < kBlockRows) {
+        shared.row_ids_cache[tid] = head_row(row_ids, row_begin + tid, valid_rows);
+    }
+    __syncthreads();
+
+    {
+        float accumulators[kTokenMmas][4] = {};
+
+        const auto stage_activation = [&](int k_tile) {
+            const int k_begin    = k_tile * kBlockK;
+            constexpr int kItems = TileColumns * (kBlockK / 8);
+            for (int item = tid; item < kItems; item += kThreads) {
+                const int column  = item / (kBlockK / 8);
+                const int k8      = item - column * (kBlockK / 8);
+                auto* destination = &mainloop.activations[column][swizzle_xor_64(column, k8 * 8)];
+                const int src_col = first_col + col_begin + (column < live_cols ? column : 0);
+                cp_async_zfill<16, Cache::ca>(
+                    destination,
+                    hidden + static_cast<std::int64_t>(src_col) * hidden_dim + k_begin + k8 * 8,
+                    column < live_cols ? 16 : 0);
+            }
+        };
+        const auto stage_codes = [&](int k_tile) {
+            const int k_begin     = k_tile * kBlockK;
+            constexpr int kChunks = kBlockRows * (kBlockK / 16);
+            for (int item = tid; item < kChunks; item += kThreads) {
+                const int local_row = item / (kBlockK / 16);
+                const int chunk     = item - local_row * (kBlockK / 16);
+                const int row       = max(shared.row_ids_cache[local_row], 0);
+                cp_async<16, Cache::cg>(&mainloop.codes[local_row][chunk * 16],
+                                        weight_codes + static_cast<std::int64_t>(row) * padded_k +
+                                            k_begin + chunk * 16);
+            }
+        };
+        const auto decode_codes = [&](int k_tile) {
+            const int k_begin         = k_tile * kBlockK;
+            constexpr int kChunksRow  = kBlockK / 8;
+            for (int item = tid; item < kBlockRows * kChunksRow; item += kThreads) {
+                const int local_row = item / kChunksRow;
+                const int chunk     = item - local_row * kChunksRow;
+                const int col       = chunk * 8;
+                const int row       = shared.row_ids_cache[local_row];
+                const uint2 packed  = *reinterpret_cast<const uint2*>(&mainloop.codes[local_row][col]);
+                uint4 decoded{0U, 0U, 0U, 0U};
+                if (row >= 0) {
+                    const int g = (k_begin + col) >> 5;
+                    const float sc = __half2float(
+                        __ldg(&scales[static_cast<std::int64_t>(row) * n_scale_groups + g]));
+                    decoded.x = detail::w8_small_t_bf16_pair_from_s8(packed.x & 0xffffU, sc);
+                    decoded.y = detail::w8_small_t_bf16_pair_from_s8(packed.x >> 16, sc);
+                    decoded.z = detail::w8_small_t_bf16_pair_from_s8(packed.y & 0xffffU, sc);
+                    decoded.w = detail::w8_small_t_bf16_pair_from_s8(packed.y >> 16, sc);
+                }
+                *reinterpret_cast<uint4*>(&mainloop.weights[local_row][swizzle_xor_64(local_row, col)]) =
+                    decoded;
+            }
+        };
+
+        stage_codes(0);
+        pdl::wait_for_dependencies();
+        stage_activation(0);
+        cp_commit();
+
+#pragma unroll 1
+        for (int k_tile = 0; k_tile < kKTiles; ++k_tile) {
+            cp_wait<0>();
+            __syncthreads();
+            decode_codes(k_tile);
+            __syncthreads();
+
+            const int next = k_tile + 1;
+            if (next < kKTiles) {
+                stage_codes(next);
+                cp_commit();
+            }
+
+            const auto load_fragments = [&](int k_step, unsigned (&a)[4],
+                                            unsigned (&b)[kTokenMmas][2]) {
+                const int weight_row = warp_row * 16 + a_rowoff;
+                const int weight_col = k_step * 16 + a_coloff;
+                ldmatrix_x4(a[0], a[1], a[2], a[3],
+                            smem_addr(&mainloop.weights[weight_row]
+                                                       [swizzle_xor_64(weight_row, weight_col)]));
+#pragma unroll
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                    const int activation_row = warp_col * kWarpColumns + token_mma * 8 + b_row;
+                    const int activation_col = k_step * 16 + b_coloff;
+                    ldmatrix_x2(
+                        b[token_mma][0], b[token_mma][1],
+                        smem_addr(&mainloop.activations[activation_row]
+                                                       [swizzle_xor_64(activation_row,
+                                                                       activation_col)]));
+                }
+            };
+
+            unsigned a_fragments[2][4];
+            unsigned b_fragments[2][kTokenMmas][2];
+            load_fragments(0, a_fragments[0], b_fragments[0]);
+#pragma unroll
+            for (int k_step = 0; k_step < kBlockK / 16; ++k_step) {
+                const int slot = k_step & 1;
+                if (k_step + 1 < kBlockK / 16) {
+                    load_fragments(k_step + 1, a_fragments[slot ^ 1], b_fragments[slot ^ 1]);
+                }
+#pragma unroll
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                    mma_bf16(accumulators[token_mma][0], accumulators[token_mma][1],
+                             accumulators[token_mma][2], accumulators[token_mma][3],
+                             a_fragments[slot][0], a_fragments[slot][1], a_fragments[slot][2],
+                             a_fragments[slot][3], b_fragments[slot][token_mma][0],
+                             b_fragments[slot][token_mma][1]);
+                }
+            }
+
+            if (next < kKTiles) {
+                __syncthreads();
+                stage_activation(next);
+                cp_commit();
+            }
+        }
+
+        __syncthreads();
+        auto& scores         = shared.payload.reduction.scores;
+        const int local_row0 = warp_row * 16 + gid;
+        const int local_row1 = local_row0 + 8;
+#pragma unroll
+        for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+            const int column0               = warp_col * kWarpColumns + token_mma * 8 + 2 * lid;
+            scores[column0][local_row0]     = accumulators[token_mma][0];
+            scores[column0][local_row1]     = accumulators[token_mma][2];
+            scores[column0 + 1][local_row0] = accumulators[token_mma][1];
+            scores[column0 + 1][local_row1] = accumulators[token_mma][3];
+        }
+    }
+    __syncthreads();
+
+    const int reducer_warp = tid >> 5;
+    const int reducer_lane = tid & 31;
+    for (int column = reducer_warp; column < live_cols; column += kWarps) {
+        std::uint64_t keys[kSortItems] = {};
+#pragma unroll
+        for (int item = 0; item < kSortItems; ++item) {
+            const int local_row = reducer_lane * kSortItems + item;
+            const int head      = shared.row_ids_cache[local_row];
+            if (head >= 0) {
+                keys[item] = order_key(shared.payload.reduction.scores[column][local_row], head);
+            }
+        }
+        WarpSort(shared.payload.reduction.sort[reducer_warp]).Sort(keys, Greater{});
+#pragma unroll
+        for (int item = 0; item < kSortItems; ++item) {
+            const int rank = reducer_lane * kSortItems + item;
+            if (rank < MaxK) {
+                partial_keys[(static_cast<std::int64_t>(col_begin + column) * producer_groups +
+                              producer) *
+                                 MaxK +
+                             rank] = (rank < req_k) ? keys[item] : 0ULL;
+            }
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+template <int Capacity, int MaxK>
+__global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_kernel(
+    const __nv_bfloat16* __restrict__ hidden, int first_col, int hidden_dim,
+    const std::uint8_t* __restrict__ weight_codes, const __half* __restrict__ scales, int padded_k,
+    const std::int32_t* __restrict__ row_ids, int valid_rows, int req_k,
+    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
+    constexpr int kTileK           = kSlicedTileK;
+    constexpr int kWarps           = kSlicedWarps;
+    constexpr int kRows            = kSlicedTileRows;
+    constexpr int kBlockK          = kSlicedBlockK;
+    constexpr int kTileCols        = Capacity;
+    constexpr int kTokenMmas       = kTileCols / 8;
+    constexpr int kRowTiles        = kSlicedRows / kRows;
+    constexpr int kRowsPerLoader   = kRows / kWarps;
+    constexpr int kCodeStages      = (Capacity <= 16 || MaxK <= 16) ? 2 : 1;
+    constexpr int kActStages       = (Capacity <= 8 && kCodeStages == 2) ? 2 : 1;
+    const int kGroups              = hidden_dim / kBlockK;
+    const int n_scale_groups       = padded_k >> 5;
+    static_assert((Capacity % 8) == 0);
+    using PairSort = cub::WarpMergeSort<std::uint64_t, MaxK <= 16 ? 1 : 2, 32>;
+
+    union SharedStorage {
+        struct {
+            std::uint8_t codes[kCodeStages][kRows][kBlockK];
+            __nv_bfloat16 activations[kActStages][kWarps][kTileCols * kTileK];
+        } staging;
+        float partial[kWarps * kTokenMmas * 32 * 4];
+    };
+    struct TopK {
+        std::int32_t row_ids_cache[kRows];
+        std::uint64_t top_keys[Capacity][MaxK];
+        typename PairSort::TempStorage sort[kWarps];
+    };
+    __shared__ __align__(16) SharedStorage shared;
+    __shared__ TopK topk;
+    auto& code_shared = shared.staging.codes;
+    auto& x_shared    = shared.staging.activations;
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, lid = lane & 3;
+    const int b_row = lane & 7, b_k_offset = ((lane >> 3) & 1) << 3, warp_k0 = warp * kTileK;
+
+    for (int p = tid; p < Capacity * MaxK; p += blockDim.x) {
+        topk.top_keys[p / MaxK][p % MaxK] = 0ULL;
+    }
+    __syncthreads();
+
+    for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
+        const int row_begin = static_cast<int>(blockIdx.x) * kSlicedRows + row_tile * kRows;
+        if (row_begin >= valid_rows) { break; }
+        if (tid < kRows) {
+            topk.row_ids_cache[tid] = head_row(row_ids, row_begin + tid, valid_rows);
+        }
+        __syncthreads();
+
+        const auto stage_activation = [&](int group_k0, int stage) {
+            constexpr int kItems = Capacity * (kTileK / 8);
+            for (int item = lane; item < kItems; item += 32) {
+                const int column  = item / (kTileK / 8);
+                const int k8      = item - column * (kTileK / 8);
+                const int src_col = first_col + (column < columns ? column : 0);
+                cp_async_zfill<16, Cache::ca>(
+                    &x_shared[stage][warp][column * kTileK + swizzle_xor_64(column, k8 * 8)],
+                    hidden + static_cast<std::int64_t>(src_col) * hidden_dim + group_k0 +
+                        warp * kTileK + k8 * 8,
+                    column < columns ? 16 : 0);
+            }
+        };
+        const auto stage_codes = [&](int group_k0, int stage) {
+#pragma unroll
+            for (int row_item = 0; row_item < kRowsPerLoader; ++row_item) {
+                const int local_row = warp * kRowsPerLoader + row_item;
+                const int row       = max(topk.row_ids_cache[local_row], 0);
+                for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
+                    const int swizzled_chunk = chunk ^ (local_row & 7);
+                    cp_async<16, Cache::cg>(
+                        &code_shared[stage][local_row][swizzled_chunk * 16],
+                        weight_codes + static_cast<std::int64_t>(row) * padded_k + group_k0 +
+                            chunk * 16);
+                }
+            }
+        };
+        float accumulators[kTokenMmas][4] = {};
+        stage_codes(0, 0);
+        if (row_tile == 0) { pdl::wait_for_dependencies(); }
+        stage_activation(0, 0);
+        cp_commit();
+        if constexpr (kActStages == 2) {
+            if (kGroups > 1) {
+                stage_codes(kBlockK, 1);
+                stage_activation(kBlockK, 1);
+                cp_commit();
+                cp_wait<1>();
+            } else {
+                cp_wait<0>();
+            }
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+
+        const int row_top       = topk.row_ids_cache[gid];
+        const int row_bot       = topk.row_ids_cache[gid + 8];
+        const bool packed_scale = ((reinterpret_cast<std::uintptr_t>(scales) & 3U) == 0U) &&
+                                  ((n_scale_groups & 1) == 0);
+#pragma unroll 1
+        for (int group_index = 0; group_index < kGroups; ++group_index) {
+            const int buf     = kCodeStages == 2 ? (group_index & 1) : 0;
+            const int act_buf = kActStages == 2 ? (group_index & 1) : 0;
+            if constexpr (kActStages == 1) {
+                if (kCodeStages == 2 && group_index + 1 < kGroups) {
+                    stage_codes((group_index + 1) * kBlockK, buf ^ 1);
+                    cp_commit();
+                }
+            }
+            const int g_base = (group_index * kBlockK + warp_k0) >> 5;
+            float sc_top_0 = 0.0F, sc_top_1 = 0.0F;
+            float sc_bot_0 = 0.0F, sc_bot_1 = 0.0F;
+            if (packed_scale) {
+                if (row_top >= 0) {
+                    const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
+                        &scales[static_cast<std::int64_t>(row_top) * n_scale_groups + g_base]));
+                    sc_top_0 = __half2float(__ushort_as_half(raw & 0xffffU));
+                    sc_top_1 = __half2float(__ushort_as_half(raw >> 16));
+                }
+                if (row_bot >= 0) {
+                    const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
+                        &scales[static_cast<std::int64_t>(row_bot) * n_scale_groups + g_base]));
+                    sc_bot_0 = __half2float(__ushort_as_half(raw & 0xffffU));
+                    sc_bot_1 = __half2float(__ushort_as_half(raw >> 16));
+                }
+            } else {
+                if (row_top >= 0) {
+                    sc_top_0 = __half2float(__ldg(
+                        &scales[static_cast<std::int64_t>(row_top) * n_scale_groups + g_base]));
+                    sc_top_1 = __half2float(__ldg(&scales[static_cast<std::int64_t>(row_top) *
+                                                              n_scale_groups +
+                                                          g_base + 1]));
+                }
+                if (row_bot >= 0) {
+                    sc_bot_0 = __half2float(__ldg(
+                        &scales[static_cast<std::int64_t>(row_bot) * n_scale_groups + g_base]));
+                    sc_bot_1 = __half2float(__ldg(&scales[static_cast<std::int64_t>(row_bot) *
+                                                              n_scale_groups +
+                                                          g_base + 1]));
+                }
+            }
+#pragma unroll
+            for (int k_step = 0; k_step < kTileK / 16; ++k_step) {
+                const int code_col   = k_step * 16 + lid * 2;
+                const auto load_pair = [&](int local_row, int col) {
+                    const int chunk  = (warp_k0 + col) >> 4;
+                    const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
+                    return static_cast<unsigned>(
+                        *reinterpret_cast<const std::uint16_t*>(&code_shared[buf][local_row][offset]));
+                };
+                const float sc_top = (k_step < 2) ? sc_top_0 : sc_top_1;
+                const float sc_bot = (k_step < 2) ? sc_bot_0 : sc_bot_1;
+                const unsigned a0  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col), sc_top);
+                const unsigned a1  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col), sc_bot);
+                const unsigned a2  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col + 8), sc_top);
+                const unsigned a3  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col + 8), sc_bot);
+#pragma unroll
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                    unsigned b0, b1;
+                    const int row = token_mma * 8 + b_row;
+                    ldmatrix_x2(
+                        b0, b1,
+                        smem_addr(&x_shared[act_buf][warp][row * kTileK +
+                                                           swizzle_xor_64(row, k_step * 16 + b_k_offset)]));
+                    mma_bf16(accumulators[token_mma][0], accumulators[token_mma][1],
+                             accumulators[token_mma][2], accumulators[token_mma][3], a0, a1, a2,
+                             a3, b0, b1);
+                }
+            }
+            if (group_index + 1 < kGroups) {
+                if constexpr (kActStages == 2) {
+                    if (group_index + 2 < kGroups) {
+                        __syncthreads();
+                        const int preload_k0 = (group_index + 2) * kBlockK;
+                        stage_codes(preload_k0, buf);
+                        stage_activation(preload_k0, act_buf);
+                        cp_commit();
+                        cp_wait<1>();
+                        __syncthreads();
+                    } else {
+                        cp_wait<0>();
+                        __syncthreads();
+                    }
+                } else {
+                    __syncthreads();
+                    const int next_k0 = (group_index + 1) * kBlockK;
+                    if constexpr (kCodeStages == 1) { stage_codes(next_k0, 0); }
+                    stage_activation(next_k0, 0);
+                    cp_commit();
+                    cp_wait<0>();
+                    __syncthreads();
+                }
+            }
+        }
+        __syncthreads();
+        float* partial = shared.partial;
+        if (warp != 0) {
+#pragma unroll
+            for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                *reinterpret_cast<float4*>(
+                    partial + ((warp * kTokenMmas + token_mma) * 32 + lane) * 4) =
+                    make_float4(accumulators[token_mma][0], accumulators[token_mma][1],
+                                accumulators[token_mma][2], accumulators[token_mma][3]);
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+#pragma unroll
+            for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                float4 sum = make_float4(accumulators[token_mma][0], accumulators[token_mma][1],
+                                         accumulators[token_mma][2], accumulators[token_mma][3]);
+#pragma unroll
+                for (int split = 1; split < kWarps; ++split) {
+                    const float4 value = *reinterpret_cast<const float4*>(
+                        partial + ((split * kTokenMmas + token_mma) * 32 + lane) * 4);
+                    sum.x += value.x;
+                    sum.y += value.y;
+                    sum.z += value.z;
+                    sum.w += value.w;
+                }
+                const int column0 = token_mma * 8 + 2 * lid;
+                if (column0 < Capacity) {
+                    partial[gid * kTileCols + column0]       = sum.x;
+                    partial[(gid + 8) * kTileCols + column0] = sum.z;
+                }
+                if (column0 + 1 < Capacity) {
+                    partial[gid * kTileCols + column0 + 1]       = sum.y;
+                    partial[(gid + 8) * kTileCols + column0 + 1] = sum.w;
+                }
+            }
+        }
+        __syncthreads();
+        for (int column = warp; column < columns; column += kWarps) {
+            if constexpr (MaxK <= 16) {
+                std::uint64_t key[1] = {0ULL};
+                if (lane < kRows) {
+                    const int head = topk.row_ids_cache[lane];
+                    if (head >= 0) { key[0] = order_key(partial[lane * kTileCols + column], head); }
+                } else {
+                    key[0] = topk.top_keys[column][lane - kRows];
+                }
+                PairSort(topk.sort[warp]).Sort(key, Greater{});
+                if (lane < MaxK) { topk.top_keys[column][lane] = (lane < req_k) ? key[0] : 0ULL; }
+            } else {
+                std::uint64_t key[2] = {0ULL, topk.top_keys[column][lane]};
+                if (lane < kRows) {
+                    const int head = topk.row_ids_cache[lane];
+                    if (head >= 0) { key[0] = order_key(partial[lane * kTileCols + column], head); }
+                }
+                PairSort(topk.sort[warp]).Sort(key, Greater{});
+                if (lane < 16) {
+                    const int r0               = lane * 2;
+                    const int r1               = r0 + 1;
+                    topk.top_keys[column][r0]  = (r0 < req_k) ? key[0] : 0ULL;
+                    topk.top_keys[column][r1]  = (r1 < req_k) ? key[1] : 0ULL;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int p = tid; p < columns * MaxK; p += blockDim.x) {
+        const int column = p / MaxK, rank = p - column * MaxK;
+        partial_keys[(static_cast<std::int64_t>(column) * producer_groups + blockIdx.x) * MaxK +
+                     rank] = topk.top_keys[column][rank];
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+template <int MaxK>
+__global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_reduce_kernel(
+    const std::uint64_t* __restrict__ input_keys, std::uint64_t* __restrict__ output_keys,
+    int input_groups, int output_groups) {
+    constexpr int FanIn = kMergeFanIn<MaxK>;
+    const int output_group = static_cast<int>(blockIdx.x);
+    const int column       = static_cast<int>(blockIdx.y);
+    const int tid          = static_cast<int>(threadIdx.x);
+    __shared__ typename MergeSort::TempStorage sort_storage;
+    std::uint64_t keys[kMergeItems];
+    pdl::wait_for_dependencies();
+#pragma unroll
+    for (int item = 0; item < kMergeItems; ++item) {
+        const int p             = tid * kMergeItems + item;
+        const int local_partial = p / MaxK;
+        const int rank          = p - local_partial * MaxK;
+        const int input_group   = output_group * FanIn + local_partial;
+        keys[item]              = (local_partial < FanIn && input_group < input_groups)
+                                      ? input_keys[(static_cast<std::int64_t>(column) * input_groups +
+                                                    input_group) *
+                                                       MaxK +
+                                                   rank]
+                                      : 0ULL;
+    }
+    MergeSort(sort_storage).Sort(keys, Greater{});
+#pragma unroll
+    for (int item = 0; item < kMergeItems; ++item) {
+        const int rank = tid * kMergeItems + item;
+        if (rank < MaxK) {
+            output_keys[(static_cast<std::int64_t>(column) * output_groups + output_group) * MaxK +
+                        rank] = keys[item];
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+template <int MaxK>
+__global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_final_kernel(
+    const std::uint64_t* __restrict__ input, int input_groups, int first_col, int req_k,
+    std::int32_t* __restrict__ ids_out, float* __restrict__ values_out) {
+    __shared__ typename MergeSort::TempStorage storage;
+    const int column = static_cast<int>(blockIdx.x);
+    std::uint64_t keys[kMergeItems];
+    pdl::wait_for_dependencies();
+#pragma unroll
+    for (int item = 0; item < kMergeItems; ++item) {
+        const int rank = static_cast<int>(threadIdx.x) * kMergeItems + item;
+        keys[item]     = rank < input_groups * MaxK
+                             ? input[(static_cast<std::int64_t>(column) * input_groups) * MaxK + rank]
+                             : 0ULL;
+    }
+    MergeSort(storage).Sort(keys, Greater{});
+#pragma unroll
+    for (int item = 0; item < kMergeItems; ++item) {
+        const int rank = static_cast<int>(threadIdx.x) * kMergeItems + item;
+        if (rank < req_k) {
+            const std::int32_t id = id_of(keys[item]);
+            const std::int64_t at = static_cast<std::int64_t>(first_col + column) * req_k + rank;
+            ids_out[at]           = id >= 0 ? id : 0;
+            values_out[at]        = id >= 0 ? score_of(keys[item]) : -CUDART_INF_F;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+} // namespace head_topk
 
 } // namespace sinfer::ops

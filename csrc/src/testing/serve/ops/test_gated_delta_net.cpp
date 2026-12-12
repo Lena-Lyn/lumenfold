@@ -1,5 +1,6 @@
 #include "api/ops/gated_delta_net.h"
 #include "api/ops/l2norm.h"
+#include "ops/linear_attention/gated_delta_net/launch.h"
 #include "core/device.h"
 
 #include "ops/gdn_ref.h"
@@ -745,6 +746,30 @@ int main() {
         for (int tokens : {65, 127, 2047, 2053}) {
             failures += partial_chunk_parity_case(tokens, normalize, false, heads, true);
         }
+    }
+    {
+        struct ScopedForcedFused {
+            ~ScopedForcedFused() { ops::detail::gated_delta_net::chunked_fused_set_forced(-1); }
+        } forced_fused_guard;
+        ops::detail::gated_delta_net::chunked_fused_set_forced(1);
+        failures += distinct_state_case({"fused 27b exact chunk", 16, 48, 64, true}, 12064u);
+        failures += inplace_case({"fused 35b chunk-tail", 16, 32, 65, true}, 12065u);
+        failures += distinct_state_case({"fused 27b two-chunk", 16, 48, 128, true}, 12128u);
+        for (int heads : {16, 32, 48}) for (bool normalize : {false, true}) {
+            for (int tokens : {65, 127, 2047, 2053}) {
+                failures += partial_chunk_parity_case(tokens, normalize, false, heads, true);
+            }
+        }
+    }
+    {
+        struct ScopedForcedStaged {
+            ~ScopedForcedStaged() { ops::detail::gated_delta_net::chunked_fused_set_forced(-1); }
+        } forced_staged_guard;
+        ops::detail::gated_delta_net::chunked_fused_set_forced(0);
+        failures += distinct_state_case({"staged 27b exact chunk", 16, 48, 64, true}, 12064u);
+        failures += inplace_case({"staged 35b chunk-tail", 16, 32, 65, true}, 12065u);
+        failures += distinct_state_case({"staged 27b two-chunk", 16, 48, 128, true}, 12128u);
+        failures += partial_chunk_parity_case(2053, true, false, 48, true);
     }
 
     // Registered 27B/35B-A3B geometries, public state forms, and the recurrent/chunk/tail route

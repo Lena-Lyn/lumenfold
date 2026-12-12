@@ -110,6 +110,15 @@ std::vector<Tensor> ProgramImplCore::prefix_state_tensors(const SequenceState& s
         tensors.push_back(decoder->ple.history_slot(slot));
         tensors.push_back(decoder->ple.conv_slot(slot));
     }
+    if (const std::uint32_t qsa_layers = decoder->text_kv.qsa_tail_layers();
+        qsa_layers > 0 && (!checkpoint || decoder->has_checkpoint(sequence.lane))) {
+        for (std::uint32_t layer = 0; layer < qsa_layers; ++layer) {
+            tensors.push_back(checkpoint
+                                  ? decoder->checkpoint_indexer_tail(sequence.lane, layer)
+                                  : decoder->text_kv.indexer_tail_slot(
+                                        layer, static_cast<std::int32_t>(sequence.lane)));
+        }
+    }
     const Tensor hidden = checkpoint ? sequence.rewrite_checkpoint_hidden : sequence.tail_hidden;
     if (hidden.data && with_hidden) { tensors.push_back(hidden); }
     if (dflash && draft) {
@@ -154,6 +163,8 @@ void ProgramImplCore::archive_sequence(const SequenceState& sequence) {
     // Computed under adapter bytes its slot no longer holds: nothing may reuse it.
     if (!adapter_kv_current(sequence.prefix_identity)) { return; }
     if (host_tier) {
+        poll_host_copies();
+        drain_host_losses();
         // The host tier may hold it already (a background copy of the finished turn).
         if (!lane_has_current_snapshot(sequence.lane)) { (void)snapshot_lane(sequence.lane, 2); }
         return;
@@ -449,11 +460,22 @@ std::shared_ptr<SharedPrefix> ProgramImplCore::find_shared_prefix(const Prepared
     return best;
 }
 
-void ProgramImplCore::plan_shared_prefix_capture(RequestControl::Prefill& staged,
-                                                 const std::vector<std::uint64_t>& hashes) {
+std::uint32_t ProgramImplCore::shared_prefix_min_tokens() const noexcept {
+    if (shared_prefix_slots == 0) { return 0U; }
     static const std::uint32_t min_tokens = [] {
         const char* raw = std::getenv("LUMENFOLD_SHARED_PREFIX_MIN_TOKENS");
         return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 1024U;
+    }();
+    return std::max<std::uint32_t>(min_tokens, kPagedKVPageSize);
+}
+
+void ProgramImplCore::plan_shared_prefix_capture(RequestControl::Prefill& staged,
+                                                 const std::vector<std::uint64_t>& hashes) {
+    const std::uint32_t threshold = shared_prefix_min_tokens();
+    if (threshold == 0) { return; }
+    static const bool eager = [] {
+        const char* raw = std::getenv("LUMENFOLD_SHARED_PREFIX_EAGER");
+        return raw != nullptr && std::strcmp(raw, "1") == 0;
     }();
     // The deepest page an earlier request carried too: the prefix they have in common.
     std::size_t seen = 0;
@@ -462,6 +484,9 @@ void ProgramImplCore::plan_shared_prefix_capture(RequestControl::Prefill& staged
             seen = k;
         }
     }
+    if (seen == 0 && eager && !hashes.empty()) {
+        seen = hashes.size();
+    }
     constexpr std::size_t kSeenGeneration = 1U << 16;
     if (shared_prefix_seen[0].size() + hashes.size() > kSeenGeneration) {
         shared_prefix_seen[1] = std::move(shared_prefix_seen[0]);
@@ -469,13 +494,136 @@ void ProgramImplCore::plan_shared_prefix_capture(RequestControl::Prefill& staged
     }
     shared_prefix_seen[0].insert(hashes.begin(), hashes.end());
     const auto tokens = static_cast<std::uint32_t>(seen * kPagedKVPageSize);
-    if (seen == 0 || tokens < std::max<std::uint32_t>(min_tokens, kPagedKVPageSize) ||
-        tokens <= staged.cursor || tokens >= staged.prompt_tokens ||
+    if (seen == 0 || tokens < threshold || tokens <= staged.cursor || tokens >= staged.prompt_tokens ||
         shared_prefixes.contains(hashes[seen - 1])) {
         return;
     }
     staged.shared_capture = tokens;
     staged.shared_capture_hash = hashes[seen - 1];
+}
+
+std::optional<family::InFlightPrefillPrefix>
+ProgramImplCore::prefill_prefix_state(std::uint32_t lane) const noexcept {
+    if (shared_prefix_slots == 0 || lane >= max_concurrency) { return std::nullopt; }
+    const RequestControl& request = requests[lane];
+    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill || request.target_only) {
+        return std::nullopt;
+    }
+    const RequestControl::Prefill& staged = *request.prefill;
+    if (staged.vision_plan || !staged.page_hashes || staged.page_hashes->empty()) {
+        return std::nullopt;
+    }
+    const SequenceState& sequence = sequences[lane];
+    if (!sequence.prefix_identity.text_only() || !adapter_kv_current(sequence.prefix_identity)) {
+        return std::nullopt;
+    }
+    return family::InFlightPrefillPrefix{
+        .cursor          = staged.cursor,
+        .prompt_tokens   = staged.prompt_tokens,
+        .shared_capture  = staged.shared_capture.value_or(0U),
+        .min_tokens      = shared_prefix_min_tokens(),
+        .page_tokens     = static_cast<std::uint32_t>(kPagedKVPageSize),
+        .lora_slot       = sequence.prefix_identity.lora_slot(),
+        .lora_generation = sequence.prefix_identity.lora_generation(),
+        .tokens          = std::span<const TokenId>(staged.prompt.token_ids),
+        .page_hashes     = std::span<const std::uint64_t>(*staged.page_hashes),
+    };
+}
+
+bool ProgramImplCore::promote_shared_prefix_capture(std::uint32_t lane, std::uint32_t boundary_tokens,
+                                                    std::uint64_t boundary_hash) noexcept {
+    const std::uint32_t threshold = shared_prefix_min_tokens();
+    if (threshold == 0 || lane >= max_concurrency) { return false; }
+    RequestControl& request = requests[lane];
+    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill || request.target_only) {
+        return false;
+    }
+    RequestControl::Prefill& staged = *request.prefill;
+    if (staged.vision_plan || !staged.page_hashes || !adapter_kv_current(sequences[lane].prefix_identity)) {
+        return false;
+    }
+    if (boundary_tokens < threshold || (boundary_tokens % static_cast<std::uint32_t>(kPagedKVPageSize)) != 0 ||
+        boundary_tokens <= staged.cursor || boundary_tokens >= staged.prompt_tokens ||
+        shared_prefixes.contains(boundary_hash)) {
+        return false;
+    }
+    const std::size_t page_idx = boundary_tokens / static_cast<std::uint32_t>(kPagedKVPageSize);
+    if (page_idx == 0 || page_idx > staged.page_hashes->size() ||
+        (*staged.page_hashes)[page_idx - 1] != boundary_hash) {
+        return false;
+    }
+    try {
+        const auto add_pending = [&](std::uint32_t tok, std::uint64_t h) {
+            for (const auto& existing : staged.pending_shared_captures) {
+                if (existing.first == tok) { return; }
+            }
+            staged.pending_shared_captures.emplace_back(tok, h);
+            std::sort(staged.pending_shared_captures.begin(), staged.pending_shared_captures.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+        };
+        if (!staged.shared_capture || *staged.shared_capture <= staged.cursor) {
+            staged.shared_capture = boundary_tokens;
+            staged.shared_capture_hash = boundary_hash;
+            return true;
+        }
+        if (*staged.shared_capture == boundary_tokens) { return true; }
+        if (boundary_tokens < *staged.shared_capture) {
+            add_pending(*staged.shared_capture, staged.shared_capture_hash);
+            staged.shared_capture = boundary_tokens;
+            staged.shared_capture_hash = boundary_hash;
+        } else {
+            add_pending(boundary_tokens, boundary_hash);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::vector<std::span<const TokenId>> ProgramImplCore::non_lane_prefix_tokens() {
+    std::vector<std::span<const TokenId>> out;
+    out.reserve(shared_prefixes.size() + archived_prefixes.size() * 2U + max_concurrency);
+    for (const auto& [unused, entry] : shared_prefixes) {
+        if (!entry || !entry->state.prefix_identity.text_only() ||
+            !adapter_kv_current(entry->state.prefix_identity) ||
+            entry->tokens == 0 || entry->state.ledger.size() < entry->tokens) {
+            continue;
+        }
+        out.emplace_back(entry->state.ledger.data(), entry->tokens);
+    }
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        const SequenceState& seq = sequences[lane];
+        if (!seq.retained || !seq.rewrite_checkpoint.valid || !seq.prefix_identity.text_only() ||
+            !adapter_kv_current(seq.prefix_identity)) {
+            continue;
+        }
+        const std::uint32_t ckpt = seq.rewrite_checkpoint.frontier;
+        if (ckpt != 0 && ckpt <= seq.ledger.size()) {
+            out.emplace_back(seq.ledger.data(), ckpt);
+        }
+    }
+    try {
+        (void)archived_prefixes.erase_if([&](const ArchivedSequence& value) {
+            if (!value.state.prefix_identity.text_only() ||
+                !adapter_kv_current(value.state.prefix_identity)) {
+                return false;
+            }
+            const std::uint32_t append = reusable_append_frontier(value.state);
+            if (append != 0 && append <= value.state.ledger.size() &&
+                window_reusable(value.state, append, true)) {
+                out.emplace_back(value.state.ledger.data(), append);
+            }
+            if (value.state.rewrite_checkpoint.valid) {
+                const std::uint32_t ckpt = value.state.rewrite_checkpoint.frontier;
+                if (ckpt != 0 && ckpt <= value.state.ledger.size() && ckpt != append &&
+                    window_reusable(value.state, ckpt, true)) {
+                    out.emplace_back(value.state.ledger.data(), ckpt);
+                }
+            }
+            return false;
+        });
+    } catch (...) {}
+    return out;
 }
 
 std::uint32_t ProgramImplCore::shared_prefix_pages() const noexcept {
@@ -508,6 +656,34 @@ void ProgramImplCore::drop_stale_adapter_prefixes() noexcept {
     }
 }
 
+bool ProgramImplCore::drop_oldest_shared_prefix() noexcept {
+    if (shared_prefixes.empty()) { return false; }
+    auto victim = shared_prefixes.begin();
+    const auto is_unborrowed = [](const SharedPrefix& entry) noexcept {
+        const bool copy_idle = entry.async_copy_pins.load(std::memory_order_acquire) == 0;
+        const bool text_idle = !entry.pages || entry.pages.use_count() <= 1;
+        const bool back_idle = !entry.backend_pages || entry.backend_pages.use_count() <= 1;
+        return copy_idle && text_idle && back_idle;
+    };
+    for (auto it = shared_prefixes.begin(); it != shared_prefixes.end(); ++it) {
+        const bool unborrowed        = is_unborrowed(*it->second);
+        const bool victim_unborrowed = is_unborrowed(*victim->second);
+        if (unborrowed != victim_unborrowed) {
+            if (unborrowed) { victim = it; }
+            continue;
+        }
+        const bool cold        = it->second->hits == 0;
+        const bool victim_cold = victim->second->hits == 0;
+        if (cold != victim_cold ? cold : it->second->last_use < victim->second->last_use) {
+            victim = it;
+        }
+    }
+    if (!is_unborrowed(*victim->second)) { return false; }
+    shared_prefixes.erase(victim);
+    ++shared_prefix_revision;
+    return true;
+}
+
 void ProgramImplCore::drop_shared_prefixes() noexcept {
     if (shared_prefixes.empty()) { shared_prefix_storage.reset(); return; }
     // Pages a running or retained fork still borrows stay with it until it lets them go.
@@ -521,6 +697,15 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
     const std::uint32_t tokens = *staged.shared_capture;
     const std::uint64_t hash = staged.shared_capture_hash;
     staged.shared_capture.reset();
+    while (!staged.pending_shared_captures.empty() &&
+           staged.pending_shared_captures.front().first <= staged.cursor) {
+        staged.pending_shared_captures.erase(staged.pending_shared_captures.begin());
+    }
+    if (!staged.pending_shared_captures.empty()) {
+        staged.shared_capture = staged.pending_shared_captures.front().first;
+        staged.shared_capture_hash = staged.pending_shared_captures.front().second;
+        staged.pending_shared_captures.erase(staged.pending_shared_captures.begin());
+    }
     if (shared_prefix_slots == 0) { return; }
     // A prefill an in-place adapter swap overtook: its KV mixes the old and the new bytes.
     if (!adapter_kv_current(sequence.prefix_identity)) { return; }
@@ -531,26 +716,22 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
         pages > sequence.kv->text.mapped_page_count() || shared_prefixes.contains(hash)) {
         return;
     }
+    const bool save_hidden =
+        boundary_hidden.data != nullptr && boundary_hidden.dtype == DType::BF16 &&
+        boundary_hidden.ne[0] == tail_hidden_store.ne[0] && boundary_hidden.ne[1] == 1 &&
+        boundary_hidden.is_contiguous();
     // The head's KV through the boundary's last column (its pairing is the capturing prompt's,
     // which a fork replaces), and that column's hidden for the fork's bridge.
     if (mtp && (sequence.mtp_kv_valid < tokens || pages <= sequence.kv->backend->borrowed_pages() ||
-                pages > sequence.kv->backend->mapped_page_count() ||
-                boundary_hidden.dtype != DType::BF16 || boundary_hidden.ne[0] != tail_hidden_store.ne[0] ||
-                boundary_hidden.ne[1] != 1 || !boundary_hidden.is_contiguous())) {
+                pages > sequence.kv->backend->mapped_page_count() || !save_hidden)) {
         return;
     }
     const std::uint32_t owned = pages - sequence.kv->text.borrowed_pages();
     if (owned > shared_prefix_page_budget) { return; }
-    // Make room: the least useful entry goes first (never hit, then least recently used).
+    // Make room: the least useful entry goes first (unborrowed, never hit, then least recently used).
     while (!shared_prefixes.empty() && (shared_prefixes.size() >= shared_prefix_slots ||
                                         shared_prefix_pages() + owned > shared_prefix_page_budget)) {
-        auto victim = shared_prefixes.begin();
-        for (auto it = shared_prefixes.begin(); it != shared_prefixes.end(); ++it) {
-            const bool cold = it->second->hits == 0, victim_cold = victim->second->hits == 0;
-            if (cold != victim_cold ? cold : it->second->last_use < victim->second->last_use) { victim = it; }
-        }
-        shared_prefixes.erase(victim);
-        ++shared_prefix_revision;
+        if (!drop_oldest_shared_prefix()) { break; }
     }
     const bool dflash_local =
         speculative_backend == SpeculativeBackend::DFlash && dflash && !dflash->full;
@@ -558,7 +739,9 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
     if (!shared_prefix_storage) {
         std::size_t bytes = 0;
         for (const auto& t : tensors) { bytes = (bytes + 255) / 256 * 256 + t.bytes(); }
-        if (mtp) { bytes = (bytes + 255) / 256 * 256 + boundary_hidden.bytes(); }
+        if (tail_hidden_store.data != nullptr && tail_hidden_store.ne[1] > 0) {
+            bytes = (bytes + 255) / 256 * 256 + tail_hidden_store.slice(1, 0, 1).bytes();
+        }
         bytes = (bytes + 255) / 256 * 256;
         try {
             shared_prefix_storage = std::make_shared<GpuPrefixStorage>(bytes, shared_prefix_slots);
@@ -615,11 +798,13 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
         CUDA_CHECK(cudaMemcpyAsync(copy.data, tensor.data, tensor.bytes(), cudaMemcpyDeviceToDevice,
                                    device.stream));
     }
-    if (mtp) {
+    if (save_hidden) {
         entry->hidden = boundary_hidden;
         entry->hidden.data = frame.alloc_bytes(boundary_hidden.bytes()).data;
         CUDA_CHECK(cudaMemcpyAsync(entry->hidden.data, boundary_hidden.data, boundary_hidden.bytes(),
                                    cudaMemcpyDeviceToDevice, device.stream));
+    }
+    if (mtp) {
         // Every whole page through the boundary: the last one holds column `tokens - 1`, which
         // forks copy rather than borrow.
         entry->backend_pages = backend_kv_cache()->pool().share_prefix(*sequence.kv->backend, pages);

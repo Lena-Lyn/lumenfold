@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace sinfer::ops::detail {
@@ -78,8 +79,17 @@ void nvfp4_attn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& q,
     // One token on the hidden-2560 family: the decode GEMV, instantiated for that family and
     // nothing wider (Nvfp4GemvOnlyProblem). Every other width of a generic shape stays on
     // cuBLASLt, so the served wide rounds do not move.
-    if (x.ne[1] == 1 && is_nvfp4_gemv_only_problem(weight.n, weight.k) &&
-        q.ne[0] == 4096 && k.ne[0] == 1024) {
+    if (x.ne[1] == 1 &&
+        ((is_nvfp4_gemv_only_problem(weight.n, weight.k) && q.ne[0] == 4096 && k.ne[0] == 1024) ||
+         (weight.n == 13312 && weight.k == 2560 && q.ne[0] == 6144 && k.ne[0] == 512 &&
+          gate.ne[0] == 6144 && v.ne[0] == 512 &&
+          [] {
+              static const bool enabled = [] {
+                  const char* value = std::getenv("LUMENFOLD_NVFP4_GENERIC_GEMV");
+                  return value == nullptr || value[0] != '0';
+              }();
+              return enabled;
+          }()))) {
         nvfp4_attn_input_decode_launch(x, weight, q, gate, k, v, stream);
         return;
     }

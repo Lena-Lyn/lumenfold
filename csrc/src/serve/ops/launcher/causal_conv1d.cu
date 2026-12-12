@@ -41,9 +41,8 @@ __global__ void native_taps_kernel(const __nv_bfloat16* x, const __nv_bfloat16* 
     int channels, int width, const std::int32_t* valid, const std::int32_t* initial,
     const std::int32_t* snapshots) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) { return; }
+    if (c < channels) {
     const int batch = blockIdx.y;
     const int count = valid ? max(0, min(width, valid[batch])) : width;
     const std::int64_t stride = 3LL * channels;
@@ -77,6 +76,9 @@ __global__ void native_taps_kernel(const __nv_bfloat16* x, const __nv_bfloat16* 
         state_out[channels + c] = __float2bfloat16_rn(s1);
         state_out[2LL * channels + c] = __float2bfloat16_rn(s2);
     }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 void native_taps_launch(const Tensor& x, const Tensor& weight, const Tensor& state_in,
@@ -96,14 +98,13 @@ __global__ void causal_conv1d_prefill_pdl_kernel(const __nv_bfloat16* x,
                                                  const __nv_bfloat16* conv_state, Output out,
                                                  std::int32_t C, std::int32_t T) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::uint32_t uc       = static_cast<std::uint32_t>(C);
     const std::uint32_t ublk_dim = static_cast<std::uint32_t>(blockDim.x);
     const std::uint32_t c_blocks = (uc + ublk_dim - 1u) / ublk_dim;
     const std::uint32_t block    = static_cast<std::uint32_t>(blockIdx.x);
     const std::uint32_t ut       = block / c_blocks;
     const std::uint32_t uc_elem  = (block - ut * c_blocks) * ublk_dim + static_cast<std::uint32_t>(threadIdx.x);
-    if (ut >= static_cast<std::uint32_t>(T) || uc_elem >= uc) { return; }
+    if (ut < static_cast<std::uint32_t>(T) && uc_elem < uc) {
 
     const std::int64_t C64     = static_cast<std::int64_t>(C);
     const std::int64_t c64     = static_cast<std::int64_t>(uc_elem);
@@ -124,6 +125,9 @@ __global__ void causal_conv1d_prefill_pdl_kernel(const __nv_bfloat16* x,
     acc += __bfloat162float(weight[2 * C64 + c]) * __bfloat162float(x2);
     acc += __bfloat162float(weight[3 * C64 + c]) * __bfloat162float(x3);
     out[out_idx] = __float2bfloat16_rn(silu(acc));
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 template <class Output>
@@ -133,14 +137,13 @@ __global__ void causal_conv1d_prefill_pairs_pdl_kernel(const __nv_bfloat16* x,
                                                        Output out, std::int32_t C,
                                                        std::int32_t T) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::uint32_t half_c   = static_cast<std::uint32_t>(C / 2);
     const std::uint32_t ublk_dim = static_cast<std::uint32_t>(blockDim.x);
     const std::uint32_t c_blocks = (half_c + ublk_dim - 1u) / ublk_dim;
     const std::uint32_t block    = static_cast<std::uint32_t>(blockIdx.x);
     const std::uint32_t ut       = block / c_blocks;
     const std::uint32_t up       = (block - ut * c_blocks) * ublk_dim + static_cast<std::uint32_t>(threadIdx.x);
-    if (ut >= static_cast<std::uint32_t>(T) || up >= half_c) { return; }
+    if (ut < static_cast<std::uint32_t>(T) && up < half_c) {
 
     const std::int64_t C2 = static_cast<std::int64_t>(half_c);
     const std::int32_t t  = static_cast<std::int32_t>(ut);
@@ -166,6 +169,9 @@ __global__ void causal_conv1d_prefill_pairs_pdl_kernel(const __nv_bfloat16* x,
     causal_conv1d_acc_pair(weight2[2 * C2 + p], x2v, acc0, acc1);
     causal_conv1d_acc_pair(weight2[3 * C2 + p], x3, acc0, acc1);
     causal_conv_store_pair(out, out_idx, __floats2bfloat162_rn(silu(acc0), silu(acc1)));
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 template <bool NativeTaps>
@@ -174,9 +180,8 @@ __global__ void causal_conv1d_split_sequence_pdl_kernel(
     __nv_bfloat16* state_out, CausalConvSplitOutput out, int channels, int width,
     const std::int32_t* valid, const std::int32_t* initial, const std::int32_t* snapshots) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) { return; }
+    if (c < channels) {
     const int batch           = blockIdx.y;
     const int count           = valid ? max(0, min(width, valid[batch])) : width;
     const std::int64_t stride = 3LL * channels;
@@ -224,6 +229,9 @@ __global__ void causal_conv1d_split_sequence_pdl_kernel(
         state_out[channels + c]       = __float2bfloat16_rn(s1);
         state_out[2LL * channels + c] = __float2bfloat16_rn(s2);
     }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void causal_conv1d_prefill_state_pdl_kernel(const __nv_bfloat16* x,
@@ -232,7 +240,6 @@ __global__ void causal_conv1d_prefill_state_pdl_kernel(const __nv_bfloat16* x,
                                                        std::int32_t C, std::int32_t T,
                                                        const std::int32_t* valid_len) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     if (valid_len != nullptr) {
         const std::int32_t effective = *valid_len;
         if (effective >= 0 && effective < T) { T = effective; }
@@ -262,6 +269,8 @@ __global__ void causal_conv1d_prefill_state_pdl_kernel(const __nv_bfloat16* x,
             conv_state_out[static_cast<std::int64_t>(s) * C64 + c] = v;
         }
     }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void causal_conv1d_sequence_pdl_kernel(const __nv_bfloat16* x,
@@ -270,10 +279,9 @@ __global__ void causal_conv1d_sequence_pdl_kernel(const __nv_bfloat16* x,
                                                   __nv_bfloat16* conv_state_out, __nv_bfloat16* out,
                                                   std::int32_t C, std::int32_t T) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t c64 = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t C64 = static_cast<std::int64_t>(C);
-    if (c64 >= C64) { return; }
+    if (c64 < C64) {
 
     __nv_bfloat16 s0 = conv_state_in[c64];
     __nv_bfloat16 s1 = conv_state_in[C64 + c64];
@@ -302,6 +310,9 @@ __global__ void causal_conv1d_sequence_pdl_kernel(const __nv_bfloat16* x,
     conv_state_out[c64]           = s0;
     conv_state_out[C64 + c64]     = s1;
     conv_state_out[2 * C64 + c64] = s2;
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void causal_conv1d_smallt_pdl_kernel(const __nv_bfloat16* x,
@@ -310,7 +321,6 @@ __global__ void causal_conv1d_smallt_pdl_kernel(const __nv_bfloat16* x,
                                                 __nv_bfloat16* conv_state_out, __nv_bfloat16* out,
                                                 std::int32_t C, std::int32_t T) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     __shared__ __nv_bfloat16 history[3][kCausalConvChannelTile];
     __shared__ __nv_bfloat16 weights[4][kCausalConvChannelTile];
 
@@ -331,7 +341,7 @@ __global__ void causal_conv1d_smallt_pdl_kernel(const __nv_bfloat16* x,
         }
     }
     __syncthreads();
-    if (!valid) { return; }
+    if (valid) {
 
     const std::int32_t p0 = t - 3;
     const std::int32_t p1 = t - 2;
@@ -359,13 +369,15 @@ __global__ void causal_conv1d_smallt_pdl_kernel(const __nv_bfloat16* x,
                 pos < 0 ? history[pos + 3][lane] : x[static_cast<std::int64_t>(pos) * C64 + c64];
         }
     }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void causal_conv1d_decode_pdl_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                                                 __nv_bfloat16* conv_state, __nv_bfloat16* out,
                                                 std::int32_t C) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
     const std::int64_t C64    = static_cast<std::int64_t>(C);
@@ -388,6 +400,8 @@ __global__ void causal_conv1d_decode_pdl_kernel(const __nv_bfloat16* x, const __
         conv_state[C64 + c]     = s2;
         conv_state[2 * C64 + c] = x0;
     }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void causal_conv1d_decode_distinct_pdl_kernel(
@@ -395,7 +409,6 @@ __global__ void causal_conv1d_decode_distinct_pdl_kernel(
     const __nv_bfloat16* __restrict__ conv_state_in, __nv_bfloat16* __restrict__ conv_state_out,
     __nv_bfloat16* __restrict__ out, std::int32_t C) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
     const std::int64_t C64    = static_cast<std::int64_t>(C);
@@ -418,6 +431,8 @@ __global__ void causal_conv1d_decode_distinct_pdl_kernel(
         conv_state_out[C64 + c]     = s2;
         conv_state_out[2 * C64 + c] = x0;
     }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void causal_conv1d_snapshot_decode_pdl_kernel(
@@ -426,7 +441,6 @@ __global__ void causal_conv1d_snapshot_decode_pdl_kernel(
     const std::int32_t* __restrict__ snapshot_base_slot, __nv_bfloat16* __restrict__ out,
     std::int32_t C, std::int64_t slot_stride) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
     const std::int64_t C64    = static_cast<std::int64_t>(C);
@@ -453,6 +467,8 @@ __global__ void causal_conv1d_snapshot_decode_pdl_kernel(
         snapshot[C64 + c]     = s2;
         snapshot[2 * C64 + c] = x0;
     }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void causal_conv1d_sequence_snapshot_pdl_kernel(
@@ -460,10 +476,9 @@ __global__ void causal_conv1d_sequence_snapshot_pdl_kernel(
     const std::int32_t* initial_slot, const std::int32_t* snapshot_base_slot, __nv_bfloat16* out,
     std::int32_t C, std::int32_t T, std::int64_t slot_stride) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int64_t c64 = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t C64 = static_cast<std::int64_t>(C);
-    if (c64 >= C64) { return; }
+    if (c64 < C64) {
 
     const std::int32_t slot   = *initial_slot;
     const __nv_bfloat16* init = conv_states + static_cast<std::int64_t>(slot) * slot_stride;
@@ -496,6 +511,9 @@ __global__ void causal_conv1d_sequence_snapshot_pdl_kernel(
         snapshot[C64 + c64]     = s1;
         snapshot[2 * C64 + c64] = s2;
     }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 template <bool Masked>
@@ -505,11 +523,10 @@ __global__ void causal_conv1d_batched_sequence_snapshot_pdl_kernel(
     const std::int32_t* snapshot_base_slots, __nv_bfloat16* out, std::int32_t C, std::int32_t width,
     std::int64_t slot_stride) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     const std::int32_t batch = static_cast<std::int32_t>(blockIdx.y);
     const std::int64_t c64   = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t C64   = static_cast<std::int64_t>(C);
-    if (c64 >= C64) { return; }
+    if (c64 < C64) {
 
     const std::int32_t valid = Masked ? valid_columns[batch] : width;
     const __nv_bfloat16* init =
@@ -548,6 +565,9 @@ __global__ void causal_conv1d_batched_sequence_snapshot_pdl_kernel(
         snapshot[C64 + c64]     = s1;
         snapshot[2 * C64 + c64] = s2;
     }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 __global__ void causal_conv1d_snapshot_smallt_pdl_kernel(
@@ -555,7 +575,6 @@ __global__ void causal_conv1d_snapshot_smallt_pdl_kernel(
     const std::int32_t* initial_slot, const std::int32_t* snapshot_base_slot, __nv_bfloat16* out,
     std::int32_t C, std::int32_t T, std::int64_t slot_stride) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     __shared__ __nv_bfloat16 history[3][kCausalConvChannelTile];
     __shared__ __nv_bfloat16 weights[4][kCausalConvChannelTile];
 
@@ -578,7 +597,7 @@ __global__ void causal_conv1d_snapshot_smallt_pdl_kernel(
         }
     }
     __syncthreads();
-    if (!valid) { return; }
+    if (valid) {
 
     const std::int32_t p0 = t - 3;
     const std::int32_t p1 = t - 2;
@@ -606,6 +625,9 @@ __global__ void causal_conv1d_snapshot_smallt_pdl_kernel(
         snapshot[static_cast<std::int64_t>(s) * C64 + c64] =
             pos < 0 ? history[pos + 3][lane] : x[static_cast<std::int64_t>(pos) * C64 + c64];
     }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 template <bool Masked>
@@ -615,7 +637,6 @@ __global__ void causal_conv1d_batched_snapshot_smallt_pdl_kernel(
     const std::int32_t* snapshot_base_slots, __nv_bfloat16* out, std::int32_t C, std::int32_t width,
     std::int64_t slot_stride) {
     pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
     __shared__ __nv_bfloat16 history[3][kCausalConvChannelTile];
     __shared__ __nv_bfloat16 weights[4][kCausalConvChannelTile];
 
@@ -639,15 +660,14 @@ __global__ void causal_conv1d_batched_snapshot_smallt_pdl_kernel(
         }
     }
     __syncthreads();
-    if (!channel_valid) { return; }
+    if (channel_valid) {
 
     const std::int32_t valid    = Masked ? valid_columns[batch] : width;
     const std::int64_t row_base = static_cast<std::int64_t>(batch) * width * C64;
     const std::int64_t out_idx  = row_base + static_cast<std::int64_t>(column) * C64 + c64;
     if (column >= valid) {
         out[out_idx] = __float2bfloat16(0.0f);
-        return;
-    }
+    } else {
 
     const std::int32_t p0 = column - 3;
     const std::int32_t p1 = column - 2;
@@ -675,6 +695,10 @@ __global__ void causal_conv1d_batched_snapshot_smallt_pdl_kernel(
             pos < 0 ? history[pos + 3][lane]
                     : x[row_base + static_cast<std::int64_t>(pos) * C64 + c64];
     }
+    }
+    }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 } // namespace

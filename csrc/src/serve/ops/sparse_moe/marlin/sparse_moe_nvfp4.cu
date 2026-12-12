@@ -391,6 +391,7 @@ __global__ void scatter_kernel(const std::int32_t* __restrict__ ids, int assignm
 
 // destination[t] += sum_j routed[t * top_k + j] (router weight already applied) +
 // shared_scale[t] * shared[t], in FP32, eight columns per thread.
+template <bool Overwrite>
 __global__ void combine_kernel(const __nv_bfloat16* __restrict__ routed,
                                const __nv_bfloat16* __restrict__ shared,
                                const float* __restrict__ shared_scale, int hidden, int tokens,
@@ -399,8 +400,8 @@ __global__ void combine_kernel(const __nv_bfloat16* __restrict__ routed,
     const int token = static_cast<int>(blockIdx.y);
     if (chunk * 8 >= hidden || token >= tokens) { return; }
     const std::size_t column = static_cast<std::size_t>(chunk) * 8;
-    float sum[8];
-    {
+    float sum[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+    if constexpr (!Overwrite) {
         const uint4 packed = *reinterpret_cast<const uint4*>(destination + static_cast<std::size_t>(token) * hidden + column);
         const auto* v      = reinterpret_cast<const __nv_bfloat162*>(&packed);
 #pragma unroll
@@ -446,7 +447,7 @@ void run_slice(const SparseMoeGeometry& g, const Tensor& x, const Tensor& router
                const SparseMoeWeights& weights, Tensor& destination, const SliceWorkspace& w,
                const Nvfp4MarlinScratch& scratch, cudaStream_t stream,
                const SparseMoeRoundHook* hook, std::int32_t first_token, WorkspaceArena& workspace,
-               const SparseMoeNvfp4Adapters* adapters) {
+               const SparseMoeNvfp4Adapters* adapters, SparseMoeEpilogue epilogue) {
     const std::int32_t tokens      = x.ne[1];
     const std::int32_t assignments = tokens * kTopK;
     const int rows                 = g.router_rows();
@@ -630,8 +631,15 @@ void run_slice(const SparseMoeGeometry& g, const Tensor& x, const Tensor& router
         CUDA_CHECK(cudaGetLastError());
     }
     const dim3 grid((g.hidden / 8 + 127) / 128, tokens);
-    combine_kernel<<<grid, 128, 0, stream>>>(w.product, w.shared_out, w.shared_scale, g.hidden,
-                                             tokens, static_cast<__nv_bfloat16*>(destination.data));
+    if (epilogue == SparseMoeEpilogue::Overwrite) {
+        combine_kernel<true><<<grid, 128, 0, stream>>>(
+            w.product, w.shared_out, w.shared_scale, g.hidden, tokens,
+            static_cast<__nv_bfloat16*>(destination.data));
+    } else {
+        combine_kernel<false><<<grid, 128, 0, stream>>>(
+            w.product, w.shared_out, w.shared_scale, g.hidden, tokens,
+            static_cast<__nv_bfloat16*>(destination.data));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -661,7 +669,8 @@ std::size_t sparse_moe_nvfp4_workspace_bytes(const SparseMoeGeometry& geometry,
 void sparse_moe_nvfp4(const SparseMoeGeometry& geometry, const Tensor& x, const Tensor& router_x,
                       const SparseMoeWeights& weights, Tensor& destination,
                       WorkspaceArena& workspace, cudaStream_t stream,
-                      const SparseMoeRoundHook* hook, const SparseMoeNvfp4Adapters* adapters) {
+                      const SparseMoeRoundHook* hook, const SparseMoeNvfp4Adapters* adapters,
+                      SparseMoeEpilogue epilogue) {
     const Nvfp4MarlinScratch scratch = nvfp4_marlin_scratch();
     const std::int32_t tokens        = x.ne[1];
     for (std::int32_t offset = 0; offset < tokens; offset += kSparseMoeNvfp4Slice) {
@@ -682,7 +691,8 @@ void sparse_moe_nvfp4(const SparseMoeGeometry& geometry, const Tensor& x, const 
             }
         }
         run_slice(geometry, x_slice, router_slice, weights, destination_slice, views, scratch,
-                  stream, hook, offset, workspace, adapters != nullptr ? &slice_adapters : nullptr);
+                  stream, hook, offset, workspace, adapters != nullptr ? &slice_adapters : nullptr,
+                  epilogue);
     }
 }
 

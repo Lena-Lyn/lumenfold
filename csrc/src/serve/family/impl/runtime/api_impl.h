@@ -98,6 +98,13 @@ const runtime::RequestPlanSummary& RequestBasePlan<Variant>::summary() const noe
 }
 
 template <>
+std::span<const std::uint64_t> RequestBasePlan<Variant>::shared_prefix_page_hashes() const noexcept {
+    return (impl_ != nullptr && impl_->page_hashes)
+               ? std::span<const std::uint64_t>(*impl_->page_hashes)
+               : std::span<const std::uint64_t>{};
+}
+
+template <>
 RequestPlan<Variant>::RequestPlan(std::unique_ptr<detail::RequestPlanImpl<Variant>> impl) noexcept
     : impl_(std::move(impl)) {}
 
@@ -238,6 +245,44 @@ void Program<Variant>::evict_retained_lane(std::uint32_t lane) noexcept {
 template <>
 void Program<Variant>::drop_shared_prefixes() noexcept {
     impl_->drop_shared_prefixes();
+}
+
+template <>
+bool Program<Variant>::drop_oldest_shared_prefix() noexcept {
+    return impl_->drop_oldest_shared_prefix();
+}
+
+template <>
+std::uint32_t Program<Variant>::shared_prefix_min_tokens() const noexcept {
+    return impl_->shared_prefix_min_tokens();
+}
+
+template <>
+std::optional<InFlightPrefillPrefix>
+Program<Variant>::prefill_prefix_state(std::uint32_t lane) const noexcept {
+    return impl_->prefill_prefix_state(lane);
+}
+
+template <>
+bool Program<Variant>::promote_shared_prefix_capture(std::uint32_t lane,
+                                                     std::uint32_t boundary_tokens,
+                                                     std::uint64_t boundary_hash) noexcept {
+    return impl_->promote_shared_prefix_capture(lane, boundary_tokens, boundary_hash);
+}
+
+template <>
+std::vector<std::span<const TokenId>> Program<Variant>::non_lane_prefix_tokens() {
+    return impl_->non_lane_prefix_tokens();
+}
+
+template <>
+std::size_t Program<Variant>::shared_prefix_count() const noexcept {
+    return impl_->shared_prefix_count();
+}
+
+template <>
+bool Program<Variant>::has_pending_background_offload() const noexcept {
+    return impl_->has_pending_background_offload();
 }
 
 template <>

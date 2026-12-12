@@ -471,6 +471,64 @@ int batched_sampling_workspace_stride_case(int token_domain = 257, int first_k =
     return failures;
 }
 
+int large_chunk_topk_pruning_cases() {
+    int failures = 0;
+    {
+        // Exercises uint4 BF16 path, sub-tile skip, tiny sort, and >512 overflow merge inside 8192 chunks.
+        constexpr int domain = 16400; // divisible by 8 -> aligned uint4 loads per column
+        constexpr int k      = 3;
+        const std::vector<std::int32_t> drafts{12000, 6145, 9999};
+        const std::vector<std::int32_t> targets{12000, 6145, 2700, 12345};
+        std::vector<float> logits(static_cast<std::size_t>(domain) * (k + 1), -10.0F);
+        for (int col = 0; col <= k; ++col) {
+            const std::size_t base = static_cast<std::size_t>(col) * domain;
+            if (col == 0) {
+                for (int i = 4096; i < 4160; ++i) { logits[base + i] = -2.0F; }
+                for (int i = 6144; i < 8192; ++i) { logits[base + i] = -20.0F; }
+            } else if (col == 2) {
+                for (int i = 2048; i < 2648; ++i) { logits[base + i] = 5.0F; }
+            }
+            logits[base + static_cast<std::size_t>(targets[col])] = 20.0F;
+        }
+        std::vector<std::uint16_t> logits_bits(logits.size());
+        for (std::size_t i = 0; i < logits.size(); ++i) { logits_bits[i] = f32_to_bf16(logits[i]); }
+        for (const int top_k : {20, 64}) {
+            ops::SamplingConfig config{};
+            config.temperature = 0.05F;
+            config.top_k       = top_k;
+            config.top_p       = 0.95F;
+            config.seed        = 0xCAFEBABE1234ULL;
+            failures += execute_accept_case(
+                "8192-chunk subtile pruning k=" + std::to_string(top_k), targets, logits_bits,
+                domain, drafts, 1000, domain, config, std::vector<std::int32_t>(domain, 0),
+                accept_state_oracle(drafts, 2, 2700, 1000));
+        }
+    }
+    {
+        // Exercises spec_groups > 1 (domain > 32 * 8192 = 262144) multi-group reduction.
+        constexpr int domain = 262145;
+        constexpr int k      = 2;
+        const std::vector<std::int32_t> drafts{262140, 262144};
+        const std::vector<std::int32_t> targets{262140, 100, 101};
+        std::vector<std::uint16_t> logits_bits(static_cast<std::size_t>(domain) * (k + 1),
+                                               f32_to_bf16(-20.0F));
+        for (int col = 0; col <= k; ++col) {
+            logits_bits[static_cast<std::size_t>(col) * domain +
+                        static_cast<std::size_t>(targets[col])] = f32_to_bf16(20.0F);
+        }
+        ops::SamplingConfig config{};
+        config.temperature = 0.05F;
+        config.top_k       = 20;
+        config.top_p       = 0.95F;
+        config.seed        = 0xBEEF0011ULL;
+        failures += execute_accept_case(
+            "multi-group 8192-chunk spec_groups>1", targets, logits_bits, domain, drafts, 50,
+            domain, config, std::vector<std::int32_t>(domain, 0),
+            accept_state_oracle(drafts, 1, 100, 50));
+    }
+    return failures;
+}
+
 int wide_speculative_distribution_case() {
     constexpr int domain = 4099, batch = 512, iterations = 32;
     std::vector<uint16_t> host_logits(domain * 2 * batch, f32_to_bf16(0.0F));
@@ -669,6 +727,7 @@ int main() {
     failures += batched_sampling_workspace_stride_case();
     failures += batched_sampling_workspace_stride_case(32769, 64, 1);
     failures += batched_sampling_workspace_stride_case(32769, 0, 64);
+    failures += large_chunk_topk_pruning_cases();
     failures += wide_speculative_distribution_case();
     failures += select_hidden_case(5120, 6, 0);
     failures += select_hidden_case(5120, 6, 5);

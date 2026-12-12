@@ -1,4 +1,6 @@
 #include "api/ops/gdn_input_proj.h"
+#include "ops/linear/w8a8/w4fp4_plane.h"
+#include "ops/linear/w8a8/w8fp8_plane.h"
 #include "ops/nvfp4_device.h"
 
 #include "ops/input_projection_test_common.h"
@@ -453,6 +455,335 @@ int run_fp8() {
     return failures;
 }
 
+int run_w8_q4exp_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
+                      bool with_workspace) {
+    constexpr std::int32_t kParentRows = 16384;
+    constexpr std::int32_t kHidden     = 2560;
+    constexpr std::int32_t kQkvRows    = 10240;
+    constexpr std::int32_t kZRows      = 6144;
+    const std::string label = std::string("gdn_input_proj W8 q4exp ") +
+                              (policy == ops::LinearPolicy::AllowA8 ? "AllowA8 " : "A16Only ") +
+                              (with_workspace ? "ws " : "conv ") + "T=" + std::to_string(tokens);
+    const std::vector<float> activation =
+        make_bf16_activation(kHidden, tokens, 0x51b9f02U + static_cast<std::uint32_t>(tokens));
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_x                            = to_device_bf16(activation);
+    GuardedBf16Tensor qkv(kQkvRows, tokens);
+    GuardedBf16Tensor z(kZRows, tokens);
+
+    Tensor x_view(device_x.p, DType::BF16, {kHidden, tokens});
+    Tensor qkv_view = qkv.tensor();
+    Tensor z_view   = z.tensor();
+
+    if (!with_workspace) {
+        ops::gdn_input_proj(x_view, parent.view(), qkv_view, z_view, nullptr);
+    } else {
+        const std::size_t capacity = ops::gdn_input_proj_workspace_capacity_bytes(
+            QType::W8G32_F16S, kParentRows, kHidden, policy, tokens, tokens);
+        WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+        ops::gdn_input_proj(x_view, parent.view(), qkv_view, z_view, policy, workspace, nullptr);
+    }
+    cuda_synchronize();
+
+    const bool fp4_active =
+        ops::detail::w8fp8_plane_enabled() &&
+        ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4;
+    const bool uses_low_prec =
+        (policy == ops::LinearPolicy::AllowA8 &&
+         (tokens >= 224 || (fp4_active && tokens >= 32)));
+    const bool uses_w4fp4 =
+        fp4_active && ((policy == ops::LinearPolicy::AllowA8 && tokens >= 32) || tokens <= 16);
+    const std::int32_t sample_count = (uses_low_prec || uses_w4fp4) ? kA8SampleRows : 7;
+    constexpr ReductionCriterion kW8A4Tolerance{0.22, 4.0e-3, 0.28};
+    const ReductionCriterion criterion =
+        uses_w4fp4 ? kW8A4Tolerance
+                   : (uses_low_prec ? kFp8GdnInputProjA8Tolerance : kGdnInputProjW8UlpTolerance);
+
+    int failures = 0;
+    failures += qkv.verify_guards(label + " qkv");
+    failures += z.verify_guards(label + " z");
+    failures += qkv.verify_fully_written(label + " qkv");
+    failures += z.verify_fully_written(label + " z");
+    failures += compare(
+        label + " qkv", gather_rows(qkv.values(), kQkvRows, 0, kQkvRows, tokens, sample_count),
+        projection_oracle(parent.host, 0, kQkvRows, activation, kHidden, tokens, sample_count),
+        criterion);
+    failures += compare(
+        label + " z", gather_rows(z.values(), kZRows, 0, kZRows, tokens, sample_count),
+        projection_oracle(parent.host, kQkvRows, kZRows, activation, kHidden, tokens, sample_count),
+        criterion);
+    failures += verify_preserved(label, device_x, activation_bits);
+    failures += parent.verify_preserved(label);
+    return failures;
+}
+
+int run_w8_q4exp() {
+    DevicePackedWeight parent(quantized_weight::make_patterned_weight(
+        QType::W8G32_F16S, 16384, 2560, 0x51b9f02U,
+        {quantized_weight::RowSplitScalePattern::Small,
+         quantized_weight::RowSplitCodePattern::Hashed}));
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 2, 8, 16, 32, 33, 38, 49, 65, 98, 128, 129}) {
+        failures += run_w8_q4exp_case(parent, tokens, ops::LinearPolicy::A16Only, false);
+    }
+    failures += run_w8_q4exp_case(parent, 8, ops::LinearPolicy::A16Only, true);
+    for (const std::int32_t tokens : {8, 224, 300}) {
+        failures += run_w8_q4exp_case(parent, tokens, ops::LinearPolicy::AllowA8, true);
+    }
+    struct ScopedDerivedPlane {
+        bool prev = ops::detail::w8fp8_plane_enabled();
+        ~ScopedDerivedPlane() { ops::detail::w8fp8_plane_set_enabled(prev); }
+    } derived_plane_guard;
+    ops::detail::w8fp8_plane_set_enabled(true);
+    DevicePackedWeight fp4_parent(quantized_weight::make_patterned_weight(
+        QType::W8G32_F16S, 16384, 2560, 0x51b9f03U,
+        {quantized_weight::RowSplitScalePattern::Small,
+         quantized_weight::RowSplitCodePattern::Hashed}));
+    for (const std::int32_t tokens : {1, 2, 3, 4, 8, 12, 16, 32, 64, 128, 224, 300}) {
+        failures += run_w8_q4exp_case(fp4_parent, tokens, ops::LinearPolicy::AllowA8, true);
+    }
+    return failures;
+}
+
+int run_w8_fp4_fused_case(DevicePackedWeight& parent, std::int32_t hidden, std::int32_t qkv_rows,
+                            std::int32_t z_rows, std::int32_t tokens, const char* name) {
+    const std::vector<float> activation = make_bf16_activation(hidden, tokens, 821U + tokens);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_activation                   = to_device(activation_bits);
+    GuardedBf16Tensor qkv(qkv_rows, tokens);
+    GuardedBf16Tensor z(z_rows, tokens);
+    Tensor x(device_activation.p, DType::BF16, {hidden, tokens});
+    Tensor qkv_out = qkv.tensor();
+    Tensor z_out   = z.tensor();
+    ops::gdn_input_proj(x, parent.view(), qkv_out, z_out, nullptr);
+    cuda_synchronize();
+
+    constexpr ReductionCriterion kW8A4Tolerance{0.22, 4.0e-3, 0.28};
+    const std::string suffix = std::string(" W8 FP4 ") + name + " T=" + std::to_string(tokens);
+    int failures             = qkv.verify_guards("gdn qkv" + suffix);
+    failures += z.verify_guards("gdn z" + suffix);
+    failures += qkv.verify_fully_written("gdn qkv" + suffix);
+    failures += z.verify_fully_written("gdn z" + suffix);
+    failures += compare("gdn qkv" + suffix,
+                        gather_rows(qkv.values(), qkv_rows, 0, qkv_rows, tokens, kA8SampleRows),
+                        projection_oracle(parent.host, 0, qkv_rows, activation, hidden, tokens,
+                                          kA8SampleRows),
+                        kW8A4Tolerance);
+    failures += compare("gdn z" + suffix,
+                        gather_rows(z.values(), z_rows, 0, z_rows, tokens, kA8SampleRows),
+                        projection_oracle(parent.host, qkv_rows, z_rows, activation, hidden, tokens,
+                                          kA8SampleRows),
+                        kW8A4Tolerance);
+    failures += verify_preserved("gdn x" + suffix, device_activation, activation_bits);
+    failures += parent.verify_preserved("gdn parent weight" + suffix);
+    return failures;
+}
+
+int run_w8_fp4_conv_snapshot_case(DevicePackedWeight& parent, std::int32_t tokens) {
+    constexpr std::int32_t kHidden    = 2048;
+    constexpr std::int32_t kQRows     = 2048;
+    constexpr std::int32_t kKRows     = 2048;
+    constexpr std::int32_t kVRows     = 4096;
+    constexpr std::int32_t kZRows     = 4096;
+    constexpr std::int32_t kChannels  = kQRows + kKRows + kVRows;
+    constexpr std::int32_t kInitSlot  = 0;
+    constexpr std::int32_t kBaseSlot  = 1;
+    const std::int32_t slots          = tokens + 2;
+
+    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 831U + tokens);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    std::vector<float> conv_weight(static_cast<std::size_t>(kChannels) * 4);
+    fill_uniform(conv_weight, 839U, -0.02F, 0.02F);
+    round_to_bf16(conv_weight);
+    const std::vector<std::uint16_t> conv_weight_bits = bf16_bits(conv_weight);
+    const std::size_t state_slot_stride = static_cast<std::size_t>(kChannels) * 3;
+    std::vector<std::uint16_t> state_before(state_slot_stride * slots, 0U);
+    {
+        std::vector<float> init_state(state_slot_stride);
+        fill_uniform(init_state, 843U + tokens, -0.05F, 0.05F);
+        round_to_bf16(init_state);
+        const std::vector<std::uint16_t> init_bits = bf16_bits(init_state);
+        std::copy(init_bits.begin(), init_bits.end(),
+                  state_before.begin() + static_cast<std::size_t>(kInitSlot) * state_slot_stride);
+    }
+    const std::vector<std::int32_t> init_slot_v{kInitSlot};
+    const std::vector<std::int32_t> base_slot_v{kBaseSlot};
+
+    DeviceBuffer device_x(to_device(activation_bits));
+    DeviceBuffer device_conv(to_device(conv_weight_bits));
+    DeviceBuffer device_init(to_device(init_slot_v));
+    DeviceBuffer device_base(to_device(base_slot_v));
+    GuardedBf16Tensor state(kChannels * 3, slots);
+    state.copy_from_bits(state_before);
+    GuardedBf16Tensor query(kQRows, tokens);
+    GuardedBf16Tensor key(kKRows, tokens);
+    GuardedBf16Tensor value(kVRows, tokens);
+    GuardedBf16Tensor z(kZRows, tokens);
+
+    Tensor x(device_x.p, DType::BF16, {kHidden, tokens});
+    Tensor conv(device_conv.p, DType::BF16, {kChannels, 4});
+    Tensor conv_state(state.data(), DType::BF16, {kChannels, 3, slots});
+    Tensor initial(device_init.p, DType::I32, {1});
+    Tensor snapshot_base(device_base.p, DType::I32, {1});
+    Tensor q_out = query.tensor(), k_out = key.tensor(), v_out = value.tensor(), z_out = z.tensor();
+    const std::size_t ws_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+        QType::W8G32_F16S, parent.host.weight.n, kHidden, ops::LinearPolicy::A16Only, 1, tokens,
+        tokens);
+    WorkspaceArena workspace(std::max<std::size_t>(1, ws_bytes));
+    ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, conv_state, Tensor{}, initial,
+                                      snapshot_base, q_out, k_out, v_out, z_out, workspace,
+                                      nullptr);
+    cuda_synchronize();
+
+    constexpr ReductionCriterion kConvA4Tolerance{0.25, 4.0e-3, 0.30};
+    const std::string suffix = " W8 FP4 conv_snapshot T=" + std::to_string(tokens);
+    int failures             = 0;
+    failures += query.verify_guards("q" + suffix);
+    failures += key.verify_guards("k" + suffix);
+    failures += value.verify_guards("v" + suffix);
+    failures += z.verify_guards("z" + suffix);
+    failures += state.verify_guards("state" + suffix);
+    failures += query.verify_fully_written("q" + suffix);
+    failures += key.verify_fully_written("k" + suffix);
+    failures += value.verify_fully_written("v" + suffix);
+    failures += z.verify_fully_written("z" + suffix);
+    failures += compare(
+        "z" + suffix, gather_rows(z.values(), kZRows, 0, kZRows, tokens, kA8SampleRows),
+        projection_oracle(parent.host, kChannels, kZRows, activation, kHidden, tokens,
+                          kA8SampleRows),
+        kConvA4Tolerance);
+
+    auto check_conv_seg = [&](const char* seg_name, const GuardedBf16Tensor& seg,
+                              std::int32_t seg_offset, std::int32_t seg_rows) {
+        const std::vector<double> actual =
+            gather_rows(seg.values(), seg_rows, 0, seg_rows, tokens, kA8SampleRows);
+        const std::vector<double> proj = projection_oracle(
+            parent.host, seg_offset, seg_rows, activation, kHidden, tokens, kA8SampleRows);
+        const std::vector<std::int32_t> selected = sampled_rows(seg_rows, kA8SampleRows);
+        std::vector<double> expected;
+        expected.reserve(selected.size() * static_cast<std::size_t>(tokens));
+        for (std::size_t si = 0; si < selected.size(); ++si) {
+            const std::int32_t g_row = seg_offset + selected[si];
+            double s0 = bf16_to_f32(state_before[static_cast<std::size_t>(kInitSlot) * state_slot_stride + g_row]);
+            double s1 = bf16_to_f32(state_before[static_cast<std::size_t>(kInitSlot) * state_slot_stride + kChannels + g_row]);
+            double s2 = bf16_to_f32(state_before[static_cast<std::size_t>(kInitSlot) * state_slot_stride + 2 * kChannels + g_row]);
+            const double w0 = conv_weight[g_row];
+            const double w1 = conv_weight[kChannels + g_row];
+            const double w2 = conv_weight[2 * kChannels + g_row];
+            const double w3 = conv_weight[3 * kChannels + g_row];
+            for (std::int32_t tok = 0; tok < tokens; ++tok) {
+                const double p_val = proj[si * static_cast<std::size_t>(tokens) + tok];
+                const double c_val = w0 * s0 + w1 * s1 + w2 * s2 + w3 * p_val;
+                expected.push_back(c_val / (1.0 + std::exp(-c_val)));
+                s0 = s1; s1 = s2; s2 = p_val;
+            }
+        }
+        return compare(std::string(seg_name) + suffix, actual, expected, kConvA4Tolerance);
+    };
+    failures += check_conv_seg("q", query, 0, kQRows);
+    failures += check_conv_seg("k", key, kQRows, kKRows);
+    failures += check_conv_seg("v", value, kQRows + kKRows, kVRows);
+    if (workspace.used() != 0 || workspace.peak_used() > ws_bytes) {
+        std::cerr << "FAIL " << suffix << ": workspace peak overflow\n";
+        ++failures;
+    }
+    return failures;
+}
+
+int run_w8_non128_split_t300_case(DevicePackedWeight& parent, bool fp4_enabled) {
+    constexpr std::int32_t kHidden     = 3072;
+    constexpr std::int32_t kQkvRows    = 2016; // % 32 == 0, % 128 != 0
+    constexpr std::int32_t kZRows      = 1056; // % 32 == 0, % 128 != 0
+    constexpr std::int32_t kParentRows = kQkvRows + kZRows;
+    constexpr std::int32_t kTokens     = 300;
+    const std::vector<float> activation = make_bf16_activation(kHidden, kTokens, 919U);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_x                            = to_device_bf16(activation);
+    GuardedBf16Tensor qkv(kQkvRows, kTokens);
+    GuardedBf16Tensor z(kZRows, kTokens);
+    Tensor x_view(device_x.p, DType::BF16, {kHidden, kTokens});
+    Tensor qkv_view = qkv.tensor();
+    Tensor z_view   = z.tensor();
+
+    const std::size_t capacity = ops::gdn_input_proj_workspace_capacity_bytes(
+        QType::W8G32_F16S, kParentRows, kHidden, ops::LinearPolicy::AllowA8, kTokens, kTokens);
+    WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+    ops::gdn_input_proj(x_view, parent.view(), qkv_view, z_view, ops::LinearPolicy::AllowA8,
+                        workspace, nullptr);
+    cuda_synchronize();
+
+    const ReductionCriterion criterion =
+        fp4_enabled ? kGdnInputProjW8UlpTolerance : kFp8GdnInputProjA8Tolerance;
+    const std::int32_t samples = fp4_enabled ? 7 : kA8SampleRows;
+    const std::string suffix =
+        std::string("gdn_input_proj W8 non128 T=300 fp4=") + (fp4_enabled ? "1" : "0");
+    int failures = qkv.verify_guards(suffix + " qkv");
+    failures += z.verify_guards(suffix + " z");
+    failures += qkv.verify_fully_written(suffix + " qkv");
+    failures += z.verify_fully_written(suffix + " z");
+    failures += compare(suffix + " qkv",
+                        gather_rows(qkv.values(), kQkvRows, 0, kQkvRows, kTokens, samples),
+                        projection_oracle(parent.host, 0, kQkvRows, activation, kHidden, kTokens,
+                                          samples),
+                        criterion);
+    failures += compare(suffix + " z",
+                        gather_rows(z.values(), kZRows, 0, kZRows, kTokens, samples),
+                        projection_oracle(parent.host, kQkvRows, kZRows, activation, kHidden,
+                                          kTokens, samples),
+                        criterion);
+    failures += verify_preserved(suffix, device_x, activation_bits);
+    failures += parent.verify_preserved(suffix);
+    return failures;
+}
+
+int run_w8_fp4_coverage() {
+    int failures = 0;
+    {
+        DevicePackedWeight non128_parent(quantized_weight::make_patterned_weight(
+            QType::W8G32_F16S, 3072, 3072, 0x7201U,
+            {quantized_weight::RowSplitScalePattern::Small,
+             quantized_weight::RowSplitCodePattern::Hashed}));
+        failures += run_w8_non128_split_t300_case(non128_parent, false);
+        struct ScopedDerivedPlane {
+            bool prev_en   = ops::detail::w8fp8_plane_enabled();
+            ops::detail::PrefillQuantMode prev_mode = ops::detail::w8_prefill_quant_mode();
+            ~ScopedDerivedPlane() {
+                ops::detail::w8_prefill_quant_set_mode(prev_mode);
+                ops::detail::w8fp8_plane_set_enabled(prev_en);
+            }
+        } guard;
+        ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp4);
+        ops::detail::w8fp8_plane_set_enabled(true);
+        failures += run_w8_non128_split_t300_case(non128_parent, true);
+    }
+
+    struct ScopedDerivedPlane {
+        bool prev_en   = ops::detail::w8fp8_plane_enabled();
+        ops::detail::PrefillQuantMode prev_mode = ops::detail::w8_prefill_quant_mode();
+        ~ScopedDerivedPlane() {
+            ops::detail::w8_prefill_quant_set_mode(prev_mode);
+            ops::detail::w8fp8_plane_set_enabled(prev_en);
+        }
+    } guard;
+    ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp4);
+    ops::detail::w8fp8_plane_set_enabled(true);
+
+    DevicePackedWeight q35b_parent(quantized_weight::make_patterned_weight(
+        QType::W8G32_F16S, 12288, 2048, 0x8201U,
+        {quantized_weight::RowSplitScalePattern::Small,
+         quantized_weight::RowSplitCodePattern::Hashed}));
+    DevicePackedWeight q2b_parent(quantized_weight::make_patterned_weight(
+        QType::W8G32_F16S, 8192, 2048, 0x8202U,
+        {quantized_weight::RowSplitScalePattern::Small,
+         quantized_weight::RowSplitCodePattern::Hashed}));
+    for (const std::int32_t tokens : {1, 2, 3, 4, 8, 12, 16}) {
+        failures += run_w8_fp4_fused_case(q35b_parent, 2048, 8192, 4096, tokens, "q35b");
+        failures += run_w8_fp4_fused_case(q2b_parent, 2048, 6144, 2048, tokens, "q2b");
+        failures += run_w8_fp4_conv_snapshot_case(q35b_parent, tokens);
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -467,6 +798,8 @@ int main() {
     failures += run_w8_q08();
     failures += run_w8_q2b();
     failures += run_w8_generic();
+    failures += run_w8_q4exp();
+    failures += run_w8_fp4_coverage();
     if (nvfp4_device("gdn_input_proj NVFP4")) { failures += run_nvfp4(); }
     failures += run_fp8();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj\n";

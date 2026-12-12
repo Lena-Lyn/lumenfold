@@ -180,6 +180,22 @@ int w8_a16_conformance() {
     failures += run_shape("W8_A16", ActivationCompute::A16, make_w8g32_f16s_weight,
                           {131072, 2048, 313U, Comparison::Sampled, false, kN131072K2048});
 
+    constexpr std::array kQ4expDense{
+        a16(1),  a16(4),  a16(8),  convenience(8), a16(9),  a16(16), a16(17),  a16(32),
+        a16(33), a16(38), a16(49), a16(64),        a16(65), a16(98), a16(128), a16(129),
+    };
+    failures += run_shape("W8_A16", ActivationCompute::A16, make_w8g32_f16s_weight,
+                          {2560, 6144, 317U, Comparison::Sampled, false, kQ4expDense});
+    failures += run_shape("W8_A16", ActivationCompute::A16, make_w8g32_f16s_weight,
+                          {2560, 5120, 319U, Comparison::Sampled, false, kQ4expDense});
+
+    constexpr std::array kN248320K2560{
+        a16(1), a16(8), convenience(8), a16(9), a16(13), a16(14), a16(33), a16(38), a16(128),
+        a16(129),
+    };
+    failures += run_shape("W8_A16", ActivationCompute::A16, make_w8g32_f16s_weight,
+                          {248320, 2560, 331U, Comparison::Sampled, false, kN248320K2560});
+
     return failures;
 }
 

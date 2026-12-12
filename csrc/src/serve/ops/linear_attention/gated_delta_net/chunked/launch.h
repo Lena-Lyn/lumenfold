@@ -127,7 +127,8 @@ struct fused_config {
 
     // Zero means all L columns are valid.
     std::int32_t valid_tokens = 0;
-    cudaStream_t stream = nullptr;
+    bool normalize_qk         = false;
+    cudaStream_t stream       = nullptr;
 };
 
 struct stage_validator {

@@ -1,6 +1,6 @@
 // Adapted from invergent-ai/surogate's HeadCertificate design (Apache-2.0):
-// Certified two-stage exact W8G32_F16S LM head for decode and DFlash verify (T <= 32).
-// Lossless for greedy (temperature <= 0) and small top_k <= 32 without penalties/bias/masks.
+// Certified two-stage exact W8G32_F16S LM head for decode and DFlash verify (T <= 256).
+// Lossless for greedy (temperature <= 0) and small top_k <= 32 (including token_bitmask) without penalties/bias.
 
 #include "ops/linear/w8/cert_w8_head.h"
 
@@ -31,11 +31,24 @@ struct CertW8State {
     std::uint32_t eligible;
     std::uint32_t fallback;
     std::int32_t req_k;
-    std::int32_t _pad;
+    std::uint32_t has_bitmask;
     float norms[kCertW8MaxTokens];
     float cutoff[kCertW8MaxTokens];
     unsigned long long seed[kCertW8MaxTokens];
 };
+
+__device__ __forceinline__ bool cert_token_allowed(const SamplingConfig* configs, int lanes,
+                                                   int width, int token, int row, int domain) {
+    if (row >= domain) { return false; }
+    if (configs == nullptr || lanes <= 0) { return true; }
+    const int batch = token / width;
+    if (batch >= lanes) { return true; }
+    const SamplingConfig& c = configs[batch];
+    if (c.token_bitmask == nullptr) { return true; }
+    const int col          = token - batch * width;
+    const std::int64_t idx = static_cast<std::int64_t>(col) * c.token_bitmask_stride + (row >> 5);
+    return (static_cast<unsigned int>(c.token_bitmask[idx]) & (1U << (row & 31))) != 0U;
+}
 
 struct Proxy {
     const void* qdata     = nullptr;
@@ -135,21 +148,23 @@ __global__ void __launch_bounds__(256)
     pdl::wait_for_dependencies();
     __shared__ int bad;
     if (threadIdx.x == 0) {
-        int b_bad = 0;
-        int req_k = 1;
+        int b_bad       = 0;
+        int req_k       = 1;
+        int any_bitmask = 0;
         if (!greedy_only) {
             if (configs == nullptr || lanes <= 0 || tokens % lanes != 0) {
                 b_bad = 1;
             } else {
                 for (int b = 0; b < lanes; ++b) {
                     const SamplingConfig& c = configs[b];
-                    if (c.top_logprobs >= 0 || c.token_bitmask != nullptr ||
-                        c.logit_bias != nullptr || c.suppressed_count > 0 ||
+                    if (c.top_logprobs >= 0 || c.logit_bias != nullptr || c.suppressed_count > 0 ||
                         c.presence_penalty != 0.0F || c.frequency_penalty != 0.0F ||
-                        c.repetition_penalty != 1.0F) {
+                        c.repetition_penalty != 1.0F ||
+                        (c.token_bitmask != nullptr && c.token_bitmask_stride < 0)) {
                         b_bad = 1;
                         break;
                     }
+                    if (c.token_bitmask != nullptr) { any_bitmask = 1; }
                     if (c.temperature > 0.0F) {
                         if (c.top_k <= 0 || c.top_k > kCertW8MaxTopK) {
                             b_bad = 1;
@@ -160,9 +175,10 @@ __global__ void __launch_bounds__(256)
                 }
             }
         }
-        bad          = b_bad;
-        st->fallback = 0U;
-        st->req_k    = req_k;
+        bad             = b_bad;
+        st->fallback    = 0U;
+        st->req_k       = req_k;
+        st->has_bitmask = static_cast<std::uint32_t>(any_bitmask);
     }
     for (int i = static_cast<int>(threadIdx.x); i < blocks; i += blockDim.x) { need[i] = 0; }
     __syncthreads();
@@ -188,6 +204,8 @@ __global__ void __launch_bounds__(256)
     }
     __syncthreads();
     if (threadIdx.x == 0) { st->eligible = bad ? 0U : 1U; }
+    __threadfence();
+    __syncthreads();
     pdl::trigger_dependents();
 }
 
@@ -198,24 +216,21 @@ struct CertProxyArgs {
     float* upper;
     float* lower;
     CertW8State* state;
-    std::int32_t rows, k, tokens, domain, ebias;
+    const SamplingConfig* configs;
+    std::int32_t rows, k, tokens, domain, ebias, lanes, width;
 };
 
 template <int Groups, int P>
 __global__ void __launch_bounds__(128) cert_w8_proxy_kernel(const __grid_constant__ CertProxyArgs a) {
     pdl::wait_for_dependencies();
-    if (!a.state->eligible) {
-        pdl::trigger_dependents();
-        return;
-    }
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int gid = lane >> 2, lid = lane & 3;
-    const int rb = static_cast<int>(blockIdx.x) * 4 + warp;
-    if (rb * 16 >= a.rows) {
-        pdl::trigger_dependents();
-        return;
-    }
+    if (!a.state->eligible) { return; }
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int gid    = lane >> 2, lid = lane & 3;
+    const int rb     = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int t_base = static_cast<int>(blockIdx.y) * (Groups * 8);
+    if (static_cast<int>(blockIdx.x) * 64 >= a.rows || t_base >= a.tokens) { return; }
+    if (rb * 16 < a.rows) {
     const int k_tiles         = a.k / 64;
     const std::uint8_t* tiles = a.tiles + static_cast<std::int64_t>(rb) * k_tiles * q4::kTile;
 
@@ -229,9 +244,10 @@ __global__ void __launch_bounds__(128) cert_w8_proxy_kernel(const __grid_constan
     }
 
     if constexpr (Groups == 1) {
-        const bool x_valid = gid < a.tokens;
+        const int tok     = t_base + gid;
+        const bool x_valid = tok < a.tokens;
         const auto* x_row =
-            reinterpret_cast<const unsigned*>(a.x + static_cast<std::int64_t>(x_valid ? gid : 0) * a.k);
+            reinterpret_cast<const unsigned*>(a.x + static_cast<std::int64_t>(x_valid ? tok : 0) * a.k);
         uint4 codes[P];
         unsigned slo[P], shi[P];
         const auto load = [&](int t, int slot) {
@@ -286,7 +302,7 @@ __global__ void __launch_bounds__(128) cert_w8_proxy_kernel(const __grid_constan
         const unsigned* x_rows[Groups];
 #pragma unroll
         for (int g = 0; g < Groups; ++g) {
-            const int tok = g * 8 + gid;
+            const int tok = t_base + g * 8 + gid;
             x_rows[g] =
                 (tok < a.tokens)
                     ? reinterpret_cast<const unsigned*>(a.x + static_cast<std::int64_t>(tok) * a.k)
@@ -342,16 +358,26 @@ __global__ void __launch_bounds__(128) cert_w8_proxy_kernel(const __grid_constan
     const int row0        = rb * 16 + gid;
     const int row1        = row0 + 8;
     const bool need_lower = a.state->req_k > 1;
+    const bool use_mask   = a.state->has_bitmask != 0U;
+    const auto allowed_at = [&](int row, int token) -> bool {
+        if (!use_mask) { return row < a.domain; }
+        return cert_token_allowed(a.configs, a.lanes, a.width, token, row, a.domain);
+    };
     const auto store_bounds = [&](int row, int token, float value) {
         if (row >= a.rows || token >= a.tokens) { return; }
-        const float err        = __fmul_ru(a.state->norms[token], a.bounds[row]);
         const std::int64_t idx = static_cast<std::int64_t>(token) * a.rows + row;
-        a.upper[idx]           = __fadd_ru(value, err);
+        if (!allowed_at(row, token)) {
+            a.upper[idx] = -CUDART_INF_F;
+            if (need_lower) { a.lower[idx] = -CUDART_INF_F; }
+            return;
+        }
+        const float err = __fmul_ru(a.state->norms[token], a.bounds[row]);
+        a.upper[idx]    = __fadd_ru(value, err);
         if (need_lower) { a.lower[idx] = __fsub_rd(value, err); }
     };
 #pragma unroll
     for (int g = 0; g < Groups; ++g) {
-        const int t0 = g * 8 + 2 * lid, t1 = t0 + 1;
+        const int t0 = t_base + g * 8 + 2 * lid, t1 = t0 + 1;
         store_bounds(row0, t0, c[g][0]);
         store_bounds(row0, t1, c[g][1]);
         store_bounds(row1, t0, c[g][2]);
@@ -360,14 +386,16 @@ __global__ void __launch_bounds__(128) cert_w8_proxy_kernel(const __grid_constan
 
     if (!need_lower) {
         const auto key = [&](int row, int token, float value) -> unsigned long long {
-            if (row >= a.domain || token >= a.tokens || isnan(value)) { return 0ULL; }
+            if (row >= a.domain || token >= a.tokens || isnan(value) || !allowed_at(row, token)) {
+                return 0ULL;
+            }
             const unsigned bits    = __float_as_uint(value);
             const unsigned ordered = (bits & 0x80000000U) ? ~bits : (bits | 0x80000000U);
             return (static_cast<unsigned long long>(ordered) << 32) | static_cast<unsigned>(~row);
         };
 #pragma unroll
         for (int g = 0; g < Groups; ++g) {
-            const int t0          = g * 8 + 2 * lid;
+            const int t0          = t_base + g * 8 + 2 * lid;
             const int t1          = t0 + 1;
             unsigned long long k0 = max(key(row0, t0, c[g][0]), key(row1, t0, c[g][2]));
             unsigned long long k1 = max(key(row0, t1, c[g][1]), key(row1, t1, c[g][3]));
@@ -387,6 +415,9 @@ __global__ void __launch_bounds__(128) cert_w8_proxy_kernel(const __grid_constan
             }
         }
     }
+    }
+    __threadfence();
+    __syncthreads();
     pdl::trigger_dependents();
 }
 
@@ -397,10 +428,7 @@ __global__ void __launch_bounds__(256)
                                  std::int32_t padded_k, const __nv_bfloat16* __restrict__ x,
                                  std::int32_t tokens, std::int32_t domain, CertW8State* st) {
     pdl::wait_for_dependencies();
-    if (!st->eligible || st->req_k > 1) {
-        pdl::trigger_dependents();
-        return;
-    }
+    if (!st->eligible || st->req_k > 1) { return; }
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     for (int t = warp; t < tokens; t += 8) {
@@ -428,6 +456,8 @@ __global__ void __launch_bounds__(256)
             }
         }
     }
+    __threadfence();
+    __syncthreads();
     pdl::trigger_dependents();
 }
 
@@ -480,10 +510,7 @@ __global__ void __launch_bounds__(256)
     cert_w8_cutoff_topk_kernel(const float* __restrict__ lower, std::int32_t rows,
                                std::int32_t domain, CertW8State* st) {
     pdl::wait_for_dependencies();
-    if (!st->eligible || st->req_k <= 1) {
-        pdl::trigger_dependents();
-        return;
-    }
+    if (!st->eligible || st->req_k <= 1) { return; }
     const int req_k  = st->req_k;
     const int chunk  = static_cast<int>(blockIdx.x);
     const int column = static_cast<int>(blockIdx.y);
@@ -526,10 +553,7 @@ __global__ void __launch_bounds__(256)
                                  : 0;
     }
     __syncthreads();
-    if (!is_last) {
-        pdl::trigger_dependents();
-        return;
-    }
+    if (!is_last) { return; }
 
 #pragma unroll
     for (int i = 0; i < kCertW8MaxTopK; ++i) { vals[i] = -CUDART_INF_F; }
@@ -558,6 +582,8 @@ __global__ void __launch_bounds__(256)
             }
         });
     }
+    __threadfence();
+    __syncthreads();
     pdl::trigger_dependents();
 }
 
@@ -565,10 +591,7 @@ __global__ void __launch_bounds__(256)
     cert_w8_mark_kernel(const float* __restrict__ upper, std::int32_t rows, std::int32_t tokens,
                         std::int32_t domain, const CertW8State* st, std::uint8_t* need) {
     pdl::wait_for_dependencies();
-    if (!st->eligible || st->fallback) {
-        pdl::trigger_dependents();
-        return;
-    }
+    if (!st->eligible || st->fallback) { return; }
     __shared__ float sh_cutoff[kCertW8MaxTokens];
     for (int t = static_cast<int>(threadIdx.x); t < tokens; t += blockDim.x) {
         sh_cutoff[t] = st->cutoff[t];
@@ -584,6 +607,8 @@ __global__ void __launch_bounds__(256)
             }
         }
     }
+    __threadfence();
+    __syncthreads();
     pdl::trigger_dependents();
 }
 
@@ -594,26 +619,28 @@ __global__ void __launch_bounds__(128)
     cert_w8_rescore_kernel(const std::int8_t* __restrict__ codes,
                            const __half* __restrict__ scales, std::int32_t rows, std::int32_t k,
                            std::int32_t padded_k, const __nv_bfloat16* __restrict__ x,
-                           std::int32_t tokens, const CertW8State* st,
+                           std::int32_t tokens, std::int32_t domain, const CertW8State* st,
+                           const SamplingConfig* configs, std::int32_t lanes, std::int32_t width,
                            const std::uint8_t* __restrict__ need, __nv_bfloat16* __restrict__ logits,
                            std::int32_t ldc) {
     pdl::wait_for_dependencies();
-    const int rb = static_cast<int>(blockIdx.x);
-    if (rb * 16 >= rows) {
-        pdl::trigger_dependents();
-        return;
-    }
+    const int rb     = static_cast<int>(blockIdx.x);
+    const int t_base = static_cast<int>(blockIdx.y) * (Groups * 8);
+    if (rb * 16 >= rows || t_base >= tokens) { return; }
+    const int t_end     = min(tokens, t_base + Groups * 8);
     const bool keep_all = !st->eligible || st->fallback;
     if (!keep_all && !need[rb]) {
         const int tid = static_cast<int>(threadIdx.x);
         const int lr  = tid >> 3; // 0..15
         const int row = rb * 16 + lr;
         if (row < rows) {
-            for (int tok = tid & 7; tok < tokens; tok += 8) {
+            for (int tok = t_base + (tid & 7); tok < t_end; tok += 8) {
                 logits[static_cast<std::int64_t>(tok) * ldc + row] =
                     __float2bfloat16_rn(-CUDART_INF_F);
             }
         }
+        __threadfence();
+        __syncthreads();
         pdl::trigger_dependents();
         return;
     }
@@ -632,7 +659,7 @@ __global__ void __launch_bounds__(128)
     const unsigned* x_rows[Groups];
 #pragma unroll
     for (int g = 0; g < Groups; ++g) {
-        const int tok = g * 8 + gid;
+        const int tok = t_base + g * 8 + gid;
         x_rows[g] =
             (tok < tokens)
                 ? reinterpret_cast<const unsigned*>(x + static_cast<std::int64_t>(tok) * k)
@@ -692,6 +719,15 @@ __global__ void __launch_bounds__(128)
     }
     __syncthreads();
     if (warp == 0 && row0 < rows) {
+        const bool mask_rows = !keep_all && st->has_bitmask != 0U;
+        const auto store_logit = [&](int tok, int r, float v) {
+            if (mask_rows && !cert_token_allowed(configs, lanes, width, tok, r, domain)) {
+                logits[static_cast<std::int64_t>(tok) * ldc + r] =
+                    __float2bfloat16_rn(-CUDART_INF_F);
+                return;
+            }
+            logits[static_cast<std::int64_t>(tok) * ldc + r] = __float2bfloat16_rn(v);
+        };
 #pragma unroll
         for (int g = 0; g < Groups; ++g) {
             const int cb = g * 8;
@@ -703,17 +739,19 @@ __global__ void __launch_bounds__(128)
                 s2 += ws[w][gid + 8][cb + 2 * lid];
                 s3 += ws[w][gid + 8][cb + 2 * lid + 1];
             }
-            const int t0 = g * 8 + 2 * lid, t1 = t0 + 1;
+            const int t0 = t_base + g * 8 + 2 * lid, t1 = t0 + 1;
             if (t0 < tokens) {
-                logits[static_cast<std::int64_t>(t0) * ldc + row0] = __float2bfloat16_rn(s0);
-                logits[static_cast<std::int64_t>(t0) * ldc + row1] = __float2bfloat16_rn(s2);
+                store_logit(t0, row0, s0);
+                store_logit(t0, row1, s2);
             }
             if (t1 < tokens) {
-                logits[static_cast<std::int64_t>(t1) * ldc + row0] = __float2bfloat16_rn(s1);
-                logits[static_cast<std::int64_t>(t1) * ldc + row1] = __float2bfloat16_rn(s3);
+                store_logit(t1, row0, s1);
+                store_logit(t1, row1, s3);
             }
         }
     }
+    __threadfence();
+    __syncthreads();
     pdl::trigger_dependents();
 }
 
@@ -852,6 +890,7 @@ bool cert_w8_head_launch(const Tensor& x, const Weight& w, Tensor& logits, cudaS
     }
     const std::int32_t domain = cert->domain > 0 ? std::min(cert->domain, p.rows) : p.rows;
     const std::int32_t tokens = x.ne[1];
+    const std::int32_t width  = cert->width > 0 ? cert->width : 1;
     const std::int32_t ldc    = logits.ne[0];
     const int blocks          = p.rows / 16;
     const auto* xs            = static_cast<const __nv_bfloat16*>(x.data);
@@ -860,15 +899,15 @@ bool cert_w8_head_launch(const Tensor& x, const Weight& w, Tensor& logits, cudaS
     CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(256), 0, stream}, cert_w8_prepare_kernel,
                                      cert->configs, cert->lanes, cert->greedy_only, xs, tokens, p.k,
                                      blocks, p.state, p.need));
-    const CertProxyArgs pa{p.tiles, p.bounds, xs, p.upper, p.lower, p.state,
-                           p.rows,  p.k,      tokens, domain, p.ebias};
+    const CertProxyArgs pa{p.tiles,  p.bounds, xs,    p.upper, p.lower,      p.state,
+                           cert->configs, p.rows, p.k, tokens, domain, p.ebias, cert->lanes, width};
     const auto* codes  = static_cast<const std::int8_t*>(w.qdata);
     const auto* scales = static_cast<const __half*>(w.scales);
-    const auto launch_groups = [&](auto proxy_groups, auto rescore_groups) {
+    const auto launch_groups = [&](auto proxy_groups, auto rescore_groups, unsigned y_blocks) {
         constexpr int Groups = decltype(rescore_groups)::value;
         constexpr int P      = decltype(proxy_groups)::value;
         CUDA_CHECK(pdl::launch_dependent(
-            {dim3(static_cast<unsigned>((blocks + 3) / 4)), dim3(128), 0, stream},
+            {dim3(static_cast<unsigned>((blocks + 3) / 4), y_blocks), dim3(128), 0, stream},
             cert_w8_proxy_kernel<Groups, P>, pa));
         CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(256), 0, stream},
                                          cert_w8_cutoff_greedy_kernel, codes, scales, p.k,
@@ -882,27 +921,21 @@ bool cert_w8_head_launch(const Tensor& x, const Weight& w, Tensor& logits, cudaS
             {dim3(static_cast<unsigned>((domain + 255) / 256)), dim3(256), 0, stream},
             cert_w8_mark_kernel, static_cast<const float*>(p.upper), p.rows, tokens, domain,
             static_cast<const CertW8State*>(p.state), p.need));
-        CUDA_CHECK(pdl::launch_dependent({dim3(static_cast<unsigned>(blocks)), dim3(128), 0, stream},
-                                         cert_w8_rescore_kernel<Groups>, codes, scales, p.rows, p.k,
-                                         w.padded_shape[1], xs, tokens,
-                                         static_cast<const CertW8State*>(p.state),
-                                         static_cast<const std::uint8_t*>(p.need), ys, ldc));
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(blocks), y_blocks), dim3(128), 0, stream},
+            cert_w8_rescore_kernel<Groups>, codes, scales, p.rows, p.k, w.padded_shape[1], xs,
+            tokens, domain, static_cast<const CertW8State*>(p.state), cert->configs, cert->lanes,
+            width, static_cast<const std::uint8_t*>(p.need), ys, ldc));
     };
-    const int groups = (tokens + 7) / 8;
-    switch (groups) {
-    case 1:
-        launch_groups(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});
-        break;
-    case 2:
-        launch_groups(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
-        break;
-    case 3:
-        launch_groups(std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{});
-        break;
-    case 4:
-        launch_groups(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
-        break;
-    default: return false;
+    if (tokens <= 8) {
+        launch_groups(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{}, 1U);
+    } else if (tokens <= 16) {
+        launch_groups(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, 1U);
+    } else if (tokens <= 24) {
+        launch_groups(std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{}, 1U);
+    } else {
+        const unsigned y_blocks = static_cast<unsigned>((tokens + 31) / 32);
+        launch_groups(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, y_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

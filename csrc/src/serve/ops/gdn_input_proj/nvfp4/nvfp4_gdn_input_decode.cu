@@ -11,6 +11,8 @@ namespace {
 
 /// The 4B's [qkv | z] layout: 16 key heads and 32 value heads of 128, so qkv is 2 x 2,048 +
 /// 4,096 and z is 4,096. Same interface as Nvfp4GdnInputOutput, which stays the 27B's.
+using Nvfp4GdnInput4expGeometry = Nvfp4GemvGeometry<16384, 2560>;
+
 struct Nvfp4GdnInputOutput2560 {
     static constexpr std::int32_t kQkvRows = 8192;
     static constexpr std::int32_t kZRows   = 4096;
@@ -49,6 +51,12 @@ void nvfp4_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor
     if (resolve_nvfp4_gemv_only_problem(weight.n, weight.k) ==
         Nvfp4GemvOnlyProblem::GdnInput2560) {
         launch<Nvfp4GdnInput2560Geometry, Nvfp4GdnInputOutput2560>(x, weight, qkv, z, stream);
+        return;
+    }
+    if (weight.n == Nvfp4GdnInput4expGeometry::kOutputRows &&
+        weight.k == Nvfp4GdnInput4expGeometry::kInputRows &&
+        qkv.ne[0] == Nvfp4GdnInputOutput::kQkvRows && z.ne[0] == Nvfp4GdnInputOutput::kZRows) {
+        launch<Nvfp4GdnInput4expGeometry, Nvfp4GdnInputOutput>(x, weight, qkv, z, stream);
         return;
     }
     launch<Nvfp4GdnInputGeometry, Nvfp4GdnInputOutput>(x, weight, qkv, z, stream);

@@ -44,6 +44,7 @@ struct DecoderStateSpec {
     // QSA stores BF16 keys; GLM stores FP32 keys, pooling gates and pooled keys.
     std::int32_t indexer_head_dim           = 0;
     DType indexer_dtype = DType::BF16;
+    std::int32_t qsa_tail_head_dim          = 0;
     bool mtp_indexer = false;
     // Main pool full-attention layer indices held at the model dtype while the rest of
     // the cache is quantized. Linear-attention layers never appear here: they
@@ -85,6 +86,8 @@ struct PagedKVCacheLayout {
     DType dtype               = DType::BF16;
     std::int32_t quant_group  = 0;
     std::int32_t indexer_head_dim = 0;
+    std::int32_t qsa_tail_head_dim = 0;
+    std::vector<TensorRegion> indexer_tails;
     // Storage dtype per full-attention layer. A quantized cache may keep some
     // layers at the model dtype (--kv-cache-dtype-skip-layers), so the pool is
     // not necessarily homogeneous; dtype above is the cache's nominal setting.
@@ -143,6 +146,14 @@ public:
 
     [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer) const;
 
+    [[nodiscard]] std::uint32_t qsa_tail_layers() const noexcept {
+        return static_cast<std::uint32_t>(indexer_tails_.size());
+    }
+    [[nodiscard]] std::int32_t qsa_tail_slots() const noexcept {
+        return indexer_tails_.empty() ? 0 : indexer_tails_[0].ne[2];
+    }
+    [[nodiscard]] Tensor indexer_tail_slot(std::uint32_t layer, std::int32_t slot) const;
+
     /// Does this layer keep its planes in the window class (only the pages its window reads)?
     [[nodiscard]] bool layer_windowed(std::uint32_t layer) const noexcept {
         return layer >= first_layer_ && layer - first_layer_ < layer_windows_.size() &&
@@ -163,6 +174,7 @@ private:
     DType dtype_               = DType::BF16;
     std::int32_t quant_group_  = 0;
     std::int32_t indexer_head_dim_ = 0;
+    std::vector<Tensor> indexer_tails_;
     std::vector<DType> layer_dtypes_;
     std::vector<std::int32_t> layer_kv_heads_;
     std::vector<std::int32_t> layer_head_dim_;
@@ -199,6 +211,7 @@ struct DecoderCheckpointLayout {
     LinearAttentionStatePoolLayout linear_attention;
     std::optional<NgramPleStatePoolLayout> ple;
     std::optional<CyclicKVCacheLayout> dflash;
+    std::vector<TensorRegion> qsa_indexer_tails;
     std::size_t slot_bytes = 0;
     std::uint32_t lanes = 0;
     std::uint32_t capacity = 0;
@@ -230,6 +243,7 @@ struct DecoderState {
     [[nodiscard]] bool try_acquire_checkpoint(std::uint32_t lane);
     void release_checkpoint(std::uint32_t lane) noexcept;
     [[nodiscard]] CyclicKVCache& checkpoint_dflash(std::uint32_t lane);
+    [[nodiscard]] Tensor checkpoint_indexer_tail(std::uint32_t lane, std::uint32_t layer) const;
     [[nodiscard]] std::size_t checkpoint_mapped_bytes() const noexcept;
     [[nodiscard]] std::size_t checkpoint_peak_bytes() const noexcept;
     void reset_checkpoint_peak() noexcept;

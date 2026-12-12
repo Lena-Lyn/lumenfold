@@ -228,7 +228,7 @@ struct SparseMoeWeights {
 /// Qwen4-35B-A3B-NVFP4): at T=16 (B=4), small_t beat TRT-LLM (13.41 ms vs 14.03 ms); at T=32
 /// (B=8), TRT-LLM won (18.11 ms vs 22.07 ms), placing the SM120 crossover at T=17.
 /// `LUMENFOLD_MOE_TRTLLM_MIN` overrides it, so the crossover can be re-measured.
-inline constexpr std::int32_t kSparseMoeTrtllmMinTokens = 9;
+inline constexpr std::int32_t kSparseMoeTrtllmMinTokens = 65;
 
 /// Which kernels the routed NVFP4 experts take (`lumenfold serve --moe-route`). Process-wide, set
 /// once before the first model loads; reading it is a relaxed atomic load.
@@ -263,6 +263,7 @@ void sparse_moe_prepare(const SparseMoeWeights& weights, std::int32_t max_tokens
 
 enum class SparseMoeEpilogue : std::uint8_t {
     AddResidual,
+    Overwrite,
 };
 
 /**

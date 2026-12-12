@@ -8,8 +8,8 @@
 //
 // Math + I/O layouts: see the Gated DeltaNet chunked state_passing_config.
 // Two fixed geometries share one kernel body:
-//   value strip 16: 8 warps, ~44 KB dynamic smem, two CTAs/SM;
-//   value strip 32: 16 warps, ~56 KB dynamic smem, one CTA/SM.
+//   value strip 16: 8 warps, ~40 KB dynamic smem, two CTAs/SM;
+//   value strip 32: 16 warps, ~48 KB dynamic smem, two CTAs/SM.
 
 namespace sinfer::ops::detail::gated_delta_net::chunked::state_passing {
 
@@ -44,47 +44,52 @@ struct kernel_dims<32> {
     static constexpr int BT_SPLITS          = 4;
     static constexpr int N_WARPS            = DT_TILES_PER_BLOCK * BT_SPLITS; // 16
     static constexpr int THREADS            = N_WARPS * sinfer::ops::kWarpSize;
-    static constexpr int MIN_BLOCKS         = 1;
+    static constexpr int MIN_BLOCKS         = 2;
 };
 
 template <int NStrip>
 struct smem_layout {
-    using D                             = kernel_dims<NStrip>;
-    static constexpr int W_STRIDE       = kStateDim;
-    static constexpr int W_LOAD_BF16    = BT * W_STRIDE;
-    static constexpr int W_STORAGE_FLT  = W_LOAD_BF16 / 2;
-    static constexpr int UVD_FLT        = BT * D::N_STRIP_PER_BLOCK; // U-vd alias
-    static constexpr int K_LOAD_ROWS    = BT;
-    static constexpr int K_LOAD_BF16    = K_LOAD_ROWS * kStateDim;
-    static constexpr int K_STORAGE_FLT  = K_LOAD_BF16 / 2;
-    static constexpr int M_TILES_H_PW   = (kStateDim / D::BT_SPLITS) / MMA_M;
-    static constexpr int SNAP_K_ROWS    = MMA_M * M_TILES_H_PW;
-    static constexpr int SNAP_FLT       = SNAP_K_ROWS * D::N_STRIP_PER_BLOCK;
-    static constexpr int M_TILES_H_GLOB = kStateDim / MMA_M;
-    static constexpr int N_SNAP_ITERS   = M_TILES_H_GLOB / M_TILES_H_PW;
+    using D                               = kernel_dims<NStrip>;
+    static constexpr int W_STRIDE         = kStateDim;
+    static constexpr int W_LOAD_BF16      = BT * W_STRIDE;
+    static constexpr int W_STORAGE_FLT    = W_LOAD_BF16 / 2;
+    static constexpr int UVD_FLT          = BT * D::N_STRIP_PER_BLOCK; // U-vd alias
+    static constexpr int K_LOAD_ROWS      = BT;
+    static constexpr int K_LOAD_BF16      = K_LOAD_ROWS * kStateDim;
+    static constexpr int K_STORAGE_FLT    = K_LOAD_BF16 / 2;
+    static constexpr int M_TILES_H_PW     = (kStateDim / D::BT_SPLITS) / MMA_M;
+    static constexpr int SNAP_K_ROWS      = MMA_M * M_TILES_H_PW;
+    static constexpr int SNAP_BF16        = SNAP_K_ROWS * D::N_STRIP_PER_BLOCK;
+    static constexpr int SNAP_STORAGE_FLT = SNAP_BF16 / 2;
+    static_assert(SNAP_BF16 % 2 == 0, "SNAP_BF16 must fit an integral number of float32 pairs");
+    static constexpr int M_TILES_H_GLOB   = kStateDim / MMA_M;
+    static constexpr int N_SNAP_ITERS     = M_TILES_H_GLOB / M_TILES_H_PW;
     // One buffer per sit so all warps can scatter their owned h_frag once at
     // chunk start (Phase A) and then read from any sit's buffer in the unified
     // matmul1 / coop_write paths without per-sit re-scatter+sync.
     static constexpr int N_SNAP_BUF = N_SNAP_ITERS;
     static constexpr int SMEM_FLOATS =
-        W_STORAGE_FLT + UVD_FLT + K_STORAGE_FLT + SNAP_FLT * N_SNAP_BUF + BT;
+        W_STORAGE_FLT + UVD_FLT + K_STORAGE_FLT + SNAP_STORAGE_FLT * N_SNAP_BUF + BT;
 };
 
-// Snapshot stores the FP32 state operand as [value, state] with a stride-32
-// swizzle shared by the scatter, cooperative h_chunk write, and MM1 LDSM read.
+// Snapshot stores the BF16 state operand as [value, state] with every 8-column
+// block permuted as {0,4,1,5,2,6,3,7} and a 16-byte XOR swizzle shared by
+// Phase A scatter, cooperative h_chunk write, and paired MM1 ldmatrix.x2 reads.
 struct SnapView {
-    float* __restrict__ base;
+    __nv_bfloat16* __restrict__ base;
     static constexpr int kStride = kStateDim / 4;
     static_assert(kStride == 32);
 
-    __device__ __forceinline__ int swz_xor(int row) const { return (row & 7) << 2; }
+    __device__ __forceinline__ int swz_xor(int row) const {
+        return ((row & 3) << 3) ^ ((row & 4) << 1);
+    }
 
-    __device__ __forceinline__ float& at(int row, int col) const {
+    __device__ __forceinline__ __nv_bfloat16& at(int row, int col) const {
         return base[row * kStride + (col ^ swz_xor(row))];
     }
 
-    __device__ __forceinline__ float4& vec4_at(int row, int col) const {
-        return *reinterpret_cast<float4*>(&base[row * kStride + (col ^ swz_xor(row))]);
+    __device__ __forceinline__ uint4& vec8_at(int row, int col) const {
+        return *reinterpret_cast<uint4*>(&base[row * kStride + (col ^ swz_xor(row))]);
     }
 };
 
@@ -207,7 +212,7 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
     constexpr int W_STORAGE_FLT = L::W_STORAGE_FLT;
     constexpr int UVD_FLT       = L::UVD_FLT;
     constexpr int K_STORAGE_FLT = L::K_STORAGE_FLT;
-    constexpr int SNAP_FLT      = L::SNAP_FLT;
+    constexpr int SNAP_BF16     = L::SNAP_BF16;
     constexpr int N_SNAP_BUF    = L::N_SNAP_BUF;
 
     // Smem partition. U and vd alias (`uvd_smem`) in disjoint phases. snap
@@ -216,8 +221,8 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
     auto* const W_smem     = reinterpret_cast<__nv_bfloat16*>(smem); // W_LOAD_BF16
     float* const uvd_smem  = smem + W_STORAGE_FLT;                   // UVD_FLT
     auto* const k_smem     = reinterpret_cast<__nv_bfloat16*>(uvd_smem + UVD_FLT);
-    float* const snap_smem = uvd_smem + UVD_FLT + K_STORAGE_FLT; // SNAP_FLT * N_SNAP_BUF
-    float* const g_smem    = snap_smem + SNAP_FLT * N_SNAP_BUF;  // BT
+    auto* const snap_smem  = reinterpret_cast<__nv_bfloat16*>(uvd_smem + UVD_FLT + K_STORAGE_FLT);
+    float* const g_smem    = reinterpret_cast<float*>(snap_smem + SNAP_BF16 * N_SNAP_BUF); // BT
 
     Bf16WView W_view{W_smem};
     SmemTile<N_STRIP_PER_BLOCK> vd_view{uvd_smem};
@@ -229,7 +234,7 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
     SnapView snap_views[N_SNAP_BUF];
 #pragma unroll
     for (int b_ = 0; b_ < N_SNAP_BUF; ++b_) {
-        snap_views[b_] = SnapView{snap_smem + b_ * SNAP_FLT};
+        snap_views[b_] = SnapView{snap_smem + b_ * SNAP_BF16};
     }
 
     // Block / lane indexing.
@@ -325,17 +330,18 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         if (tid < BT) { g_smem[tid] = g_cumsum[g_thread_base + g_cs_offset]; }
 
         {
-            SnapView snap = snap_views[s_idx];
+            SnapView snap        = snap_views[s_idx];
+            const int k_phys_in8 = ((lane_g & 3) << 1) | (lane_g >> 2);
 #pragma unroll
             for (int m = 0; m < M_TILES_H_PW; ++m) {
-                const int k_g0    = m * MMA_M + lane_g;
-                const int k_g1    = k_g0 + 8;
+                const int k_p0    = m * MMA_M + k_phys_in8;
+                const int k_p1    = k_p0 + 8;
                 const int d0      = warp_d_local + 2 * lane_t;
                 const int d1      = d0 + 1;
-                snap.at(d0, k_g0) = h_frag[m][0];
-                snap.at(d1, k_g0) = h_frag[m][1];
-                snap.at(d0, k_g1) = h_frag[m][2];
-                snap.at(d1, k_g1) = h_frag[m][3];
+                snap.at(d0, k_p0) = __float2bfloat16_rn(h_frag[m][0]);
+                snap.at(d1, k_p0) = __float2bfloat16_rn(h_frag[m][1]);
+                snap.at(d0, k_p1) = __float2bfloat16_rn(h_frag[m][2]);
+                snap.at(d1, k_p1) = __float2bfloat16_rn(h_frag[m][3]);
             }
         }
 
@@ -357,55 +363,77 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
             const int k_row_off = sit * SNAP_K_ROWS;
             SnapView snap       = snap_views[sit];
 
-            // Coop float4 gmem write of h_chunk for this snap block.
-            // No sync above: snap was populated by the Phase A
-            // unified-scatter, and snap[sit] is read-only from now on.
+            // Coop uint4 gmem write of h_chunk for this snap block.
+            // No sync above: snap was populated by the Phase A unified-scatter
+            // in BF16 {0,4,1,5,2,6,3,7} order, and snap[sit] is read-only.
             {
-                constexpr int K_VEC_PER_D = SNAP_K_ROWS / 4;
-                constexpr int N_VEC_SNAP  = SNAP_FLT / 4;
+                constexpr int K_VEC_PER_D = SNAP_K_ROWS / 8;
+                constexpr int N_VEC_SNAP  = SNAP_BF16 / 8;
+                static_assert(SNAP_K_ROWS % 8 == 0 && SNAP_BF16 % 8 == 0);
+                const bool h_chunk_aligned16 =
+                    (reinterpret_cast<std::uintptr_t>(&h_chunk[hc_base + k_row_off]) & 15u) == 0u;
 #pragma unroll
                 for (int v = tid; v < N_VEC_SNAP; v += THREADS_K) {
                     const int d_local  = v / K_VEC_PER_D;
                     const int kvec     = v - d_local * K_VEC_PER_D;
-                    const int k_off    = kvec * 4;
-                    float4 val         = snap.vec4_at(d_local, k_off);
+                    const int k_off    = kvec * 8;
+                    const uint4 phys   = snap.vec8_at(d_local, k_off);
+                    uint4 logical;
+                    logical.x          = __byte_perm(phys.x, phys.y, 0x5410u);
+                    logical.y          = __byte_perm(phys.z, phys.w, 0x5410u);
+                    logical.z          = __byte_perm(phys.x, phys.y, 0x7632u);
+                    logical.w          = __byte_perm(phys.z, phys.w, 0x7632u);
                     const int d_global = d_off + d_local;
                     __nv_bfloat16* out =
                         &h_chunk[hc_base + (int64_t)d_global * kStateDim + k_row_off + k_off];
-                    store_vec(out, __floats2bfloat162_rn(val.x, val.y));
-                    store_vec(out + 2, __floats2bfloat162_rn(val.z, val.w));
+                    if (h_chunk_aligned16) {
+                        store_vec(out, logical);
+                    } else {
+                        store_vec(out + 0, logical.x);
+                        store_vec(out + 2, logical.y);
+                        store_vec(out + 4, logical.z);
+                        store_vec(out + 6, logical.w);
+                    }
                 }
             }
 
-            // W's producer-interleaved BF16 layout lets ldmatrix.x2 form the
-            // four exact FP32/TF32 A operands. The FP32 state snapshot uses
-            // ldmatrix.x2 as a b16 transport for the two B operand bit patterns.
+            // Both W and SnapView store BF16 in {0,4,1,5,2,6,3,7} order;
+            // ldmatrix.x2 on SnapView loads two consecutive k-tiles at once
+            // (matrix 0 = kt, matrix 1 = kt + 1), halving ldmatrix issue count.
+            static_assert(K_TILES_PER_SNAP_ITER % 2 == 0,
+                          "paired ldmatrix_x2 requires an even K_TILES_PER_SNAP_ITER");
             const int lane_in_8   = lane & 7;
             const int matrix_half = (lane >> 3) & 1;
 #pragma unroll
-            for (int kt = 0; kt < K_TILES_PER_SNAP_ITER; ++kt) {
-                const int W_k_local = k_row_off + kt * MMA_K;
-                const int snap_k    = kt * MMA_K;
-
+            for (int kt_pair = 0; kt_pair < K_TILES_PER_SNAP_ITER; kt_pair += 2) {
                 const int b_row       = warp_d_local + lane_in_8;
-                const int b_col       = snap_k + matrix_half * 4;
+                const int b_col       = kt_pair * MMA_K + matrix_half * MMA_K;
                 const unsigned b_addr = smem_addr(&snap.at(b_row, b_col));
-                unsigned ub0, ub1;
-                ldmatrix_x2(ub0, ub1, b_addr);
+                unsigned b_packed0, b_packed1;
+                ldmatrix_x2(b_packed0, b_packed1, b_addr);
 
 #pragma unroll
-                for (int m_mm1 = 0; m_mm1 < M_TILES_MM1_PW; ++m_mm1) {
-                    const int row_base    = s_idx * BT_PER_WARP + m_mm1 * MMA_M;
-                    const int a_row       = row_base + matrix_half * 8 + lane_in_8;
-                    const unsigned a_addr = smem_addr(W_view.ptr(a_row, W_k_local));
-                    unsigned packed0, packed1;
-                    ldmatrix_x2(packed0, packed1, a_addr);
-                    unsigned ua0, ua1, ua2, ua3;
-                    unpack_bf16x2_to_fp32_bits(packed0, ua0, ua2);
-                    unpack_bf16x2_to_fp32_bits(packed1, ua1, ua3);
+                for (int kt_sub = 0; kt_sub < 2; ++kt_sub) {
+                    const int kt        = kt_pair + kt_sub;
+                    const int W_k_local = k_row_off + kt * MMA_K;
+                    unsigned ub0, ub1;
+                    unpack_bf16x2_to_fp32_bits(kt_sub == 0 ? b_packed0 : b_packed1, ub0, ub1);
 
-                    mma_tf32_bits(vnew_frag[m_mm1][0], vnew_frag[m_mm1][1], vnew_frag[m_mm1][2],
-                                  vnew_frag[m_mm1][3], ua0, ua1, ua2, ua3, ub0, ub1);
+#pragma unroll
+                    for (int m_mm1 = 0; m_mm1 < M_TILES_MM1_PW; ++m_mm1) {
+                        const int row_base    = s_idx * BT_PER_WARP + m_mm1 * MMA_M;
+                        const int a_row       = row_base + matrix_half * 8 + lane_in_8;
+                        const unsigned a_addr = smem_addr(W_view.ptr(a_row, W_k_local));
+                        unsigned packed0, packed1;
+                        ldmatrix_x2(packed0, packed1, a_addr);
+                        unsigned ua0, ua1, ua2, ua3;
+                        unpack_bf16x2_to_fp32_bits(packed0, ua0, ua2);
+                        unpack_bf16x2_to_fp32_bits(packed1, ua1, ua3);
+
+                        mma_tf32_bits(vnew_frag[m_mm1][0], vnew_frag[m_mm1][1],
+                                      vnew_frag[m_mm1][2], vnew_frag[m_mm1][3], ua0, ua1, ua2, ua3,
+                                      ub0, ub1);
+                    }
                 }
             }
         }
@@ -532,7 +560,6 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
     }
 
     // === Phase Z: store h_frag -> state_out (AR-transposed) ===
-    pdl::trigger_dependents();
     const int64_t st_base = static_cast<int64_t>(h_v) * kStateDim * kStateDim;
 
 #pragma unroll
@@ -546,6 +573,9 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         state_out[st_base + (int64_t)d0 * kStateDim + k_g1] = __float2bfloat16_rn(h_frag[m][2]);
         state_out[st_base + (int64_t)d1 * kStateDim + k_g1] = __float2bfloat16_rn(h_frag[m][3]);
     }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net::chunked::state_passing

@@ -60,9 +60,64 @@ UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
    Portions of Lumenfold adapt MIT-licensed kernels and scheduling utilities:
      - gpillon/ignis (MIT): 2-pass split Top-K draft token reduction kernel
        (`csrc/src/serve/ops/kernel/dflash2.cuh`, `launcher/dflash2.cu`).
-     - jesdga95/basalt (MIT): BPE boundary respelling prefix anchor (`meet_held`
-       in `csrc/src/serve/runtime/engine/prefix_anchor.h`), burst admission
-       guard, and PDL SASS barrier verification workflow.
+     - jesdga95/basalt (MIT, https://github.com/jesdga95/basalt):
+       * BPE boundary respelling prefix anchor (`meet_held` in
+         `csrc/src/serve/runtime/engine/prefix_anchor.h`), burst admission
+         guard, xxHash64 checksum + `O_DIRECT`/buffered fallback disk KV tier
+         (`csrc/src/serve/family/impl/kv_tier/file_store.cpp`), and PDL SASS
+         barrier verification workflow.
+       * Striped SRAM chunked GDN prefill (`gdn_prompt.cu` ->
+         `csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/fused.{cuh,cu}`),
+         persistent single-kernel decode GDN `mid_chain` (`mid_chain{,_a3b}.cu`
+         -> `csrc/src/serve/ops/linear_attention/gated_delta_net/mid_chain.{cuh,cu}`),
+         and PTX `cvt.rn.satfinite.e2m1x2.f32` / SM120 CUTLASS `256x128x128` +
+         StreamK scheduling (`fp4_cvt.cuh`, `fp4_dense.cu` ->
+         `csrc/src/serve/ops/linear/w8a8/{w4fp4_plane,w4fp4_cutlass_gemm}.cu`).
+       * Warp-ballot MoE `moe_plan` grouping, `cvt.rn.f16x2.{e2m1x2,e4m3x2}`
+         register decode, and SwiGLU-paired `m16n8k16` tensor-core fragments
+         (`moe_tile.cu`, `expert_tma.cuh`, `expert_plan.cu`, `fp4_cvt.cuh`,
+         `expert_tile.cuh` -> `csrc/src/serve/ops/sparse_moe/tma_w4a16/tma_w4a16_moe.{cuh,cu}`
+         and `tma_w4a16_moe_body.inc`, alongside NInfer's persistent `cp.async` +
+         `mbarrier` pipeline).
+       * Warp/MMA Top-K fused draft LM head (`head_topk.cu` ->
+         `csrc/src/serve/ops/kernel/dflash2.cuh`), dynamic shortlist context
+         ring (`dflash2_vocab{,_map}.hpp` ->
+         `csrc/src/serve/ops/wrapper/dflash2.cpp`, `ops/launcher/dflash2.cu`),
+         and DFlash2 context-commit side-stream overlap (`dflash2.cpp` ->
+         `csrc/src/serve/family/impl/runtime/dflash_impl.h`).
+       * 8-CTA SM120 cluster DSMEM radix Top-K + `PART=4096` partitioned Top-K
+         (`qsa_select.cu`, `qsa_topk_part.cu` ->
+         `csrc/src/serve/ops/qsa_indexer/{qsa_topk.cuh,qsa_indexer.cu}`), and
+         O(1) compact-ID NVFP4 attention + `prompt_attn_warp_kernel` v3
+         (`nvfp4_compact_prefill_warp_kernel`) + PTX `cvt.rn.f16x2.e2m1x2` +
+         16-shuffle `reduce12` (`fp4_cvt.cuh`, `qsa_*_attn_body.inc`,
+         `qsa_prompt_attn_body.inc` ->
+         `csrc/src/serve/ops/kernel/gqa_attention_nvfp4_fast.cuh`,
+         `ops/kernel/gqa_attention_decode_bf16.cuh`,
+         `ops/launcher/gqa_attention_nvfp4.cu`).
+
+   Basalt MIT License Notice:
+     MIT License
+
+     Copyright (c) 2026 Jesús Gulfo
+
+     Permission is hereby granted, free of charge, to any person obtaining a copy
+     of this software and associated documentation files (the "Software"), to deal
+     in the Software without restriction, including without limitation the rights
+     to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+     copies of the Software, and to permit persons to whom the Software is
+     furnished to do so, subject to the following conditions:
+
+     The above copyright notice and this permission notice shall be included in all
+     copies or substantial portions of the Software.
+
+     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+     IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+     FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+     AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+     SOFTWARE.
 
 6. Other Third-Party Components
    Third-party libraries included under csrc/src/third_party/ and referenced

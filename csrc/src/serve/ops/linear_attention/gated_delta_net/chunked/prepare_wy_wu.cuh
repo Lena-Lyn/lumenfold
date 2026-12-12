@@ -711,7 +711,6 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16
     }
 
     // === Phase WU-C/D: W = T_inv @ (beta * exp(g) * K), same FP32 panel path ===
-    pdl::trigger_dependents();
     __syncthreads();
 #pragma unroll
     for (int panel = 0; panel < N_WU_PANELS; ++panel) {
@@ -723,6 +722,9 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16
         compute_store_wu_panel<true, WU_PANEL_COLS, BLOCK_WARPS>(
             T_view, WU_view, output_smem, W + out_base, out_row_stride, panel_col, warp, lane);
     }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net::chunked::prepare_wy_wu

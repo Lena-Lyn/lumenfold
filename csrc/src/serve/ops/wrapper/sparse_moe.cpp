@@ -13,6 +13,7 @@
 #include "ops/sparse_moe/fp8_sm90/fp8_moe_sm90.h"
 #include "ops/sparse_moe/marlin/sparse_moe_nvfp4.h"
 #include "ops/sparse_moe/trtllm/trtllm_moe.h"
+#include "ops/sparse_moe/tma_w4a16/tma_w4a16_moe.h"
 #include "ops/linear/marlin/marlin_nvfp4.h"
 
 #include <algorithm>
@@ -21,8 +22,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sinfer::ops {
@@ -485,6 +488,104 @@ std::size_t native_shared_capacity(const SparseMoeGeometry& geometry, int first,
     return plane(geometry.hidden) + plane(geometry.shared_intermediate) + std::max(gate, down);
 }
 
+bool tma_w4a16_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_MOE_TMA_W4A16");
+        return raw == nullptr || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+bool concurrent_shared_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_MOE_CONCURRENT_SHARED");
+        return raw == nullptr || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+bool t1_fused_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_MOE_T1_FUSED");
+        return raw == nullptr || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+std::size_t shared_plane_capacity(const SparseMoeGeometry& geometry, int tokens) noexcept {
+    if (!geometry.has_shared()) { return 0; }
+    const auto plane = [tokens](int rows) {
+        return round_up(static_cast<std::size_t>(rows) * static_cast<std::size_t>(tokens) * 2,
+                        std::size_t(256));
+    };
+    return plane(geometry.hidden) + plane(geometry.shared_intermediate) + std::size_t(256);
+}
+
+struct SharedSideStreamState {
+    cudaStream_t stream    = nullptr;
+    cudaEvent_t fork_event = nullptr;
+    cudaEvent_t join_event = nullptr;
+};
+
+SharedSideStreamState shared_side_stream_for_current_device(cudaStream_t capture_check_stream = nullptr) {
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    static std::mutex mutex;
+    static std::unordered_map<int, SharedSideStreamState> states;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (const auto it = states.find(device); it != states.end()) { return it->second; }
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(capture_check_stream, &capture_status) != cudaSuccess ||
+        capture_status != cudaStreamCaptureStatusNone) {
+        return {};
+    }
+    SharedSideStreamState state;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&state.fork_event, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&state.join_event, cudaEventDisableTiming));
+    states.emplace(device, state);
+    return state;
+}
+
+struct SharedForkJoinGuard {
+    cudaStream_t main_stream = nullptr;
+    cudaStream_t side_stream = nullptr;
+    cudaEvent_t join_event   = nullptr;
+    bool forked              = false;
+    bool recorded            = false;
+    bool waited              = false;
+
+    void fork(cudaStream_t main, const SharedSideStreamState& state) {
+        main_stream = main;
+        side_stream = state.stream;
+        join_event  = state.join_event;
+        CUDA_CHECK(cudaEventRecord(state.fork_event, main_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(side_stream, state.fork_event, 0));
+        forked = true;
+    }
+
+    void record_join() {
+        if (forked && !recorded) {
+            CUDA_CHECK(cudaEventRecord(join_event, side_stream));
+            recorded = true;
+        }
+    }
+
+    [[nodiscard]] detail::SparseMoeSharedJoin join_handle() noexcept {
+        return detail::SparseMoeSharedJoin{join_event, &waited};
+    }
+
+    ~SharedForkJoinGuard() noexcept {
+        if (forked && !recorded && side_stream != nullptr && join_event != nullptr) {
+            (void)cudaEventRecord(join_event, side_stream);
+            recorded = true;
+        }
+        if (recorded && !waited && main_stream != nullptr && join_event != nullptr) {
+            (void)cudaStreamWaitEvent(main_stream, join_event, 0);
+        }
+    }
+};
+
 } // namespace
 
 void sparse_moe_prepare(const SparseMoeWeights& weights, std::int32_t max_tokens,
@@ -495,6 +596,9 @@ void sparse_moe_prepare(const SparseMoeWeights& weights, std::int32_t max_tokens
     }
     const SparseMoeGeometry geometry = sparse_moe_geometry(weights);
     require_registered(geometry);
+    if (geometry.has_shared() && concurrent_shared_enabled()) {
+        (void)shared_side_stream_for_current_device(stream);
+    }
     std::vector<AddressRange> ranges;
     validate_weights(weights, geometry, ranges);
     detail::trtllm_moe::Nvfp4RoutedExperts experts;
@@ -639,21 +743,32 @@ std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeGeometry& geometr
                                               geometry, std::min(max_tokens, detail::kSparseMoeAdapterSlice),
                                               true));
         }
-        const std::int32_t small_first = std::max(min_tokens, detail::kSparseMoeSmallTMin);
-        const std::int32_t small_last =
-            std::min({max_tokens, detail::kSparseMoeSmallTMax, prefill_first - 1});
-        if (small_first <= small_last) {
-            required =
-                std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, small_last));
-        }
-        if (nvfp4_profile && small_last >= detail::kSparseMoeSmallTMin) {
-            // Between the small-T bound and the runner's first width, an NVFP4 round still walks the
-            // small-T path in slices, so the widest slice any round in that band takes sets the
-            // requirement.
-            const std::int32_t slice =
-                small_t_widest_slice(std::max(min_tokens, detail::kSparseMoeSmallTMin),
-                                     std::min(max_tokens, prefill_first - 1));
-            required = std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, slice));
+        const bool use_tma =
+            nvfp4_profile && tma_w4a16_enabled() &&
+            detail::sparse_moe_tma_w4a16_supported(geometry, routed_gate_up, routed_down);
+        if (use_tma) {
+            const std::int32_t tma_last = std::min(max_tokens, prefill_first - 1);
+            if (min_tokens <= tma_last) {
+                required = std::max(required,
+                                    detail::sparse_moe_tma_w4a16_workspace_bytes(geometry, tma_last));
+            }
+        } else {
+            const std::int32_t small_first = std::max(min_tokens, detail::kSparseMoeSmallTMin);
+            const std::int32_t small_last =
+                std::min({max_tokens, detail::kSparseMoeSmallTMax, prefill_first - 1});
+            if (small_first <= small_last) {
+                required =
+                    std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, small_last));
+            }
+            if (nvfp4_profile && small_last >= detail::kSparseMoeSmallTMin) {
+                // Between the small-T bound and the runner's first width, an NVFP4 round still walks the
+                // small-T path in slices, so the widest slice any round in that band takes sets the
+                // requirement.
+                const std::int32_t slice =
+                    small_t_widest_slice(std::max(min_tokens, detail::kSparseMoeSmallTMin),
+                                         std::min(max_tokens, prefill_first - 1));
+                required = std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, slice));
+            }
         }
         const std::int32_t prefill_interval_first =
             width_invariant ? min_tokens : std::max(min_tokens, prefill_first);
@@ -664,7 +779,13 @@ std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeGeometry& geometr
                                     detail::sparse_moe_routed_int8_profile(routed_gate_up, routed_down),
                                     fp8_profile));
         }
-        return required + (native_shared ? native_shared_capacity(geometry, min_tokens, max_tokens) : 0);
+        const bool allocate_w8_shared_planes =
+            nvfp4_profile && geometry.has_shared() && (concurrent_shared_enabled() || use_tma);
+        const std::size_t shared_bytes =
+            native_shared ? native_shared_capacity(geometry, min_tokens, max_tokens)
+                          : (allocate_w8_shared_planes ? shared_plane_capacity(geometry, max_tokens)
+                                                       : 0);
+        return required + shared_bytes;
     };
     // --moe-route marlin rewrites an NVFP4 checkpoint's routed experts into that profile at load,
     // after the plan has read their stored format: hold either (the draft head keeps its own).
@@ -745,7 +866,7 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
     }
     const SparseMoeRoundHook* round_hook =
         hook.resolve != nullptr || hook.capture != nullptr ? &hook : nullptr;
-    if (epilogue != SparseMoeEpilogue::AddResidual) {
+    if (epilogue != SparseMoeEpilogue::AddResidual && epilogue != SparseMoeEpilogue::Overwrite) {
         throw std::invalid_argument("sparse_moe: unsupported epilogue");
     }
     const SparseMoeGeometry geometry = sparse_moe_geometry(weights);
@@ -807,7 +928,7 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                                                : nvtx::Name::SparseMoeDecode,
                                     nvtx::Category::Moe, static_cast<std::uint64_t>(tokens));
         detail::sparse_moe_nvfp4(geometry, x, router_x, weights, destination, workspace, stream,
-                                 round_hook, adapted ? &marlin_adapters : nullptr);
+                                 round_hook, adapted ? &marlin_adapters : nullptr, epilogue);
         return;
     }
     // The NVFP4 routed profile has two arms. Wide rounds go to the vendored TRT-LLM runner
@@ -870,18 +991,26 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                                   : nvfp4_routed
                                   ? tokens >= trtllm_min_tokens()
                                   : detail::sparse_moe_uses_prefill(tokens, gate_up, down));
+    const bool use_tma_w4a16 =
+        !adapters && nvfp4_routed && !use_prefill && tma_w4a16_enabled() &&
+        detail::sparse_moe_tma_w4a16_supported(geometry, gate_up, down);
     // A wide adapter round allocates the expert-major kernels' tiles and partials; the decode
     // launch takes them where the routed codec has those kernels.
     const bool adapter_grouped = adapters && tokens >= detail::kSparseMoeAdapterGroupedMin;
     const bool use_small_t =
-        !adapters && !use_prefill && resolve_tokens >= 3 && (detail::sparse_moe_uses_small_t(tokens) ||
-                         ((nvfp4_routed || ggml_k_routed || fp8_routed) && tokens > 1));
+        !adapters && !use_prefill && !use_tma_w4a16 && resolve_tokens >= 3 &&
+        (detail::sparse_moe_uses_small_t(tokens) ||
+         ((nvfp4_routed || ggml_k_routed || fp8_routed) && tokens > 1));
     nvtx::ScopedRange moe_range(use_prefill   ? nvtx::Name::SparseMoePrefill
-                                : use_small_t ? nvtx::Name::SparseMoeSmallT
+                                : (use_small_t || (use_tma_w4a16 && tokens > 1))
+                                              ? nvtx::Name::SparseMoeSmallT
                                               : nvtx::Name::SparseMoeDecode,
                                 nvtx::Category::Moe, static_cast<std::uint64_t>(tokens));
     std::size_t required = 0;
-    if (use_prefill) {
+    if (use_tma_w4a16) {
+        const std::int32_t tma_slice = std::min(resolve_tokens, detail::kSparseMoeTmaW4A16SliceMax);
+        required = detail::sparse_moe_tma_w4a16_workspace_bytes(geometry, std::min(tokens, tma_slice));
+    } else if (use_prefill) {
         required = detail::resolve_sparse_moe_prefill_plan(geometry, tokens, gate_up, down,
                                                            width_invariant)
                        .workspace_bytes;
@@ -896,7 +1025,14 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                                                              adapter_grouped);
     }
     const bool native_shared = detail::native_shared(weights);
-    if (native_shared) { required += native_shared_capacity(geometry, tokens, tokens); }
+    const bool w8_shared_external =
+        !native_shared && !adapters && !width_invariant && nvfp4_routed &&
+        geometry.has_shared() && (concurrent_shared_enabled() || use_tma_w4a16);
+    if (native_shared) {
+        required += native_shared_capacity(geometry, tokens, tokens);
+    } else if (w8_shared_external) {
+        required += shared_plane_capacity(geometry, tokens);
+    }
     if (workspace.base() == nullptr || workspace.capacity() < required ||
         workspace.used() > workspace.capacity() - required) {
         throw std::invalid_argument("sparse_moe: insufficient workspace capacity");
@@ -906,7 +1042,35 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
 
     auto scope = workspace.scope();
     detail::PreparedSparseMoeWeights prepared(weights);
-    if (native_shared) {
+    SharedForkJoinGuard shared_guard;
+    const bool t1_fused_shared =
+        w8_shared_external && use_tma_w4a16 && tokens == 1 && round_hook == nullptr &&
+        weights.shared_gate_up.qtype == QType::W8G32_F16S &&
+        weights.shared_down.qtype == QType::W8G32_F16S &&
+        geometry.shared_intermediate < geometry.hidden && t1_fused_enabled();
+    if (t1_fused_shared) {
+        // Stash the 1-token shared activation (`ne[0] == shared_intermediate != hidden`) so the
+        // T=1 TMA-W4A16 pipeline fuses shared GateUp into the router kernel and shared Down into
+        // the combine kernel with zero side-stream fork/join events or shared_output HBM trip.
+        prepared.shared_output = workspace.alloc(DType::BF16, {geometry.shared_intermediate, 1});
+    } else if (w8_shared_external) {
+        prepared.shared_output = workspace.alloc(DType::BF16, {geometry.hidden, tokens});
+        Tensor activation      = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
+        cudaStream_t shared_stream = stream;
+        if (concurrent_shared_enabled()) {
+            const SharedSideStreamState side = shared_side_stream_for_current_device(stream);
+            if (side.stream != nullptr) {
+                shared_guard.fork(stream, side);
+                shared_stream = shared_guard.side_stream;
+            }
+        }
+        if (!detail::sparse_moe_launch_w8_shared_expert(
+                geometry, x, weights.shared_gate_up, weights.shared_down, activation,
+                prepared.shared_output, shared_stream)) {
+            throw std::logic_error("sparse_moe: W8 shared expert launch failed");
+        }
+        shared_guard.record_join();
+    } else if (native_shared) {
         prepared.shared_output = workspace.alloc(DType::BF16, {geometry.hidden, tokens});
         auto shared_scope = workspace.scope();
         Tensor activation = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
@@ -931,6 +1095,33 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         linear(activation, weights.shared_down, prepared.shared_output, down_policy,
                workspace, stream);
     }
+    detail::SparseMoeSharedJoin shared_join = shared_guard.join_handle();
+    const detail::SparseMoeSharedJoin* shared_join_ptr =
+        shared_guard.recorded ? &shared_join : nullptr;
+
+    if (use_tma_w4a16) {
+        const std::int32_t tma_slice =
+            std::min(resolve_tokens, detail::kSparseMoeTmaW4A16SliceMax);
+        if (tokens <= tma_slice) {
+            detail::sparse_moe_tma_w4a16_launch(geometry, x, router_x, prepared, destination,
+                                                workspace, stream, round_hook, epilogue,
+                                                shared_join_ptr);
+        } else {
+            for (std::int32_t offset = 0; offset < tokens; offset += tma_slice) {
+                const std::int32_t slice = std::min(tma_slice, tokens - offset);
+                const Tensor x_slice      = x.slice(1, offset, slice);
+                const Tensor router_slice = router_x.slice(1, offset, slice);
+                Tensor destination_slice  = destination.slice(1, offset, slice);
+                const SparseMoeRoundHook slice_hook = shifted(hook, offset);
+                detail::sparse_moe_tma_w4a16_launch(
+                    geometry, x_slice, router_slice, prepared.slice(offset, slice),
+                    destination_slice, workspace, stream,
+                    round_hook != nullptr ? &slice_hook : nullptr, epilogue,
+                    offset == 0 ? shared_join_ptr : nullptr);
+            }
+        }
+        return;
+    }
     if (use_prefill) {
         const detail::SparseMoePrefillPlan plan =
             detail::resolve_sparse_moe_prefill_plan(geometry, tokens, gate_up, down,
@@ -940,7 +1131,7 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                                                           plan.routed_trtllm, plan.routed_int8,
                                                           plan.routed_fp8);
         detail::sparse_moe_prefill_launch(geometry, x, router_x, prepared, destination, plan,
-                                          views, stream, round_hook);
+                                          views, stream, round_hook, epilogue, shared_join_ptr);
         return;
     }
     if (use_small_t) {
@@ -958,7 +1149,8 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
             const SparseMoeRoundHook slice_hook = shifted(hook, offset);
             detail::sparse_moe_small_t_launch(geometry, x_slice, router_slice, prepared.slice(offset, slice),
                                               destination_slice, plan, views, stream,
-                                              round_hook != nullptr ? &slice_hook : nullptr);
+                                              round_hook != nullptr ? &slice_hook : nullptr,
+                                              epilogue, offset == 0 ? shared_join_ptr : nullptr);
             offset += slice;
         }
         return;
@@ -991,7 +1183,8 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         corrected.capture_context = hook.capture_context;
         corrected.capture_base    = hook.capture_base;
         detail::sparse_moe_decode_launch(geometry, x, router_x, prepared, destination, views,
-            stream, weights.router_bias ? &corrected : round_hook, adapters, slots);
+            stream, weights.router_bias ? &corrected : round_hook, adapters, slots, epilogue,
+            shared_join_ptr);
         return;
     }
     for (std::int32_t token = 0; token < tokens; ++token) {
@@ -1004,7 +1197,8 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                                          round_hook != nullptr ? &token_hook : nullptr, adapters,
                                          !adapters ? nullptr : adapter_round.slots
                                             ? static_cast<const std::int32_t*>(adapter_round.slots->data) + token
-                                            : adapter_round.uniform_cell);
+                                            : adapter_round.uniform_cell,
+                                         epilogue, token == 0 ? shared_join_ptr : nullptr);
     }
 }
 

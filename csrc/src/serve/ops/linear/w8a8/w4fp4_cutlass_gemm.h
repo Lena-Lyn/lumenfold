@@ -31,6 +31,14 @@ bool w4fp4_cutlass_gemm_store(const std::uint8_t* act_codes, const std::uint8_t*
                               const float* alpha_one, void* out_bf16, std::int32_t tokens,
                               std::int32_t n, std::int32_t k, cudaStream_t stream);
 
+// Same store GEMM using an optional explicit row range of the derived weight plane when
+// row_offset is a multiple of 128 (zero staging buffer for aligned split2/split4).
+bool w4fp4_cutlass_gemm_store_slice(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
+                                    const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom,
+                                    const float* alpha_one, void* out_bf16, std::int32_t tokens,
+                                    std::int32_t row_offset, std::int32_t slice_rows,
+                                    std::int32_t k, cudaStream_t stream);
+
 // The same GEMM for the engine's native NVFP4 route: alpha by value (the product of the
 // per-tensor divisors, so nothing is folded), both operands already in the atom layout, and
 // a tile choice -- 0 = 128x128x128, 1 = 256x128x128 (two consumer warpgroups over the

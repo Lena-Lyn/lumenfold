@@ -196,7 +196,8 @@ ChunkedWorkspace allocate_chunked_workspace(Allocator& allocator, std::int32_t q
         throw std::overflow_error("gated_delta_net: padded token count exceeds int32");
     }
     const auto padded = static_cast<std::int32_t>(padded64);
-    if (normalize_qk || padded != tokens) {
+    const bool fused  = detail::gated_delta_net::chunked_fused_enabled(value_heads);
+    if (!fused && (normalize_qk || padded != tokens)) {
         out.normalized_q =
             allocator.alloc(DType::BF16, {detail::gated_delta_net::kStateDim, qk_heads, padded});
         out.normalized_k =
@@ -274,6 +275,14 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         return;
     }
     ChunkedWorkspace scratch = allocate_chunked_workspace(ws, q.ne[1], v.ne[1], T, normalize_qk);
+    if (detail::gated_delta_net::chunked_fused_enabled(v.ne[1])) {
+        // Striped fused prefill handles optional L2 normalization and valid_tokens tail masking
+        // in SRAM/registers with zero HBM normalization/padding buffers.
+        detail::gated_delta_net::launch_chunked(q, k, v, g, beta, scale, ssm_state_in,
+                                                ssm_state_out, out, scratch.stage.data,
+                                                scratch.stage.bytes, stream, normalize_qk);
+        return;
+    }
     Tensor q_compute = q, k_compute = k;
     const bool padded = T % detail::gated_delta_net::kChunkSize != 0;
     const auto copy_padded = [&](const Tensor& source, Tensor& destination) {
@@ -305,6 +314,274 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     detail::gated_delta_net::launch_chunked(q_compute, k_compute, v, g, beta, scale,
                                             ssm_state_in, ssm_state_out, out,
                                             scratch.stage.data, scratch.stage.bytes, stream);
+}
+
+namespace {
+
+constexpr std::int32_t kMidChainMaxWidth = 16;
+
+void require_mid_chain_common(const Tensor& qkv, const Tensor& conv_weight, const Tensor& g,
+                              const Tensor& beta, float scale, const Tensor& norm_weight,
+                              const Tensor& z, float rms_eps, const Tensor& out,
+                              std::int32_t& out_qk_heads, std::int32_t& out_value_heads,
+                              std::int32_t& out_channels, std::int32_t width,
+                              std::int32_t batch) {
+    require_dtype(qkv, DType::BF16, "gdn_mid_chain: qkv must be BF16");
+    require_dtype(conv_weight, DType::BF16, "gdn_mid_chain: conv_weight must be BF16");
+    require_dtype(g, DType::FP32, "gdn_mid_chain: g must be FP32");
+    require_dtype(beta, DType::FP32, "gdn_mid_chain: beta must be FP32");
+    require_dtype(norm_weight, DType::BF16, "gdn_mid_chain: norm_weight must be BF16");
+    require_dtype(z, DType::BF16, "gdn_mid_chain: z must be BF16");
+    require_dtype(out, DType::BF16, "gdn_mid_chain: out must be BF16");
+
+    const std::int32_t value_heads = z.ne[1];
+    if (z.ne[0] != detail::gated_delta_net::kStateDim || value_heads <= 0) {
+        throw std::invalid_argument("gdn_mid_chain: invalid z geometry");
+    }
+    if (qkv.ne[0] % detail::gated_delta_net::kStateDim != 0) {
+        throw std::invalid_argument("gdn_mid_chain: qkv channel count must be a multiple of 128");
+    }
+    const std::int32_t qk2 = qkv.ne[0] / detail::gated_delta_net::kStateDim - value_heads;
+    if (qk2 <= 0 || (qk2 % 2) != 0) {
+        throw std::invalid_argument("gdn_mid_chain: qkv channel count disagrees with value heads");
+    }
+    const std::int32_t qk_heads = qk2 / 2;
+    if (!detail::gated_delta_net::are_head_counts_valid(qk_heads, value_heads)) {
+        throw std::invalid_argument(
+            "gdn_mid_chain: value heads must be at least q/k heads and divisible by them");
+    }
+    if (width <= 0 || width > kMidChainMaxWidth || batch <= 0 ||
+        batch > kMaximumBatchColumns) {
+        throw std::invalid_argument("gdn_mid_chain: width must be in [1, 16] and batch in [1, 128]");
+    }
+    const std::int32_t channels = qkv.ne[0];
+
+    require_contiguous_nonnull(qkv, "qkv");
+    require_contiguous_nonnull(g, "g");
+    require_contiguous_nonnull(beta, "beta");
+    require_contiguous_nonnull(norm_weight, "norm_weight");
+    require_contiguous_nonnull(z, "z");
+    require_contiguous_nonnull(out, "out");
+
+    const bool standard_conv_w = conv_weight.is_contiguous();
+    const bool trainer_conv_w  = conv_weight.nb[0] == 8 && conv_weight.nb[1] == 2;
+    if (conv_weight.data == nullptr || conv_weight.ne[0] != channels || conv_weight.ne[1] != 4 ||
+        conv_weight.ne[2] != 1 || conv_weight.ne[3] != 1 ||
+        (!standard_conv_w && !trainer_conv_w)) {
+        throw std::invalid_argument("gdn_mid_chain: invalid conv_weight");
+    }
+
+    require_shape(norm_weight, detail::gated_delta_net::kStateDim, 1, 1, 1, "norm_weight");
+    if (batch == 1 && qkv.ne[2] == 1) {
+        require_shape(qkv, channels, width, 1, 1, "qkv");
+        require_shape(g, value_heads, width, 1, 1, "g");
+        require_shape(beta, value_heads, width, 1, 1, "beta");
+        require_shape(z, detail::gated_delta_net::kStateDim, value_heads, width, 1, "z");
+        require_shape(out, detail::gated_delta_net::kStateDim, value_heads, width, 1, "out");
+    } else {
+        require_shape(qkv, channels, width, batch, 1, "qkv");
+        require_shape(g, value_heads, width, batch, 1, "g");
+        require_shape(beta, value_heads, width, batch, 1, "beta");
+        require_shape(z, detail::gated_delta_net::kStateDim, value_heads, width, batch, "z");
+        require_shape(out, detail::gated_delta_net::kStateDim, value_heads, width, batch, "out");
+    }
+
+    require_scale(scale);
+    if (!std::isfinite(rms_eps) || rms_eps <= 0.0f) {
+        throw std::invalid_argument("gdn_mid_chain: rms_eps must be positive and finite");
+    }
+    out_qk_heads    = qk_heads;
+    out_value_heads = value_heads;
+    out_channels    = channels;
+}
+
+bool mid_aligned(const void* p, std::uintptr_t align) {
+    return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & (align - 1)) == 0;
+}
+
+bool mid_overlaps(const Tensor& a, const Tensor& b) {
+    if (a.data == nullptr || b.data == nullptr) { return false; }
+    const auto a0 = reinterpret_cast<std::uintptr_t>(a.data);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(b.data);
+    return a0 < b0 + b.bytes() && b0 < a0 + a.bytes();
+}
+
+} // namespace
+
+void gdn_mid_chain_inplace(const Tensor& qkv, const Tensor& conv_weight,
+                           const Tensor& conv_state_in, Tensor& conv_state_out, const Tensor& g,
+                           const Tensor& beta, float scale, bool normalize_qk,
+                           const Tensor& ssm_state_in, Tensor& ssm_state_out,
+                           const Tensor& norm_weight, const Tensor& z, float rms_eps,
+                           GatedRmsGate gate, const Tensor& valid_columns, Tensor& out,
+                           cudaStream_t stream) {
+    std::int32_t qk_heads = 0, value_heads = 0, channels = 0;
+    require_mid_chain_common(qkv, conv_weight, g, beta, scale, norm_weight, z, rms_eps, out,
+                             qk_heads, value_heads, channels, qkv.ne[1], 1);
+    (void)qk_heads;
+
+    require_dtype(conv_state_in, DType::BF16, "conv_state_in must be BF16");
+    require_dtype(conv_state_out, DType::BF16, "conv_state_out must be BF16");
+    require_dtype(ssm_state_in, DType::BF16, "ssm_state_in must be BF16");
+    require_dtype(ssm_state_out, DType::BF16, "ssm_state_out must be BF16");
+    require_shape(conv_state_in, channels, 3, 1, 1, "conv_state_in");
+    require_shape(conv_state_out, channels, 3, 1, 1, "conv_state_out");
+    require_shape(ssm_state_in, detail::gated_delta_net::kStateDim,
+                  detail::gated_delta_net::kStateDim, value_heads, 1, "ssm_state_in");
+    require_shape(ssm_state_out, detail::gated_delta_net::kStateDim,
+                  detail::gated_delta_net::kStateDim, value_heads, 1, "ssm_state_out");
+    require_contiguous_nonnull(conv_state_in, "conv_state_in");
+    require_contiguous_nonnull(conv_state_out, "conv_state_out");
+    require_contiguous_nonnull(ssm_state_in, "ssm_state_in");
+    require_contiguous_nonnull(ssm_state_out, "ssm_state_out");
+    if (!mid_aligned(ssm_state_in.data, 8) || !mid_aligned(ssm_state_out.data, 8)) {
+        throw std::invalid_argument("gdn_mid_chain_inplace: ssm_state must be 8-byte aligned");
+    }
+    if (conv_state_in.data != conv_state_out.data && mid_overlaps(conv_state_in, conv_state_out)) {
+        throw std::invalid_argument(
+            "gdn_mid_chain_inplace: conv_state_in and conv_state_out partial overlap");
+    }
+    if (ssm_state_in.data != ssm_state_out.data && mid_overlaps(ssm_state_in, ssm_state_out)) {
+        throw std::invalid_argument(
+            "gdn_mid_chain_inplace: ssm_state_in and ssm_state_out partial overlap");
+    }
+    if (valid_columns.data != nullptr) {
+        require_dtype(valid_columns, DType::I32, "valid_columns must be I32");
+        require_shape(valid_columns, 1, 1, 1, 1, "valid_columns");
+        require_contiguous_nonnull(valid_columns, "valid_columns");
+    }
+
+    detail::gated_delta_net::launch_mid_chain_inplace(
+        qkv, conv_weight, conv_state_in, conv_state_out, g, beta, scale, normalize_qk,
+        ssm_state_in, ssm_state_out, norm_weight, z, rms_eps, gate, valid_columns, out, stream);
+}
+
+void gdn_mid_chain_snapshot(const Tensor& qkv, const Tensor& conv_weight, Tensor& conv_states,
+                            const Tensor& g, const Tensor& beta, float scale, bool normalize_qk,
+                            Tensor& ssm_states, const Tensor& norm_weight, const Tensor& z,
+                            float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
+                            const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
+                            Tensor& out, cudaStream_t stream) {
+    const std::int32_t width = qkv.ne[1];
+    const std::int32_t batch = qkv.ne[2];
+    std::int32_t qk_heads = 0, value_heads = 0, channels = 0;
+    require_mid_chain_common(qkv, conv_weight, g, beta, scale, norm_weight, z, rms_eps, out,
+                             qk_heads, value_heads, channels, width, batch);
+    (void)qk_heads;
+
+    require_dtype(conv_states, DType::BF16, "conv_states must be BF16");
+    require_dtype(ssm_states, DType::BF16, "ssm_states must be BF16");
+    require_dtype(initial_state_slots, DType::I32, "initial_state_slots must be I32");
+    require_dtype(snapshot_base_slots, DType::I32, "snapshot_base_slots must be I32");
+    require_contiguous_nonnull(conv_states, "conv_states");
+    require_contiguous_nonnull(ssm_states, "ssm_states");
+    require_contiguous_nonnull(initial_state_slots, "initial_state_slots");
+    require_contiguous_nonnull(snapshot_base_slots, "snapshot_base_slots");
+    if (conv_states.ne[0] != channels || conv_states.ne[1] != 3 ||
+        conv_states.ne[2] < width * batch || conv_states.ne[3] != 1) {
+        throw std::invalid_argument("gdn_mid_chain_snapshot: invalid conv_states shape");
+    }
+    if (ssm_states.ne[0] != detail::gated_delta_net::kStateDim ||
+        ssm_states.ne[1] != detail::gated_delta_net::kStateDim ||
+        ssm_states.ne[2] != value_heads || ssm_states.ne[3] < width * batch) {
+        throw std::invalid_argument("gdn_mid_chain_snapshot: invalid ssm_states shape");
+    }
+    if (!mid_aligned(ssm_states.data, 8)) {
+        throw std::invalid_argument("gdn_mid_chain_snapshot: ssm_states must be 8-byte aligned");
+    }
+    require_shape(initial_state_slots, batch, 1, 1, 1, "initial_state_slots");
+    require_shape(snapshot_base_slots, batch, 1, 1, 1, "snapshot_base_slots");
+    if (valid_columns.data != nullptr) {
+        require_dtype(valid_columns, DType::I32, "valid_columns must be I32");
+        require_shape(valid_columns, batch, 1, 1, 1, "valid_columns");
+        require_contiguous_nonnull(valid_columns, "valid_columns");
+    }
+
+    detail::gated_delta_net::launch_mid_chain_snapshot(
+        qkv, conv_weight, conv_states, g, beta, scale, normalize_qk, ssm_states, norm_weight, z,
+        rms_eps, gate, valid_columns, initial_state_slots, snapshot_base_slots, out, stream);
+}
+
+void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
+                          const Tensor& g, const Tensor& beta, float scale, bool normalize_qk,
+                          const Tensor& ssm_states, const Tensor& norm_weight, const Tensor& z,
+                          float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
+                          const Tensor& initial_state_slots, Tensor& key_record,
+                          Tensor& value_record, Tensor& gate_record,
+                          const GdnPendingFoldLayer& pending, Tensor& out, cudaStream_t stream) {
+    const std::int32_t width = qkv.ne[1];
+    const std::int32_t batch = qkv.ne[2];
+    std::int32_t qk_heads = 0, value_heads = 0, channels = 0;
+    require_mid_chain_common(qkv, conv_weight, g, beta, scale, norm_weight, z, rms_eps, out,
+                             qk_heads, value_heads, channels, width, batch);
+
+    require_dtype(conv_states, DType::BF16, "conv_states must be BF16");
+    require_dtype(ssm_states, DType::BF16, "ssm_states must be BF16");
+    require_dtype(initial_state_slots, DType::I32, "initial_state_slots must be I32");
+    require_dtype(key_record, DType::BF16, "key_record must be BF16");
+    require_dtype(value_record, DType::BF16, "value_record must be BF16");
+    require_dtype(gate_record, DType::FP32, "gate_record must be FP32");
+    require_contiguous_nonnull(conv_states, "conv_states");
+    require_contiguous_nonnull(ssm_states, "ssm_states");
+    require_contiguous_nonnull(initial_state_slots, "initial_state_slots");
+    require_contiguous_nonnull(key_record, "key_record");
+    require_contiguous_nonnull(value_record, "value_record");
+    require_contiguous_nonnull(gate_record, "gate_record");
+    if (conv_states.ne[0] != channels || conv_states.ne[1] != 3 || conv_states.ne[2] <= 0 ||
+        conv_states.ne[3] != 1) {
+        throw std::invalid_argument("gdn_mid_chain_record: invalid conv_states shape");
+    }
+    if (ssm_states.ne[0] != detail::gated_delta_net::kStateDim ||
+        ssm_states.ne[1] != detail::gated_delta_net::kStateDim ||
+        ssm_states.ne[2] != value_heads || ssm_states.ne[3] <= 0) {
+        throw std::invalid_argument("gdn_mid_chain_record: invalid ssm_states shape");
+    }
+    if (!mid_aligned(ssm_states.data, 8) || !mid_aligned(key_record.data, 8) ||
+        !mid_aligned(gate_record.data, 8)) {
+        throw std::invalid_argument(
+            "gdn_mid_chain_record: ssm_states, key_record, and gate_record must be 8-byte aligned");
+    }
+    require_shape(initial_state_slots, batch, 1, 1, 1, "initial_state_slots");
+    require_shape(key_record, detail::gated_delta_net::kStateDim, qk_heads, width, batch,
+                  "key_record");
+    require_shape(value_record, detail::gated_delta_net::kStateDim, value_heads, width, batch,
+                  "value_record");
+    require_shape(gate_record, 2, value_heads, width, batch, "gate_record");
+    if (valid_columns.data != nullptr) {
+        require_dtype(valid_columns, DType::I32, "valid_columns must be I32");
+        require_shape(valid_columns, batch, 1, 1, 1, "valid_columns");
+        require_contiguous_nonnull(valid_columns, "valid_columns");
+    }
+    if (pending.present()) {
+        const std::int32_t pending_slots = pending.columns.ne[0];
+        const std::int32_t pending_width = pending.key.ne[2];
+        if (pending_slots <= 0 || pending_slots > ssm_states.ne[3] || pending_width < width) {
+            throw std::invalid_argument("gdn_mid_chain_record: invalid deferred fold geometry");
+        }
+        require_dtype(pending.columns, DType::I32, "pending.columns must be I32");
+        require_dtype(pending.key, DType::BF16, "pending.key must be BF16");
+        require_dtype(pending.value, DType::BF16, "pending.value must be BF16");
+        require_dtype(pending.gate, DType::FP32, "pending.gate must be FP32");
+        require_contiguous_nonnull(pending.columns, "pending.columns");
+        require_contiguous_nonnull(pending.key, "pending.key");
+        require_contiguous_nonnull(pending.value, "pending.value");
+        require_contiguous_nonnull(pending.gate, "pending.gate");
+        require_shape(pending.columns, pending_slots, 1, 1, 1, "pending.columns");
+        require_shape(pending.key, detail::gated_delta_net::kStateDim, qk_heads, pending_width,
+                      pending_slots, "pending.key");
+        require_shape(pending.value, detail::gated_delta_net::kStateDim, value_heads, pending_width,
+                      pending_slots, "pending.value");
+        require_shape(pending.gate, 2, value_heads, pending_width, pending_slots, "pending.gate");
+        if (!mid_aligned(pending.key.data, 8) || !mid_aligned(pending.gate.data, 8)) {
+            throw std::invalid_argument(
+                "gdn_mid_chain_record: pending key/gate must be 8-byte aligned");
+        }
+    }
+
+    detail::gated_delta_net::launch_mid_chain_record(
+        qkv, conv_weight, conv_states, g, beta, scale, normalize_qk, ssm_states, norm_weight, z,
+        rms_eps, gate, valid_columns, initial_state_slots, key_record, value_record, gate_record,
+        pending, out, stream);
 }
 
 } // namespace sinfer::ops

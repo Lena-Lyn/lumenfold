@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace sinfer::ops::detail {
@@ -69,7 +70,16 @@ void nvfp4_gdn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& qkv
                               LinearPolicy policy, WorkspaceArena* workspace, cudaStream_t stream) {
     // One token on the hidden-2560 family: the decode GEMV (see Nvfp4GemvOnlyProblem); every
     // other width of a generic shape stays on cuBLASLt.
-    if (x.ne[1] == 1 && is_nvfp4_gemv_only_problem(weight.n, weight.k)) {
+    if (x.ne[1] == 1 &&
+        (is_nvfp4_gemv_only_problem(weight.n, weight.k) ||
+         (weight.n == 16384 && weight.k == 2560 && qkv.ne[0] == 10240 && z.ne[0] == 6144 &&
+          [] {
+              static const bool enabled = [] {
+                  const char* value = std::getenv("LUMENFOLD_NVFP4_GENERIC_GEMV");
+                  return value == nullptr || value[0] != '0';
+              }();
+              return enabled;
+          }()))) {
         nvfp4_gdn_input_decode_launch(x, weight, qkv, z, stream);
         return;
     }

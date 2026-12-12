@@ -1,5 +1,5 @@
 // Adapted from invergent-ai/surogate (Apache-2.0):
-// 4-bit q4_tile copies of W8G32_F16S row-split weights for narrow DFlash2 drafter widths (T <= 8,
+// 4-bit q4_tile copies of W8G32_F16S row-split weights for DFlash2 drafter widths (T <= 256,
 // opt-in via LUMENFOLD_DFLASH_Q4=1).
 
 #include "ops/linear/w8/w8_q4.h"
@@ -101,7 +101,7 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0F + expf(-x));
 }
 
-constexpr std::int32_t kW8Q4MaxTokens = 8;
+constexpr std::int32_t kW8Q4MaxTokens = 256;
 
 template <int Groups>
 __global__ void __launch_bounds__(128)
@@ -111,8 +111,9 @@ __global__ void __launch_bounds__(128)
                       __nv_bfloat16* __restrict__ out1, __nv_bfloat16* __restrict__ out2,
                       std::int32_t split1, std::int32_t split2, bool accumulate) {
     pdl::wait_for_dependencies();
-    const int rb = static_cast<int>(blockIdx.x);
-    if (rb * 16 >= n) {
+    const int rb     = static_cast<int>(blockIdx.x);
+    const int t_base = static_cast<int>(blockIdx.y) * (Groups * 8);
+    if (rb * 16 >= n || t_base >= tokens) {
         pdl::trigger_dependents();
         return;
     }
@@ -128,7 +129,7 @@ __global__ void __launch_bounds__(128)
     const unsigned* x_rows[Groups];
 #pragma unroll
     for (int g = 0; g < Groups; ++g) {
-        const int tok = g * 8 + gid;
+        const int tok = t_base + g * 8 + gid;
         x_rows[g]     = (tok < tokens)
                             ? reinterpret_cast<const unsigned*>(x + static_cast<std::int64_t>(tok) * k)
                             : nullptr;
@@ -216,7 +217,7 @@ __global__ void __launch_bounds__(128)
                 if (accumulate) { v += __bfloat162float(dst[idx]); }
                 dst[idx] = __float2bfloat16_rn(v);
             };
-            const int t0 = g * 8 + 2 * lid, t1 = t0 + 1;
+            const int t0 = t_base + g * 8 + 2 * lid, t1 = t0 + 1;
             if (t0 < tokens) {
                 store_elem(t0, row0, s0);
                 store_elem(t0, row1, s2);
@@ -227,6 +228,8 @@ __global__ void __launch_bounds__(128)
             }
         }
     }
+    __threadfence();
+    __syncthreads();
     pdl::trigger_dependents();
 }
 
@@ -237,8 +240,9 @@ __global__ void __launch_bounds__(256)
                         std::int32_t k, std::int32_t ebias, const __nv_bfloat16* __restrict__ x,
                         std::int32_t tokens, __nv_bfloat16* __restrict__ out) {
     pdl::wait_for_dependencies();
-    const int rb = static_cast<int>(blockIdx.x);
-    if (rb * 16 >= half_rows) {
+    const int rb     = static_cast<int>(blockIdx.x);
+    const int t_base = static_cast<int>(blockIdx.y) * (Groups * 8);
+    if (rb * 16 >= half_rows || t_base >= tokens) {
         pdl::trigger_dependents();
         return;
     }
@@ -256,7 +260,7 @@ __global__ void __launch_bounds__(256)
     const unsigned* x_rows[Groups];
 #pragma unroll
     for (int g = 0; g < Groups; ++g) {
-        const int tok = g * 8 + gid;
+        const int tok = t_base + g * 8 + gid;
         x_rows[g]     = (tok < tokens)
                             ? reinterpret_cast<const unsigned*>(x + static_cast<std::int64_t>(tok) * k)
                             : nullptr;
@@ -322,7 +326,7 @@ __global__ void __launch_bounds__(256)
             const int row0 = rb * 16 + gid, row1 = row0 + 8;
             for (int dg = 0; dg < g_count; ++dg) {
                 const int g      = g_base + dg;
-                const int t0     = g * 8 + 2 * lid;
+                const int t0     = t_base + g * 8 + 2 * lid;
                 const int t1     = t0 + 1;
                 const int c0_col = dg * 8 + 2 * lid;
                 const int c1_col = c0_col + 1;
@@ -347,6 +351,8 @@ __global__ void __launch_bounds__(256)
             }
         }
     }
+    __threadfence();
+    __syncthreads();
     pdl::trigger_dependents();
 }
 
@@ -394,15 +400,31 @@ std::int32_t tensor_tokens(const Tensor& t, std::int32_t expected_rows) noexcept
     return cols > 0 && cols <= kW8Q4MaxTokens ? static_cast<std::int32_t>(cols) : 0;
 }
 
+template <class Fn>
+void dispatch_q4_groups(std::int32_t tokens, Fn&& fn) {
+    if (tokens <= 8) {
+        fn.template operator()<1>(1U);
+    } else if (tokens <= 16) {
+        fn.template operator()<2>(1U);
+    } else if (tokens <= 24) {
+        fn.template operator()<3>(1U);
+    } else {
+        const unsigned y_blocks = static_cast<unsigned>((tokens + 31) / 32);
+        fn.template operator()<4>(y_blocks);
+    }
+}
+
 bool launch_gemm_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t tokens,
                         __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
                         std::int32_t split1, std::int32_t split2, bool accumulate,
                         cudaStream_t stream) {
     if (tokens <= 0 || tokens > kW8Q4MaxTokens) { return false; }
     const unsigned blocks = static_cast<unsigned>(c.n / 16);
-    CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(128), 0, stream},
-                                     w8_q4_gemm_kernel<1>, c.tiles, c.n, c.k, c.ebias, x, tokens,
-                                     out0, out1, out2, split1, split2, accumulate));
+    dispatch_q4_groups(tokens, [&]<int Groups>(unsigned y_blocks) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(blocks, y_blocks), dim3(128), 0, stream}, w8_q4_gemm_kernel<Groups>, c.tiles, c.n,
+            c.k, c.ebias, x, tokens, out0, out1, out2, split1, split2, accumulate));
+    });
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -412,9 +434,11 @@ bool launch_swiglu_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t to
     if (tokens <= 0 || tokens > kW8Q4MaxTokens) { return false; }
     const std::int32_t half_rows = c.n / 2;
     const unsigned blocks        = static_cast<unsigned>(half_rows / 16);
-    CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(256), 0, stream},
-                                     w8_q4_swiglu_kernel<1>, c.tiles, half_rows, c.k, c.ebias, x,
-                                     tokens, out));
+    dispatch_q4_groups(tokens, [&]<int Groups>(unsigned y_blocks) {
+        CUDA_CHECK(pdl::launch_dependent({dim3(blocks, y_blocks), dim3(256), 0, stream},
+                                         w8_q4_swiglu_kernel<Groups>, c.tiles, half_rows, c.k,
+                                         c.ebias, x, tokens, out));
+    });
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

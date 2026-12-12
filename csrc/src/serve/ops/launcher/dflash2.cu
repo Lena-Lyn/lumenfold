@@ -4,7 +4,28 @@
 #include "core/pdl.cuh"
 #include "ops/kernel/dflash2.cuh"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <mutex>
+#include <stdexcept>
+
 namespace sinfer::ops::detail {
+namespace {
+
+float dflash_draw_temp_scale() noexcept {
+    static const float scale = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_DRAW_TEMP_SCALE");
+        if (raw == nullptr || raw[0] == '\0') { return 0.0F; }
+        char* end          = nullptr;
+        const float parsed = std::strtof(raw, &end);
+        if (end == raw || !std::isfinite(parsed) || parsed < 0.0F) { return 0.0F; }
+        return parsed;
+    }();
+    return scale;
+}
+
+} // namespace
 
 void dflash_conv_launch(const Tensor& input, const Tensor& dynamic, const Tensor& base,
                         std::int32_t stage, std::int32_t width, const Tensor* residual, Tensor& out,
@@ -67,9 +88,11 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                const Tensor& successor, std::int32_t positions, Tensor& drafts,
                                cudaStream_t stream, const Tensor* frontiers,
                                const SamplingConfig* sampling, Tensor* draft_dist_ids,
-                               Tensor* draft_dist_probs, Tensor* draft_chosen_prob) {
+                               Tensor* draft_dist_probs, Tensor* draft_chosen_prob,
+                               float draw_temp_scale) {
     const std::int32_t k     = ids.ne[0];
     const std::int32_t lanes = ids.ne[1] / positions;
+    const float temp_scale   = draw_temp_scale >= 0.0F ? draw_temp_scale : dflash_draw_temp_scale();
     dflash_walk_kernel<<<lanes, 32 * k, 0, stream>>>(
         static_cast<const std::int32_t*>(anchors.data), static_cast<const std::int32_t*>(ids.data),
         static_cast<const float*>(values.data), static_cast<const __nv_bfloat16*>(hidden.data),
@@ -80,7 +103,8 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
         sampling,
         draft_dist_ids != nullptr ? static_cast<std::int32_t*>(draft_dist_ids->data) : nullptr,
         draft_dist_probs != nullptr ? static_cast<float*>(draft_dist_probs->data) : nullptr,
-        draft_chosen_prob != nullptr ? static_cast<float*>(draft_chosen_prob->data) : nullptr);
+        draft_chosen_prob != nullptr ? static_cast<float*>(draft_chosen_prob->data) : nullptr,
+        temp_scale);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -117,6 +141,238 @@ void dflash_hc_mean_streams_launch(const Tensor& residual, std::int32_t streams,
             static_cast<__nv_bfloat16*>(hidden.data), hidden_width, streams, columns);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_prepare_commit_launch(const Tensor& source, const Tensor& lanes,
+                                  const Tensor& frontiers, const Tensor& valid_columns,
+                                  Tensor& destination, Tensor& positions, Tensor& counts,
+                                  cudaStream_t stream) {
+    const std::int32_t width               = destination.ne[1];
+    const std::int32_t batch               = destination.ne[2];
+    const std::int32_t vectors_per_column  = destination.ne[0] / 8;
+    const std::int64_t source_col_stride   = source.nb[1] / static_cast<std::int64_t>(sizeof(uint4));
+    const std::int64_t source_lane_stride  = source.nb[2] / static_cast<std::int64_t>(sizeof(uint4));
+    const dim3 grid(static_cast<unsigned>(width), static_cast<unsigned>(batch));
+    dflash_prepare_commit_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint4*>(source.data), static_cast<const std::int32_t*>(lanes.data),
+        static_cast<const std::int32_t*>(frontiers.data),
+        static_cast<const std::int32_t*>(valid_columns.data),
+        static_cast<uint4*>(destination.data), static_cast<std::int32_t*>(positions.data),
+        static_cast<std::int32_t*>(counts.data), vectors_per_column, width, source_col_stride,
+        source_lane_stride);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_clamp_committed_counts_launch(const Tensor& raw_counts,
+                                          const Tensor& accepted_drafts, Tensor& committed_counts,
+                                          cudaStream_t stream) {
+    const std::int32_t batch  = committed_counts.ne[0];
+    const unsigned int blocks = static_cast<unsigned int>((batch + 63) / 64);
+    dflash_clamp_committed_counts_kernel<<<blocks, 64, 0, stream>>>(
+        static_cast<const std::int32_t*>(raw_counts.data),
+        static_cast<const std::int32_t*>(accepted_drafts.data),
+        static_cast<std::int32_t*>(committed_counts.data), batch);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_shortlist_append_launch(const std::int32_t* tokens, const std::int32_t* counts,
+                                    std::int32_t row_stride, std::int32_t batch_or_count,
+                                    bool use_counts, const std::uint32_t* base_bits,
+                                    std::int32_t token_domain, std::int32_t* ring,
+                                    std::int32_t ring_cap, std::uint32_t* cursor,
+                                    cudaStream_t stream) {
+    if (tokens == nullptr || batch_or_count <= 0 || base_bits == nullptr || ring == nullptr ||
+        cursor == nullptr || ring_cap <= 0 || ring_cap > 1024) {
+        return;
+    }
+    dflash_shortlist_append_kernel<<<1, 256, 0, stream>>>(
+        tokens, counts, row_stride, batch_or_count, use_counts, base_bits, token_domain, ring,
+        ring_cap, cursor);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+struct TopKGroups {
+    int producer  = 0;
+    int merge     = 0;
+    int secondary = 0;
+};
+
+template <int MaxK>
+TopKGroups topk_groups_for(std::int64_t rows, std::int32_t cols, bool row_ids_present) {
+    constexpr int FanIn = head_topk::kMergeFanIn<MaxK>;
+    const bool use_sliced =
+        cols <= head_topk::kSlicedMaxColumns && (rows % head_topk::kSlicedRows) == 0 &&
+        (row_ids_present || (rows % head_topk::kSlicedRows) == 0);
+    const int per = use_sliced ? head_topk::kSlicedRows : head_topk::kRowsPerProducer;
+    TopKGroups g;
+    g.producer  = static_cast<int>((rows + per - 1) / per);
+    g.merge     = (g.producer + FanIn - 1) / FanIn;
+    g.secondary = g.merge > FanIn ? (g.merge + FanIn - 1) / FanIn : 0;
+    return g;
+}
+
+template <int TileColumns, int kBlockK, int MaxK>
+void set_mma_smem_attr() {
+    constexpr int smem = static_cast<int>(sizeof(head_topk::MmaShared<TileColumns, kBlockK>));
+    (void)cudaFuncSetAttribute(head_topk::dflash_head_topk_mma_kernel<TileColumns, kBlockK, MaxK>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+}
+
+template <int MaxK>
+void prepare_attrs_for_k() {
+    set_mma_smem_attr<32, 128, MaxK>();
+    set_mma_smem_attr<64, 128, MaxK>();
+    set_mma_smem_attr<96, 64, MaxK>();
+    set_mma_smem_attr<112, 64, MaxK>();
+    set_mma_smem_attr<128, 64, MaxK>();
+}
+
+template <int TileColumns, int kBlockK, int MaxK>
+void launch_topk_mma(const __nv_bfloat16* x, int first_col, int hidden_dim,
+                     const std::uint8_t* codes, const __half* scales, int padded_k,
+                     const std::int32_t* row_ids, int valid_rows, int req_k, int cols,
+                     std::uint64_t* partial, int producers, cudaStream_t s) {
+    constexpr int smem = static_cast<int>(sizeof(head_topk::MmaShared<TileColumns, kBlockK>));
+    const dim3 grid(static_cast<unsigned>(producers),
+                    static_cast<unsigned>((cols + TileColumns - 1) / TileColumns));
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, dim3(head_topk::Schedule<TileColumns, kBlockK>::kThreads), smem, s},
+        head_topk::dflash_head_topk_mma_kernel<TileColumns, kBlockK, MaxK>, x, first_col,
+        hidden_dim, codes, scales, padded_k, row_ids, valid_rows, req_k, partial, producers,
+        cols));
+}
+
+template <int Capacity, int MaxK>
+void launch_topk_sliced(const __nv_bfloat16* x, int first_col, int hidden_dim,
+                        const std::uint8_t* codes, const __half* scales, int padded_k,
+                        const std::int32_t* row_ids, int valid_rows, int req_k, int cols,
+                        std::uint64_t* partial, int producers, cudaStream_t s) {
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(static_cast<unsigned>(producers)), dim3(head_topk::kSlicedWarps * 32), 0, s},
+        head_topk::dflash_head_topk_sliced_kernel<Capacity, MaxK>, x, first_col, hidden_dim, codes,
+        scales, padded_k, row_ids, valid_rows, req_k, partial, producers, cols));
+}
+
+template <int MaxK>
+void launch_fused_topk_impl(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
+                            std::int32_t domain, Tensor& ids, Tensor& values,
+                            const Tensor& scratch, cudaStream_t stream) {
+    const std::int32_t req_k      = ids.ne[0];
+    const std::int32_t columns    = ids.ne[1];
+    const std::int32_t hidden_dim = hidden.ne[0];
+    const std::int32_t padded_k   = head.padded_shape[1];
+    const auto* x                 = static_cast<const __nv_bfloat16*>(hidden.data);
+    const auto* codes             = static_cast<const std::uint8_t*>(head.qdata);
+    const auto* scales            = static_cast<const __half*>(head.scales);
+    const std::int32_t* rids =
+        row_ids != nullptr ? static_cast<const std::int32_t*>(row_ids->data) : nullptr;
+    auto* id_out    = static_cast<std::int32_t*>(ids.data);
+    auto* value_out = static_cast<float*>(values.data);
+
+    for (std::int32_t first = 0; first < columns; first += head_topk::kMaxChunk) {
+        const std::int32_t n = std::min(head_topk::kMaxChunk, columns - first);
+        const TopKGroups g   = topk_groups_for<MaxK>(domain, n, rids != nullptr);
+        auto* partial        = static_cast<std::uint64_t*>(scratch.data);
+        auto* merged         = partial + static_cast<std::size_t>(g.producer) * n * MaxK;
+        auto* secondary      = merged + static_cast<std::size_t>(g.merge) * n * MaxK;
+
+        const bool use_sliced =
+            n <= head_topk::kSlicedMaxColumns && (domain % head_topk::kSlicedRows) == 0;
+        if (use_sliced) {
+            if (n <= 8) {
+                launch_topk_sliced<8, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
+                                            domain, req_k, n, partial, g.producer, stream);
+            } else if (n <= 16) {
+                launch_topk_sliced<16, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
+                                             domain, req_k, n, partial, g.producer, stream);
+            } else {
+                launch_topk_sliced<24, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
+                                             domain, req_k, n, partial, g.producer, stream);
+            }
+        } else if (n <= 32) {
+            launch_topk_mma<32, 128, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
+                                           domain, req_k, n, partial, g.producer, stream);
+        } else if (n <= 64) {
+            launch_topk_mma<64, 128, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
+                                           domain, req_k, n, partial, g.producer, stream);
+        } else if (n <= 96) {
+            launch_topk_mma<96, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
+                                          domain, req_k, n, partial, g.producer, stream);
+        } else if (n <= 112) {
+            launch_topk_mma<112, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
+                                           domain, req_k, n, partial, g.producer, stream);
+        } else {
+            launch_topk_mma<128, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
+                                           domain, req_k, n, partial, g.producer, stream);
+        }
+
+        const std::uint64_t* final_in = partial;
+        int final_groups              = g.producer;
+        if (g.producer > head_topk::kMergeFanIn<MaxK>) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(static_cast<unsigned>(g.merge), static_cast<unsigned>(n)),
+                 dim3(head_topk::kMergeThreads), 0, stream},
+                head_topk::dflash_head_topk_reduce_kernel<MaxK>,
+                static_cast<const std::uint64_t*>(partial), merged, g.producer, g.merge));
+            final_in     = merged;
+            final_groups = g.merge;
+            if (g.secondary != 0) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(static_cast<unsigned>(g.secondary), static_cast<unsigned>(n)),
+                     dim3(head_topk::kMergeThreads), 0, stream},
+                    head_topk::dflash_head_topk_reduce_kernel<MaxK>,
+                    static_cast<const std::uint64_t*>(merged), secondary, g.merge, g.secondary));
+                final_in     = secondary;
+                final_groups = g.secondary;
+            }
+        }
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(n)), dim3(head_topk::kMergeThreads), 0, stream},
+            head_topk::dflash_head_topk_final_kernel<MaxK>, final_in, final_groups, first, req_k,
+            id_out, value_out));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void dflash_fused_head_top_k_prepare_attrs() noexcept {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        prepare_attrs_for_k<16>();
+        prepare_attrs_for_k<32>();
+    });
+}
+
+std::size_t dflash_fused_head_top_k_scratch_bytes(std::int64_t rows, std::int32_t max_columns,
+                                                  std::int32_t k) noexcept {
+    if (rows <= 0 || max_columns <= 0 || k <= 0 || k > 32) { return 0; }
+    const std::int32_t c = std::min(max_columns, static_cast<std::int32_t>(head_topk::kMaxChunk));
+    if (k <= 16) {
+        const TopKGroups g = topk_groups_for<16>(rows, head_topk::kSlicedMaxColumns + 1, true);
+        return (static_cast<std::size_t>(g.producer) + g.merge + g.secondary) *
+               static_cast<std::size_t>(c) * 16U * sizeof(std::uint64_t);
+    }
+    const TopKGroups g = topk_groups_for<32>(rows, head_topk::kSlicedMaxColumns + 1, true);
+    return (static_cast<std::size_t>(g.producer) + g.merge + g.secondary) *
+           static_cast<std::size_t>(c) * 32U * sizeof(std::uint64_t);
+}
+
+void dflash_fused_head_top_k_launch(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
+                                    std::int32_t domain, Tensor& ids, Tensor& values,
+                                    const Tensor& scratch, cudaStream_t stream) {
+    dflash_fused_head_top_k_prepare_attrs();
+    const std::size_t need = dflash_fused_head_top_k_scratch_bytes(domain, ids.ne[1], ids.ne[0]);
+    if (scratch.data == nullptr || scratch.bytes() < need) {
+        throw std::invalid_argument("dflash_fused_head_top_k: insufficient scratch capacity");
+    }
+    if (ids.ne[0] <= 16) {
+        launch_fused_topk_impl<16>(hidden, head, row_ids, domain, ids, values, scratch, stream);
+    } else {
+        launch_fused_topk_impl<32>(hidden, head, row_ids, domain, ids, values, scratch, stream);
+    }
 }
 
 } // namespace sinfer::ops::detail

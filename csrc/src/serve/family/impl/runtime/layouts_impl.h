@@ -141,12 +141,15 @@ inline constexpr bool has_qsa_indexer_v = requires { V::has_qsa_indexer; };
 // history of `keys` cells; zero for a target without an indexer.
 template <class V>
 [[nodiscard]] std::size_t variant_indexer_workspace_bytes(const family::TextGeometry& g, std::int32_t tokens,
-                                                          std::int32_t keys) noexcept {
+                                                          std::int32_t keys,
+                                                          bool compact_selection = false) noexcept {
     if constexpr (requires { V::has_glm_indexer; }) {
+        (void)compact_selection;
         return V::indexer_workspace_capacity_bytes(g, tokens, keys);
     } else if constexpr (!requires { V::has_qsa_indexer; }) {
         (void)tokens;
         (void)keys;
+        (void)compact_selection;
         return 0;
     } else {
         const auto columns = static_cast<std::size_t>(std::max(tokens, 1));
@@ -161,14 +164,16 @@ template <class V>
                                                .rotary_dim = 0,
                                                .rope_theta = 0.0F,
                                                .rms_eps    = 0.0F};
-        // The mask, and the per-tile block lists a one-sequence chunk carries beside it.
-        const std::size_t mask =
-            round_up_256(static_cast<std::size_t>(ops::qsa_block_mask_words(keys, g.indexer_block)) *
-                         columns * sizeof(std::int32_t)) +
-            ops::qsa_tile_union_bytes(static_cast<std::int32_t>(columns), keys, g.indexer_block);
-        const std::size_t scores =
-            ops::qsa_indexer_select_workspace_capacity_bytes(static_cast<std::int32_t>(columns),
-                                                             keys, geometry);
+        const std::size_t mask = compact_selection
+            ? ops::qsa_compact_selection_bytes(static_cast<std::int32_t>(columns), geometry)
+            : (round_up_256(static_cast<std::size_t>(ops::qsa_block_mask_words(keys, g.indexer_block)) *
+                            columns * sizeof(std::int32_t)) +
+               ops::qsa_tile_union_bytes(static_cast<std::int32_t>(columns), keys, g.indexer_block));
+        const std::size_t scores = compact_selection
+            ? ops::qsa_indexer_select_compact_workspace_capacity_bytes(
+                  static_cast<std::int32_t>(columns), keys, geometry)
+            : ops::qsa_indexer_select_workspace_capacity_bytes(static_cast<std::int32_t>(columns),
+                                                               keys, geometry);
         const auto positions = round_up_256(columns * 3 * sizeof(std::int32_t));
         return raw_keys + 2 * queries + mask + std::max(scores, positions);
     }
@@ -385,6 +390,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                          : has_qsa_indexer_v<Variant>
                                ? ops::kQsaIndexerStorageHeadDim : plan.geometry.indexer_head_dim,
                      .indexer_dtype = has_glm_indexer_v<Variant> ? DType::FP32 : DType::FP8_E4M3FN,
+                     .qsa_tail_head_dim = has_qsa_indexer_v<Variant> ? plan.geometry.indexer_head_dim : 0,
                      .mtp_indexer = has_glm_indexer_v<Variant>,
                      .kv_skip_layers            = plan.kv_skip_layers,
                      .enable_mtp                = plan.features.mtp(),
@@ -442,6 +448,16 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         checkpoint_ple.slot_count     = 1;
         checkpoint_ple.snapshot_width = 0;
         out.checkpoints.ple = plan_ngram_ple_state_pool(checkpoint_builder, checkpoint_ple);
+    }
+    if (!out.decoder.text_kv.indexer_tails.empty()) {
+        const std::int32_t row_elems =
+            ops::qsa_indexer_tail_row_bf16_elems(out.decoder.text_kv.qsa_tail_head_dim);
+        out.checkpoints.qsa_indexer_tails.reserve(out.decoder.text_kv.indexer_tails.size());
+        for (std::size_t layer = 0; layer < out.decoder.text_kv.indexer_tails.size(); ++layer) {
+            out.checkpoints.qsa_indexer_tails.push_back(checkpoint_builder.add_tensor(
+                DType::BF16, {row_elems, ops::kQsaIndexerTailRingTokens, 1}, 256,
+                "QSA indexer tail checkpoint"));
+        }
     }
     const bool dflash_dspark_persistent = family::dspark_drafter<Variant>(plan.geometry);
     const std::uint32_t replay_batch_cap =
@@ -630,11 +646,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         if (limit != 0) {
             out.checkpoints.capacity = std::min(limit, plan.max_concurrency);
         } else if (out.checkpoints.slot_bytes > (16ULL << 20)) {
-            // Large hybrid/recurrent checkpoint slots (32-42+ MiB each): bound default resident
-            // VRAM checkpoints (Host KV Tier preserves unlimited turn history in DDR5 RAM) so
-            // high-concurrency runs retain full 1M VRAM KV capacity.
-            const std::uint32_t default_cap = plan.max_concurrency >= 12U ? 2U : 4U;
-            out.checkpoints.capacity = std::min(default_cap, plan.max_concurrency);
+            // Large hybrid/recurrent checkpoint slots (32-42+ MiB each): scale up to 8 resident
+            // VRAM checkpoints; Host KV Tier preserves overflow turn history in DDR5 RAM and
+            // seamlessly spills older retained checkpoints when active demand exceeds 8 lanes.
+            const std::uint32_t default_cap = std::min<std::uint32_t>(plan.max_concurrency, 8U);
+            out.checkpoints.capacity = default_cap;
         }
     }
     out.kv_payload_bytes =
@@ -780,17 +796,26 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             (void)layout.alloc_bytes(variant_indexer_workspace_bytes<Variant>(
                 plan.geometry, last, static_cast<std::int32_t>(envelope.max_visible_keys)));
         } else if constexpr (has_qsa_indexer_v<Variant>) {
-            const auto mask_bytes =
-                round_up_256(static_cast<std::size_t>(ops::qsa_block_mask_words(
-                                 envelope.max_visible_keys, plan.geometry.indexer_block)) *
-                             last * sizeof(std::int32_t)) +
-                ops::qsa_tile_union_bytes(last, static_cast<std::int32_t>(envelope.max_visible_keys),
-                                          plan.geometry.indexer_block);
-            // Selection retains its mask and tile lists; projections and scores are released
-            // before GQA.
+            const ops::QsaIndexerGeometry qsa_geom{
+                .head_dim = plan.geometry.indexer_head_dim,
+                .heads    = plan.geometry.indexer_heads,
+                .block    = plan.geometry.indexer_block,
+                .top_k    = plan.geometry.indexer_top_k,
+            };
+            const bool compact_selection = plan.kv_dtype == DType::NVFP4;
+            const std::size_t mask_bytes = compact_selection
+                ? ops::qsa_compact_selection_bytes(last, qsa_geom)
+                : (round_up_256(static_cast<std::size_t>(ops::qsa_block_mask_words(
+                                    envelope.max_visible_keys, plan.geometry.indexer_block)) *
+                                last * sizeof(std::int32_t)) +
+                   ops::qsa_tile_union_bytes(last, static_cast<std::int32_t>(envelope.max_visible_keys),
+                                             plan.geometry.indexer_block));
+            // Selection retains its compact block IDs (or mask and tile lists);
+            // projections and scores are released before GQA.
             (void)layout.alloc_bytes(mask_bytes);
             scratch(layout, variant_indexer_workspace_bytes<Variant>(
-                plan.geometry, last, static_cast<std::int32_t>(envelope.max_visible_keys)) - mask_bytes);
+                plan.geometry, last, static_cast<std::int32_t>(envelope.max_visible_keys),
+                compact_selection) - mask_bytes);
         } else {
             scratch(layout, variant_indexer_workspace_bytes<Variant>(
                 plan.geometry, last, static_cast<std::int32_t>(envelope.max_visible_keys)));
@@ -1435,6 +1460,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->elastic_kv_overcommit = inputs.elastic_kv_overcommit;
     impl->kv_window_elastic     = inputs.kv_window_elastic;
     impl->prefix_cache_host_bytes = inputs.prefix_cache_host_bytes;
+    impl->prefix_cache_disk_bytes = inputs.prefix_cache_disk_bytes;
+    impl->prefix_cache_disk_dir   = inputs.prefix_cache_disk_dir;
     impl->weights_identity        = inputs.weights_identity;
     impl->media_live_bytes        = inputs.media_live_bytes;
     impl->persistent          = persistent_layout(*impl);
@@ -1646,7 +1673,7 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .speculative_max_lanes = options.speculative.max_lanes != 0 ? options.speculative.max_lanes
                                  : (options.speculative.backend == SpeculativeBackend::DFlash &&
                                     !family::dspark_drafter<Variant>(geometry))
-                                     ? kSpeculateAtAnyWidth
+                                     ? kDefaultDFlashSpeculationLanes
                                      : options.pipeline_stage_last != 0 ? kDefaultSpeculationLanes
                                                                         : default_speculation_lanes(device.sm()),
         .speculative_backend   = options.speculative.backend,
@@ -1687,6 +1714,8 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .pipeline_import_pinned    = options.pipeline_import_pinned,
         .pipeline_boundary_columns = options.pipeline_boundary_columns,
         .prefix_cache_host_bytes   = options.prefix_cache_host_bytes,
+        .prefix_cache_disk_bytes   = options.prefix_cache_disk_bytes,
+        .prefix_cache_disk_dir     = options.prefix_cache_disk_dir,
         .media_live_bytes          = options.media_live_bytes,
         .weights_identity          = [&] {
             std::uint64_t h = 0xcbf29ce484222325ULL;

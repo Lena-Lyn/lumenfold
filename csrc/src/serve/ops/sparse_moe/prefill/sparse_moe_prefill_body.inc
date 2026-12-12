@@ -1573,26 +1573,92 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
     }
 }
 
-/// `destination += routed_sum`, for a mixture with no always-on expert.
-///
-/// Where there is one, its down projection is what writes the output: it merges the
-/// destination, the routed sum and its own gated value in a single epilogue. A routed-only
-/// mixture never launches that kernel, so the routed sum would otherwise be computed and left
-/// in the workspace -- every token's answer, discarded one step before it was written.
-__global__ void sparse_moe_prefill_combine_routed_kernel(const float* __restrict__ routed_sum,
-                                                         __nv_bfloat16* __restrict__ destination,
-                                                         int tokens) {
-    const int token = static_cast<int>(blockIdx.x);
-    if (token >= tokens) { return; }
-    const std::int64_t base = static_cast<std::int64_t>(token) * kHidden;
-    for (int row = static_cast<int>(threadIdx.x); row < kHidden;
-         row += static_cast<int>(blockDim.x)) {
-        destination[base + row] = __float2bfloat16_rn(
-            __bfloat162float(destination[base + row]) + routed_sum[base + row]);
+union alignas(16) SparseMoeBf16x8 {
+    uint4 raw;
+    __nv_bfloat162 pair[4];
+};
+
+/// 0-SMEM vectorized combine writing `destination = (Overwrite ? 0 : destination) + routed +
+/// shared_scale * shared_output`. Handles both BF16 direct routed output (zero widen pass) and
+/// FP32 `routed_sum` paths without spinning up a 28 KB static-SMEM down-projection block.
+template <bool HasShared, bool RoutedIsBf16, bool Overwrite>
+__global__ void sparse_moe_prefill_combine_output_kernel(
+    const __nv_bfloat16* __restrict__ routed_bf16, const float* __restrict__ routed_f32,
+    const float* __restrict__ shared_scale, const __nv_bfloat16* __restrict__ shared_output,
+    __nv_bfloat16* __restrict__ destination, int tokens) {
+    if constexpr (kHidden % 8 == 0) {
+        constexpr int kVec8 = kHidden / 8;
+        const int idx8 =
+            static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+        if (idx8 >= tokens * kVec8) { return; }
+        const int token        = idx8 / kVec8;
+        const std::int64_t at  = static_cast<std::int64_t>(idx8) * 8;
+
+        float r_vals[8];
+        if constexpr (RoutedIsBf16) {
+            SparseMoeBf16x8 r8;
+            r8.raw = load_vec<uint4>(routed_bf16 + at);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 rv = __bfloat1622float2(r8.pair[p]);
+                r_vals[2 * p]     = rv.x;
+                r_vals[2 * p + 1] = rv.y;
+            }
+        } else {
+            const float4 r0 = load_vec<float4>(routed_f32 + at);
+            const float4 r1 = load_vec<float4>(routed_f32 + at + 4);
+            r_vals[0]       = r0.x;
+            r_vals[1]       = r0.y;
+            r_vals[2]       = r0.z;
+            r_vals[3]       = r0.w;
+            r_vals[4]       = r1.x;
+            r_vals[5]       = r1.y;
+            r_vals[6]       = r1.z;
+            r_vals[7]       = r1.w;
+        }
+
+        SparseMoeBf16x8 s8{};
+        float sscale = 0.0f;
+        if constexpr (HasShared) {
+            sscale = __ldg(&shared_scale[token]);
+            s8.raw = load_vec<uint4>(shared_output + at);
+        }
+
+        SparseMoeBf16x8 d8{};
+        if constexpr (!Overwrite) { d8.raw = load_vec<uint4>(destination + at); }
+
+        SparseMoeBf16x8 out;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            float ox = r_vals[2 * p];
+            float oy = r_vals[2 * p + 1];
+            if constexpr (!Overwrite) {
+                const float2 bv = __bfloat1622float2(d8.pair[p]);
+                ox              = bv.x + ox;
+                oy              = bv.y + oy;
+            }
+            if constexpr (HasShared) {
+                const float2 sv = __bfloat1622float2(s8.pair[p]);
+                ox += sscale * sv.x;
+                oy += sscale * sv.y;
+            }
+            out.pair[p] = __floats2bfloat162_rn(ox, oy);
+        }
+        store_vec(destination + at, out.raw);
+    } else {
+        const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= static_cast<std::int64_t>(tokens) * kHidden) { return; }
+        const int token = static_cast<int>(idx / kHidden);
+        float val       = RoutedIsBf16 ? __bfloat162float(routed_bf16[idx]) : routed_f32[idx];
+        if constexpr (!Overwrite) { val = __bfloat162float(destination[idx]) + val; }
+        if constexpr (HasShared) {
+            val += __ldg(&shared_scale[token]) * __bfloat162float(shared_output[idx]);
+        }
+        destination[idx] = __float2bfloat16_rn(val);
     }
 }
 
-template <bool Routed, bool Adaptive = false>
+template <bool Routed, bool Adaptive = false, bool Overwrite = false>
 __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_down_kernel(
     const __nv_bfloat16* __restrict__ input, const int* __restrict__ expert_offsets,
     const int* __restrict__ slot_of_expert, const std::uint8_t* __restrict__ codes,
@@ -1620,8 +1686,9 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_down_
                 const int token = token0 + i / kExpertBM;
                 if (row < kHidden && token < tokens) {
                     const auto at = static_cast<std::int64_t>(token) * kHidden + row;
-                    destination[at] = __float2bfloat16_rn(__bfloat162float(destination[at]) +
-                        routed_sum[at] + shared_scale[token] * __bfloat162float(shared_output[at]));
+                    const float base = Overwrite ? 0.0f : __bfloat162float(destination[at]);
+                    destination[at] = __float2bfloat16_rn(
+                        base + routed_sum[at] + shared_scale[token] * __bfloat162float(shared_output[at]));
                 }
             }
             return;
@@ -1795,13 +1862,10 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_down_
                         grouped_output[static_cast<std::int64_t>(col) * kHidden + row] =
                             __float2bfloat16_rn(value);
                     } else {
-                        const float merged =
-                            __bfloat162float(
-                                destination[static_cast<std::int64_t>(col) * kHidden + row]) +
-                            routed_sum[static_cast<std::int64_t>(col) * kHidden + row] +
-                            shared_scale[col] * value;
-                        destination[static_cast<std::int64_t>(col) * kHidden + row] =
-                            __float2bfloat16_rn(merged);
+                        const auto at = static_cast<std::int64_t>(col) * kHidden + row;
+                        const float base = Overwrite ? 0.0f : __bfloat162float(destination[at]);
+                        const float merged = base + routed_sum[at] + shared_scale[col] * value;
+                        destination[at] = __float2bfloat16_rn(merged);
                     }
                 };
                 if (local_col0 < cols) {
@@ -1817,11 +1881,6 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_down_
         __syncthreads();
     }
 }
-
-union alignas(16) SparseMoeBf16x8 {
-    uint4 raw;
-    __nv_bfloat162 pair[4];
-};
 
 // Sums a token's routed paths from the grouped down outputs. A path whose expert the slot
 // table maps to -1 was computed elsewhere (the round hook's host split): the gate/up and down
@@ -1908,6 +1967,65 @@ fp8_moe_sm90::Fp8RoutedExperts fp8_experts(const PreparedSparseMoeWeights& weigh
     return experts;
 }
 
+template <bool HasShared, bool RoutedIsBf16>
+void launch_prefill_combine(const __nv_bfloat16* routed_bf16, const float* routed_f32,
+                            const float* shared_scale, const __nv_bfloat16* shared_output,
+                            __nv_bfloat16* output, int tokens, SparseMoeEpilogue epilogue,
+                            const SparseMoeSharedJoin* shared_join, cudaStream_t stream) {
+    if (shared_join != nullptr) { shared_join->wait_on(stream); }
+    if (tokens <= 0) { return; }
+    const bool overwrite = epilogue == SparseMoeEpilogue::Overwrite;
+    const int elements = (kHidden % 8 == 0) ? (tokens * (kHidden / 8)) : (tokens * kHidden);
+    const int blocks   = (elements + 255) / 256;
+    if (overwrite) {
+        sparse_moe_prefill_combine_output_kernel<HasShared, RoutedIsBf16, true>
+            <<<blocks, 256, 0, stream>>>(routed_bf16, routed_f32, shared_scale, shared_output,
+                                         output, tokens);
+    } else {
+        sparse_moe_prefill_combine_output_kernel<HasShared, RoutedIsBf16, false>
+            <<<blocks, 256, 0, stream>>>(routed_bf16, routed_f32, shared_scale, shared_output,
+                                         output, tokens);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool Adaptive>
+void launch_prefill_finalize(const float* routed_sum, const __nv_bfloat16* shared_activation,
+                             const std::uint8_t* shared_down_codes,
+                             const std::uint8_t* shared_down_scales, const float* shared_scale,
+                             const __nv_bfloat16* shared_output, __nv_bfloat16* output,
+                             int tokens, const int* route_job_count,
+                             SparseMoeEpilogue epilogue, const SparseMoeSharedJoin* shared_join,
+                             cudaStream_t stream) {
+    if (shared_join != nullptr) { shared_join->wait_on(stream); }
+    if constexpr (kHasShared) {
+        if (shared_output != nullptr) {
+            launch_prefill_combine<true, false>(nullptr, routed_sum, shared_scale, shared_output,
+                                                output, tokens, epilogue, nullptr, stream);
+            return;
+        }
+        const bool overwrite = epilogue == SparseMoeEpilogue::Overwrite;
+        const dim3 shared_down_grid(kHidden / kExpertBM, (tokens + kExpertBN - 1) / kExpertBN);
+        auto launch_shared = [&]<bool Overwrite>() {
+            sparse_moe_prefill_w8_down_kernel<false, Adaptive, Overwrite>
+                <<<shared_down_grid, kExpertThreads, 0, stream>>>(
+                    shared_activation, nullptr, nullptr, shared_down_codes, shared_down_scales,
+                    nullptr, routed_sum, shared_scale, output, tokens, route_job_count,
+                    shared_output);
+        };
+        if (overwrite) {
+            launch_shared.template operator()<true>();
+        } else {
+            launch_shared.template operator()<false>();
+        }
+    } else {
+        launch_prefill_combine<false, false>(nullptr, routed_sum, nullptr, nullptr, output, tokens,
+                                             epilogue, nullptr, stream);
+        return;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Every mixture here but Gemma 4 projects the router and the experts from the same tokens, and
 // passes the same tensor twice. Gemma 4 does not: its router reads the post-attention residual
 // normalised with no weight and scaled by a learned per-channel vector, its experts the same
@@ -1915,7 +2033,8 @@ fp8_moe_sm90::Fp8RoutedExperts fp8_experts(const PreparedSparseMoeWeights& weigh
 void prefill_launch(const Tensor& x, const Tensor& router_x, const PreparedSparseMoeWeights& all_weights,
                     Tensor& destination, const SparseMoePrefillPlan& plan,
                     const SparseMoePrefillWorkspace& workspace, cudaStream_t stream,
-                    const SparseMoeRoundHook* hook) {
+                    const SparseMoeRoundHook* hook, SparseMoeEpilogue epilogue,
+                    const SparseMoeSharedJoin* shared_join) {
     if (x.ne[1] != plan.tokens || destination.ne[1] != plan.tokens || plan.slice_tokens < 1) {
         throw std::invalid_argument("sparse_moe prefill: launch plan does not match tensors");
     }
@@ -2019,22 +2138,25 @@ void prefill_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
                 }
             }
 
-            trtllm_moe::run(trtllm_geometry, input, tokens, ids, alpha,
-                            trtllm_experts(weights), workspace.trtllm_workspace.data,
-                            workspace.trtllm_workspace.bytes, routed_sum, stream);
-
-            if constexpr (kHasShared) {
-                const dim3 shared_down_grid(kHidden / kExpertBM,
-                                            (tokens + kExpertBN - 1) / kExpertBN);
-                sparse_moe_prefill_w8_down_kernel<false, false>
-                    <<<shared_down_grid, kExpertThreads, 0, stream>>>(
-                        shared_activation, nullptr, nullptr, shared_down_codes, shared_down_scales,
-                        nullptr, routed_sum, shared_scale, output, tokens, nullptr, shared_output);
+            const SparseMoeSharedJoin* slice_join = (token0 == 0) ? shared_join : nullptr;
+            if (!kHasShared || shared_output != nullptr) {
+                auto* routed_bf16 = reinterpret_cast<__nv_bfloat16*>(routed_sum);
+                trtllm_moe::run_bf16(trtllm_geometry, input, tokens, ids, alpha,
+                                     trtllm_experts(weights), workspace.trtllm_workspace.data,
+                                     workspace.trtllm_workspace.bytes, routed_bf16, stream);
+                launch_prefill_combine<kHasShared, true>(routed_bf16, nullptr, shared_scale,
+                                                         shared_output, output, tokens, epilogue,
+                                                         slice_join, stream);
             } else {
-                sparse_moe_prefill_combine_routed_kernel<<<tokens, 256, 0, stream>>>(
-                    routed_sum, output, tokens);
+                trtllm_moe::run(trtllm_geometry, input, tokens, ids, alpha,
+                                trtllm_experts(weights), workspace.trtllm_workspace.data,
+                                workspace.trtllm_workspace.bytes, routed_sum, stream);
+
+                launch_prefill_finalize<false>(routed_sum, shared_activation, shared_down_codes,
+                                               shared_down_scales, shared_scale, shared_output,
+                                               output, tokens, nullptr, epilogue, slice_join,
+                                               stream);
             }
-            CUDA_CHECK(cudaGetLastError());
             continue;
         }
 
@@ -2072,18 +2194,10 @@ void prefill_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
             sparse_moe_prefill_reduce_kernel<false><<<tokens, kHidden / 8, 0, stream>>>(
                 grouped_io, packed_index, ids, alpha, nullptr, routed_sum, nullptr);
             CUDA_CHECK(cudaGetLastError());
-            if constexpr (kHasShared) {
-                const dim3 shared_down_grid(kHidden / kExpertBM,
-                                            (tokens + kExpertBN - 1) / kExpertBN);
-                sparse_moe_prefill_w8_down_kernel<false, false>
-                    <<<shared_down_grid, kExpertThreads, 0, stream>>>(
-                        shared_activation, nullptr, nullptr, shared_down_codes, shared_down_scales,
-                        nullptr, routed_sum, shared_scale, output, tokens, nullptr, shared_output);
-            } else {
-                sparse_moe_prefill_combine_routed_kernel<<<tokens, 256, 0, stream>>>(
-                    routed_sum, output, tokens);
-            }
-            CUDA_CHECK(cudaGetLastError());
+            launch_prefill_finalize<false>(routed_sum, shared_activation, shared_down_codes,
+                                           shared_down_scales, shared_scale, shared_output,
+                                           output, tokens, nullptr, epilogue,
+                                           token0 == 0 ? shared_join : nullptr, stream);
             continue;
         }
 
@@ -2113,9 +2227,10 @@ void prefill_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
                                                 adaptive_activations, tokens,
                                                 SparseMoeSmallTD3Schedule::Paths3, stream,
                                                 route_job_count);
+            if (token0 == 0 && shared_join != nullptr) { shared_join->wait_on(stream); }
             sparse_moe_decode_launch_d4_small_t(
                 kGeometry, weights, output_slice, ids, alpha, shared_scale, adaptive_activations,
-                tokens, SparseMoeSmallTD4Schedule::Rows4, stream, route_job_count);
+                tokens, SparseMoeSmallTD4Schedule::Rows4, stream, route_job_count, epilogue);
             sparse_moe_prefill_gather_kernel<true><<<assignments, kHidden / 8, 0, stream>>>(
                 input, ids, packed_index, tile_bases, plan.routed_int8 ? nullptr : grouped_io,
                 route_job_count, column_token, sparse_moe_fault_warp_skew_ns());
@@ -2165,18 +2280,10 @@ void prefill_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
                     CUDA_CHECK(cudaGetLastError());
                 }
             }
-            if constexpr (kHasShared) {
-                const dim3 shared_down_grid(kHidden / kExpertBM,
-                                            (tokens + kExpertBN - 1) / kExpertBN);
-                sparse_moe_prefill_w8_down_kernel<false>
-                    <<<shared_down_grid, kExpertThreads, 0, stream>>>(
-                        shared_activation, nullptr, nullptr, shared_down_codes, shared_down_scales,
-                        nullptr, routed_sum, shared_scale, output, tokens, nullptr, shared_output);
-            } else {
-                sparse_moe_prefill_combine_routed_kernel<<<tokens, 256, 0, stream>>>(
-                    routed_sum, output, tokens);
-            }
-            CUDA_CHECK(cudaGetLastError());
+            launch_prefill_finalize<false>(routed_sum, shared_activation, shared_down_codes,
+                                           shared_down_scales, shared_scale, shared_output,
+                                           output, tokens, nullptr, epilogue,
+                                           token0 == 0 ? shared_join : nullptr, stream);
             continue;
         }
         if (weights.routed_gate_up.qtype == QType::Q4G64_F16S &&
@@ -2444,24 +2551,16 @@ void prefill_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
         }
         CUDA_CHECK(cudaGetLastError());
 
-        if constexpr (kHasShared) {
-            const dim3 shared_down_grid(kHidden / kExpertBM,
-                                        (tokens + kExpertBN - 1) / kExpertBN);
-            if (adaptive) {
-                sparse_moe_prefill_w8_down_kernel<false, true>
-                    <<<shared_down_grid, kExpertThreads, 0, stream>>>(
-                        shared_activation, nullptr, nullptr, shared_down_codes, shared_down_scales,
-                        nullptr, routed_sum, shared_scale, output, tokens, route_job_count, shared_output);
-            } else {
-                sparse_moe_prefill_w8_down_kernel<false, false>
-                    <<<shared_down_grid, kExpertThreads, 0, stream>>>(
-                        shared_activation, nullptr, nullptr, shared_down_codes, shared_down_scales,
-                        nullptr, routed_sum, shared_scale, output, tokens, nullptr, shared_output);
-            }
+        if (adaptive) {
+            launch_prefill_finalize<true>(routed_sum, shared_activation, shared_down_codes,
+                                          shared_down_scales, shared_scale, shared_output,
+                                          output, tokens, route_job_count, epilogue,
+                                          token0 == 0 ? shared_join : nullptr, stream);
         } else {
-            sparse_moe_prefill_combine_routed_kernel<<<tokens, 256, 0, stream>>>(routed_sum,
-                                                                                 output, tokens);
+            launch_prefill_finalize<false>(routed_sum, shared_activation, shared_down_codes,
+                                           shared_down_scales, shared_scale, shared_output,
+                                           output, tokens, nullptr, epilogue,
+                                           token0 == 0 ? shared_join : nullptr, stream);
         }
-        CUDA_CHECK(cudaGetLastError());
     }
 }

@@ -84,4 +84,11 @@ void run(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
          const std::int32_t* ids, const float* final_scales, const Nvfp4RoutedExperts& experts,
          void* workspace, std::size_t workspace_capacity, float* routed_sum, cudaStream_t stream);
 
+/// Same as `run`, except `launch` writes BF16 directly into `routed_output` (`[tokens][hidden]`)
+/// with no trailing BF16-to-FP32 widen kernel. `routed_output` must not overlap `workspace`.
+void run_bf16(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
+              const std::int32_t* ids, const float* final_scales, const Nvfp4RoutedExperts& experts,
+              void* workspace, std::size_t workspace_capacity, __nv_bfloat16* routed_output,
+              cudaStream_t stream);
+
 } // namespace sinfer::ops::detail::trtllm_moe

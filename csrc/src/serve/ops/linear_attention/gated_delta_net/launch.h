@@ -1,5 +1,6 @@
 #pragma once
 
+#include "api/ops/gated_rmsnorm.h"
 #include "core/gdn_replay_records.h"
 #include "core/linear_attention_state.h"
 #include "core/tensor.h"
@@ -77,11 +78,40 @@ void launch_replay_fold_pending(const GdnReplayRecords& records,
                                 const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
                                 cudaStream_t stream);
 
+bool chunked_fused_enabled(std::int32_t value_heads);
+void chunked_fused_set_forced(int mode) noexcept;
+
 std::size_t chunked_workspace_bytes(std::int32_t value_heads, std::int32_t tokens);
 
 void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                     const Tensor& beta, float scale, const Tensor& ssm_state_in,
                     Tensor& ssm_state_out, Tensor& out, void* workspace,
-                    std::size_t workspace_bytes, cudaStream_t stream);
+                    std::size_t workspace_bytes, cudaStream_t stream,
+                    bool normalize_qk = false);
+
+void launch_mid_chain_inplace(const Tensor& qkv, const Tensor& conv_weight,
+                              const Tensor& conv_state_in, Tensor& conv_state_out, const Tensor& g,
+                              const Tensor& beta, float scale, bool normalize_qk,
+                              const Tensor& ssm_state_in, Tensor& ssm_state_out,
+                              const Tensor& norm_weight, const Tensor& z, float rms_eps,
+                              GatedRmsGate gate, const Tensor& valid_columns, Tensor& out,
+                              cudaStream_t stream);
+
+void launch_mid_chain_snapshot(const Tensor& qkv, const Tensor& conv_weight, Tensor& conv_states,
+                               const Tensor& g, const Tensor& beta, float scale, bool normalize_qk,
+                               Tensor& ssm_states, const Tensor& norm_weight, const Tensor& z,
+                               float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
+                               const Tensor& initial_state_slots,
+                               const Tensor& snapshot_base_slots, Tensor& out,
+                               cudaStream_t stream);
+
+void launch_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight,
+                             const Tensor& conv_states, const Tensor& g, const Tensor& beta,
+                             float scale, bool normalize_qk, const Tensor& ssm_states,
+                             const Tensor& norm_weight, const Tensor& z, float rms_eps,
+                             GatedRmsGate gate, const Tensor& valid_columns,
+                             const Tensor& initial_state_slots, Tensor& key_record,
+                             Tensor& value_record, Tensor& gate_record,
+                             const GdnPendingFoldLayer& pending, Tensor& out, cudaStream_t stream);
 
 } // namespace sinfer::ops::detail::gated_delta_net

@@ -100,41 +100,42 @@ void sparse_moe_prefill_launch(const SparseMoeGeometry& geometry, const Tensor& 
                                const Tensor& router_x, const PreparedSparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
                                const SparseMoePrefillWorkspace& workspace, cudaStream_t stream,
-                               const SparseMoeRoundHook* hook) {
+                               const SparseMoeRoundHook* hook, SparseMoeEpilogue epilogue,
+                               const SparseMoeSharedJoin* shared_join) {
     if (geometry == kSparseMoeQwen36Geometry) {
-        geometry_qwen36::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_qwen36::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeQwen35_122BGeometry) {
-        geometry_qwen35_122b::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_qwen35_122b::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeFlashNextGeometry) {
-        geometry_flash_next::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_flash_next::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeQwen3MoeGeometry) {
-        geometry_qwen3_moe::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_qwen3_moe::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeQwen3Moe235BGeometry) {
-        geometry_qwen3_moe_235b::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_qwen3_moe_235b::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeGlm53Geometry) {
-        geometry_glm53::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_glm53::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeGemma4Geometry) {
-        geometry_gemma4::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_gemma4::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeLfm2Moe32Geometry) {
-        geometry_lfm2_moe32::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_lfm2_moe32::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeLfm2Moe64Geometry) {
-        geometry_lfm2_moe64::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook);
+        geometry_lfm2_moe64::prefill_launch(x, router_x, weights, destination, plan, workspace, stream, hook, epilogue, shared_join);
         return;
     }
     throw std::invalid_argument("sparse_moe: geometry has no compiled prefill kernels");

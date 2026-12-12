@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -446,6 +447,11 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
               ? std::make_optional<PinnedHostBuffer>(sizeof(family::OrdinaryDecodeIngress) +
                                                      sizeof(family::OrdinaryDecodeEgress))
               : std::nullopt),
+      ordinary_burst_host(
+          plan.speculative_backend != SpeculativeBackend::DFlash
+              ? std::make_optional<PinnedHostBuffer>(sizeof(family::OrdinaryDecodeEgress) *
+                                                     kChainBurstLimit)
+              : std::nullopt),
       mtp_host(plan.speculative_backend == SpeculativeBackend::Mtp
                    ? std::make_optional<PinnedHostBuffer>(sizeof(family::MtpDecodeIngress) +
                                                           sizeof(family::MtpDecodeEgress))
@@ -621,6 +627,13 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         *ordinary_host_ingress = {};
         *ordinary_host_egress  = {};
     }
+    if (ordinary_burst_host) {
+        ordinary_burst_host_egress =
+            static_cast<family::OrdinaryDecodeEgress*>(ordinary_burst_host->data());
+        for (std::uint32_t round = 0; round < kChainBurstLimit; ++round) {
+            ordinary_burst_host_egress[round] = {};
+        }
+    }
     if (mtp_host) {
         mtp_host_ingress = static_cast<family::MtpDecodeIngress*>(mtp_host->data());
         mtp_host_egress  = reinterpret_cast<family::MtpDecodeEgress*>(
@@ -752,10 +765,11 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
          (speculative_backend == SpeculativeBackend::DFlash && dflash && !dflash->full)) &&
         !pipeline_stage() && !ops::batch_invariant()) {
         const char* raw = std::getenv("LUMENFOLD_SHARED_PREFIX_SLOTS");
-        shared_prefix_slots = raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 4U;
-        shared_prefix_page_budget = decoder->text_kv.pool().capacity_pages() / 8;
+        shared_prefix_slots = raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 16U;
+        shared_prefix_page_budget = std::max<std::uint32_t>(1U, decoder->text_kv.pool().capacity_pages() / 2);
     }
-    configure_host_tier(plan.prefix_cache_host_bytes, plan.weights_identity);
+    configure_host_tier(plan.prefix_cache_host_bytes, plan.weights_identity,
+                        plan.prefix_cache_disk_bytes, plan.prefix_cache_disk_dir);
 }
 
 bool ProgramImplCore::base_round_for(std::span<const std::uint32_t> lanes,
@@ -774,26 +788,13 @@ ProgramImplCore::~ProgramImplCore() noexcept {
     if (routing_device != nullptr) { (void)cudaFree(routing_device); }
 }
 
-void ProgramImplCore::burst_egress_copy_host(void* user) noexcept {
-    const auto* ctx = static_cast<const BurstEgressCopy*>(user);
-    std::memcpy(ctx->destination, ctx->source,
-                static_cast<std::size_t>(ctx->count) * sizeof(TokenId));
-    if (ctx->score_destination && ctx->score_source) {
-        std::memcpy(ctx->score_destination, ctx->score_source, ctx->count * sizeof(RawTokenScores));
-    }
-    if (ctx->logprob_destination != nullptr && ctx->logprob_source != nullptr) {
-        std::memcpy(ctx->logprob_destination, ctx->logprob_source,
-                    static_cast<std::size_t>(ctx->count) * sizeof(float));
-    }
-}
-
 bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept {
     if (lane >= max_concurrency || plan.impl_ == nullptr) { return false; }
     if (plan.impl_->archived &&
         (is_rewrite_checkpoint_restore(plan.impl_->reuse) ||
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::KeepExisting ||
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::ReclassifyExisting) &&
-        !decoder->can_acquire_checkpoint(lane)) { return false; }
+        !can_acquire_rewrite_checkpoint(lane)) { return false; }
     const RequestControl& request = requests[lane];
     if (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Active ||
         request.lifecycle == Lifecycle::Pending) {
@@ -848,7 +849,7 @@ bool ProgramImplCore::can_admit_lane_after_retained_eviction(
         (is_rewrite_checkpoint_restore(plan.impl_->reuse) ||
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::KeepExisting ||
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::ReclassifyExisting) &&
-        !decoder->can_acquire_checkpoint(lane)) { return false; }
+        !can_acquire_rewrite_checkpoint(lane)) { return false; }
     const RequestControl& request = requests[lane];
     if (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Active ||
         request.lifecycle == Lifecycle::Pending) {
@@ -987,6 +988,31 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         (transient.data == nullptr || transient.size < request_plan.summary.transient_bytes ||
          transient.alignment < request_plan.summary.transient_alignment)) {
         throw std::invalid_argument("request transient region does not satisfy the plan");
+    }
+    if (request_plan.archived && request_plan.archived->tier && !request_plan.host_lease) {
+        request_plan.host_lease = lease_host_snapshot(*request_plan.archived);
+        if (!request_plan.host_lease) {
+            if (prompt.has_media() || request_plan.gpu_prefix) {
+                throw std::runtime_error("host tier snapshot became unavailable before prefill");
+            }
+            request_plan.archived.reset();
+            request_plan.reuse                          = ReusePath::FullReset;
+            request_plan.reuse_base                     = 0;
+            request_plan.reusable_scores                = 0;
+            request_plan.summary.host_restore           = false;
+            request_plan.summary.reusable_prompt_tokens = 0;
+            if (request_plan.rewrite_checkpoint_action == RewriteCheckpointAction::KeepExisting ||
+                request_plan.rewrite_checkpoint_action == RewriteCheckpointAction::ReclassifyExisting ||
+                request_plan.rewrite_checkpoint_action == RewriteCheckpointAction::DeferCapture) {
+                if (prompt.identity.rewrite_checkpoint) {
+                    request_plan.rewrite_checkpoint_action  = RewriteCheckpointAction::CaptureNew;
+                    request_plan.rewrite_checkpoint_capture = *prompt.identity.rewrite_checkpoint;
+                } else {
+                    request_plan.rewrite_checkpoint_action = RewriteCheckpointAction::Drop;
+                    request_plan.rewrite_checkpoint_capture.reset();
+                }
+            }
+        }
     }
     if (request_plan.archived || request_plan.shared_prefix ||
         request_plan.reuse == ReusePath::FullReset ||
@@ -1321,6 +1347,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         request.prefill.emplace(std::move(prefill));
         auto& staged = *request.prefill;
         staged.shared_restore = request_plan.shared_prefix != nullptr;
+        staged.page_hashes    = request_plan.page_hashes;
         if (request_plan.page_hashes && shared_prefix_slots != 0 && !request_plan.target_only &&
             !staged.vision_plan) {
             plan_shared_prefix_capture(staged, *request_plan.page_hashes);
@@ -1709,14 +1736,18 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                     }
                 }
             } else {
+                const bool dflash_synced_in_place =
+                    speculative_backend == SpeculativeBackend::DFlash &&
+                    !family::dspark_drafter<Variant>(cfg) && stage_holds_head() &&
+                    !pipeline_stage();
                 sequence.dflash_context_frontier =
-                    terminal[row] ? sequence.execution_frontier : pending.base_E;
+                    (terminal[row] || dflash_synced_in_place) ? sequence.execution_frontier
+                                                              : pending.base_E;
             }
 
             trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
             if (terminal[row]) {
-                // Finished: drop mapped KV. A live row is not touched.
-                release_ended_sequence(sequence);
+                finish_terminal_sequence(sequence, request);
                 request.lifecycle = Lifecycle::Complete;
             } else {
                 request.lifecycle = Lifecycle::Active;
@@ -1774,14 +1805,8 @@ void ProgramImplCore::evict_archived_prefixes() noexcept {
 }
 
 void ProgramImplCore::evict_retained_lane(std::uint32_t lane) noexcept {
-    const auto started = std::chrono::steady_clock::now();
-    // Host snapshots hold no device memory, so a lane going does not touch them: only an
-    // explicit invalidation (evict_archived_prefixes: adapter updates, idle shrink) drops them.
-    // This used to clear the whole archive on every eviction, so a conversation archived when
-    // another request took its lane was lost at the next sign of KV pressure.
-    // Retained lanes go only when the pool is short; so do the shared prefixes' pages.
-    drop_shared_prefixes();
-    admit_trace_step("evict: drop shared prefixes", lane, started);
+    // Host snapshots hold no device memory, and shared prefixes are reclaimed incrementally when
+    // admission or explicit invalidation (evict_archived_prefixes) needs their pages.
     if (!has_retained_lane(lane)) { return; }
     const auto cleared = std::chrono::steady_clock::now();
     clear_lane(sequences[lane], requests[lane]);
@@ -2053,6 +2078,36 @@ namespace {
 }
 
 } // namespace
+
+void ProgramImplCore::finish_terminal_sequence(SequenceState& sequence,
+                                               RequestControl& request) {
+    // A saved GPU prefix takes the allocation off the lane. File freeze
+    // still owns the pages until its commit, so this does not steal them.
+    if (request.save_gpu_prefix &&
+        !file_spill_keeps_snapshot(lane_file_spills, sequence.lane)) {
+        release_sequence_growth_entitlement(sequence);
+        unbind_sequence_kv(sequence);
+        capture_gpu_prefix(sequence, request.save_gpu_prefix, request.gpu_storage);
+    }
+    const bool has_checkpoint =
+        sequence.rewrite_checkpoint.valid && decoder->has_checkpoint(sequence.lane);
+    const bool can_retain =
+        !request.save_gpu_prefix && !request.target_only && sequence.cacheable &&
+        !file_spill_keeps_snapshot(lane_file_spills, sequence.lane) &&
+        sequence.kv.has_value() && !sequence.ledger.empty() &&
+        (reusable_append_frontier(sequence) != 0 || has_checkpoint);
+    if (can_retain) {
+        release_sequence_growth_entitlement(sequence);
+        unbind_sequence_kv(sequence);
+        sequence.retained = true;
+        if (request.cache_prompt) { archive_sequence(sequence); }
+    } else {
+        release_ended_sequence(sequence);
+    }
+    request.gpu_prefix.reset();
+    request.save_gpu_prefix.reset();
+    request.gpu_storage.reset();
+}
 
 void ProgramImplCore::release_ended_sequence(SequenceState& sequence) noexcept {
     // A finished request must not stay retained. Dropping growth entitlement
@@ -3801,9 +3856,11 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
     try {
         // Round chaining (PATCHES.md #32): launch up to round_burst_limit
         // consecutive rounds; the chained flavor consumes the previous
-        // round's sampled tokens device-side, per-round stream host
-        // functions copy each egress out in order, and one synchronize
-        // covers the whole burst.
+        // round's sampled tokens device-side, async D2H DMA stages earlier
+        // rounds' egress into pinned burst slots before the next round
+        // overwrites ordinary.egress (leaving burst == 1 and the final round
+        // zero-overhead in ordinary_host_egress), and one synchronize covers
+        // the whole burst.
         std::uint32_t burst = std::min(round_burst_limit, kChainBurstLimit);
         for (const runtime::RoundBudget& budget : budgets) {
             burst = std::min(burst, budget.generated_tokens_remaining);
@@ -3881,6 +3938,17 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
         mark_workspace_usage(workspace_plan.ordinary_round);
         const std::int32_t rows_i32            = static_cast<std::int32_t>(lanes.size());
         family::OrdinaryDecodeState& ordinary = *io.ordinary;
+        bool include_logprobs                  = false;
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            if (ordinary_host_ingress->sampling[row].top_logprobs >= 0) {
+                include_logprobs = true;
+                break;
+            }
+        }
+        const std::size_t burst_egress_bytes = include_logprobs
+            ? offsetof(family::OrdinaryDecodeEgress, scores) +
+                  lanes.size() * sizeof(RawTokenScores)
+            : offsetof(family::OrdinaryDecodeEgress, scores);
         for (std::uint32_t round = 0; round < burst; ++round) {
             if (round == 0) {
                 schedule::ordinary_decode_batch(schedule_state, rows_i32, envelope, executable);
@@ -3905,16 +3973,11 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
                 schedule::ordinary_decode_batch_chained(schedule_state, rows_i32, envelope,
                                                         chained);
             }
-            burst_copy_ctx[round] = BurstEgressCopy{
-                .destination         = burst_rounds.data() + round * kMaximumBatchColumns,
-                .source              = ordinary_host_egress->sampled_tokens.data(),
-                .logprob_destination = burst_rounds_logprobs.data() + round * kMaximumBatchColumns,
-                .logprob_source      = ordinary_host_egress->sampled_logprobs.data(),
-                .score_destination   = burst_rounds_scores.data() + round * kMaximumBatchColumns,
-                .score_source        = ordinary_host_egress->scores.data(),
-                .count               = static_cast<std::int32_t>(lanes.size())};
-            CUDA_CHECK(cudaLaunchHostFunc(device.stream, &ProgramImplCore::burst_egress_copy_host,
-                                          &burst_copy_ctx[round]));
+            if (round + 1U < burst) {
+                CUDA_CHECK(cudaMemcpyAsync(ordinary_burst_host_egress + round,
+                                           ordinary.egress.data, burst_egress_bytes,
+                                           cudaMemcpyDeviceToHost, device.stream));
+            }
             if (routing_capture_enabled) {
                 // Column `row` is lane `lanes[row]`'s input token of this round; each round of a
                 // burst has its own slot, copied before the next round overwrites the buffer.
@@ -3963,9 +4026,15 @@ ProgramImplCore::consume_ordinary_round(runtime::RoundHandle handle) {
             const std::uint32_t base_S = sequence.ledger_frontier;
             TokenId* row_tokens        = burst_tokens.data() + row * burst;
             float* row_logprobs        = burst_logprobs.data() + row * burst;
+            const auto egress_for      = [&](std::uint32_t round) noexcept
+                -> const family::OrdinaryDecodeEgress& {
+                return (round + 1U == burst) ? *ordinary_host_egress
+                                             : ordinary_burst_host_egress[round];
+            };
             for (std::uint32_t round = 0; round < burst; ++round) {
-                row_tokens[round]   = burst_rounds[round * kMaximumBatchColumns + row];
-                row_logprobs[round] = burst_rounds_logprobs[round * kMaximumBatchColumns + row];
+                const family::OrdinaryDecodeEgress& egress = egress_for(round);
+                row_tokens[round]   = egress.sampled_tokens[row];
+                row_logprobs[round] = egress.sampled_logprobs[row];
             }
             validate_licensed_tokens(std::span<const TokenId>(row_tokens, burst));
             if (request.capture_routing) {
@@ -3977,7 +4046,7 @@ ProgramImplCore::consume_ordinary_round(runtime::RoundHandle handle) {
                 }
             }
             for (std::uint32_t round = 0; round < burst; ++round) {
-                append_completion_score(lanes[row], burst_rounds_scores[round * kMaximumBatchColumns + row]);
+                append_completion_score(lanes[row], egress_for(round).scores[row]);
             }
             sequence.text_kv_valid     = base_E + burst;
             sequence.tail_hidden_valid = true;
@@ -4352,14 +4421,14 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
             return value == nullptr || std::string(value) != "0";
         }();
         std::size_t eligible_fair = 0;
-        if (kPackedFairSlice && prefill_lanes.size() >= 2 && !invariant_cuts && !target_only &&
-            !pipeline_stage()) {
+        if (kPackedFairSlice && prefill_lanes.size() >= 2 && !invariant_cuts && !pipeline_stage()) {
             const std::size_t max_peers = std::min<std::size_t>(
                 prefill_lanes.size(),
                 std::min<std::size_t>(runtime::kMaximumMixedPrefills,
                                       std::max<std::size_t>(1, window_left / kPagedKVPageSize)));
-            while (eligible_fair < max_peers &&
-                   !requests[prefill_lanes[eligible_fair]].prefill->vision) {
+            while (eligible_fair < max_peers) {
+                const auto& peer = requests[prefill_lanes[eligible_fair]];
+                if (peer.prefill->vision || peer.gpu_prefix || peer.save_gpu_prefix) { break; }
                 ++eligible_fair;
             }
         }
@@ -5951,6 +6020,16 @@ std::uint32_t ProgramImplCore::reusable_append_frontier(const SequenceState& seq
     return 0;
 }
 
+bool ProgramImplCore::can_acquire_rewrite_checkpoint(std::uint32_t lane) const noexcept {
+    if (decoder->can_acquire_checkpoint(lane)) { return true; }
+    for (const auto& candidate : sequences) {
+        if (candidate.lane != lane && candidate.retained && decoder->has_checkpoint(candidate.lane)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ProgramImplCore::acquire_rewrite_checkpoint(SequenceState& sequence) {
     if (decoder->try_acquire_checkpoint(sequence.lane)) { return true; }
     SequenceState* oldest = nullptr;
@@ -5962,6 +6041,19 @@ bool ProgramImplCore::acquire_rewrite_checkpoint(SequenceState& sequence) {
         }
     }
     if (!oldest) { return false; } // All snapshot pages belong to active requests.
+    if (host_tier_state && host_tier_state->pool) {
+        poll_host_copies();
+        drain_host_losses();
+        bool has_ckpt_snapshot = false;
+        if (lane_has_current_snapshot(oldest->lane)) {
+            const auto image = host_tier_state->lane_snapshot[oldest->lane].lock();
+            has_ckpt_snapshot = image && image->tier && image->tier->has_checkpoint;
+        }
+        if (!has_ckpt_snapshot) {
+            (void)snapshot_lane(oldest->lane, HostTier::kCopySpill);
+        }
+        fence_lane_copies(oldest->lane);
+    }
     decoder->release_checkpoint(oldest->lane);
     oldest->rewrite_checkpoint = {};
     ++checkpoint_revisions[oldest->lane];
@@ -6016,22 +6108,7 @@ void ProgramImplCore::resolve_non_speculative_pending(SequenceState& sequence,
     if (terminal) { sequence.mtp_draft_count = 0; }
     request.lifecycle = terminal ? Lifecycle::Complete : Lifecycle::Active;
     request.pending   = {};
-    if (terminal) {
-        // A saved GPU prefix takes the allocation off the lane. File freeze
-        // still owns the pages until its commit, so this does not steal them.
-        if (request.save_gpu_prefix &&
-            !file_spill_keeps_snapshot(lane_file_spills, sequence.lane)) {
-            release_sequence_growth_entitlement(sequence);
-            unbind_sequence_kv(sequence);
-            capture_gpu_prefix(sequence, request.save_gpu_prefix, request.gpu_storage);
-        }
-        release_ended_sequence(sequence);
-        // cache_prompt archives only a retained allocation. An ended lane is not.
-        if (request.cache_prompt) { archive_sequence(sequence); }
-        request.gpu_prefix.reset();
-        request.save_gpu_prefix.reset();
-        request.gpu_storage.reset();
-    }
+    if (terminal) { finish_terminal_sequence(sequence, request); }
 }
 
 MemorySummary ProgramImplCore::memory_summary() const noexcept {

@@ -1,257 +1,1034 @@
-// Directory of KV-tier objects. Each object is one file under obj/, written to a
-// temporary name and renamed, so a reader never sees a short file. put and get
-// run on a single worker thread; poll never blocks and forgets a finished ticket.
+// Directory of KV-tier objects backed by parallel 4 KiB-aligned O_DIRECT I/O
+// (with automatic buffered pread/pwrite fallback when O_DIRECT is unsupported),
+// xxHash64 integrity verification (adapted from jesdga95/basalt MIT), and an
+// in-memory LRU index enforcing the configured disk byte budget.
 #include "family/impl/kv_tier/file_store.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
-#include <fstream>
+#include <list>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace sinfer::family::detail {
 namespace {
 
-constexpr char kMagic[4] = {'S', 'G', 'K', '1'};
+constexpr char kMagicV1[4]              = {'S', 'G', 'K', '1'};
+constexpr char kMagicV2[4]              = {'S', 'G', 'K', '2'};
+constexpr std::size_t kSectorBytes      = 4096;
+constexpr std::size_t kHeaderV1Bytes    = 24;
+constexpr std::size_t kHeaderV2Bytes    = 4096;
+constexpr std::size_t kIoChunkBytes     = std::size_t{4} << 20; // 4 MiB aligned staging window
+constexpr std::uint64_t kHeaderHashSeed = 0x4C465F4B5632ULL;
+
+constexpr std::uint64_t kPrime64_1 = 0x9E3779B185EBCA87ULL;
+constexpr std::uint64_t kPrime64_2 = 0xC2B2AE3D27D4EB4FULL;
+constexpr std::uint64_t kPrime64_3 = 0x165667B19E3779F9ULL;
+constexpr std::uint64_t kPrime64_4 = 0x85EBCA77C2B2AE63ULL;
+constexpr std::uint64_t kPrime64_5 = 0x27D4EB2F165667C5ULL;
+
+[[nodiscard]] constexpr std::size_t align_up_sector(std::size_t bytes) noexcept {
+    return ((bytes + kSectorBytes - 1) / kSectorBytes) * kSectorBytes;
+}
+
+[[nodiscard]] constexpr std::uint64_t disk_bytes_for(std::uint64_t payload_bytes) noexcept {
+    const std::uint64_t padded =
+        ((payload_bytes + kSectorBytes - 1) / kSectorBytes) * kSectorBytes;
+    return static_cast<std::uint64_t>(kHeaderV2Bytes) + padded;
+}
+
+[[nodiscard]] std::uint32_t load_u32_le(const std::uint8_t* src) noexcept {
+    return static_cast<std::uint32_t>(src[0]) |
+           (static_cast<std::uint32_t>(src[1]) << 8) |
+           (static_cast<std::uint32_t>(src[2]) << 16) |
+           (static_cast<std::uint32_t>(src[3]) << 24);
+}
+
+[[nodiscard]] std::uint64_t load_u64_le(const std::uint8_t* src) noexcept {
+    std::uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) {
+        value |= static_cast<std::uint64_t>(src[i]) << (8 * i);
+    }
+    return value;
+}
+
+void store_u32_le(std::uint8_t* dst, std::uint32_t value) noexcept {
+    for (int i = 0; i < 4; ++i) { dst[i] = static_cast<std::uint8_t>(value >> (8 * i)); }
+}
+
+void store_u64_le(std::uint8_t* dst, std::uint64_t value) noexcept {
+    for (int i = 0; i < 8; ++i) { dst[i] = static_cast<std::uint8_t>(value >> (8 * i)); }
+}
+
+[[nodiscard]] constexpr std::uint64_t rotl64(std::uint64_t x, int r) noexcept {
+    return (x << r) | (x >> (64 - r));
+}
+
+[[nodiscard]] constexpr std::uint64_t xxh64_round(std::uint64_t acc, std::uint64_t input) noexcept {
+    acc += input * kPrime64_2;
+    acc = rotl64(acc, 31);
+    acc *= kPrime64_1;
+    return acc;
+}
+
+[[nodiscard]] constexpr std::uint64_t xxh64_merge_round(std::uint64_t acc,
+                                                        std::uint64_t val) noexcept {
+    val = xxh64_round(0, val);
+    acc ^= val;
+    acc = acc * kPrime64_1 + kPrime64_4;
+    return acc;
+}
+
+[[nodiscard]] std::uint64_t xxh64(const void* data, std::size_t len,
+                                  std::uint64_t seed = 0) noexcept {
+    const auto* p   = static_cast<const std::uint8_t*>(data);
+    const auto* end = p + len;
+    std::uint64_t h64 = 0;
+    if (len >= 32) {
+        const auto* const limit = end - 32;
+        std::uint64_t v1        = seed + kPrime64_1 + kPrime64_2;
+        std::uint64_t v2        = seed + kPrime64_2;
+        std::uint64_t v3        = seed;
+        std::uint64_t v4        = seed - kPrime64_1;
+        do {
+            v1 = xxh64_round(v1, load_u64_le(p + 0));
+            v2 = xxh64_round(v2, load_u64_le(p + 8));
+            v3 = xxh64_round(v3, load_u64_le(p + 16));
+            v4 = xxh64_round(v4, load_u64_le(p + 24));
+            p += 32;
+        } while (p <= limit);
+        h64 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h64 = xxh64_merge_round(h64, v1);
+        h64 = xxh64_merge_round(h64, v2);
+        h64 = xxh64_merge_round(h64, v3);
+        h64 = xxh64_merge_round(h64, v4);
+    } else {
+        h64 = seed + kPrime64_5;
+    }
+    h64 += static_cast<std::uint64_t>(len);
+    while (p + 8 <= end) {
+        h64 ^= xxh64_round(0, load_u64_le(p));
+        h64 = rotl64(h64, 27) * kPrime64_1 + kPrime64_4;
+        p += 8;
+    }
+    if (p + 4 <= end) {
+        h64 ^= static_cast<std::uint64_t>(load_u32_le(p)) * kPrime64_1;
+        h64 = rotl64(h64, 23) * kPrime64_2 + kPrime64_3;
+        p += 4;
+    }
+    while (p < end) {
+        h64 ^= static_cast<std::uint64_t>(*p) * kPrime64_5;
+        h64 = rotl64(h64, 11) * kPrime64_1;
+        ++p;
+    }
+    h64 ^= h64 >> 33;
+    h64 *= kPrime64_2;
+    h64 ^= h64 >> 29;
+    h64 *= kPrime64_3;
+    h64 ^= h64 >> 32;
+    return h64;
+}
+
+class AlignedBuffer {
+public:
+    AlignedBuffer() = default;
+    ~AlignedBuffer() { std::free(ptr_); }
+
+    AlignedBuffer(const AlignedBuffer&)            = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+
+    std::uint8_t* ensure(std::size_t bytes) {
+        const std::size_t needed = std::max(kSectorBytes, align_up_sector(bytes));
+        if (needed <= capacity_) { return ptr_; }
+        void* fresh = nullptr;
+        if (::posix_memalign(&fresh, kSectorBytes, needed) != 0 || fresh == nullptr) {
+            throw std::bad_alloc();
+        }
+        std::free(ptr_);
+        ptr_      = static_cast<std::uint8_t*>(fresh);
+        capacity_ = needed;
+        return ptr_;
+    }
+
+private:
+    std::uint8_t* ptr_    = nullptr;
+    std::size_t capacity_ = 0;
+};
+
+[[nodiscard]] std::uint8_t* thread_staging_buffer(std::size_t bytes) {
+    thread_local AlignedBuffer buffer;
+    return buffer.ensure(bytes);
+}
+
+struct ScopedFd {
+    int fd = -1;
+    ~ScopedFd() {
+        if (fd >= 0) { ::close(fd); }
+    }
+    ScopedFd()                           = default;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ScopedFd(const ScopedFd&)            = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    void reset(int f = -1) noexcept {
+        if (fd >= 0) { ::close(fd); }
+        fd = f;
+    }
+};
+
+[[nodiscard]] bool open_for_read(const std::filesystem::path& path, ScopedFd& out, bool try_direct,
+                                 bool& used_direct) {
+    used_direct = false;
+#ifdef O_DIRECT
+    if (try_direct) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (fd >= 0) {
+            out.reset(fd);
+            used_direct = true;
+            return true;
+        }
+        if (errno != EINVAL && errno != EOPNOTSUPP) { return false; }
+    }
+#else
+    (void)try_direct;
+#endif
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { return false; }
+    out.reset(fd);
+    return true;
+}
+
+[[nodiscard]] bool open_for_write(const std::string& path, ScopedFd& out, bool try_direct,
+                                  bool& used_direct) {
+    used_direct = false;
+#ifdef O_DIRECT
+    if (try_direct) {
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            out.reset(fd);
+            used_direct = true;
+            return true;
+        }
+        if (errno != EINVAL && errno != EOPNOTSUPP) { return false; }
+    }
+#else
+    (void)try_direct;
+#endif
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) { return false; }
+    out.reset(fd);
+    return true;
+}
+
+enum class IoStatus { Ok, DirectUnsupported, Failed };
+
+[[nodiscard]] IoStatus pwrite_all(int fd, const void* buf, std::size_t bytes,
+                                  std::uint64_t offset) noexcept {
+    const auto* src         = static_cast<const std::uint8_t*>(buf);
+    std::size_t written_sum = 0;
+    while (written_sum < bytes) {
+        const ssize_t n = ::pwrite(fd, src + written_sum, bytes - written_sum,
+                                   static_cast<off_t>(offset + written_sum));
+        if (n < 0) {
+            if (errno == EINTR) { continue; }
+            if (errno == EINVAL) { return IoStatus::DirectUnsupported; }
+            return IoStatus::Failed;
+        }
+        if (n == 0) { return IoStatus::Failed; }
+        written_sum += static_cast<std::size_t>(n);
+    }
+    return IoStatus::Ok;
+}
+
+[[nodiscard]] IoStatus pread_all(int fd, void* buf, std::size_t bytes, std::uint64_t offset,
+                                 std::size_t* out_read = nullptr) noexcept {
+    auto* dst            = static_cast<std::uint8_t*>(buf);
+    std::size_t read_sum = 0;
+    while (read_sum < bytes) {
+        const ssize_t n =
+            ::pread(fd, dst + read_sum, bytes - read_sum, static_cast<off_t>(offset + read_sum));
+        if (n < 0) {
+            if (errno == EINTR) { continue; }
+            if (errno == EINVAL) { return IoStatus::DirectUnsupported; }
+            return IoStatus::Failed;
+        }
+        if (n == 0) { break; }
+        read_sum += static_cast<std::size_t>(n);
+    }
+    if (out_read) { *out_read = read_sum; }
+    return read_sum == bytes ? IoStatus::Ok : IoStatus::Failed;
+}
 
 [[nodiscard]] std::string hex_key(const kvtier::Key& key) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out(32, '0');
     for (int i = 0; i < 16; ++i) {
-        out[static_cast<std::size_t>(i * 2)]     = kHex[key.bytes[static_cast<std::size_t>(i)] >> 4];
-        out[static_cast<std::size_t>(i * 2 + 1)] = kHex[key.bytes[static_cast<std::size_t>(i)] & 0x0f];
+        const std::uint8_t byte                  = key.bytes[static_cast<std::size_t>(i)];
+        out[static_cast<std::size_t>(i * 2)]     = kHex[byte >> 4];
+        out[static_cast<std::size_t>(i * 2 + 1)] = kHex[byte & 0x0f];
     }
     return out;
 }
 
-[[nodiscard]] std::filesystem::path object_path(const std::filesystem::path& root, const kvtier::Key& key) {
-    return root / "obj" / hex_key(key);
-}
-
-void write_header(std::ostream& out, const kvtier::ObjectRef& object) {
-    char header[24] = {};
-    std::memcpy(header, kMagic, 4);
-    header[4] = static_cast<char>(static_cast<std::uint8_t>(object.kind));
-    const auto store_u32 = [](char* dest, std::uint32_t value) {
-        for (int i = 0; i < 4; ++i) { dest[i] = static_cast<char>(static_cast<std::uint8_t>(value >> (8 * i))); }
+[[nodiscard]] bool parse_hex_key(std::string_view name, kvtier::Key& out) noexcept {
+    if (name.size() != 32) { return false; }
+    const auto nibble = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') { return c - '0'; }
+        if (c >= 'a' && c <= 'f') { return 10 + (c - 'a'); }
+        if (c >= 'A' && c <= 'F') { return 10 + (c - 'A'); }
+        return -1;
     };
-    const auto store_u64 = [](char* dest, std::uint64_t value) {
-        for (int i = 0; i < 8; ++i) { dest[i] = static_cast<char>(static_cast<std::uint8_t>(value >> (8 * i))); }
-    };
-    store_u32(header + 8, object.first_token);
-    store_u32(header + 12, object.tokens);
-    store_u64(header + 16, object.bytes);
-    out.write(header, sizeof(header));
-}
-
-[[nodiscard]] bool read_header(std::istream& in, kvtier::ObjectRef& object) {
-    char header[24];
-    in.read(header, sizeof(header));
-    if (!in || std::memcmp(header, kMagic, 4) != 0) { return false; }
-    const auto load_u32 = [](const char* src) {
-        std::uint32_t value = 0;
-        for (int i = 0; i < 4; ++i) { value |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(src[i])) << (8 * i); }
-        return value;
-    };
-    const auto load_u64 = [](const char* src) {
-        std::uint64_t value = 0;
-        for (int i = 0; i < 8; ++i) { value |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(src[i])) << (8 * i); }
-        return value;
-    };
-    object.kind        = static_cast<kvtier::Kind>(static_cast<std::uint8_t>(header[4]));
-    object.first_token = load_u32(header + 8);
-    object.tokens      = load_u32(header + 12);
-    object.bytes       = load_u64(header + 16);
+    for (int i = 0; i < 16; ++i) {
+        const int hi = nibble(name[static_cast<std::size_t>(i * 2)]);
+        const int lo = nibble(name[static_cast<std::size_t>(i * 2 + 1)]);
+        if (hi < 0 || lo < 0) { return false; }
+        out.bytes[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
     return true;
 }
 
-[[nodiscard]] bool write_object(const std::filesystem::path& path, const kvtier::ObjectRef& object,
-                                const kvtier::Span& span) {
+[[nodiscard]] std::filesystem::path object_path(const std::filesystem::path& root,
+                                                const kvtier::Key& key) {
+    return root / "obj" / hex_key(key);
+}
+
+void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
+                      std::uint64_t payload_hash) noexcept {
+    std::memset(header, 0, kHeaderV2Bytes);
+    std::memcpy(header, kMagicV2, sizeof(kMagicV2));
+    header[4] = static_cast<std::uint8_t>(object.kind);
+    store_u32_le(header + 8, object.first_token);
+    store_u32_le(header + 12, object.tokens);
+    store_u64_le(header + 16, object.bytes);
+    store_u64_le(header + 24, payload_hash);
+    const std::uint64_t header_hash = xxh64(header, 32, kHeaderHashSeed);
+    store_u64_le(header + 32, header_hash);
+}
+
+[[nodiscard]] bool decode_header_v2(const std::uint8_t* header, kvtier::ObjectRef& object,
+                                    std::uint64_t& payload_hash) noexcept {
+    if (std::memcmp(header, kMagicV2, sizeof(kMagicV2)) != 0) { return false; }
+    const std::uint64_t expected_header_hash = load_u64_le(header + 32);
+    if (xxh64(header, 32, kHeaderHashSeed) != expected_header_hash) { return false; }
+    object.kind        = static_cast<kvtier::Kind>(header[4]);
+    object.first_token = load_u32_le(header + 8);
+    object.tokens      = load_u32_le(header + 12);
+    object.bytes       = load_u64_le(header + 16);
+    payload_hash       = load_u64_le(header + 24);
+    return true;
+}
+
+[[nodiscard]] bool decode_header_v1(const std::uint8_t* header, kvtier::ObjectRef& object) noexcept {
+    if (std::memcmp(header, kMagicV1, sizeof(kMagicV1)) != 0) { return false; }
+    object.kind        = static_cast<kvtier::Kind>(header[4]);
+    object.first_token = load_u32_le(header + 8);
+    object.tokens      = load_u32_le(header + 12);
+    object.bytes       = load_u64_le(header + 16);
+    return true;
+}
+
+[[nodiscard]] bool inspect_existing_file(const std::filesystem::path& path, const kvtier::Key& key,
+                                         kvtier::ObjectRef& out_ref,
+                                         std::uint64_t& out_disk_bytes) noexcept {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        return false;
+    }
+    const auto file_size = static_cast<std::uint64_t>(st.st_size);
+    if (file_size < kHeaderV1Bytes) { return false; }
+    ScopedFd fd;
+    bool used_direct = false;
+    if (!open_for_read(path, fd, false, used_direct)) { return false; }
+    std::array<std::uint8_t, 64> buf{};
+    std::size_t got = 0;
+    (void)pread_all(fd.fd, buf.data(), std::min<std::size_t>(file_size, buf.size()), 0, &got);
+    if (got < kHeaderV1Bytes) { return false; }
+
+    out_ref.key = key;
+    if (got >= 40 && std::memcmp(buf.data(), kMagicV2, sizeof(kMagicV2)) == 0) {
+        std::uint64_t payload_hash = 0;
+        if (!decode_header_v2(buf.data(), out_ref, payload_hash)) { return false; }
+        const std::uint64_t expected_size = disk_bytes_for(out_ref.bytes);
+        if (file_size < expected_size) { return false; }
+        out_disk_bytes = file_size;
+        return true;
+    }
+    if (decode_header_v1(buf.data(), out_ref)) {
+        if (file_size < kHeaderV1Bytes + out_ref.bytes) { return false; }
+        out_disk_bytes = file_size;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool write_object_file(const std::filesystem::path& final_path,
+                                     const kvtier::ObjectRef& object, const kvtier::Span& span,
+                                     std::uint64_t temp_id, bool try_direct,
+                                     std::atomic<bool>& direct_supported,
+                                     bool& out_used_direct) {
     if (span.data == nullptr && object.bytes != 0) { return false; }
     if (span.bytes < object.bytes) { return false; }
-    const auto temporary = path.string() + ".partial";
-    {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        if (!out) { return false; }
-        write_header(out, object);
-        if (object.bytes != 0) { out.write(static_cast<const char*>(span.data), static_cast<std::streamsize>(object.bytes)); }
-        out.flush();
-        if (!out) {
-            std::error_code ignored;
-            std::filesystem::remove(temporary, ignored);
-            return false;
+
+    const std::uint64_t payload_hash =
+        object.bytes == 0 ? xxh64(nullptr, 0, 0) : xxh64(span.data, object.bytes, 0);
+    const std::string temp_path =
+        final_path.string() + ".partial." + std::to_string(temp_id);
+    const auto cleanup_temp = [&] {
+        std::error_code ignored;
+        std::filesystem::remove(temp_path, ignored);
+    };
+
+    const auto write_pass = [&](bool attempt_direct) -> IoStatus {
+        ScopedFd fd;
+        bool opened_direct = false;
+        if (!open_for_write(temp_path, fd, attempt_direct, opened_direct)) {
+            return IoStatus::Failed;
         }
+        out_used_direct = opened_direct;
+
+        const std::size_t total_payload = static_cast<std::size_t>(object.bytes);
+        const std::size_t total_padded  = align_up_sector(total_payload);
+
+        // Fast small/single-buffer path: coalesce 4 KiB header + aligned payload into 1 pwrite
+        // when the payload fits within the 4 MiB staging window.
+        if (kHeaderV2Bytes + total_padded <= kIoChunkBytes) {
+            const std::size_t write_len = kHeaderV2Bytes + total_padded;
+            std::uint8_t* stage         = thread_staging_buffer(write_len);
+            encode_header_v2(stage, object, payload_hash);
+            if (total_payload != 0) {
+                std::memcpy(stage + kHeaderV2Bytes, span.data, total_payload);
+            }
+            if (total_padded > total_payload) {
+                std::memset(stage + kHeaderV2Bytes + total_payload, 0,
+                            total_padded - total_payload);
+            }
+            const IoStatus st = pwrite_all(fd.fd, stage, write_len, 0);
+            if (st != IoStatus::Ok) { return st; }
+            return IoStatus::Ok;
+        }
+
+        // Write aligned 4 KiB header first.
+        std::uint8_t* hdr = thread_staging_buffer(kHeaderV2Bytes);
+        encode_header_v2(hdr, object, payload_hash);
+        if (const IoStatus st = pwrite_all(fd.fd, hdr, kHeaderV2Bytes, 0); st != IoStatus::Ok) {
+            return st;
+        }
+
+        // Zero-copy O_DIRECT path when caller Span is already 4 KiB aligned in address and size.
+        const auto ptr_addr = reinterpret_cast<std::uintptr_t>(span.data);
+        if ((ptr_addr % kSectorBytes) == 0 && (total_payload % kSectorBytes) == 0) {
+            const IoStatus st = pwrite_all(fd.fd, span.data, total_payload, kHeaderV2Bytes);
+            if (st != IoStatus::Ok) { return st; }
+            return IoStatus::Ok;
+        }
+
+        // Chunked 4 KiB-aligned staging path for large unaligned caller spans.
+        std::uint8_t* stage      = thread_staging_buffer(kIoChunkBytes);
+        const auto* src          = static_cast<const std::uint8_t*>(span.data);
+        std::size_t done         = 0;
+        std::uint64_t file_off   = kHeaderV2Bytes;
+        while (done < total_payload) {
+            const std::size_t chunk        = std::min(kIoChunkBytes, total_payload - done);
+            const std::size_t padded_chunk = align_up_sector(chunk);
+            std::memcpy(stage, src + done, chunk);
+            if (padded_chunk > chunk) { std::memset(stage + chunk, 0, padded_chunk - chunk); }
+            const IoStatus st = pwrite_all(fd.fd, stage, padded_chunk, file_off);
+            if (st != IoStatus::Ok) { return st; }
+            done += chunk;
+            file_off += padded_chunk;
+        }
+        return IoStatus::Ok;
+    };
+
+    IoStatus st = write_pass(try_direct);
+    if (st == IoStatus::DirectUnsupported) {
+        direct_supported.store(false, std::memory_order_relaxed);
+        out_used_direct = false;
+        st              = write_pass(false);
     }
+    if (st != IoStatus::Ok) {
+        cleanup_temp();
+        return false;
+    }
+
     std::error_code error;
-    std::filesystem::rename(temporary, path, error);
+    std::filesystem::rename(temp_path, final_path, error);
     if (error) {
-        std::filesystem::remove(temporary, error);
+        cleanup_temp();
         return false;
     }
     return true;
 }
 
-[[nodiscard]] bool read_object(const std::filesystem::path& path, const kvtier::ObjectRef& wanted, const kvtier::Span& span) {
-    if (span.data == nullptr || span.bytes < wanted.bytes) { return false; }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) { return false; }
-    kvtier::ObjectRef stored;
-    stored.key = wanted.key;
-    if (!read_header(in, stored) || stored.bytes != wanted.bytes) { return false; }
-    if (wanted.bytes != 0) {
-        in.read(static_cast<char*>(span.data), static_cast<std::streamsize>(wanted.bytes));
-        if (!in) { return false; }
+[[nodiscard]] bool read_object_file(const std::filesystem::path& path,
+                                    const kvtier::ObjectRef& wanted, const kvtier::Span& span,
+                                    bool try_direct, std::atomic<bool>& direct_supported,
+                                    bool& out_corrupted) {
+    out_corrupted = false;
+    if (span.data == nullptr && wanted.bytes != 0) { return false; }
+    if (span.bytes < wanted.bytes) { return false; }
+
+    const auto read_pass = [&](bool attempt_direct) -> IoStatus {
+        ScopedFd fd;
+        bool opened_direct = false;
+        if (!open_for_read(path, fd, attempt_direct, opened_direct)) {
+            return IoStatus::Failed;
+        }
+
+        // First read 4 KiB header sector (or as much as exists for legacy SGK1 files).
+        std::uint8_t* hdr  = thread_staging_buffer(kHeaderV2Bytes);
+        std::size_t hdr_n  = 0;
+        const IoStatus hst = pread_all(fd.fd, hdr, kHeaderV2Bytes, 0, &hdr_n);
+        if (hst == IoStatus::DirectUnsupported) { return IoStatus::DirectUnsupported; }
+
+        if (hdr_n >= 40 && std::memcmp(hdr, kMagicV2, sizeof(kMagicV2)) == 0) {
+            if (hdr_n < kHeaderV2Bytes) {
+                out_corrupted = true;
+                return IoStatus::Failed;
+            }
+            kvtier::ObjectRef stored;
+            stored.key                 = wanted.key;
+            std::uint64_t payload_hash = 0;
+            if (!decode_header_v2(hdr, stored, payload_hash)) {
+                out_corrupted = true;
+                return IoStatus::Failed;
+            }
+            if (stored.bytes != wanted.bytes) { return IoStatus::Failed; }
+            const std::size_t total_payload = static_cast<std::size_t>(wanted.bytes);
+            if (total_payload == 0) {
+                if (payload_hash != xxh64(nullptr, 0, 0)) {
+                    out_corrupted = true;
+                    return IoStatus::Failed;
+                }
+                return IoStatus::Ok;
+            }
+
+            const auto ptr_addr = reinterpret_cast<std::uintptr_t>(span.data);
+            if ((ptr_addr % kSectorBytes) == 0 && (total_payload % kSectorBytes) == 0) {
+                const IoStatus pst = pread_all(fd.fd, span.data, total_payload, kHeaderV2Bytes);
+                if (pst != IoStatus::Ok) { return pst; }
+            } else {
+                std::uint8_t* stage    = thread_staging_buffer(kIoChunkBytes);
+                auto* dst              = static_cast<std::uint8_t*>(span.data);
+                std::size_t done       = 0;
+                std::uint64_t file_off = kHeaderV2Bytes;
+                while (done < total_payload) {
+                    const std::size_t chunk        = std::min(kIoChunkBytes, total_payload - done);
+                    const std::size_t padded_chunk = align_up_sector(chunk);
+                    std::size_t got                = 0;
+                    const IoStatus pst =
+                        pread_all(fd.fd, stage, padded_chunk, file_off, &got);
+                    if (pst == IoStatus::DirectUnsupported) { return IoStatus::DirectUnsupported; }
+                    if (pst != IoStatus::Ok || got < padded_chunk) {
+                        out_corrupted = true;
+                        return IoStatus::Failed;
+                    }
+                    std::memcpy(dst + done, stage, chunk);
+                    done += chunk;
+                    file_off += padded_chunk;
+                }
+            }
+
+            if (xxh64(span.data, total_payload, 0) != payload_hash) {
+                out_corrupted = true;
+                return IoStatus::Failed;
+            }
+            return IoStatus::Ok;
+        }
+
+        // Legacy SGK1 fallback (unaligned 24-byte header).
+        if (hdr_n < kHeaderV1Bytes) { return IoStatus::Failed; }
+        kvtier::ObjectRef stored;
+        stored.key = wanted.key;
+        if (!decode_header_v1(hdr, stored) || stored.bytes != wanted.bytes) {
+            return IoStatus::Failed;
+        }
+        if (wanted.bytes == 0) { return IoStatus::Ok; }
+        if (opened_direct) {
+            // Unaligned offset (24) cannot safely pread under O_DIRECT: retry buffered.
+            return IoStatus::DirectUnsupported;
+        }
+        return pread_all(fd.fd, span.data, static_cast<std::size_t>(wanted.bytes), kHeaderV1Bytes);
+    };
+
+    IoStatus st = read_pass(try_direct);
+    if (st == IoStatus::DirectUnsupported) {
+        direct_supported.store(false, std::memory_order_relaxed);
+        st = read_pass(false);
     }
-    return true;
+    return st == IoStatus::Ok;
 }
 
 } // namespace
 
-struct FileKvStore::Worker {
-    struct Job {
+struct FileKvStore::Impl {
+    struct Entry {
+        kvtier::ObjectRef ref;
+        std::uint64_t disk_bytes = 0;
+        std::uint32_t active_ops = 0;
+    };
+
+    struct TicketState {
         kvtier::Ticket id = 0;
         bool is_put       = false;
         std::vector<kvtier::ObjectRef> objects;
         std::vector<kvtier::Span> spans;
+        std::atomic<std::size_t> remaining{0};
+        std::atomic<bool> failed{false};
+        std::atomic<bool> finished{false};
+        std::atomic<int> result{SINFER_KVTIER_PENDING};
     };
 
-    explicit Worker(std::filesystem::path root) : root(std::move(root)) {
-        thread = std::thread([this] { run(); });
+    struct WorkItem {
+        std::shared_ptr<TicketState> ticket;
+        std::size_t index = 0;
+    };
+
+    Impl(std::filesystem::path root_dir, std::size_t budget_bytes, std::size_t threads)
+        : root(std::move(root_dir)), budget_bytes_(budget_bytes) {
+        scan_existing_objects();
+        std::size_t count = threads;
+        if (count == 0) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            count             = hw == 0 ? 4U : std::clamp<std::size_t>(hw, 4U, 8U);
+        }
+        workers.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            workers.emplace_back([this] { worker_loop(); });
+        }
     }
 
-    ~Worker() {
+    ~Impl() {
         {
-            std::lock_guard lock(mutex);
+            std::lock_guard lock(queue_mutex);
             stop = true;
         }
         cv.notify_all();
-        if (thread.joinable()) { thread.join(); }
+        for (auto& w : workers) {
+            if (w.joinable()) { w.join(); }
+        }
     }
 
-    [[nodiscard]] kvtier::Ticket enqueue(Job job) {
-        std::lock_guard lock(mutex);
-        job.id = next_ticket++;
-        if (job.id == 0) { job.id = next_ticket++; }
-        const kvtier::Ticket id = job.id;
-        queue.push_back(std::move(job));
-        cv.notify_one();
+    void scan_existing_objects() {
+        struct Discovered {
+            kvtier::ObjectRef ref;
+            std::uint64_t disk_bytes = 0;
+            std::filesystem::file_time_type mtime{};
+        };
+        std::vector<Discovered> items;
+        std::error_code ec;
+        const auto obj_dir = root / "obj";
+        for (std::filesystem::directory_iterator it(obj_dir, ec), end; it != end && !ec;
+             it.increment(ec)) {
+            if (!it->is_regular_file(ec)) { continue; }
+            const std::string name = it->path().filename().string();
+            if (name.find(".partial") != std::string::npos) {
+                std::filesystem::remove(it->path(), ec);
+                continue;
+            }
+            kvtier::Key key;
+            if (!parse_hex_key(name, key)) { continue; }
+            kvtier::ObjectRef ref;
+            std::uint64_t dbytes = 0;
+            if (!inspect_existing_file(it->path(), key, ref, dbytes)) { continue; }
+            const auto mtime = it->last_write_time(ec);
+            items.push_back(Discovered{ref, dbytes, mtime});
+        }
+        std::sort(items.begin(), items.end(), [](const Discovered& a, const Discovered& b) {
+            return a.mtime < b.mtime;
+        });
+
+        std::lock_guard lock(index_mutex);
+        for (const auto& item : items) {
+            auto [it, inserted] = by_key.emplace(item.ref.key, lru.end());
+            if (inserted) {
+                lru.push_back(Entry{item.ref, item.disk_bytes, 0});
+                it->second = std::prev(lru.end());
+                used_bytes_ += item.disk_bytes;
+            }
+        }
+        std::vector<kvtier::ObjectRef> evicted;
+        evict_over_budget_locked({}, evicted);
+    }
+
+    void evict_over_budget_locked(const std::unordered_set<kvtier::Key, kvtier::KeyHash>& pinned,
+                                  std::vector<kvtier::ObjectRef>& out_removed,
+                                  std::vector<std::filesystem::path>* out_paths = nullptr) {
+        if (budget_bytes_ == 0) { return; }
+        auto it = lru.begin();
+        while (used_bytes_ > budget_bytes_ && it != lru.end()) {
+            if (it->active_ops > 0 || pinned.contains(it->ref.key)) {
+                ++it;
+                continue;
+            }
+            const kvtier::Key victim_key = it->ref.key;
+            const auto p                 = object_path(root, victim_key);
+            used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(it->disk_bytes));
+            out_removed.push_back(it->ref);
+            if (out_paths != nullptr) {
+                out_paths->push_back(p);
+            } else {
+                std::error_code ignored;
+                std::filesystem::remove(p, ignored);
+            }
+            by_key.erase(victim_key);
+            it = lru.erase(it);
+        }
+    }
+
+    void set_budget(std::size_t new_budget) {
+        std::vector<kvtier::ObjectRef> evicted;
+        std::vector<std::filesystem::path> paths;
+        {
+            std::lock_guard lock(index_mutex);
+            budget_bytes_ = new_budget;
+            evict_over_budget_locked({}, evicted, &paths);
+        }
+        unlink_and_notify(paths, evicted);
+    }
+
+    [[nodiscard]] std::size_t budget() const noexcept {
+        std::lock_guard lock(index_mutex);
+        return budget_bytes_;
+    }
+
+    [[nodiscard]] std::size_t used() const noexcept {
+        std::lock_guard lock(index_mutex);
+        return used_bytes_;
+    }
+
+    [[nodiscard]] std::size_t entries() const noexcept {
+        std::lock_guard lock(index_mutex);
+        return by_key.size();
+    }
+
+    [[nodiscard]] bool direct_io() const noexcept {
+        return direct_observed.load(std::memory_order_relaxed) ||
+               direct_supported.load(std::memory_order_relaxed);
+    }
+
+    void contains(std::span<const kvtier::ObjectRef> objects, std::span<std::uint8_t> present) {
+        std::lock_guard lock(index_mutex);
+        for (std::size_t i = 0; i < objects.size() && i < present.size(); ++i) {
+            present[i] = 0;
+            const auto it = by_key.find(objects[i].key);
+            if (it == by_key.end()) { continue; }
+            if (it->second->ref.bytes != objects[i].bytes) { continue; }
+            present[i] = 1;
+        }
+    }
+
+    [[nodiscard]] kvtier::Ticket enqueue(bool is_put, std::span<const kvtier::ObjectRef> objects,
+                                         std::span<const kvtier::Span> spans) {
+        auto ticket        = std::make_shared<TicketState>();
+        ticket->is_put     = is_put;
+        ticket->objects.assign(objects.begin(), objects.end());
+        ticket->spans.assign(spans.begin(), spans.end());
+        ticket->remaining.store(objects.size(), std::memory_order_relaxed);
+
+        kvtier::Ticket id = 0;
+        {
+            std::lock_guard lock(queue_mutex);
+            id = next_ticket++;
+            if (id == 0) { id = next_ticket++; }
+            ticket->id = id;
+            tickets.emplace(id, ticket);
+
+            if (objects.empty()) {
+                ticket->result.store(SINFER_KVTIER_DONE, std::memory_order_release);
+                ticket->finished.store(true, std::memory_order_release);
+            } else {
+                for (std::size_t i = 0; i < objects.size(); ++i) {
+                    work_queue.push_back(WorkItem{ticket, i});
+                }
+            }
+        }
+        if (objects.empty()) {
+            const kvtier::Listener cb = copy_listener();
+            if (cb) {
+                try {
+                    cb(ticket->objects, ticket->is_put);
+                } catch (...) {
+                    ticket->result.store(SINFER_KVTIER_FAILED, std::memory_order_release);
+                }
+            }
+            return id;
+        }
+        cv.notify_all();
         return id;
     }
 
-    [[nodiscard]] int poll(kvtier::Ticket ticket) {
-        std::lock_guard lock(mutex);
-        if (const auto it = results.find(ticket); it != results.end()) {
-            const int status = it->second;
-            results.erase(it);
-            return status;
+    [[nodiscard]] int poll(kvtier::Ticket ticket_id) {
+        std::lock_guard lock(queue_mutex);
+        const auto it = tickets.find(ticket_id);
+        if (it == tickets.end()) { return SINFER_KVTIER_FAILED; }
+        if (!it->second->finished.load(std::memory_order_acquire)) {
+            return SINFER_KVTIER_PENDING;
         }
-        if (running == ticket) { return SINFER_KVTIER_PENDING; }
-        for (const Job& job : queue) {
-            if (job.id == ticket) { return SINFER_KVTIER_PENDING; }
-        }
-        return SINFER_KVTIER_FAILED;
+        const int status = it->second->result.load(std::memory_order_acquire);
+        tickets.erase(it);
+        return status;
     }
 
     void erase(std::span<const kvtier::Key> keys) {
         std::vector<kvtier::ObjectRef> removed;
-        for (const kvtier::Key& key : keys) {
-            const auto path = object_path(root, key);
-            std::ifstream in(path, std::ios::binary);
-            kvtier::ObjectRef object;
-            object.key = key;
-            if (!in || !read_header(in, object)) { continue; }
-            in.close();
-            std::error_code error;
-            std::filesystem::remove(path, error);
-            if (!error) { removed.push_back(object); }
-        }
-        kvtier::Listener listener;
+        std::vector<std::filesystem::path> paths;
         {
-            std::lock_guard lock(mutex);
-            listener = this->listener;
+            std::lock_guard lock(index_mutex);
+            for (const kvtier::Key& key : keys) {
+                const auto it = by_key.find(key);
+                if (it != by_key.end()) {
+                    const auto entry_it = it->second;
+                    used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(entry_it->disk_bytes));
+                    removed.push_back(entry_it->ref);
+                    paths.push_back(object_path(root, key));
+                    lru.erase(entry_it);
+                    by_key.erase(it);
+                    continue;
+                }
+                const auto p = object_path(root, key);
+                kvtier::ObjectRef fallback;
+                std::uint64_t dbytes = 0;
+                if (inspect_existing_file(p, key, fallback, dbytes)) {
+                    removed.push_back(fallback);
+                    paths.push_back(p);
+                }
+            }
         }
-        if (listener && !removed.empty()) { listener(removed, false); }
+        unlink_and_notify(paths, removed);
     }
 
-    void run() {
-        for (;;) {
-            Job job;
-            {
-                std::unique_lock lock(mutex);
-                cv.wait(lock, [&] { return stop || !queue.empty(); });
-                if (queue.empty()) { return; }
-                job     = std::move(queue.front());
-                queue.pop_front();
-                running = job.id;
+    void set_listener(kvtier::Listener cb) {
+        std::lock_guard lock(listener_mutex);
+        listener_ = std::move(cb);
+    }
+
+private:
+    [[nodiscard]] kvtier::Listener copy_listener() const {
+        std::lock_guard lock(listener_mutex);
+        return listener_;
+    }
+
+    void unlink_and_notify(const std::vector<std::filesystem::path>& paths,
+                           const std::vector<kvtier::ObjectRef>& removed) const {
+        for (const auto& p : paths) {
+            std::error_code ignored;
+            std::filesystem::remove(p, ignored);
+        }
+        if (removed.empty()) { return; }
+        const kvtier::Listener cb = copy_listener();
+        if (cb) { cb(removed, false); }
+    }
+
+    void record_put(const kvtier::ObjectRef& obj, std::uint64_t disk_bytes, bool pin_active) {
+        std::lock_guard lock(index_mutex);
+        const auto existing = by_key.find(obj.key);
+        if (existing != by_key.end()) {
+            used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(existing->second->disk_bytes));
+            existing->second->ref        = obj;
+            existing->second->disk_bytes = disk_bytes;
+            if (pin_active) { ++existing->second->active_ops; }
+            used_bytes_ += static_cast<std::size_t>(disk_bytes);
+            lru.splice(lru.end(), lru, existing->second);
+        } else {
+            lru.push_back(Entry{obj, disk_bytes, pin_active ? 1U : 0U});
+            by_key.emplace(obj.key, std::prev(lru.end()));
+            used_bytes_ += static_cast<std::size_t>(disk_bytes);
+        }
+    }
+
+    void finish_put_budget(std::span<const kvtier::ObjectRef> objects) {
+        std::vector<kvtier::ObjectRef> evicted;
+        std::vector<std::filesystem::path> paths;
+        {
+            std::lock_guard lock(index_mutex);
+            for (const auto& obj : objects) {
+                const auto it = by_key.find(obj.key);
+                if (it != by_key.end() && it->second->active_ops > 0) {
+                    --it->second->active_ops;
+                }
             }
-            int status = SINFER_KVTIER_DONE;
-            try {
-                if (job.is_put) {
-                    if (job.objects.size() != job.spans.size()) { status = SINFER_KVTIER_FAILED; }
-                    for (std::size_t i = 0; status == SINFER_KVTIER_DONE && i < job.objects.size(); ++i) {
-                        if (!write_object(object_path(root, job.objects[i].key), job.objects[i], job.spans[i])) {
-                            status = SINFER_KVTIER_FAILED;
-                        }
-                    }
+            if (budget_bytes_ > 0 && used_bytes_ > budget_bytes_) {
+                std::unordered_set<kvtier::Key, kvtier::KeyHash> keep;
+                for (const auto& obj : objects) { keep.insert(obj.key); }
+                evict_over_budget_locked(keep, evicted, &paths);
+            }
+        }
+        unlink_and_notify(paths, evicted);
+    }
+
+    void mark_get_hit_and_touch(const kvtier::Key& key) {
+        std::lock_guard lock(index_mutex);
+        const auto it = by_key.find(key);
+        if (it != by_key.end()) {
+            if (it->second->active_ops > 0) { --it->second->active_ops; }
+            lru.splice(lru.end(), lru, it->second);
+        }
+    }
+
+    void release_get_pin(const kvtier::Key& key, bool remove_from_index) {
+        std::filesystem::path to_unlink;
+        {
+            std::lock_guard lock(index_mutex);
+            const auto it = by_key.find(key);
+            if (it == by_key.end()) { return; }
+            if (it->second->active_ops > 0) { --it->second->active_ops; }
+            if (remove_from_index && it->second->active_ops == 0) {
+                used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(it->second->disk_bytes));
+                lru.erase(it->second);
+                by_key.erase(it);
+                to_unlink = object_path(root, key);
+            }
+        }
+        if (!to_unlink.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(to_unlink, ignored);
+        }
+    }
+
+    void pin_for_get(const kvtier::Key& key) {
+        std::lock_guard lock(index_mutex);
+        const auto it = by_key.find(key);
+        if (it != by_key.end()) { ++it->second->active_ops; }
+    }
+
+    void process_item(const std::shared_ptr<TicketState>& ticket, std::size_t index) {
+        bool ok = false;
+        try {
+            const kvtier::ObjectRef& obj = ticket->objects[index];
+            const kvtier::Span& span     = ticket->spans[index];
+            const auto path              = object_path(root, obj.key);
+            const bool try_direct        = direct_supported.load(std::memory_order_relaxed);
+            if (ticket->is_put) {
+                const std::uint64_t needed = disk_bytes_for(obj.bytes);
+                std::size_t cur_budget     = 0;
+                {
+                    std::lock_guard lock(index_mutex);
+                    cur_budget = budget_bytes_;
+                }
+                if (cur_budget > 0 && needed > cur_budget) {
+                    ok = false;
                 } else {
-                    if (job.objects.size() != job.spans.size()) { status = SINFER_KVTIER_FAILED; }
-                    for (std::size_t i = 0; status == SINFER_KVTIER_DONE && i < job.objects.size(); ++i) {
-                        if (!read_object(object_path(root, job.objects[i].key), job.objects[i], job.spans[i])) {
-                            status = SINFER_KVTIER_FAILED;
-                        }
+                    bool used_direct = false;
+                    ok = write_object_file(path, obj, span,
+                                           temp_seq.fetch_add(1, std::memory_order_relaxed),
+                                           try_direct, direct_supported, used_direct);
+                    if (used_direct) { direct_observed.store(true, std::memory_order_relaxed); }
+                    if (ok) { record_put(obj, needed, /*pin_active=*/true); }
+                }
+            } else {
+                pin_for_get(obj.key);
+                bool corrupted = false;
+                ok = read_object_file(path, obj, span, try_direct, direct_supported, corrupted);
+                if (ok) {
+                    mark_get_hit_and_touch(obj.key);
+                } else {
+                    release_get_pin(obj.key, corrupted);
+                }
+            }
+        } catch (...) {
+            ok = false;
+        }
+        if (!ok) { ticket->failed.store(true, std::memory_order_release); }
+
+        if (ticket->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            int final_status =
+                ticket->failed.load(std::memory_order_acquire) ? SINFER_KVTIER_FAILED
+                                                               : SINFER_KVTIER_DONE;
+            if (ticket->is_put && final_status == SINFER_KVTIER_DONE) {
+                const kvtier::Listener cb = copy_listener();
+                if (cb) {
+                    try {
+                        cb(ticket->objects, true);
+                    } catch (...) {
+                        final_status = SINFER_KVTIER_FAILED;
                     }
                 }
-            } catch (...) {
-                status = SINFER_KVTIER_FAILED;
             }
-            kvtier::Listener listener;
-            {
-                std::lock_guard lock(mutex);
-                listener = this->listener;
-            }
-            if (status == SINFER_KVTIER_DONE && listener) {
-                try {
-                    listener(job.objects, job.is_put);
-                } catch (...) {
-                    status = SINFER_KVTIER_FAILED;
-                }
-            }
-            {
-                std::lock_guard lock(mutex);
-                results[job.id] = status;
-                if (running == job.id) { running = 0; }
-            }
+            if (ticket->is_put) { finish_put_budget(ticket->objects); }
+            ticket->result.store(final_status, std::memory_order_release);
+            ticket->finished.store(true, std::memory_order_release);
         }
     }
 
-    std::filesystem::path root;
-    std::mutex mutex;
+    void worker_loop() {
+        for (;;) {
+            WorkItem item;
+            {
+                std::unique_lock lock(queue_mutex);
+                cv.wait(lock, [&] { return stop || !work_queue.empty(); });
+                if (stop && work_queue.empty()) { return; }
+                item = std::move(work_queue.front());
+                work_queue.pop_front();
+            }
+            process_item(item.ticket, item.index);
+        }
+    }
+
+    const std::filesystem::path root;
+    mutable std::mutex index_mutex;
+    std::list<Entry> lru;
+    std::unordered_map<kvtier::Key, std::list<Entry>::iterator, kvtier::KeyHash> by_key;
+    std::size_t budget_bytes_ = 0;
+    std::size_t used_bytes_   = 0;
+
+    std::mutex queue_mutex;
     std::condition_variable cv;
-    std::deque<Job> queue;
-    std::unordered_map<kvtier::Ticket, int> results;
+    std::deque<WorkItem> work_queue;
+    std::unordered_map<kvtier::Ticket, std::shared_ptr<TicketState>> tickets;
     kvtier::Ticket next_ticket = 1;
-    kvtier::Ticket running     = 0;
     bool stop                  = false;
-    kvtier::Listener listener;
-    std::thread thread;
+
+    mutable std::mutex listener_mutex;
+    kvtier::Listener listener_;
+
+    std::atomic<std::uint64_t> temp_seq{1};
+#ifdef O_DIRECT
+    std::atomic<bool> direct_supported{true};
+    std::atomic<bool> direct_observed{false};
+#else
+    std::atomic<bool> direct_supported{false};
+    std::atomic<bool> direct_observed{false};
+#endif
+    std::vector<std::thread> workers;
 };
 
-FileKvStore::FileKvStore(std::string root) : root_(std::move(root)) {
+FileKvStore::FileKvStore(std::string root, std::size_t budget_bytes, std::size_t io_threads)
+    : root_(std::move(root)) {
     if (root_.empty()) { throw std::invalid_argument("file KV store needs a directory"); }
     std::filesystem::create_directories(std::filesystem::path(root_) / "obj");
-    worker_ = std::make_unique<Worker>(std::filesystem::path(root_));
+    impl_ = std::make_unique<Impl>(std::filesystem::path(root_), budget_bytes, io_threads);
 }
 
 FileKvStore::~FileKvStore() = default;
+
+void FileKvStore::set_budget_bytes(std::size_t budget_bytes) { impl_->set_budget(budget_bytes); }
+
+std::size_t FileKvStore::budget_bytes() const noexcept { return impl_->budget(); }
+
+std::size_t FileKvStore::used_bytes() const noexcept { return impl_->used(); }
+
+std::size_t FileKvStore::entry_count() const noexcept { return impl_->entries(); }
+
+bool FileKvStore::direct_io() const noexcept { return impl_->direct_io(); }
 
 void FileKvStore::remove_tree(const std::string& path) noexcept {
     if (path.empty()) { return; }
@@ -269,42 +1046,33 @@ kvtier::Caps FileKvStore::caps() const {
 
 bool FileKvStore::register_host(void*, std::size_t) { return true; }
 
-void FileKvStore::contains(std::span<const kvtier::ObjectRef> objects, std::span<std::uint8_t> present) {
-    const std::filesystem::path root(root_);
-    for (std::size_t i = 0; i < objects.size() && i < present.size(); ++i) {
-        present[i] = 0;
-        std::ifstream in(object_path(root, objects[i].key), std::ios::binary);
-        kvtier::ObjectRef stored;
-        if (!in || !read_header(in, stored)) { continue; }
-        present[i] = stored.bytes == objects[i].bytes ? 1 : 0;
+void FileKvStore::contains(std::span<const kvtier::ObjectRef> objects,
+                           std::span<std::uint8_t> present) {
+    impl_->contains(objects, present);
+}
+
+kvtier::Ticket FileKvStore::put(std::span<const kvtier::ObjectRef> objects,
+                                std::span<const kvtier::Span> spans) {
+    if (objects.size() != spans.size()) {
+        throw std::invalid_argument("kvtier put needs one span per object");
     }
+    return impl_->enqueue(true, objects, spans);
 }
 
-kvtier::Ticket FileKvStore::put(std::span<const kvtier::ObjectRef> objects, std::span<const kvtier::Span> spans) {
-    if (objects.size() != spans.size()) { throw std::invalid_argument("kvtier put needs one span per object"); }
-    Worker::Job job;
-    job.is_put = true;
-    job.objects.assign(objects.begin(), objects.end());
-    job.spans.assign(spans.begin(), spans.end());
-    return worker_->enqueue(std::move(job));
+kvtier::Ticket FileKvStore::get(std::span<const kvtier::ObjectRef> objects,
+                                std::span<const kvtier::Span> spans) {
+    if (objects.size() != spans.size()) {
+        throw std::invalid_argument("kvtier get needs one span per object");
+    }
+    return impl_->enqueue(false, objects, spans);
 }
 
-kvtier::Ticket FileKvStore::get(std::span<const kvtier::ObjectRef> objects, std::span<const kvtier::Span> spans) {
-    if (objects.size() != spans.size()) { throw std::invalid_argument("kvtier get needs one span per object"); }
-    Worker::Job job;
-    job.is_put = false;
-    job.objects.assign(objects.begin(), objects.end());
-    job.spans.assign(spans.begin(), spans.end());
-    return worker_->enqueue(std::move(job));
-}
+int FileKvStore::poll(kvtier::Ticket ticket) { return impl_->poll(ticket); }
 
-int FileKvStore::poll(kvtier::Ticket ticket) { return worker_->poll(ticket); }
-
-void FileKvStore::erase(std::span<const kvtier::Key> keys) { worker_->erase(keys); }
+void FileKvStore::erase(std::span<const kvtier::Key> keys) { impl_->erase(keys); }
 
 void FileKvStore::set_listener(kvtier::Listener listener) {
-    std::lock_guard lock(worker_->mutex);
-    worker_->listener = std::move(listener);
+    impl_->set_listener(std::move(listener));
 }
 
 namespace {
@@ -320,21 +1088,24 @@ std::vector<kvtier::ObjectRef> refs_of(const sinfer_kvtier_object* objects, std:
 
 sinfer_kvtier_v1 file_store_c_table(FileKvStore* store) {
     sinfer_kvtier_v1 table{};
-    table.abi_version = SINFER_KVTIER_ABI_VERSION;
-    table.ctx         = store;
-    table.caps        = [](void* ctx) { return as_store(ctx)->caps(); };
+    table.abi_version   = SINFER_KVTIER_ABI_VERSION;
+    table.ctx           = store;
+    table.caps          = [](void* ctx) { return as_store(ctx)->caps(); };
     table.register_host = [](void* ctx, void* base, std::size_t bytes) {
         return as_store(ctx)->register_host(base, bytes) ? 0 : -1;
     };
-    table.contains = [](void* ctx, const sinfer_kvtier_object* objects, std::size_t count, std::uint8_t* present) {
+    table.contains = [](void* ctx, const sinfer_kvtier_object* objects, std::size_t count,
+                        std::uint8_t* present) {
         const auto refs = refs_of(objects, count);
         as_store(ctx)->contains(refs, std::span<std::uint8_t>(present, count));
     };
-    table.put = [](void* ctx, const sinfer_kvtier_object* objects, const sinfer_kvtier_span* spans, std::size_t count) {
+    table.put = [](void* ctx, const sinfer_kvtier_object* objects, const sinfer_kvtier_span* spans,
+                   std::size_t count) {
         const auto refs = refs_of(objects, count);
         return as_store(ctx)->put(refs, std::span<const kvtier::Span>(spans, count));
     };
-    table.get = [](void* ctx, const sinfer_kvtier_object* objects, const sinfer_kvtier_span* spans, std::size_t count) {
+    table.get = [](void* ctx, const sinfer_kvtier_object* objects, const sinfer_kvtier_span* spans,
+                   std::size_t count) {
         const auto refs = refs_of(objects, count);
         return as_store(ctx)->get(refs, std::span<const kvtier::Span>(spans, count));
     };
@@ -344,18 +1115,20 @@ sinfer_kvtier_v1 file_store_c_table(FileKvStore* store) {
         for (std::size_t i = 0; i < count; ++i) { std::memcpy(out[i].bytes.data(), keys[i].bytes, 16); }
         as_store(ctx)->erase(out);
     };
-    table.set_listener = [](void* ctx, void (*callback)(void*, const sinfer_kvtier_object*, std::size_t, int),
+    table.set_listener = [](void* ctx,
+                            void (*callback)(void*, const sinfer_kvtier_object*, std::size_t, int),
                             void* listener_ctx) {
         if (callback == nullptr) {
             as_store(ctx)->set_listener({});
             return;
         }
-        as_store(ctx)->set_listener([callback, listener_ctx](std::span<const kvtier::ObjectRef> refs, bool stored) {
-            std::vector<sinfer_kvtier_object> objects;
-            objects.reserve(refs.size());
-            for (const auto& ref : refs) { objects.push_back(kvtier::to_c(ref)); }
-            callback(listener_ctx, objects.data(), objects.size(), stored ? 1 : 0);
-        });
+        as_store(ctx)->set_listener(
+            [callback, listener_ctx](std::span<const kvtier::ObjectRef> refs, bool stored) {
+                std::vector<sinfer_kvtier_object> objects;
+                objects.reserve(refs.size());
+                for (const auto& ref : refs) { objects.push_back(kvtier::to_c(ref)); }
+                callback(listener_ctx, objects.data(), objects.size(), stored ? 1 : 0);
+            });
     };
     table.close = [](void*) {};
     return table;

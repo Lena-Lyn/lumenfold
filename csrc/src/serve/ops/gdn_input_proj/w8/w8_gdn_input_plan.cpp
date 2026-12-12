@@ -60,7 +60,11 @@ bool supported_shape(const W8GdnInputProblem& problem) noexcept {
     const bool q4b = problem.input_rows == 2560 && problem.qkv_rows == 8192 &&
                      problem.z_rows == 4096 && problem.parent_rows == 12288 &&
                      problem.padded_k == 2560;
-    return base || q08 || q2b || q4b;
+    // qwen4exp: 16384 = 10240 qkv (2048 q + 2048 k + 6144 v) + 6144 z at hidden 2560.
+    const bool q4exp = problem.input_rows == 2560 && problem.qkv_rows == 10240 &&
+                       problem.z_rows == 6144 && problem.parent_rows == 16384 &&
+                       problem.padded_k == 2560;
+    return base || q08 || q2b || q4b || q4exp;
 }
 
 } // namespace

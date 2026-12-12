@@ -95,17 +95,22 @@ __device__ __forceinline__ unsigned gqa_nvfp4_load_u32(const std::uint8_t* ptr) 
 
 __device__ __forceinline__ int4 gqa_kv_dequant_nvfp4x8(unsigned packed_codes, std::uint8_t scale) {
     const float s = gqa_nvfp4_scale_to_float(scale);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    const float2 p0 = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed_codes & 0xffu));
-    const float2 p1 =
-        detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((packed_codes >> 8) & 0xffu));
-    const float2 p2 =
-        detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((packed_codes >> 16) & 0xffu));
-    const float2 p3 = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed_codes >> 24));
-    return make_int4(static_cast<int>(pack_bf16x2(p0.x * s, p0.y * s)),
-                     static_cast<int>(pack_bf16x2(p1.x * s, p1.y * s)),
-                     static_cast<int>(pack_bf16x2(p2.x * s, p2.y * s)),
-                     static_cast<int>(pack_bf16x2(p3.x * s, p3.y * s)));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const __half2 sc2 = __half2half2(__float2half_rn(s));
+    std::uint32_t d[4];
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(packed_codes));
+    const __nv_bfloat162 b0 = __float22bfloat162_rn(__half22float2(__hmul2(*reinterpret_cast<const __half2*>(&d[0]), sc2)));
+    const __nv_bfloat162 b1 = __float22bfloat162_rn(__half22float2(__hmul2(*reinterpret_cast<const __half2*>(&d[1]), sc2)));
+    const __nv_bfloat162 b2 = __float22bfloat162_rn(__half22float2(__hmul2(*reinterpret_cast<const __half2*>(&d[2]), sc2)));
+    const __nv_bfloat162 b3 = __float22bfloat162_rn(__half22float2(__hmul2(*reinterpret_cast<const __half2*>(&d[3]), sc2)));
+    return make_int4(*reinterpret_cast<const int*>(&b0), *reinterpret_cast<const int*>(&b1),
+                     *reinterpret_cast<const int*>(&b2), *reinterpret_cast<const int*>(&b3));
 #else
     const auto* byte = reinterpret_cast<const std::uint8_t*>(&packed_codes);
     unsigned packed[4];

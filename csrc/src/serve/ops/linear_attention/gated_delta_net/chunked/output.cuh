@@ -367,6 +367,7 @@ __launch_bounds__(THREADS, 4) __global__
         output_job(q_in, k_in, v_new_in, g_cumsum_in, h_chunk_in, attn_out, qk_map, scale,
                    static_cast<int>(blockIdx.x), h_v, smem, valid_tokens);
     }
+    __syncthreads();
     pdl::trigger_dependents();
 }
 

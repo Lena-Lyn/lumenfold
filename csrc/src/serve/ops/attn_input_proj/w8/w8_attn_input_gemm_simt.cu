@@ -42,6 +42,22 @@ void w8_attn_input_simt_r8_c4_launch(const Tensor& x, const Weight& weight, Tens
                                      Tensor& k, Tensor& v, cudaStream_t stream) {
     static_assert((4096 % kRowsPerCta) == 0 && (512 % kRowsPerCta) == 0);
     // lumenfold vendor patch (PATCHES.md #13): qwen3.5-0.8b fused qkgv.
+    if (weight.n == 13312) {
+        using Output4exp = W8SplitOutput4<6144, 512, 6144, 512>;
+        const Output4exp output{
+            static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+            static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data)};
+        launch_route<13312, 2560>(x, weight, output, stream);
+        return;
+    }
+    if (weight.n == 10240) {
+        using Output4B = W8SplitOutput4<4096, 1024, 4096, 1024>;
+        const Output4B output{
+            static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+            static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data)};
+        launch_route<10240, 2560>(x, weight, output, stream);
+        return;
+    }
     if (weight.k == 1024) {
         using Output08 = W8SplitOutput4<2048, 512, 2048, 512>;
         const Output08 output{

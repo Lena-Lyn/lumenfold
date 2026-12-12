@@ -21,6 +21,9 @@ void speculative_prepare_verify_ids_launch(const Tensor& anchors, const Tensor& 
 /// LUMENFOLD_SPEC_EXACT_SPLIT; tests may edit it.
 [[nodiscard]] bool& speculative_exact_split();
 
+void speculative_round_set_tier_hint(int tier) noexcept;
+[[nodiscard]] int speculative_round_get_tier_hint() noexcept;
+
 void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const Tensor& logits,
                                              const Tensor& drafts, const Tensor& current_extents,
                                              Tensor& lengths, Tensor& anchors,

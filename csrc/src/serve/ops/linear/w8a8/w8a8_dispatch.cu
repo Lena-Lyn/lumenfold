@@ -100,6 +100,28 @@ __global__ void w4fp4_split2_kernel(const __nv_bfloat16* __restrict__ d, __nv_bf
     }
 }
 
+__global__ void w4fp4_split2_vec_kernel(const __nv_bfloat16* __restrict__ d,
+                                        __nv_bfloat16* __restrict__ first,
+                                        __nv_bfloat16* __restrict__ second, int first_vecs,
+                                        int second_vecs, int tokens) {
+    const int parent_vecs = first_vecs + second_vecs;
+    const std::int64_t total_vecs = static_cast<std::int64_t>(parent_vecs) * tokens;
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total_vecs) { return; }
+    const int token = static_cast<int>(i / parent_vecs);
+    const int v     = static_cast<int>(i - static_cast<std::int64_t>(token) * parent_vecs);
+    const uint4 val = reinterpret_cast<const uint4*>(
+        d + (static_cast<std::int64_t>(token) * parent_vecs + v) * 8)[0];
+    if (v < first_vecs) {
+        reinterpret_cast<uint4*>(
+            first + (static_cast<std::int64_t>(token) * first_vecs + v) * 8)[0] = val;
+    } else {
+        reinterpret_cast<uint4*>(
+            second + (static_cast<std::int64_t>(token) * second_vecs + (v - first_vecs)) * 8)[0] =
+            val;
+    }
+}
+
 __global__ void w4fp4_split4_kernel(const __nv_bfloat16* __restrict__ d, __nv_bfloat16* q,
                                     __nv_bfloat16* k, __nv_bfloat16* g, __nv_bfloat16* v,
                                     int q_rows, int kv_rows, int tokens) {
@@ -118,6 +140,37 @@ __global__ void w4fp4_split4_kernel(const __nv_bfloat16* __restrict__ d, __nv_bf
         g[static_cast<std::int64_t>(token) * q_rows + (row - q_rows - kv_rows)] = value;
     } else {
         v[static_cast<std::int64_t>(token) * kv_rows + (row - 2 * q_rows - kv_rows)] = value;
+    }
+}
+
+__global__ void w4fp4_split4_vec_kernel(const __nv_bfloat16* __restrict__ d,
+                                        __nv_bfloat16* __restrict__ q,
+                                        __nv_bfloat16* __restrict__ k,
+                                        __nv_bfloat16* __restrict__ g,
+                                        __nv_bfloat16* __restrict__ v, int q_vecs, int kv_vecs,
+                                        int tokens) {
+    const int parent_vecs         = 2 * q_vecs + 2 * kv_vecs;
+    const std::int64_t total_vecs = static_cast<std::int64_t>(parent_vecs) * tokens;
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total_vecs) { return; }
+    const int token = static_cast<int>(i / parent_vecs);
+    const int vec   = static_cast<int>(i - static_cast<std::int64_t>(token) * parent_vecs);
+    const uint4 val = reinterpret_cast<const uint4*>(
+        d + (static_cast<std::int64_t>(token) * parent_vecs + vec) * 8)[0];
+    if (vec < q_vecs) {
+        reinterpret_cast<uint4*>(
+            q + (static_cast<std::int64_t>(token) * q_vecs + vec) * 8)[0] = val;
+    } else if (vec < q_vecs + kv_vecs) {
+        reinterpret_cast<uint4*>(
+            k + (static_cast<std::int64_t>(token) * kv_vecs + (vec - q_vecs)) * 8)[0] = val;
+    } else if (vec < 2 * q_vecs + kv_vecs) {
+        reinterpret_cast<uint4*>(
+            g + (static_cast<std::int64_t>(token) * q_vecs + (vec - q_vecs - kv_vecs)) * 8)[0] =
+            val;
+    } else {
+        reinterpret_cast<uint4*>(
+            v + (static_cast<std::int64_t>(token) * kv_vecs + (vec - 2 * q_vecs - kv_vecs)) *
+                    8)[0] = val;
     }
 }
 
@@ -142,6 +195,15 @@ bool w4fp4_cutlass_begin(const Tensor& x, const W4Fp4Plane& plane, bool with_sta
     const std::int32_t tokens = x.ne[1];
     const std::size_t quant_bytes =
         w4fp4_cutlass_workspace_bytes(parent_rows, k, tokens, false);
+    if (with_stage) {
+        const std::size_t stage_bytes =
+            static_cast<std::size_t>(parent_rows) * tokens * sizeof(__nv_bfloat16);
+        const std::size_t used = workspace.used();
+        const std::size_t pad0 = (16u - (used & 15u)) & 15u;
+        const std::size_t off1 = used + pad0 + quant_bytes;
+        const std::size_t pad1 = (16u - (off1 & 15u)) & 15u;
+        if (off1 + pad1 + stage_bytes > workspace.capacity()) { return false; }
+    }
     auto* base    = workspace.alloc_bytes(quant_bytes, 16).data;
     out.acts      = w4fp4_act_quant_atom(x, base, stream);
     out.plane     = &plane;
@@ -333,17 +395,52 @@ void w8a8_gemm_split2(const Tensor& x, const Weight& weight, Tensor& first, Tens
         const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
         auto scope             = workspace.scope();
         W4Fp4CutlassEntry entry;
+        const bool aligned_splits =
+            (first.ne[0] % 128 == 0) && (second.ne[0] % 128 == 0) && (weight.k % 64 == 0) &&
+            first.is_contiguous() && second.is_contiguous() &&
+            (reinterpret_cast<std::uintptr_t>(first.data) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(second.data) & 15u) == 0;
+        const bool direct_slices  = aligned_splits && x.ne[1] > 256;
+        const bool vec_split      = (first.ne[0] % 8 == 0) && (second.ne[0] % 8 == 0) &&
+                                    first.is_contiguous() && second.is_contiguous() &&
+                                    (reinterpret_cast<std::uintptr_t>(first.data) & 15u) == 0 &&
+                                    (reinterpret_cast<std::uintptr_t>(second.data) & 15u) == 0;
         if (plane.codes != nullptr &&
-            w4fp4_cutlass_begin(x, plane, true, weight.n, workspace, stream, entry) &&
-            w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
-                                     plane.sf_atom, entry.alpha_one, entry.stage, x.ne[1],
-                                     weight.n, x.ne[0], stream)) {
-            const std::int64_t total = static_cast<std::int64_t>(weight.n) * x.ne[1];
-            w4fp4_split2_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
-                entry.stage, static_cast<__nv_bfloat16*>(first.data),
-                static_cast<__nv_bfloat16*>(second.data), first.ne[0], second.ne[0], x.ne[1]);
-            CUDA_CHECK(cudaGetLastError());
-            return;
+            w4fp4_cutlass_begin(x, plane, !direct_slices, weight.n, workspace, stream, entry)) {
+            if (direct_slices) {
+                if (w4fp4_cutlass_gemm_store_slice(entry.acts.codes, entry.acts.sf_atom,
+                                                   plane.codes, plane.sf_atom, entry.alpha_one,
+                                                   first.data, x.ne[1], 0, first.ne[0], x.ne[0],
+                                                   stream) &&
+                    w4fp4_cutlass_gemm_store_slice(entry.acts.codes, entry.acts.sf_atom,
+                                                   plane.codes, plane.sf_atom, entry.alpha_one,
+                                                   second.data, x.ne[1], first.ne[0], second.ne[0],
+                                                   x.ne[0], stream)) {
+                    return;
+                }
+            } else if (w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
+                                                plane.sf_atom, entry.alpha_one, entry.stage,
+                                                x.ne[1], weight.n, x.ne[0], stream)) {
+                if (vec_split) {
+                    const int first_vecs     = first.ne[0] / 8;
+                    const int second_vecs    = second.ne[0] / 8;
+                    const std::int64_t total = static_cast<std::int64_t>(first_vecs + second_vecs) *
+                                               x.ne[1];
+                    w4fp4_split2_vec_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0,
+                                            stream>>>(
+                        entry.stage, static_cast<__nv_bfloat16*>(first.data),
+                        static_cast<__nv_bfloat16*>(second.data), first_vecs, second_vecs, x.ne[1]);
+                } else {
+                    const std::int64_t total = static_cast<std::int64_t>(weight.n) * x.ne[1];
+                    w4fp4_split2_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0,
+                                        stream>>>(
+                        entry.stage, static_cast<__nv_bfloat16*>(first.data),
+                        static_cast<__nv_bfloat16*>(second.data), first.ne[0], second.ne[0],
+                        x.ne[1]);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
         }
     }
     launch(x, weight,
@@ -360,18 +457,74 @@ void w8a8_gemm_split4(const Tensor& x, const Weight& weight, Tensor& query, Tens
         const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
         auto scope             = workspace.scope();
         W4Fp4CutlassEntry entry;
+        const bool aligned_splits =
+            (query.ne[0] % 128 == 0) && (key.ne[0] % 128 == 0) &&
+            (gate.ne[0] % 128 == 0) && (value.ne[0] % 128 == 0) && (weight.k % 64 == 0) &&
+            query.is_contiguous() && key.is_contiguous() && gate.is_contiguous() &&
+            value.is_contiguous() &&
+            (reinterpret_cast<std::uintptr_t>(query.data) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(key.data) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(gate.data) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(value.data) & 15u) == 0;
+        const bool direct_slices  = aligned_splits && x.ne[1] > 256;
+        const bool vec_split      = (query.ne[0] % 8 == 0) && (key.ne[0] % 8 == 0) &&
+                                    (gate.ne[0] % 8 == 0) && (value.ne[0] % 8 == 0) &&
+                                    query.is_contiguous() && key.is_contiguous() &&
+                                    gate.is_contiguous() && value.is_contiguous() &&
+                                    (reinterpret_cast<std::uintptr_t>(query.data) & 15u) == 0 &&
+                                    (reinterpret_cast<std::uintptr_t>(key.data) & 15u) == 0 &&
+                                    (reinterpret_cast<std::uintptr_t>(gate.data) & 15u) == 0 &&
+                                    (reinterpret_cast<std::uintptr_t>(value.data) & 15u) == 0;
         if (plane.codes != nullptr &&
-            w4fp4_cutlass_begin(x, plane, true, weight.n, workspace, stream, entry) &&
-            w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
-                                     plane.sf_atom, entry.alpha_one, entry.stage, x.ne[1],
-                                     weight.n, x.ne[0], stream)) {
-            const std::int64_t total = static_cast<std::int64_t>(weight.n) * x.ne[1];
-            w4fp4_split4_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
-                entry.stage, static_cast<__nv_bfloat16*>(query.data),
-                static_cast<__nv_bfloat16*>(key.data), static_cast<__nv_bfloat16*>(gate.data),
-                static_cast<__nv_bfloat16*>(value.data), query.ne[0], key.ne[0], x.ne[1]);
-            CUDA_CHECK(cudaGetLastError());
-            return;
+            w4fp4_cutlass_begin(x, plane, !direct_slices, weight.n, workspace, stream, entry)) {
+            if (direct_slices) {
+                const std::int32_t k_off    = query.ne[0];
+                const std::int32_t gate_off = k_off + key.ne[0];
+                const std::int32_t v_off    = gate_off + gate.ne[0];
+                if (w4fp4_cutlass_gemm_store_slice(entry.acts.codes, entry.acts.sf_atom,
+                                                   plane.codes, plane.sf_atom, entry.alpha_one,
+                                                   query.data, x.ne[1], 0, query.ne[0], x.ne[0],
+                                                   stream) &&
+                    w4fp4_cutlass_gemm_store_slice(entry.acts.codes, entry.acts.sf_atom,
+                                                   plane.codes, plane.sf_atom, entry.alpha_one,
+                                                   key.data, x.ne[1], k_off, key.ne[0], x.ne[0],
+                                                   stream) &&
+                    w4fp4_cutlass_gemm_store_slice(entry.acts.codes, entry.acts.sf_atom,
+                                                   plane.codes, plane.sf_atom, entry.alpha_one,
+                                                   gate.data, x.ne[1], gate_off, gate.ne[0],
+                                                   x.ne[0], stream) &&
+                    w4fp4_cutlass_gemm_store_slice(entry.acts.codes, entry.acts.sf_atom,
+                                                   plane.codes, plane.sf_atom, entry.alpha_one,
+                                                   value.data, x.ne[1], v_off, value.ne[0],
+                                                   x.ne[0], stream)) {
+                    return;
+                }
+            } else if (w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
+                                                plane.sf_atom, entry.alpha_one, entry.stage,
+                                                x.ne[1], weight.n, x.ne[0], stream)) {
+                if (vec_split) {
+                    const int q_vecs         = query.ne[0] / 8;
+                    const int kv_vecs        = key.ne[0] / 8;
+                    const std::int64_t total = static_cast<std::int64_t>(2 * q_vecs + 2 * kv_vecs) *
+                                               x.ne[1];
+                    w4fp4_split4_vec_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0,
+                                            stream>>>(
+                        entry.stage, static_cast<__nv_bfloat16*>(query.data),
+                        static_cast<__nv_bfloat16*>(key.data),
+                        static_cast<__nv_bfloat16*>(gate.data),
+                        static_cast<__nv_bfloat16*>(value.data), q_vecs, kv_vecs, x.ne[1]);
+                } else {
+                    const std::int64_t total = static_cast<std::int64_t>(weight.n) * x.ne[1];
+                    w4fp4_split4_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0,
+                                        stream>>>(
+                        entry.stage, static_cast<__nv_bfloat16*>(query.data),
+                        static_cast<__nv_bfloat16*>(key.data),
+                        static_cast<__nv_bfloat16*>(gate.data),
+                        static_cast<__nv_bfloat16*>(value.data), query.ne[0], key.ne[0], x.ne[1]);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
         }
     }
     launch(x, weight,

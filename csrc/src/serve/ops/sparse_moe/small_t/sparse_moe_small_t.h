@@ -4,6 +4,7 @@
 #include "core/tensor.h"
 #include "api/ops/sparse_moe.h"
 #include "ops/sparse_moe/shared.h"
+#include "ops/sparse_moe/tma_w4a16/tma_w4a16_moe.h"
 
 #include <cuda_runtime.h>
 
@@ -122,6 +123,8 @@ void sparse_moe_small_t_launch(const SparseMoeGeometry& geometry, const Tensor& 
                                const Tensor& router_x, const PreparedSparseMoeWeights& weights,
                                Tensor& destination, const SparseMoeSmallTPlan& plan,
                                const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
-                               const SparseMoeRoundHook* hook = nullptr);
+                               const SparseMoeRoundHook* hook = nullptr,
+                               SparseMoeEpilogue epilogue = SparseMoeEpilogue::AddResidual,
+                               const SparseMoeSharedJoin* shared_join = nullptr);
 
 } // namespace sinfer::ops::detail

@@ -52,9 +52,11 @@ struct Nvfp4ActivationGeometry {
 };
 
 template <int WarpsPerCta, int RowsPerWarp, int ValuesPerLane, int AccumulatorChains,
-          Nvfp4ScaleAccess ScaleAccess, Nvfp4CodeCache CodeCache, int MinBlocksPerSm>
+          Nvfp4ScaleAccess ScaleAccess, Nvfp4CodeCache CodeCache, int MinBlocksPerSm,
+          int WarpsPerGroup = 1>
 struct Nvfp4GemvSchedule {
     static_assert(WarpsPerCta > 0 && WarpsPerCta <= 32);
+    static_assert(WarpsPerGroup > 0 && (WarpsPerCta % WarpsPerGroup) == 0);
     static_assert(RowsPerWarp > 0 && RowsPerWarp <= 8);
     static_assert(ValuesPerLane == 8 || ValuesPerLane == 16 || ValuesPerLane == 32);
     static_assert(AccumulatorChains > 0 && (AccumulatorChains & (AccumulatorChains - 1)) == 0);
@@ -62,6 +64,8 @@ struct Nvfp4GemvSchedule {
     static_assert(MinBlocksPerSm > 0);
 
     static constexpr int kWarpsPerCta       = WarpsPerCta;
+    static constexpr int kWarpsPerGroup     = WarpsPerGroup;
+    static constexpr int kGroupsPerCta      = WarpsPerCta / WarpsPerGroup;
     static constexpr int kRowsPerWarp       = RowsPerWarp;
     static constexpr int kValuesPerLane     = ValuesPerLane;
     static constexpr int kAccumulatorChains = AccumulatorChains;
@@ -69,7 +73,7 @@ struct Nvfp4GemvSchedule {
     static constexpr auto kCodeCache        = CodeCache;
     static constexpr int kMinBlocksPerSm    = MinBlocksPerSm;
     static constexpr int kThreads           = WarpsPerCta * 32;
-    static constexpr int kRowsPerCta        = WarpsPerCta * RowsPerWarp;
+    static constexpr int kRowsPerCta        = kGroupsPerCta * RowsPerWarp;
     static constexpr int kPairsPerLane      = ValuesPerLane / 2;
 };
 
@@ -317,6 +321,16 @@ struct Nvfp4GenericDecodeSchedule {
     static constexpr int kValuesPerLane = (InputRows % 512) == 0 ? 16 : 8;
     using Type = Nvfp4GemvSchedule<8, 2, kValuesPerLane, 4, Nvfp4ScaleAccess::StagedRaw,
                                    Nvfp4CodeCache::Default, 2>;
+};
+
+// Low-N / deep-K shapes (e.g. [2560, 6144] x 40 layers in qwen4exp) underfill 170 SMs at 16
+// rows/CTA (160 CTAs). Split-K across 4 warps/pair at 4 rows/CTA yields 640 CTAs (3.76 waves
+// on SM120, 1,024 threads/SM) with 100% uint4 scale utilization and zero extra workspace.
+template <std::int32_t InputRows>
+struct Nvfp4MultiWarpDecodeSchedule {
+    static_assert((InputRows % 2048) == 0);
+    using Type = Nvfp4GemvSchedule<8, 2, 16, 2, Nvfp4ScaleAccess::StagedRaw,
+                                   Nvfp4CodeCache::Default, 4, 4>;
 };
 
 inline constexpr std::int32_t kNvfp4FirstSmallT = 2;

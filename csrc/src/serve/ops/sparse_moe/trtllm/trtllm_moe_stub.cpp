@@ -33,4 +33,10 @@ void run(const Geometry&, const __nv_bfloat16*, std::int32_t, const std::int32_t
     unavailable();
 }
 
+void run_bf16(const Geometry&, const __nv_bfloat16*, std::int32_t, const std::int32_t*,
+              const float*, const Nvfp4RoutedExperts&, void*, std::size_t, __nv_bfloat16*,
+              cudaStream_t) {
+    unavailable();
+}
+
 } // namespace sinfer::ops::detail::trtllm_moe

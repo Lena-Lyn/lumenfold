@@ -336,6 +336,7 @@ int run_w8(std::int32_t hidden, std::int32_t value_rows, bool registered = true)
             seed, registered);
     };
     failures += run(2, 1, {1}, 1511U);
+    failures += run(8, 1, {}, 1515U);
     failures += run(16, 1, {}, 1521U);
     failures += run(16, 8, {16, 13, 9, 7, 5, 3, 2, 1}, 1531U);
     failures += parent.verify_preserved("W8 record parent weight");
@@ -602,7 +603,8 @@ int main() {
     failures += run_w8(2048, 2048);
     failures += run_w8(2048, 4096);
     failures += run_w8(2560, 4096);
-    failures += run_w8(4096, 4096, false); // qwen3.5-9b: no fused W8 kernels
+    failures += run_w8(4096, 4096, false);
+    failures += run_w8(2560, 6144, false); // qwen3.5-9b: no fused W8 kernels
     if (nvfp4_device("gdn_input_proj_conv_record NVFP4")) { failures += run_nvfp4(); }
     failures += run_fp8();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_record\n";

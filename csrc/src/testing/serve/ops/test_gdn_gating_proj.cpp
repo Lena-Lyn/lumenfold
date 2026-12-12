@@ -25,6 +25,7 @@ struct Geometry {
 
 constexpr Geometry kQwen27{"qwen3_6_27b", 5120, 48, false};
 constexpr Geometry kQwen38Parent{"qwen3_8_27b_parent", 5120, 48, true};
+constexpr Geometry kQwen4exp{"qwen4exp", 2560, 48, true};
 constexpr Geometry kQwen35{"qwen3_6_35b_a3b", 2048, 32, true};
 // lumenfold vendor patch (PATCHES.md #13): qwen3.5-0.8b GDN gating geometry.
 constexpr Geometry kQwen08{"qwen3_5_0_8b", 1024, 16, true};
@@ -441,6 +442,7 @@ int main() {
 
     int failures = 0;
     failures += verify_workspace_capacity_contract(kQwen27, {1, 8, 1024, 2048, 4096, 4097});
+    failures += verify_workspace_capacity_contract(kQwen4exp, {1, 8, 1024, 2048, 4096, 4097});
     failures += verify_workspace_capacity_contract(kQwen35, {1, 127, 1024, 2048, 4096, 4097});
 
     // Check dimensions outside the specialized schedules, for paired and split weights.
@@ -464,6 +466,10 @@ int main() {
     // The Qwen3.8 parent changes only the public storage boundary. One direct oracle case proves
     // its [A,B] row partition; the split 27B cases above cover every unchanged execution route.
     failures += run_projection_case(kQwen38Parent, 1, 0x1801u);
+    for (const std::int32_t tokens : {1, 8, 9, 1024, 1025, 2048, 2049, 4096, 4097}) {
+        failures +=
+            run_projection_case(kQwen4exp, tokens, 0x1900u + static_cast<std::uint32_t>(tokens));
+    }
     // Every registered 35B projection route and its contiguous-parent storage contract.
     for (const std::int32_t tokens : {1, 127, 128, 1024, 1025, 2048, 2049, 4096, 4097}) {
         failures +=
@@ -491,6 +497,9 @@ int main() {
     failures += run_norm_projection_case(kQwen27, 9, 0x3009u);
     failures += run_norm_projection_case(kQwen27, 64, 0x3040u);
     failures += run_norm_projection_case(kQwen38Parent, 1, 0x3801u);
+    failures += run_norm_projection_case(kQwen4exp, 1, 0x3901u);
+    failures += run_norm_projection_case(kQwen4exp, 9, 0x3909u);
+    failures += run_norm_projection_case(kQwen4exp, 64, 0x3940u);
     failures += run_norm_projection_case(kQwen35, 1, 0x4001u);
     failures += run_norm_projection_case(kQwen35, 16, 0x4010u);
     failures += run_norm_projection_case(kQwen35, 17, 0x4011u);

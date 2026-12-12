@@ -32,6 +32,14 @@ struct GqaBlockMask {
     const std::int32_t* tile_counts = nullptr;
     std::int32_t tile_stride        = 0;
     std::int32_t tile_rows          = 0;
+    /// Compact per-row QSA selection: ascending block IDs `[0, selected_counts[r])` at stride
+    /// `selected_stride`, produced by `qsa_indexer_select_compact` without bitmask/tile_union bloat.
+    const std::int32_t* selected_blocks = nullptr;
+    const std::int32_t* selected_counts = nullptr;
+    std::int32_t selected_stride        = 0;
+    [[nodiscard]] __host__ __device__ bool uses_compact_ids() const {
+        return selected_blocks != nullptr && selected_counts != nullptr && selected_stride > 0;
+    }
     __host__ __device__ std::int32_t last_key(std::int32_t query) const {
         return query >= image_begin && query < image_end ? image_end - 1 : query;
     }

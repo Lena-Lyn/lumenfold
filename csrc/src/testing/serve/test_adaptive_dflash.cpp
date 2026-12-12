@@ -33,8 +33,8 @@ int main() {
     }
     assert(chosen[7] > 115);
     assert(gpu.choose(sinfer::kMaximumBatchColumns, 100) == 3);
-    assert(gpu.choose(3, 100) == 3);   // no cross-batch contamination
-    assert(gpu.choose(4, 3000) == 3);  // no cross-context contamination
+    assert(gpu.choose(3, 100) == 7);   // B<=32 starts at k=7; no cross-batch contamination
+    assert(gpu.choose(4, 3000) == 7);  // B<=32 starts at k=7; no cross-context contamination
 
     // Recovers back to k=3 when workload shifts.
     chosen = {};

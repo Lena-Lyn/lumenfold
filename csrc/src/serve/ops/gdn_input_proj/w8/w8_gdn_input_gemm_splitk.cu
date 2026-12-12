@@ -6,6 +6,8 @@
 #include "ops/gdn_input_proj/gdn_conv.cuh"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
 #include "ops/linear/w8/w8_rowsplit_output.cuh"
+#include "ops/linear/w8a8/w4fp4_decode.cuh"
+#include "ops/linear/w8a8/w4fp4_plane.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -255,6 +257,26 @@ void launch_active_cols(const Tensor& x, const Weight& weight, Tensor& qkv, Tens
     static_assert((QkvRows % kRowsPerCta) == 0 && (ZRows % kRowsPerCta) == 0);
     const SplitOut output{static_cast<__nv_bfloat16*>(qkv.data),
                           static_cast<__nv_bfloat16*>(z.data)};
+    if constexpr (ActiveCols <= 16 && (Hidden % 512) == 0 && (Rows % 8) == 0) {
+        if (w4fp4_dense_decode_enabled() &&
+            w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
+            const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
+            if (plane.codes != nullptr) {
+                constexpr int kBucket =
+                    ActiveCols <= 2 ? 2 : (ActiveCols <= 4 ? 4 : (ActiveCols <= 8 ? 8 : 16));
+                constexpr bool kExact = (ActiveCols == kBucket);
+                constexpr int kCtaRows = 4;
+                constexpr int kMinBlks = ActiveCols <= 8 ? 8 : 6;
+                launch_w4fp4_kernel(
+                    dim3(Rows / kCtaRows), dim3(kCtaRows * 32), stream,
+                    w4fp4_decode_u4_batch_kernel<Rows, kCtaRows, SplitOut, kBucket, Hidden,
+                                                 W4Fp4BatchStoreEpilogue, kExact, kMinBlks>,
+                    static_cast<const __nv_bfloat16*>(x.data), plane.codes, plane.sf,
+                    plane.row_scales, output, ActiveCols, W4Fp4BatchStoreEpilogue{});
+                return;
+            }
+        }
+    }
     w8_small_t_mma_kernel<Geometry, ActiveCols, Schedule, SplitOut>
         <<<Rows / kRowsPerCta, Schedule::kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
@@ -299,6 +321,23 @@ void launch_active_cols_conv(const Tensor& x, const Weight& weight, const Tensor
         },
         static_cast<__nv_bfloat16*>(z.data),
     };
+    if constexpr (ActiveCols <= 16 && (Hidden % 512) == 0 && (Rows % 8) == 0) {
+        if (w4fp4_dense_decode_enabled() &&
+            w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
+            const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
+            if (plane.codes != nullptr) {
+                constexpr int kCtaRows = 4;
+                constexpr int kMinBlks = ActiveCols <= 8 ? 8 : 6;
+                launch_w4fp4_kernel(
+                    dim3(Rows / kCtaRows), dim3(kCtaRows * 32), stream,
+                    w4fp4_decode_u4_batch_kernel<Rows, kCtaRows, SplitOut, ActiveCols, Hidden,
+                                                 Epilogue, true, kMinBlks>,
+                    static_cast<const __nv_bfloat16*>(x.data), plane.codes, plane.sf,
+                    plane.row_scales, ignored_output, ActiveCols, epilogue);
+                return;
+            }
+        }
+    }
     w8_small_t_mma_kernel<Geometry, ActiveCols, Schedule, SplitOut, Epilogue>
         <<<Rows / kRowsPerCta, Schedule::kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
@@ -406,8 +445,9 @@ struct GdnVariantTables {
     }
 };
 
-using Q4bTables = GdnVariantTables<12288, 2560, 8192, 2048, 2048, 4096, 4096>;
-using Q2bTables = GdnVariantTables<8192, 2048, 6144, 2048, 2048, 2048, 2048>;
+using Q4bTables   = GdnVariantTables<12288, 2560, 8192, 2048, 2048, 4096, 4096>;
+using Q4expTables = GdnVariantTables<16384, 2560, 10240, 2048, 2048, 6144, 6144>;
+using Q2bTables   = GdnVariantTables<8192, 2048, 6144, 2048, 2048, 2048, 2048>;
 using Q08Tables = GdnVariantTables<8192, 1024, 6144, 2048, 2048, 2048, 2048>;
 using SmallSeq  = std::make_index_sequence<kLastSnapshotExactCols - kFirstExactCols + 1>;
 // lumenfold vendor patch (PATCHES.md #29): projection tables reach T=32 for
@@ -417,19 +457,23 @@ constexpr int kLastSmallProjectionCols = 32;
 using SmallProjSeq =
     std::make_index_sequence<kLastSmallProjectionCols - kFirstExactCols + 1>;
 
-constexpr auto kQ4bProjectionLaunchers = Q4bTables::projection(SmallProjSeq{});
-constexpr auto kQ4bSnapshotLaunchers   = Q4bTables::snapshot(SmallSeq{});
-constexpr auto kQ4bRecordLaunchers     = Q4bTables::record(SmallSeq{});
-constexpr auto kQ2bProjectionLaunchers = Q2bTables::projection(SmallProjSeq{});
+constexpr auto kQ4bProjectionLaunchers   = Q4bTables::projection(SmallProjSeq{});
+constexpr auto kQ4bSnapshotLaunchers     = Q4bTables::snapshot(SmallSeq{});
+constexpr auto kQ4bRecordLaunchers       = Q4bTables::record(SmallSeq{});
+constexpr auto kQ4expProjectionLaunchers = Q4expTables::projection(SmallProjSeq{});
+constexpr auto kQ4expSnapshotLaunchers   = Q4expTables::snapshot(SmallSeq{});
+constexpr auto kQ4expRecordLaunchers     = Q4expTables::record(SmallSeq{});
+constexpr auto kQ2bProjectionLaunchers   = Q2bTables::projection(SmallProjSeq{});
 constexpr auto kQ2bSnapshotLaunchers   = Q2bTables::snapshot(SmallSeq{});
 constexpr auto kQ2bRecordLaunchers     = Q2bTables::record(SmallSeq{});
 constexpr auto kQ08ProjectionLaunchers = Q08Tables::projection(SmallProjSeq{});
 constexpr auto kQ08SnapshotLaunchers   = Q08Tables::snapshot(SmallSeq{});
 constexpr auto kQ08RecordLaunchers     = Q08Tables::record(SmallSeq{});
 
-enum class GdnVariant { k35B, kQ4b, kQ2b, kQ08 };
+enum class GdnVariant { k35B, kQ4b, kQ4exp, kQ2b, kQ08 };
 
 GdnVariant gdn_variant_for(const Weight& weight) {
+    if (weight.n == 16384) { return GdnVariant::kQ4exp; }
     if (weight.n == 12288) { return weight.k == 2560 ? GdnVariant::kQ4b : GdnVariant::k35B; }
     return weight.k == 1024 ? GdnVariant::kQ08 : GdnVariant::kQ2b;
 }
@@ -448,7 +492,8 @@ void w8_gdn_input_splitk_mma_launch(const Tensor& x, const Weight& weight, Tenso
             throw std::invalid_argument(
                 "W8 GDN split-K MMA: small-target exact tables cover T=2..32");
         }
-        const auto& launchers = variant == GdnVariant::kQ4b   ? kQ4bProjectionLaunchers
+        const auto& launchers = variant == GdnVariant::kQ4exp  ? kQ4expProjectionLaunchers
+                                : variant == GdnVariant::kQ4b ? kQ4bProjectionLaunchers
                                 : variant == GdnVariant::kQ2b ? kQ2bProjectionLaunchers
                                                               : kQ08ProjectionLaunchers;
         launchers[cols - kFirstExactCols](x, weight, qkv, z, stream);
@@ -476,7 +521,8 @@ void w8_gdn_input_splitk_conv_snapshot_launch(
         throw std::invalid_argument("W8 fused GDN input snapshot requires T=2..16");
     }
     const GdnVariant variant = gdn_variant_for(weight);
-    const auto& launchers    = variant == GdnVariant::kQ4b   ? kQ4bSnapshotLaunchers
+    const auto& launchers    = variant == GdnVariant::kQ4exp  ? kQ4expSnapshotLaunchers
+                               : variant == GdnVariant::kQ4b ? kQ4bSnapshotLaunchers
                                : variant == GdnVariant::kQ2b ? kQ2bSnapshotLaunchers
                                : variant == GdnVariant::kQ08 ? kQ08SnapshotLaunchers
                                                              : kSnapshotLaunchers;
@@ -496,7 +542,8 @@ void w8_gdn_input_splitk_conv_record_launch(const Tensor& x, const Weight& weigh
         throw std::invalid_argument("W8 fused GDN input record requires T=2..16");
     }
     const GdnVariant record_variant = gdn_variant_for(weight);
-    const auto& record_launchers    = record_variant == GdnVariant::kQ4b ? kQ4bRecordLaunchers
+    const auto& record_launchers    = record_variant == GdnVariant::kQ4exp ? kQ4expRecordLaunchers
+                                      : record_variant == GdnVariant::kQ4b ? kQ4bRecordLaunchers
                                       : record_variant == GdnVariant::kQ2b ? kQ2bRecordLaunchers
                                       : record_variant == GdnVariant::kQ08 ? kQ08RecordLaunchers
                                                                            : kRecordLaunchers;

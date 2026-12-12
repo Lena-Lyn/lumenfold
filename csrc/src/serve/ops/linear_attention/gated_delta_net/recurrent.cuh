@@ -374,13 +374,14 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
                                        dv_base, lane, scale);
     }
 
-    pdl::trigger_dependents();
     GdnStateStorage* write_h = state_write + static_cast<std::int64_t>(h_v) * kStateDim * kStateDim;
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
         store_qk_lane(state[r], write_h + static_cast<std::int64_t>(dv_base + r) * kStateDim,
                       dqk_base);
     }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 enum class RecurrentMode {
@@ -874,7 +875,6 @@ __device__ __forceinline__ void recurrent_bf16_body(const Access& access,
         }
     }
 
-    pdl::trigger_dependents();
     if constexpr (Mode == RecurrentMode::Fold) {
         access.store_final_state(coord, state);
         access.publish_final_conv_history(coord, valid);
@@ -886,6 +886,8 @@ __device__ __forceinline__ void recurrent_bf16_body(const Access& access,
             }
         }
     }
+    __syncthreads();
+    pdl::trigger_dependents();
 }
 
 template <bool NormalizeInputs, bool Batched, bool Masked, ForgetGate Gate = ForgetGate::Scalar,

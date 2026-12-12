@@ -445,12 +445,13 @@ void launch_s3_tiled(const Tensor& x, const PreparedSparseMoeWeights& weights,
 
 void launch_s4_tiled(const PreparedSparseMoeWeights& weights, Tensor& destination,
                      const SparseMoeSmallTPlan& plan, const SparseMoeSmallTWorkspace& workspace,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, SparseMoeEpilogue epilogue) {
     sparse_moe_decode_launch_d4_small_t(
         kGeometry, weights, destination, static_cast<const int*>(workspace.token_ids.data),
         static_cast<const float*>(workspace.token_alpha.data),
         static_cast<const float*>(workspace.shared_scale.data),
-        static_cast<const float*>(workspace.scratch.data), plan.tokens, plan.d4_schedule, stream);
+        static_cast<const float*>(workspace.scratch.data), plan.tokens, plan.d4_schedule, stream,
+        nullptr, epilogue);
 }
 
 template <class Launch>
@@ -608,7 +609,8 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 void small_t_launch(const Tensor& x, const Tensor& router_x, const PreparedSparseMoeWeights& weights,
                     Tensor& destination, const SparseMoeSmallTPlan& plan,
                     const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
-                    const SparseMoeRoundHook* hook) {
+                    const SparseMoeRoundHook* hook, SparseMoeEpilogue epilogue,
+                    const SparseMoeSharedJoin* shared_join) {
     static const bool nvfp4_expert_major = [] {
         const char* raw = std::getenv("LUMENFOLD_MOE_NVFP4_EXPERT_MAJOR");
         return raw != nullptr && std::atoi(raw) == 1;
@@ -662,11 +664,12 @@ void small_t_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
             static_cast<const float*>(workspace.token_alpha.data),
             static_cast<const float*>(workspace.shared_scale.data),
             static_cast<float*>(workspace.scratch.data), groups_arg, plan.tokens, plan.d4_schedule,
-            stream)) {
+            stream, epilogue, shared_join)) {
         sparse_moe_count_expert_major_round();
         return;
     }
     launch_s3_tiled(x, weights, plan, workspace, stream);
-    launch_s4_tiled(weights, destination, plan, workspace, stream);
+    if (shared_join != nullptr) { shared_join->wait_on(stream); }
+    launch_s4_tiled(weights, destination, plan, workspace, stream, epilogue);
 }
 

@@ -41,6 +41,39 @@ void dflash_select_top_k(const Tensor& logits, std::int32_t domain, Tensor& ids,
                          cudaStream_t stream);
 
 /**
+ * Op: dflash_select_top_k_fused, fused W8G32 RowSplit linear + top-K candidate selection.
+ *
+ * Scores candidate rows directly against `head` (W8G32_F16S RowSplit [R, K]) without
+ * materializing [R, C] logits. `row_ids`, if provided, is an I32 [domain] table mapping each
+ * candidate index to a head row (negative entries are ignored). `ids` (I32 [req_k, C]) and
+ * `values` (F32 [req_k, C]) receive global token ids and scores ordered descending then by id.
+ */
+void dflash_select_top_k_fused(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
+                               std::int32_t domain, Tensor& ids, Tensor& values,
+                               const Tensor& scratch, cudaStream_t stream);
+
+namespace detail {
+
+[[nodiscard]] bool dflash_fused_head_supported(const Weight& head, std::int32_t k,
+                                               std::int32_t columns) noexcept;
+
+bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_token_ids,
+                              std::int32_t token_domain, std::int32_t max_columns,
+                              std::int32_t selector_top_k);
+
+void dflash_shortlist_note_tokens(const Weight& output_head, const std::int32_t* ids,
+                                  std::size_t count, bool is_prompt) noexcept;
+
+void dflash_shortlist_sync_and_upload(const Weight& output_head, const std::int32_t* anchors,
+                                      std::int32_t anchor_count, cudaStream_t stream);
+
+[[nodiscard]] bool dflash_shortlist_views(const Weight& output_head, const Tensor* base_token_ids,
+                                          const Tensor*& out_row_ids, const Tensor*& out_scratch,
+                                          std::int32_t& out_domain) noexcept;
+
+} // namespace detail
+
+/**
  * Op: dflash_select_walk, DFlash 2's greedy walk through the selector's candidates.
  *
  * For each lane b of B and draft position p of P (column b*P + p of the candidate tensors):

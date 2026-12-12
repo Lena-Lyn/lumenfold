@@ -39,6 +39,14 @@
 #include <unordered_map>
 #include <vector>
 
+namespace sinfer::ops::detail {
+void hyper_connection_combine_and_mix(const Tensor& block_output, const float* extra,
+                                      const Tensor& combine_inject, Tensor& residual,
+                                      const HyperConnectionWeights& weights, std::int32_t streams,
+                                      float eps, Tensor& mixed, Tensor* inject_out,
+                                      WorkspaceArena& workspace, cudaStream_t stream);
+} // namespace sinfer::ops::detail
+
 #define SINFER_FAMILY_VARIANT    ::sinfer::targets::qwen4exp::detail::Variant
 #define SINFER_FAMILY_RUNTIME_NS qwen4exp_runtime
 #include "family/impl/runtime/instantiate.h"
@@ -110,7 +118,8 @@ std::size_t w8_safe_capacity(QType format, family::TextPhase phase, Fn&& fn) {
 // family plans the hooks' scratch as transient, so the gates cannot live in the arena between
 // the two calls; they use a small device buffer created before any graph capture, and travel
 // through a thread-local handle rather than a family-visible parameter.
-constexpr std::size_t kInjectScratchTokens = 65536;
+constexpr std::size_t kInjectScratchTokens  = 65536;
+constexpr std::int32_t kCombineFuseMaxTokens = 256;
 thread_local Tensor t_inject;
 thread_local family::TextGeometry t_inject_geometry;
 // The inject gates are handed from the mixer to the combine through this thread (the host
@@ -118,6 +127,15 @@ thread_local family::TextGeometry t_inject_geometry;
 // pipeline, so a hand-off that crosses a stage boundary would add one device's expert output
 // into another's residual. LUMENFOLD_CPU_MOE_VERIFY=1 checks that it never does.
 thread_local int t_inject_device = -1;
+
+struct PendingResidualCombine {
+    bool active          = false;
+    const void* residual = nullptr;
+    std::int32_t tokens  = 0;
+    Tensor block_output;
+    Tensor inject;
+};
+thread_local PendingResidualCombine t_pending_combine;
 
 [[nodiscard]] inline bool cpu_moe_verify() {
     static const bool on = std::getenv("LUMENFOLD_CPU_MOE_VERIFY") != nullptr;
@@ -138,8 +156,12 @@ inline void check_device_handoff(const char* what, int produced_on) {
 
 struct InjectScratch {
     std::unique_ptr<DeviceArena> storage;
-    void* data        = nullptr;
-    std::size_t bytes = 0;
+    void* data                  = nullptr;
+    std::size_t bytes           = 0;
+    void* alt_inject            = nullptr;
+    std::size_t alt_inject_bytes = 0;
+    void* combine_data          = nullptr;
+    std::int32_t combine_hidden = 0;
 };
 
 struct InjectRegistry {
@@ -357,6 +379,35 @@ std::size_t layer_projection_capacity(const family::TextGeometry& g, const char*
 }
 
 // Mixes the residual streams into `hidden` and keeps the inject gates for the combine.
+void flush_pending_combine(Tensor& residual, cudaStream_t stream) {
+    if (!t_pending_combine.active) { return; }
+    if (residual.data != t_pending_combine.residual || residual.ne[1] != t_pending_combine.tokens) {
+        throw std::logic_error("qwen4exp: pending residual combine mismatched residual tensor");
+    }
+    ops::hyper_connection_combine(t_pending_combine.block_output, t_pending_combine.inject, residual,
+                                  stream);
+    t_pending_combine = {};
+}
+
+bool can_defer_combine_output(const family::TextGeometry& g, std::int32_t tokens) noexcept {
+    if (tokens <= 0 || tokens > kCombineFuseMaxTokens || !residual_dump().dir.empty() ||
+        cpu_moe_verify() || family::ExpertCache::pool_floor() != 0 || t_pending_combine.active ||
+        t_inject.data == nullptr || t_inject.ne[1] != tokens) {
+        return false;
+    }
+    const InjectScratch& scratch = inject_scratch_for_current_device(g.hc_streams);
+    return scratch.combine_data != nullptr && scratch.alt_inject != nullptr &&
+           scratch.combine_hidden == g.hidden;
+}
+
+Tensor alloc_combine_output(const family::TextGeometry& g, std::int32_t rows, std::int32_t tokens,
+                            WorkspaceArena& workspace, bool& deferred) {
+    deferred = rows == g.hidden && can_defer_combine_output(g, tokens);
+    if (!deferred) { return workspace.alloc(DType::BF16, {rows, tokens}); }
+    const InjectScratch& scratch = inject_scratch_for_current_device(g.hc_streams);
+    return Tensor(scratch.combine_data, DType::BF16, {rows, tokens});
+}
+
 void mix_into(const family::TextGeometry& g, const Tensor& residual, const ops::HyperConnectionWeights& weights, Tensor& hidden,
               WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t tokens = residual.ne[1];
@@ -366,9 +417,32 @@ void mix_into(const family::TextGeometry& g, const Tensor& residual, const ops::
     if (scratch.data == nullptr || needed > scratch.bytes) {
         throw std::logic_error("qwen4exp: inject scratch is missing or too small for this forward");
     }
-    Tensor inject(scratch.data, DType::FP32, {g.hc_streams, tokens});
-    ops::hyper_connection_mix(residual, weights, g.hc_streams, g.rms_epsilon, hidden, &inject, workspace,
-                              stream);
+    void* inject_ptr = scratch.data;
+    if (t_pending_combine.active && t_pending_combine.inject.data == scratch.data &&
+        scratch.alt_inject != nullptr && needed <= scratch.alt_inject_bytes) {
+        inject_ptr = scratch.alt_inject;
+    }
+    Tensor inject(inject_ptr, DType::FP32, {g.hc_streams, tokens});
+    if (t_pending_combine.active) {
+        if (residual.data == t_pending_combine.residual && tokens == t_pending_combine.tokens) {
+            ops::detail::hyper_connection_combine_and_mix(
+                t_pending_combine.block_output, nullptr, t_pending_combine.inject,
+                const_cast<Tensor&>(residual), weights, g.hc_streams, g.rms_epsilon, hidden,
+                &inject, workspace, stream);
+            t_pending_combine = {};
+        } else {
+            Tensor prev_residual(const_cast<void*>(t_pending_combine.residual), DType::BF16,
+                                 {g.residual, t_pending_combine.tokens});
+            ops::hyper_connection_combine(t_pending_combine.block_output, t_pending_combine.inject,
+                                          prev_residual, stream);
+            t_pending_combine = {};
+            ops::hyper_connection_mix(residual, weights, g.hc_streams, g.rms_epsilon, hidden,
+                                      &inject, workspace, stream);
+        }
+    } else {
+        ops::hyper_connection_mix(residual, weights, g.hc_streams, g.rms_epsilon, hidden, &inject,
+                                  workspace, stream);
+    }
     t_inject = inject;
     t_inject_geometry = g;
     if (cpu_moe_verify()) { CUDA_CHECK(cudaGetDevice(&t_inject_device)); }
@@ -377,10 +451,23 @@ void mix_into(const family::TextGeometry& g, const Tensor& residual, const ops::
 }
 
 // Scatters a block output into the residual streams with the gates the mix kept.
-void combine_into(const Tensor& block_output, Tensor& residual, cudaStream_t stream) {
+void combine_into(const Tensor& block_output, Tensor& residual, cudaStream_t stream,
+                  bool deferred = false) {
     const auto& g = t_inject_geometry;
     if (t_inject.data == nullptr || t_inject.ne[1] != residual.ne[1]) {
         throw std::logic_error("qwen4exp: combine without a matching mix");
+    }
+    if (deferred) {
+        t_pending_combine = PendingResidualCombine{
+            .active       = true,
+            .residual     = residual.data,
+            .tokens       = residual.ne[1],
+            .block_output = block_output,
+            .inject       = t_inject,
+        };
+        t_inject_device = -1;
+        t_inject        = Tensor{};
+        return;
     }
     if (family::ExpertCache::pool_floor() == 0) {
         ops::hyper_connection_combine(block_output, t_inject, residual, stream);
@@ -444,27 +531,52 @@ std::vector<GraphExecutionProfile> Variant::dflash_graph_profiles(std::uint32_t 
     return family::dflash_graph_profiles(capacity, draft_window, batch_size);
 }
 
-void Variant::dflash_feature(const ModelView& model, int layer, const Tensor& residual,
-                             Tensor& hidden, WorkspaceArena& workspace, cudaStream_t stream) {
-    const auto& g = model.geometry;
-    enum class TapMode : std::uint8_t { Mean, NormMean, NextMix, OutputHc, Stream0 };
-    static const TapMode tap_mode = [] {
+namespace {
+
+enum class DFlashTapMode : std::uint8_t { Mean, NormMean, NextMix, OutputHc, Stream0 };
+
+DFlashTapMode qwen4exp_dflash_tap_mode() noexcept {
+    static const DFlashTapMode tap_mode = [] {
         const char* raw = std::getenv("LUMENFOLD_QWEN4_DFLASH_TAP");
         if (raw == nullptr || raw[0] == '\0' || std::string_view(raw) == "next") {
-            return TapMode::NextMix;
+            return DFlashTapMode::NextMix;
         }
         const std::string_view mode(raw);
-        if (mode == "mean") { return TapMode::Mean; }
-        if (mode == "norm_mean") { return TapMode::NormMean; }
-        if (mode == "output_hc") { return TapMode::OutputHc; }
-        if (mode == "stream0") { return TapMode::Stream0; }
-        return TapMode::NextMix;
+        if (mode == "mean") { return DFlashTapMode::Mean; }
+        if (mode == "norm_mean") { return DFlashTapMode::NormMean; }
+        if (mode == "output_hc") { return DFlashTapMode::OutputHc; }
+        if (mode == "stream0") { return DFlashTapMode::Stream0; }
+        return DFlashTapMode::NextMix;
     }();
-    if (tap_mode == TapMode::Mean) {
+    return tap_mode;
+}
+
+} // namespace
+
+bool Variant::dflash_tap_reuses_next_mix(const ModelView& model, int next_layer) noexcept {
+    if (qwen4exp_dflash_tap_mode() != DFlashTapMode::NextMix) { return false; }
+    const auto& g = model.geometry;
+    if (next_layer <= 0 || next_layer >= g.layers) { return false; }
+    // If PLE modifies residual in layer_prologue(next_layer) before mix_into, keep explicit tap.
+    return !(g.ple_ngram > 0 && model.ple.layer == next_layer);
+}
+
+bool Variant::dflash_tap_reuses_output_mix(const ModelView& model) noexcept {
+    (void)model;
+    const DFlashTapMode mode = qwen4exp_dflash_tap_mode();
+    return mode == DFlashTapMode::NextMix || mode == DFlashTapMode::OutputHc;
+}
+
+void Variant::dflash_feature(const ModelView& model, int layer, const Tensor& residual,
+                             Tensor& hidden, WorkspaceArena& workspace, cudaStream_t stream) {
+    flush_pending_combine(const_cast<Tensor&>(residual), stream);
+    const auto& g               = model.geometry;
+    const DFlashTapMode tap_mode = qwen4exp_dflash_tap_mode();
+    if (tap_mode == DFlashTapMode::Mean) {
         ops::dflash_hc_mean_streams(residual, g.hc_streams, hidden, stream);
         return;
     }
-    if (tap_mode == TapMode::Stream0) {
+    if (tap_mode == DFlashTapMode::Stream0) {
         const std::size_t row_bytes = static_cast<std::size_t>(g.hidden) * dtype_size(DType::BF16);
         CUDA_CHECK(cudaMemcpy2DAsync(hidden.data, hidden.nb[1], residual.data, residual.nb[1],
                                      row_bytes, static_cast<std::size_t>(residual.ne[1]),
@@ -473,7 +585,7 @@ void Variant::dflash_feature(const ModelView& model, int layer, const Tensor& re
     }
     const ops::HyperConnectionWeights* mix = &model.output_mix;
     const int next = layer + 1;
-    if (tap_mode != TapMode::OutputHc && next >= 0 && next < g.layers) {
+    if (tap_mode != DFlashTapMode::OutputHc && next >= 0 && next < g.layers) {
         const bool next_full = g.layer_attends(next);
         std::size_t idx = 0;
         for (int i = 0; i < next; ++i) {
@@ -482,7 +594,7 @@ void Variant::dflash_feature(const ModelView& model, int layer, const Tensor& re
         mix = next_full ? &model.full_layers.at(idx).projection.mix
                         : &model.gdn_layers.at(idx).projection.mix;
     }
-    if (tap_mode == TapMode::NormMean) {
+    if (tap_mode == DFlashTapMode::NormMean) {
         auto scope    = workspace.scope();
         Tensor normed = workspace.alloc(DType::BF16, {g.residual, residual.ne[1]});
         ops::hyper_connection_norm(residual, mix->norm, g.hc_streams, g.rms_epsilon, normed, stream);
@@ -531,12 +643,30 @@ void Variant::scatter_visual(const ModelView& model, const Tensor& visual, const
     ops::scatter_broadcast(visual, indices, residual, model.geometry.hc_streams, stream);
 }
 
+void Variant::flush_pending_residual_combine(Tensor& residual, cudaStream_t stream) {
+    flush_pending_combine(residual, stream);
+}
+
+void Variant::clear_pending_residual_combine() noexcept {
+    t_pending_combine = {};
+    t_inject          = Tensor{};
+    t_inject_device   = -1;
+}
+
 void Variant::prewarm_device_scratch(const family::TextGeometry& g) {
     InjectScratch& scratch = inject_scratch_for_current_device(g.hc_streams);
     if (scratch.data == nullptr) {
-        scratch.bytes = kInjectScratchTokens * g.hc_streams * sizeof(float);
-        scratch.storage = std::make_unique<DeviceArena>(scratch.bytes);
-        scratch.data = scratch.storage->base();
+        const std::size_t inject_bytes = round_up(kInjectScratchTokens * g.hc_streams * sizeof(float));
+        const std::size_t alt_bytes    = round_up(static_cast<std::size_t>(kCombineFuseMaxTokens) * g.hc_streams * sizeof(float));
+        const std::size_t combine_bytes = round_up(static_cast<std::size_t>(kCombineFuseMaxTokens) * g.hidden * sizeof(std::uint16_t));
+        scratch.bytes            = kInjectScratchTokens * g.hc_streams * sizeof(float);
+        scratch.alt_inject_bytes = static_cast<std::size_t>(kCombineFuseMaxTokens) * g.hc_streams * sizeof(float);
+        scratch.combine_hidden   = g.hidden;
+        scratch.storage          = std::make_unique<DeviceArena>(inject_bytes + alt_bytes + combine_bytes);
+        auto* base               = static_cast<std::byte*>(scratch.storage->base());
+        scratch.data             = base;
+        scratch.alt_inject       = base + inject_bytes;
+        scratch.combine_data     = base + inject_bytes + alt_bytes;
     }
     if (g.ple_ngram > 0 && g.ple_heads() > 0 && g.ple_head_dim > 0) {
         int device = 0;
@@ -552,6 +682,22 @@ void Variant::prewarm_device_scratch(const family::TextGeometry& g) {
 void Variant::final_residual_mix(const ModelView& model, const Tensor& residual, Tensor& hidden,
                                  WorkspaceArena& workspace, cudaStream_t stream) {
     const auto& g = model.geometry;
+    if (t_pending_combine.active) {
+        if (residual.data == t_pending_combine.residual && residual.ne[1] == t_pending_combine.tokens) {
+            ops::detail::hyper_connection_combine_and_mix(
+                t_pending_combine.block_output, nullptr, t_pending_combine.inject,
+                const_cast<Tensor&>(residual), model.output_mix, g.hc_streams, g.rms_epsilon,
+                hidden, nullptr, workspace, stream);
+            t_pending_combine = {};
+            maybe_dump_final(hidden, stream);
+            return;
+        }
+        Tensor prev_residual(const_cast<void*>(t_pending_combine.residual), DType::BF16,
+                             {g.residual, t_pending_combine.tokens});
+        ops::hyper_connection_combine(t_pending_combine.block_output, t_pending_combine.inject,
+                                      prev_residual, stream);
+        t_pending_combine = {};
+    }
     ops::hyper_connection_mix(residual, model.output_mix, g.hc_streams, g.rms_epsilon, hidden, nullptr,
                               workspace, stream);
     maybe_dump_final(hidden, stream);
@@ -574,6 +720,10 @@ void Variant::layer_prologue(const ModelView& model, int layer, Tensor& residual
                              NgramPleStatePool* ple_state, WorkspaceArena& workspace,
                              cudaStream_t stream) {
     const auto& g = model.geometry;
+    if (t_pending_combine.active &&
+        (!residual_dump().dir.empty() || (g.ple_ngram > 0 && layer == model.ple.layer))) {
+        flush_pending_combine(residual, stream);
+    }
     maybe_dump_layer(layer, residual, stream);
     if (layer == 0) {
         t_ple_flight = {};
@@ -697,12 +847,13 @@ void Variant::attention_output_projection(const Tensor& attention, const Weight&
                                           Tensor& residual, family::TextPhase phase,
                                           WorkspaceArena& workspace, cudaStream_t stream) {
     auto scope     = workspace.scope();
-    Tensor output  = workspace.alloc(DType::BF16, {weight.n, attention.ne[1]});
+    bool deferred  = false;
+    Tensor output  = alloc_combine_output(t_inject_geometry, weight.n, attention.ne[1], workspace, deferred);
     ops::linear(attention, weight, output, linear_policy(weight.qtype, phase), workspace, stream);
     // Before the hyper-connection combine: the delta belongs to o_proj's output,
     // and the combine is what distributes it across the residual streams.
     family::apply_lora(weight, 3, attention, output, stream);
-    combine_into(output, residual, stream);
+    combine_into(output, residual, stream, deferred);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -906,12 +1057,13 @@ void Variant::gdn_output_projection(const Tensor& hidden, const Weight& weight, 
                                     family::TextPhase phase, WorkspaceArena& workspace,
                                     cudaStream_t stream) {
     auto scope    = workspace.scope();
-    Tensor output = workspace.alloc(DType::BF16, {weight.n, hidden.ne[1]});
+    bool deferred = false;
+    Tensor output = alloc_combine_output(t_inject_geometry, weight.n, hidden.ne[1], workspace, deferred);
     maybe_dump_block("gdn_final", hidden, stream);
     ops::linear(hidden, weight, output, linear_policy(weight.qtype, phase), workspace, stream);
     maybe_dump_block("gdn_out", output, stream);
     family::apply_lora(weight, family::kGdnOutputPort, hidden, output, stream);
-    combine_into(output, residual, stream);
+    combine_into(output, residual, stream, deferred);
 }
 
 void Variant::gdn_norm_control_projection(const Tensor& residual, const Tensor&, float,
@@ -961,10 +1113,14 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
     const auto& g = weights.geometry;
     auto scope                = workspace.scope();
     const std::int32_t tokens = hidden.ne[1];
-    // The MoE op adds into its destination; a zeroed plane turns that into a plain store.
-    Tensor output = workspace.alloc(DType::BF16, {g.hidden, tokens});
-    CUDA_CHECK(cudaMemsetAsync(output.data, 0, output.bytes(), stream));
+    // Device-resident MoE overwrites `output` via SparseMoeEpilogue::Overwrite; only offloaded
+    // ExpertCache still accumulates into a zeroed scratch buffer.
+    bool deferred = false;
+    Tensor output = weights.host_gate_up != nullptr
+                        ? workspace.alloc(DType::BF16, {g.hidden, tokens})
+                        : alloc_combine_output(g, g.hidden, tokens, workspace, deferred);
     if (weights.host_gate_up != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(output.data, 0, output.bytes(), stream));
         auto& cache = family::ExpertCache::for_current_device(moe_geometry(g), g.layers + g.mtp_layers);
         // Routed experts come from the device slot pool, and the misses the split hands the
         // host come back as a partial the combine adds (family/impl/moe/expert_cache.h).
@@ -978,10 +1134,10 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
             ops::sparse_moe_geometry(weights.op), weights.op.routed_gate_up.qtype,
             weights.op.routed_down.qtype, tokens, tokens, routing, ops::detail::native_shared(weights.op)));
         WorkspaceArena leaf(storage);
-        ops::sparse_moe(hidden, weights.op, ops::SparseMoeEpilogue::AddResidual, output, leaf,
+        ops::sparse_moe(hidden, weights.op, ops::SparseMoeEpilogue::Overwrite, output, leaf,
                         stream, ops::SparseMoeRoundHook{}, routing);
     }
-    combine_into(output, residual, stream);
+    combine_into(output, residual, stream, deferred);
 }
 
 void Variant::mtp_post_mixer(const Tensor&, const MtpPostMixerWeights&, Tensor&, WorkspaceArena&,

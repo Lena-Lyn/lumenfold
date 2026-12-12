@@ -7,6 +7,8 @@
 #include "ops/linear/plane_storage.h"
 
 #include <cuda_bf16.h>
+#include <cstdlib>
+#include <string_view>
 #include <type_traits>
 #include <thread>
 
@@ -168,52 +170,169 @@ bool launch(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
     return gemm.run(stream) == cutlass::Status::kSuccess;
 }
 
+int w4fp4_cutlass_forced_tile() {
+    static const int forced = [] {
+        const char* raw = std::getenv("LUMENFOLD_W4FP4_CUTLASS_TILE");
+        if (raw == nullptr || *raw == '\0') { return -1; }
+        const std::string_view v(raw);
+        if (v == "128" || v == "0") { return 0; }
+        if (v == "256" || v == "1") { return 1; }
+        if (v == "256sk" || v == "2") { return 2; }
+        if (v == "128sk" || v == "3") { return 3; }
+        if (v == "256swap" || v == "4") { return 4; }
+        if (v == "128swap" || v == "5") { return 5; }
+        if (v == "128swapsk" || v == "6") { return 6; }
+        return -1;
+    }();
+    return forced;
+}
+
+int select_w4fp4_tile(std::int32_t tokens, std::int32_t n, std::int32_t k, int sm_count) {
+    const int forced = w4fp4_cutlass_forced_tile();
+    if (forced >= 0) { return forced; }
+    if (sm_count <= 0) { return 0; }
+
+    const std::int64_t tiles_256 =
+        static_cast<std::int64_t>((tokens + 255) / 256) * ((n + 127) / 128);
+    const std::int64_t tiles_128 =
+        static_cast<std::int64_t>((tokens + 127) / 128) * ((n + 127) / 128);
+    const bool enough_k = k >= 2048;
+
+    if (tokens >= 512) {
+        if (enough_k) {
+            // Narrow StreamK avoids coarse reduction tails on narrow row slices (e.g. k/v 512).
+            if (tiles_256 < 64 && tiles_128 >= 16 && tiles_128 < sm_count * 2) { return 3; }
+            const std::int64_t rem = tiles_256 % sm_count;
+            if (tiles_256 < sm_count ||
+                (tiles_256 < static_cast<std::int64_t>(sm_count) * 4 && rem != 0 &&
+                 rem * 4 < static_cast<std::int64_t>(sm_count) * 3)) {
+                return 2;
+            }
+        }
+        return 1; // 256x128x128 Static
+    }
+    if (tokens > 128) {
+        if (enough_k && tiles_128 < sm_count) { return 3; }
+        if (tokens >= 256 && tiles_256 >= sm_count) { return 1; }
+        return 0;
+    }
+    if (tokens <= 64) {
+        if (enough_k && ((n + 127) / 128) < sm_count) { return 6; }
+        if (n >= 8192) { return 5; }
+        return 0;
+    }
+    if (tokens <= 128) {
+        if (enough_k && ((n + 127) / 128) < sm_count) { return 6; }
+        return 5;
+    }
+    return 0;
+}
+
+template <bool WithResidual>
+bool dispatch_tile(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
+                   const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom,
+                   const float* alpha_one, void* c_bf16, void* d_bf16, std::int32_t tokens,
+                   std::int32_t n, std::int32_t k, int tile, cudaStream_t stream,
+                   float alpha = 1.0f) {
+    using Wide    = Shape<_256, _128, _128>;
+    using Narrow  = Shape<_128, _128, _128>;
+    using Static  = cutlass::gemm::StaticPersistentScheduler;
+    using StreamK = cutlass::gemm::StreamKScheduler;
+    switch (tile) {
+    case 1:
+        return launch<WithResidual, Wide, Static>(act_codes, act_sf_atom, w_codes, w_sf_atom,
+                                                  alpha_one, c_bf16, d_bf16, tokens, n, k, stream,
+                                                  alpha);
+    case 2:
+        if (launch<WithResidual, Wide, StreamK, Shape<_64, _32>>(act_codes, act_sf_atom, w_codes,
+                                                                 w_sf_atom, alpha_one, c_bf16,
+                                                                 d_bf16, tokens, n, k, stream,
+                                                                 alpha)) {
+            return true;
+        }
+        // Fallback to Wide Static if StreamK workspace isn't initialized under graph capture.
+        return launch<WithResidual, Wide, Static>(act_codes, act_sf_atom, w_codes, w_sf_atom,
+                                                  alpha_one, c_bf16, d_bf16, tokens, n, k, stream,
+                                                  alpha);
+    case 3:
+        if (launch<WithResidual, Narrow, StreamK>(act_codes, act_sf_atom, w_codes, w_sf_atom,
+                                                  alpha_one, c_bf16, d_bf16, tokens, n, k, stream,
+                                                  alpha)) {
+            return true;
+        }
+        return launch<WithResidual, Narrow, Static>(act_codes, act_sf_atom, w_codes, w_sf_atom,
+                                                    alpha_one, c_bf16, d_bf16, tokens, n, k, stream,
+                                                    alpha);
+    case 4:
+        return launch<WithResidual, Wide, Static, cutlass::epilogue::collective::EpilogueTileAuto,
+                      true>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one, c_bf16, d_bf16,
+                            tokens, n, k, stream, alpha);
+    case 5:
+        return launch<WithResidual, Narrow, Static, cutlass::epilogue::collective::EpilogueTileAuto,
+                      true>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one, c_bf16, d_bf16,
+                            tokens, n, k, stream, alpha);
+    case 6:
+        if (launch<WithResidual, Narrow, StreamK, cutlass::epilogue::collective::EpilogueTileAuto,
+                   true>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one, c_bf16, d_bf16,
+                         tokens, n, k, stream, alpha)) {
+            return true;
+        }
+        return launch<WithResidual, Narrow, Static, cutlass::epilogue::collective::EpilogueTileAuto,
+                      true>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one, c_bf16, d_bf16,
+                            tokens, n, k, stream, alpha);
+    default:
+        return launch<WithResidual, Narrow, Static>(act_codes, act_sf_atom, w_codes, w_sf_atom,
+                                                    alpha_one, c_bf16, d_bf16, tokens, n, k, stream,
+                                                    alpha);
+    }
+}
+
 } // namespace
 
 bool w4fp4_cutlass_gemm_store(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
                               const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom,
                               const float* alpha_one, void* out_bf16, std::int32_t tokens,
                               std::int32_t n, std::int32_t k, cudaStream_t stream) {
-    return launch<false>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one, nullptr, out_bf16,
-                         tokens, n, k, stream);
+    const int tile = select_w4fp4_tile(tokens, n, k, streamk_state().sm_count);
+    return dispatch_tile<false>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one, nullptr,
+                                out_bf16, tokens, n, k, tile, stream);
+}
+
+bool w4fp4_cutlass_gemm_store_slice(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
+                                    const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom,
+                                    const float* alpha_one, void* out_bf16, std::int32_t tokens,
+                                    std::int32_t row_offset, std::int32_t slice_rows,
+                                    std::int32_t k, cudaStream_t stream) {
+    if (row_offset < 0 || slice_rows <= 0 || (row_offset & 127) != 0) { return false; }
+    const std::int64_t k4_total = (k / 16 + 3) / 4;
+    const auto* slice_codes     = w_codes + static_cast<std::int64_t>(row_offset) * (k / 2);
+    const auto* slice_sf_atom =
+        w_sf_atom + static_cast<std::int64_t>(row_offset / 128) * k4_total * 512;
+    return w4fp4_cutlass_gemm_store(act_codes, act_sf_atom, slice_codes, slice_sf_atom, alpha_one,
+                                    out_bf16, tokens, slice_rows, k, stream);
 }
 
 bool w4fp4_cutlass_gemm_residual(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
                                  const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom,
                                  const float* alpha_one, void* residual_bf16, std::int32_t tokens,
                                  std::int32_t n, std::int32_t k, cudaStream_t stream) {
-    return launch<true>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one, residual_bf16,
-                        residual_bf16, tokens, n, k, stream);
+    const int tile = select_w4fp4_tile(tokens, n, k, streamk_state().sm_count);
+    return dispatch_tile<true>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one,
+                               residual_bf16, residual_bf16, tokens, n, k, tile, stream);
 }
 
 bool nvfp4_cutlass_gemm(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
                         const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom, float alpha,
                         void* residual_bf16, void* out_bf16, std::int32_t tokens, std::int32_t n,
                         std::int32_t k, int tile, cudaStream_t stream) {
-    using Wide    = Shape<_256, _128, _128>;
-    using Narrow  = Shape<_128, _128, _128>;
-    using Static  = cutlass::gemm::StaticPersistentScheduler;
-    using StreamK = cutlass::gemm::StreamKScheduler;
     void* c = residual_bf16;
     void* d = residual_bf16 != nullptr ? residual_bf16 : out_bf16;
     if (residual_bf16 != nullptr) {
-        switch (tile) {
-        case 1: return launch<true, Wide, Static>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, c, d, tokens, n, k, stream, alpha);
-        case 2: return launch<true, Wide, StreamK, Shape<_64, _32>>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, c, d, tokens, n, k, stream, alpha);
-        case 3: return launch<true, Narrow, StreamK>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, c, d, tokens, n, k, stream, alpha);
-        case 4: return launch<true, Wide, Static, cutlass::epilogue::collective::EpilogueTileAuto, true>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, c, d, tokens, n, k, stream, alpha);
-        case 5: return launch<true, Narrow, Static, cutlass::epilogue::collective::EpilogueTileAuto, true>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, c, d, tokens, n, k, stream, alpha);
-        default: return launch<true, Narrow, Static>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, c, d, tokens, n, k, stream, alpha);
-        }
+        return dispatch_tile<true>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, c, d,
+                                   tokens, n, k, tile, stream, alpha);
     }
-    switch (tile) {
-    case 1: return launch<false, Wide, Static>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, nullptr, d, tokens, n, k, stream, alpha);
-    case 2: return launch<false, Wide, StreamK, Shape<_64, _32>>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, nullptr, d, tokens, n, k, stream, alpha);
-    case 3: return launch<false, Narrow, StreamK>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, nullptr, d, tokens, n, k, stream, alpha);
-    case 4: return launch<false, Wide, Static, cutlass::epilogue::collective::EpilogueTileAuto, true>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, nullptr, d, tokens, n, k, stream, alpha);
-    case 5: return launch<false, Narrow, Static, cutlass::epilogue::collective::EpilogueTileAuto, true>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, nullptr, d, tokens, n, k, stream, alpha);
-    default: return launch<false, Narrow, Static>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, nullptr, d, tokens, n, k, stream, alpha);
-    }
+    return dispatch_tile<false>(act_codes, act_sf_atom, w_codes, w_sf_atom, nullptr, nullptr, d,
+                                tokens, n, k, tile, stream, alpha);
 }
 
 } // namespace sinfer::ops::detail

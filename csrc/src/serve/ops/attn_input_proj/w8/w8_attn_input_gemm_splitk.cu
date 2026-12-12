@@ -3,6 +3,8 @@
 #include "core/device.h"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
 #include "ops/linear/w8/w8_rowsplit_gemm_medium_t_splitk.cuh"
+#include "ops/linear/w8a8/w4fp4_decode.cuh"
+#include "ops/linear/w8a8/w4fp4_plane.h"
 
 #include <array>
 #include <cstdint>
@@ -38,6 +40,26 @@ void launch_output(const Tensor& x, const Weight& weight, Output output, cudaStr
                                                 : 48;
     using Geometry         = W8LinearGeometry<Rows, Hidden>;
     using Schedule         = W8SmallTMmaDefaultSchedule<TileCols, ActiveCols>;
+    if constexpr (ActiveCols <= 16 && (Hidden % 512) == 0 && (Rows % 8) == 0) {
+        if (w4fp4_dense_decode_enabled() &&
+            w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
+            const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
+            if (plane.codes != nullptr) {
+                constexpr int kBucket =
+                    ActiveCols <= 2 ? 2 : (ActiveCols <= 4 ? 4 : (ActiveCols <= 8 ? 8 : 16));
+                constexpr bool kExact = (ActiveCols == kBucket);
+                constexpr int kCtaRows = 4;
+                constexpr int kMinBlks = ActiveCols <= 8 ? 8 : 6;
+                launch_w4fp4_kernel(
+                    dim3(Rows / kCtaRows), dim3(kCtaRows * 32), stream,
+                    w4fp4_decode_u4_batch_kernel<Rows, kCtaRows, Output, kBucket, Hidden,
+                                                 W4Fp4BatchStoreEpilogue, kExact, kMinBlks>,
+                    static_cast<const __nv_bfloat16*>(x.data), plane.codes, plane.sf,
+                    plane.row_scales, output, ActiveCols, W4Fp4BatchStoreEpilogue{});
+                return;
+            }
+        }
+    }
     w8_small_t_mma_kernel<Geometry, ActiveCols, Schedule>
         <<<Rows / kRowsPerCta, Schedule::kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
@@ -122,24 +144,36 @@ constexpr auto kTarget2BLaunchers = make_target2b_launchers(
 // lumenfold vendor patch (PATCHES.md #28): qwen3.5-4b fused qkgv exact-T split
 // path (rows 10240, hidden 2560; segment order q,k,gate,v matches the T=1
 // decode kernel's Output4B).
-template <int ActiveCols>
-void launch_target4b_active_cols(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
-                                 Tensor& k, Tensor& v, cudaStream_t stream) {
-    static_assert((10240 % kRowsPerCta) == 0);
-    using Output4B = W8SplitOutput4<4096, 1024, 4096, 1024>;
-    const Output4B output{
-        static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
-        static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data)};
-    launch_output<ActiveCols, 10240, 2560>(x, weight, output, stream);
+template <int ActiveCols, int Rows, int Hidden, int QRows, int KvRows>
+void launch_gated_split4_active_cols(const Tensor& x, const Weight& weight, Tensor& q,
+                                     Tensor& gate, Tensor& k, Tensor& v, cudaStream_t stream) {
+    static_assert((Rows % kRowsPerCta) == 0 && (QRows % 8) == 0 && (KvRows % 8) == 0);
+    using Output4 = W8SplitOutput4<QRows, KvRows, QRows, KvRows>;
+    const Output4 output{static_cast<__nv_bfloat16*>(q.data),
+                         static_cast<__nv_bfloat16*>(k.data),
+                         static_cast<__nv_bfloat16*>(gate.data),
+                         static_cast<__nv_bfloat16*>(v.data)};
+    launch_output<ActiveCols, Rows, Hidden>(x, weight, output, stream);
 }
 
 template <std::size_t... Offsets>
 constexpr auto make_target4b_launchers(std::index_sequence<Offsets...>) {
     return std::array<TargetLauncher, sizeof...(Offsets)>{
-        &launch_target4b_active_cols<kFirstExactCols + static_cast<int>(Offsets)>...};
+        &launch_gated_split4_active_cols<kFirstExactCols + static_cast<int>(Offsets),
+                                         10240, 2560, 4096, 1024>...};
 }
 
 constexpr auto kTarget4BLaunchers = make_target4b_launchers(
+    std::make_index_sequence<kLastTargetExactCols - kFirstExactCols + 1>{});
+
+template <std::size_t... Offsets>
+constexpr auto make_target4exp_launchers(std::index_sequence<Offsets...>) {
+    return std::array<TargetLauncher, sizeof...(Offsets)>{
+        &launch_gated_split4_active_cols<kFirstExactCols + static_cast<int>(Offsets),
+                                         13312, 2560, 6144, 512>...};
+}
+
+constexpr auto kTarget4expLaunchers = make_target4exp_launchers(
     std::make_index_sequence<kLastTargetExactCols - kFirstExactCols + 1>{});
 
 // Qwen3-0.6B ungated fused qkv exact-T split path (rows 4096 = q2048 | k1024 |
@@ -343,7 +377,7 @@ void w8_attn_input_splitk_mma_launch(const Tensor& x, const Weight& weight, Tens
     // Each table bakes a row split and a hidden size. Selecting on k alone let a
     // shape reach a table written for a different model, so the pair decides.
     const bool registered = (weight.n == 5120 && (weight.k == 1024 || weight.k == 2048)) ||
-                            (weight.n == 10240 && weight.k == 2560) ||
+                            ((weight.n == 10240 || weight.n == 13312) && weight.k == 2560) ||
                             (weight.n == 9216 && weight.k == 2048);
     if (!registered) {
         throw std::invalid_argument(
@@ -351,7 +385,8 @@ void w8_attn_input_splitk_mma_launch(const Tensor& x, const Weight& weight, Tens
             std::to_string(weight.n) + ", k=" + std::to_string(weight.k) + ")");
     }
     if (x.ne[1] <= kLastTargetExactCols) {
-        const auto& launchers = weight.n == 10240 ? kTarget4BLaunchers
+        const auto& launchers = weight.n == 13312 ? kTarget4expLaunchers
+                                : weight.n == 10240 ? kTarget4BLaunchers
                                 : weight.n == 5120
                                     ? (weight.k == 1024 ? kTarget08Launchers : kTarget2BLaunchers)
                                     : kTargetLaunchers;

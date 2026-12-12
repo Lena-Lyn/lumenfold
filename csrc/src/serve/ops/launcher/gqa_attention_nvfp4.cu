@@ -8,13 +8,16 @@
 #include "ops/kernel/func_attribute.cuh"
 #include "ops/kernel/gqa_attention_decode_bf16.cuh"
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
+#include "ops/kernel/gqa_attention_nvfp4_fast.cuh"
 #include "ops/kernel/nvfp4_kv.h"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <math_constants.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <stdexcept>
@@ -92,17 +95,6 @@ __device__ __forceinline__ bool nvfp4_block_visible(const std::uint32_t* row_wor
     return ((row_words[block_id >> 5] >> (block_id & 31)) & 1u) != 0u;
 }
 
-__device__ __forceinline__ uint4 nvfp4_dequant_half_group(std::uint32_t codes4, float scale) {
-    const float2 p0 = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(codes4 & 0xffu));
-    const float2 p1 = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((codes4 >> 8) & 0xffu));
-    const float2 p2 = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((codes4 >> 16) & 0xffu));
-    const float2 p3 = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(codes4 >> 24));
-    return make_uint4(pack_bf16x2(p0.x * scale, p0.y * scale),
-                      pack_bf16x2(p1.x * scale, p1.y * scale),
-                      pack_bf16x2(p2.x * scale, p2.y * scale),
-                      pack_bf16x2(p3.x * scale, p3.y * scale));
-}
-
 __global__ void nvfp4_kv_append_kernel(Nvfp4AppendArgs args) {
     const std::int64_t groups_per_head = args.head_dim / kNvfp4KvGroup;
     const std::int64_t total =
@@ -142,65 +134,56 @@ __global__ void nvfp4_kv_append_kernel(Nvfp4AppendArgs args) {
 
 template <int HeadDim, int GPack, bool Sparse, bool Gather>
 constexpr int nvfp4_flash_smem_bytes() {
-    constexpr int Br = kGqaPrefillBr;
-    constexpr int Bc = kGqaPrefillBcFor<HeadDim>;
+    using L               = Nvfp4RawRowLayout<HeadDim>;
+    constexpr int Br      = kGqaPrefillBr;
+    constexpr int Bc      = kGqaPrefillBcFor<HeadDim>;
     static_assert(HeadDim == 64 || HeadDim == 128 || HeadDim == 256);
     static_assert(Bc == 32);
     static_assert(GPack == 1 || GPack == 2 || GPack == 4 || GPack == 8);
-    constexpr int QBytes        = Br * HeadDim * static_cast<int>(sizeof(__nv_bfloat16));
-    constexpr int KBytes        = Bc * HeadDim * static_cast<int>(sizeof(__nv_bfloat16));
-    constexpr int VBytes        = Bc * HeadDim * static_cast<int>(sizeof(__nv_bfloat16));
-    constexpr int RawCodeBytes  = 2 * 2 * Bc * (HeadDim / 2);
-    constexpr int RawScaleBytes = 2 * 2 * Bc * (HeadDim / kNvfp4KvGroup);
-    constexpr int MetaBytes     = (Gather && GPack > 1) ? 1536 : 1024;
-    return QBytes + KBytes + VBytes + RawCodeBytes + RawScaleBytes + MetaBytes;
+    constexpr int QBytes        = Br * HeadDim * static_cast<int>(sizeof(__half));
+    constexpr int RawCodeBytes  = 2 * Bc * L::kCodeStride;
+    constexpr int RawScaleBytes = 2 * Bc * L::kScaleStride;
+    constexpr int kMetaI32s =
+        3 * (Br / GPack) + 4 + 64 + ((Gather && GPack > 1) ? 128 : 0);
+    constexpr int MetaBytes =
+        Br * static_cast<int>(sizeof(float)) +
+        ((kMetaI32s * static_cast<int>(sizeof(std::int32_t)) + 15) & ~15);
+    return QBytes + RawCodeBytes + RawScaleBytes + MetaBytes;
 }
 
 template <int HeadDim, int GPack, bool Sparse, bool Gather>
 __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs args) {
+    using L                    = Nvfp4RawRowLayout<HeadDim>;
     constexpr int D            = HeadDim;
     constexpr int Br           = kGqaPrefillBr; // 64
     constexpr int BrTok        = Br / GPack;
     constexpr int Bc           = kGqaPrefillBcFor<D>; // 32
     constexpr int Threads      = kGqaPrefillThreads;  // 128
     constexpr int QKNt         = Bc / 8;              // 4
-    constexpr int QKKs         = D / 16;              // 4, 8, 16
+    constexpr int GroupsPerRow = L::kScaleBytes;      // 4, 8, 16
+    constexpr int CodeRowBytes = L::kCodeBytes;       // 32, 64, 128
     constexpr int PVNt         = D / 8;               // 8, 16, 32
     constexpr int PVKs         = Bc / 16;             // 2
-    constexpr int GroupsPerRow = D / kNvfp4KvGroup;   // 4, 8, 16
-    constexpr int CodeRowBytes = D / 2;               // 32, 64, 128
-    constexpr int ScaleRowBytes = GroupsPerRow;       // 4, 8, 16
-    constexpr int WidenGroups  = Bc * GroupsPerRow;   // 128, 256, 512
-    constexpr int GroupsPerThr = WidenGroups / Threads; // 1, 2, 4
-    constexpr int Slots        = 2;
-    constexpr float Log2E      = 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
 
     static_assert(D >= 64 && (D % 64) == 0);
-    static_assert(WidenGroups == GroupsPerThr * Threads);
     static_assert(!Gather || Sparse);
     constexpr bool SubGather = Gather && (GPack > 1);
 
-    constexpr unsigned RowBytes  = static_cast<unsigned>(D) * 2u;
-    constexpr unsigned EightRows = RowBytes * 8u;
-    constexpr unsigned SixteenRows = RowBytes * 16u;
-
-    extern __shared__ __align__(16) __nv_bfloat16 nvfp4_smem[];
-    __nv_bfloat16* q_s = nvfp4_smem;
-    __nv_bfloat16* k_s = q_s + Br * D;
-    __nv_bfloat16* v_s = k_s + Bc * D;
-    std::uint8_t* raw_bytes   = reinterpret_cast<std::uint8_t*>(v_s + Bc * D);
-    std::uint8_t* k_code_raw  = raw_bytes;
-    std::uint8_t* v_code_raw  = k_code_raw + Slots * Bc * CodeRowBytes;
-    std::uint8_t* k_scale_raw = v_code_raw + Slots * Bc * CodeRowBytes;
-    std::uint8_t* v_scale_raw = k_scale_raw + Slots * Bc * ScaleRowBytes;
-    std::int32_t* meta_i32    = reinterpret_cast<std::int32_t*>(v_scale_raw + Slots * Bc * ScaleRowBytes);
-    std::int32_t* s_q_abs     = meta_i32;                  // [BrTok]
-    std::int32_t* s_q_first   = s_q_abs + BrTok;           // [BrTok]
-    std::int32_t* s_q_last    = s_q_first + BrTok;         // [BrTok]
-    std::int32_t* s_warp_cnt  = s_q_last + BrTok;          // [4]
-    std::int32_t* s_kb_blocks = s_warp_cnt + 4;            // [4 * 16]
-    std::int32_t* s_filt      = s_kb_blocks + 64;          // [128]
+    extern __shared__ __align__(16) unsigned char nvfp4_smem[];
+    __half* q_s                 = reinterpret_cast<__half*>(nvfp4_smem);
+    std::uint8_t* k_code_raw    = nvfp4_smem + Br * D * sizeof(__half);
+    std::uint8_t* v_code_raw    = k_code_raw + Bc * L::kCodeStride;
+    std::uint8_t* k_scale_raw   = v_code_raw + Bc * L::kCodeStride;
+    std::uint8_t* v_scale_raw   = k_scale_raw + Bc * L::kScaleStride;
+    float* s_row_scale_log2     = reinterpret_cast<float*>(v_scale_raw + Bc * L::kScaleStride);
+    std::int32_t* meta_i32      = reinterpret_cast<std::int32_t*>(s_row_scale_log2 + Br);
+    std::int32_t* s_q_abs       = meta_i32;                  // [BrTok]
+    std::int32_t* s_q_first     = s_q_abs + BrTok;           // [BrTok]
+    std::int32_t* s_q_last      = s_q_first + BrTok;         // [BrTok]
+    std::int32_t* s_warp_cnt    = s_q_last + BrTok;          // [4]
+    std::int32_t* s_kb_blocks   = s_warp_cnt + 4;            // [4 * 16]
+    std::int32_t* s_filt        = s_kb_blocks + 64;          // [128]
 
     const int t_block   = static_cast<int>(blockIdx.x);
     const int head_pack = static_cast<int>(blockIdx.y);
@@ -415,27 +398,11 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
         return;
     }
 
-    // Stage Q into q_s once via cp.async while first K/V raw blocks load.
-    {
-        constexpr int VecPerRow = D / 8;
-        const int4 zero_vec     = make_int4(0, 0, 0, 0);
-        const std::int64_t q_batch_base =
-            (static_cast<std::int64_t>(batch_row) * width + t0) * q_heads * D;
-#pragma unroll
-        for (int chunk = tid; chunk < Br * VecPerRow; chunk += Threads) {
-            const int row    = chunk / VecPerRow;
-            const int d      = (chunk % VecPerRow) * 8;
-            const int lt     = row / GPack;
-            const int lh     = row % GPack;
-            __nv_bfloat16* p = &q_s[row * D + gqa_prefill_swz(row, d)];
-            if (lt < tile_tok_count) {
-                const std::int64_t q_off = q_batch_base + ((static_cast<std::int64_t>(lt) * q_heads + (head0 + lh)) * D) + d;
-                cp_async<16, Cache::cg>(p, args.q + q_off);
-            } else {
-                store_vec(p, zero_vec);
-            }
-        }
-    }
+    // Stage Q into XOR-swizzled FP16 SMEM with per-row power-of-2 scaling cleanly.
+    nvfp4_stage_q_normalized_half<Br, HeadDim, Threads>(
+        args.q, width, q_heads, head0, GPack, valid_tokens, batch_row, t0, 0,
+        tile_tok_count * GPack, args.scale, q_s, s_row_scale_log2, tid);
+    __syncthreads();
 
     const auto gathered_key = [&](int kb, int column) -> int {
         const int sb        = args.selection.block;
@@ -451,11 +418,9 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
         }
     };
 
-    const auto stage_raw_plane = [&](std::uint8_t* dst_codes_base, std::uint8_t* dst_scales_base,
+    const auto stage_raw_plane = [&](std::uint8_t* dst_codes, std::uint8_t* dst_scales,
                                      const std::uint8_t* g_codes, const std::uint8_t* g_scales,
-                                     int slot, int kb) {
-        std::uint8_t* dst_codes  = dst_codes_base + slot * Bc * CodeRowBytes;
-        std::uint8_t* dst_scales = dst_scales_base + slot * Bc * ScaleRowBytes;
+                                     int kb) {
         const int k0             = kb * Bc;
         const bool full_tile     = !Gather && (k0 + Bc - 1) <= max_query_abs;
 
@@ -466,17 +431,20 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
                 (static_cast<std::int64_t>(page) * kv_heads + kv_head) * kPagedKVPageSize * CodeRowBytes +
                 static_cast<std::int64_t>(k0 & kPagedKVPageMask) * CodeRowBytes;
             const std::int64_t scale_page_base =
-                (static_cast<std::int64_t>(page) * kv_heads + kv_head) * kPagedKVPageSize * ScaleRowBytes +
-                static_cast<std::int64_t>(k0 & kPagedKVPageMask) * ScaleRowBytes;
+                (static_cast<std::int64_t>(page) * kv_heads + kv_head) * kPagedKVPageSize * GroupsPerRow +
+                static_cast<std::int64_t>(k0 & kPagedKVPageMask) * GroupsPerRow;
             const std::uint8_t* code_src  = g_codes + code_page_base;
             const std::uint8_t* scale_src = g_scales + scale_page_base;
 #pragma unroll
             for (int chunk = tid; chunk < Bc * CodeVecPerRow; chunk += Threads) {
-                cp_async<16, Cache::cg>(dst_codes + chunk * 16, code_src + chunk * 16);
+                const int key_l = chunk / CodeVecPerRow;
+                const int cbyte = (chunk % CodeVecPerRow) * 16;
+                std::uint8_t* p = dst_codes + key_l * L::kCodeStride + L::swz_code_byte(key_l, cbyte);
+                cp_async<16, Cache::cg>(p, code_src + chunk * 16);
             }
-            constexpr int ScaleVecs = (Bc * ScaleRowBytes) / 16; // 8, 16, 32
-            if (tid < ScaleVecs) {
-                cp_async<16, Cache::cg>(dst_scales + tid * 16, scale_src + tid * 16);
+            if (tid < Bc) {
+                cp_async<GroupsPerRow, Cache::ca>(dst_scales + tid * L::kScaleStride,
+                                                  scale_src + tid * GroupsPerRow);
             }
         } else if constexpr (!Gather) {
             const int page = paged_kv_physical_page(block_table, k0);
@@ -484,30 +452,26 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
                 (static_cast<std::int64_t>(page) * kv_heads + kv_head) * kPagedKVPageSize * CodeRowBytes +
                 static_cast<std::int64_t>(k0 & kPagedKVPageMask) * CodeRowBytes;
             const std::int64_t scale_page_base =
-                (static_cast<std::int64_t>(page) * kv_heads + kv_head) * kPagedKVPageSize * ScaleRowBytes +
-                static_cast<std::int64_t>(k0 & kPagedKVPageMask) * ScaleRowBytes;
+                (static_cast<std::int64_t>(page) * kv_heads + kv_head) * kPagedKVPageSize * GroupsPerRow +
+                static_cast<std::int64_t>(k0 & kPagedKVPageMask) * GroupsPerRow;
             const int4 zero_vec = make_int4(0, 0, 0, 0);
 #pragma unroll
             for (int chunk = tid; chunk < Bc * CodeVecPerRow; chunk += Threads) {
                 const int key_l = chunk / CodeVecPerRow;
+                const int cbyte = (chunk % CodeVecPerRow) * 16;
+                std::uint8_t* p = dst_codes + key_l * L::kCodeStride + L::swz_code_byte(key_l, cbyte);
                 if (k0 + key_l <= max_query_abs) {
-                    cp_async<16, Cache::cg>(dst_codes + chunk * 16, g_codes + code_page_base + chunk * 16);
+                    cp_async<16, Cache::cg>(p, g_codes + code_page_base + chunk * 16);
                 } else {
-                    store_vec(dst_codes + chunk * 16, zero_vec);
+                    store_vec(p, zero_vec);
                 }
             }
             if (tid < Bc) {
+                std::uint8_t* p = dst_scales + tid * L::kScaleStride;
                 if (k0 + tid <= max_query_abs) {
-                    cp_async<ScaleRowBytes, Cache::ca>(dst_scales + tid * ScaleRowBytes,
-                                                       g_scales + scale_page_base + tid * ScaleRowBytes);
+                    cp_async<GroupsPerRow, Cache::ca>(p, g_scales + scale_page_base + tid * GroupsPerRow);
                 } else {
-                    if constexpr (ScaleRowBytes == 16) {
-                        store_vec(dst_scales + tid * 16, zero_vec);
-                    } else if constexpr (ScaleRowBytes == 8) {
-                        store_vec(dst_scales + tid * 8, std::uint64_t{0});
-                    } else {
-                        store_vec(dst_scales + tid * 4, std::uint32_t{0});
-                    }
+                    store_vec(p, zero_vec);
                 }
             }
         } else {
@@ -517,7 +481,7 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
                 const int key_l = chunk / CodeVecPerRow;
                 const int cbyte = (chunk % CodeVecPerRow) * 16;
                 const int key   = gathered_key(kb, key_l);
-                std::uint8_t* p = dst_codes + chunk * 16;
+                std::uint8_t* p = dst_codes + key_l * L::kCodeStride + L::swz_code_byte(key_l, cbyte);
                 if (key >= 0 && key <= max_query_abs) {
                     const int page = paged_kv_physical_page(block_table, key);
                     const std::int64_t off =
@@ -531,90 +495,48 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
             }
             if (tid < Bc) {
                 const int key   = gathered_key(kb, tid);
-                std::uint8_t* p = dst_scales + tid * ScaleRowBytes;
+                std::uint8_t* p = dst_scales + tid * L::kScaleStride;
                 if (key >= 0 && key <= max_query_abs) {
                     const int page = paged_kv_physical_page(block_table, key);
                     const std::int64_t off =
                         (static_cast<std::int64_t>(page) * kv_heads + kv_head) * kPagedKVPageSize *
-                            ScaleRowBytes +
-                        static_cast<std::int64_t>(key & kPagedKVPageMask) * ScaleRowBytes;
-                    cp_async<ScaleRowBytes, Cache::ca>(p, g_scales + off);
+                            GroupsPerRow +
+                        static_cast<std::int64_t>(key & kPagedKVPageMask) * GroupsPerRow;
+                    cp_async<GroupsPerRow, Cache::ca>(p, g_scales + off);
                 } else {
-                    if constexpr (ScaleRowBytes == 16) {
-                        store_vec(p, zero_vec);
-                    } else if constexpr (ScaleRowBytes == 8) {
-                        store_vec(p, std::uint64_t{0});
-                    } else {
-                        store_vec(p, std::uint32_t{0});
-                    }
+                    store_vec(p, zero_vec);
                 }
             }
         }
     };
 
-    const auto stage_k_raw = [&](int slot, int kb) {
-        stage_raw_plane(k_code_raw, k_scale_raw, args.k_codes, args.k_scales, slot, kb);
+    const auto stage_k_raw = [&](int kb) {
+        stage_raw_plane(k_code_raw, k_scale_raw, args.k_codes, args.k_scales, kb);
     };
-    const auto stage_v_raw = [&](int slot, int kb) {
-        stage_raw_plane(v_code_raw, v_scale_raw, args.v_codes, args.v_scales, slot, kb);
-    };
-
-    const auto widen_slice = [&](__nv_bfloat16* dst_bf16, const std::uint8_t* src_codes_base,
-                                 const std::uint8_t* src_scales_base, int slot, int g_begin, int g_end) {
-        const std::uint8_t* slot_codes  = src_codes_base + slot * Bc * CodeRowBytes;
-        const std::uint8_t* slot_scales = src_scales_base + slot * Bc * ScaleRowBytes;
-        for (int pass = g_begin; pass < g_end; ++pass) {
-            const int idx  = tid + pass * Threads;
-            const int row  = idx / GroupsPerRow;
-            const int g    = idx - row * GroupsPerRow;
-            const int d    = g * kNvfp4KvGroup;
-            const float s  = gqa_nvfp4_scale_to_float(slot_scales[idx]);
-            const uint2 c8 = load_vec<uint2>(slot_codes + row * CodeRowBytes + g * 8);
-            store_vec(&dst_bf16[row * D + gqa_prefill_swz(row, d)], nvfp4_dequant_half_group(c8.x, s));
-            store_vec(&dst_bf16[row * D + gqa_prefill_swz(row, d + 8)], nvfp4_dequant_half_group(c8.y, s));
-        }
+    const auto stage_v_raw = [&](int kb) {
+        stage_raw_plane(v_code_raw, v_scale_raw, args.v_codes, args.v_scales, kb);
     };
 
     // ldmatrix setup matching gqa_attention_prefill_bf16
-    const int gid      = lane >> 2;
-    const int lid      = lane & 3;
-    const int a_mat    = lane >> 3;
-    const int a_rin    = lane & 7;
-    const int a_rowoff = a_rin + ((a_mat & 1) << 3);
-    const int b_rin    = lane & 7;
-    const int b_koff   = ((lane >> 3) & 1) << 3;
+    const int gid       = lane >> 2;
+    const int lid       = lane & 3;
+    const int a_mat     = lane >> 3;
+    const int a_rin     = lane & 7;
+    const int a_rowoff  = a_rin + ((a_mat & 1) << 3);
     const int warp_row0 = warp * 16;
 
-    const unsigned q_sbase = smem_addr(q_s);
-    const unsigned k_sbase = smem_addr(k_s);
-    const unsigned v_sbase = smem_addr(v_s);
-
-    const unsigned q_lane_base = q_sbase + static_cast<unsigned>(warp_row0 + a_rowoff) * RowBytes;
+    const unsigned q_sbase     = smem_addr(q_s);
+    const unsigned q_lane_base = q_sbase + static_cast<unsigned>(warp_row0 + a_rowoff) *
+                                               static_cast<unsigned>(D * sizeof(__half));
     const unsigned q_as        = static_cast<unsigned>((a_mat >> 1) << 4);
     const unsigned q_r         = static_cast<unsigned>(a_rin << 4);
 
-    const unsigned k_lane_base =
-        k_sbase + static_cast<unsigned>(b_rin) * RowBytes + static_cast<unsigned>(lane >> 4) * EightRows;
-    const unsigned k_as = static_cast<unsigned>((b_koff >> 3) << 4);
-    const unsigned k_r  = static_cast<unsigned>(b_rin << 4);
-
-    const unsigned v_lane_base = v_sbase + static_cast<unsigned>((lane >> 3) & 1) * EightRows +
-                                 static_cast<unsigned>(b_rin) * RowBytes;
-    const unsigned v_as = static_cast<unsigned>((lane >> 4) << 4);
-    const unsigned v_r  = static_cast<unsigned>(b_rin << 4);
-
-    // Prologue: commit Q + K_raw(cur_kb -> slot 0), find nxt_kb, commit V_raw(cur_kb -> slot 0) + K_raw(nxt_kb -> slot 1)
-    stage_k_raw(0, cur_kb);
+    // Prologue: commit K(cur) and V(cur) into separate XOR-swizzled SMEM slots.
+    stage_k_raw(cur_kb);
     cp_commit();
     int nxt_kb = (cur_kb + 1 < n_block_max) ? next_live_kb(cur_kb + 1) : n_block_max;
-    stage_v_raw(0, cur_kb);
-    if (nxt_kb < n_block_max) { stage_k_raw(1, nxt_kb); }
+    stage_v_raw(cur_kb);
     cp_commit();
-
-    cp_wait<1>();
-    __syncthreads();
-    widen_slice(k_s, k_code_raw, k_scale_raw, 0, 0, GroupsPerThr);
-    __syncthreads();
 
     float acc[PVNt][4];
 #pragma unroll
@@ -637,6 +559,8 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
     const int qf1   = lt1 < tile_tok_count ? s_q_first[lt1] : INT_MAX;
     const int ql0   = lt0 < tile_tok_count ? s_q_last[lt0] : -1;
     const int ql1   = lt1 < tile_tok_count ? s_q_last[lt1] : -1;
+    const float qsc0 = lt0 < tile_tok_count ? s_row_scale_log2[r0] : 0.0f;
+    const float qsc1 = lt1 < tile_tok_count ? s_row_scale_log2[r1] : 0.0f;
     const std::uint32_t* mask0 =
         (Sparse && lt0 < tile_tok_count)
             ? args.selection.words + (static_cast<std::int64_t>(batch_row) * width + qrow0) * args.selection.stride
@@ -648,64 +572,14 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
     (void)qabs0;
     (void)qabs1;
 
-    int cur_slot = 0;
     while (cur_kb < n_block_max) {
-        cp_wait<0>();
+        cp_wait<1>();
         __syncthreads();
 
-        const int nxt_slot = cur_slot ^ 1;
-        const int n2_kb    = (nxt_kb < n_block_max && nxt_kb + 1 < n_block_max) ? next_live_kb(nxt_kb + 1) : n_block_max;
-        if (nxt_kb < n_block_max) { stage_v_raw(nxt_slot, nxt_kb); }
-        if (n2_kb < n_block_max) { stage_k_raw(cur_slot, n2_kb); }
-        cp_commit();
-
-        // S = Q K^T in bf16 MMA, pipelining ldmatrix + mma while widening V(cur_kb) into v_s
+        // S = Q K^T in FP16 MMA with direct register PTX e2m1x2 dequantization.
         float score[QKNt][4];
-#pragma unroll
-        for (int nt = 0; nt < QKNt; ++nt) {
-            score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
-        }
-        unsigned af[2][4];
-        unsigned bf[2][QKNt][2];
-        ldmatrix_x4(af[0][0], af[0][1], af[0][2], af[0][3],
-                    gqa_prefill_swz_addr(q_lane_base, 0u, q_as, q_r));
-#pragma unroll
-        for (int nt2 = 0; nt2 < QKNt; nt2 += 2) {
-            ldmatrix_x4(bf[0][nt2][0], bf[0][nt2][1], bf[0][nt2 + 1][0], bf[0][nt2 + 1][1],
-                        gqa_prefill_swz_addr(k_lane_base + static_cast<unsigned>(nt2) * EightRows,
-                                             0u, k_as, k_r));
-        }
-#pragma unroll
-        for (int k = 0; k < QKKs; ++k) {
-            const int cur = k & 1;
-            const int nxt = cur ^ 1;
-            if (k + 1 < QKKs) {
-                const unsigned ck = static_cast<unsigned>((k + 1) << 5);
-                ldmatrix_x4(af[nxt][0], af[nxt][1], af[nxt][2], af[nxt][3],
-                            gqa_prefill_swz_addr(q_lane_base, ck, q_as, q_r));
-#pragma unroll
-                for (int nt2 = 0; nt2 < QKNt; nt2 += 2) {
-                    ldmatrix_x4(bf[nxt][nt2][0], bf[nxt][nt2][1], bf[nxt][nt2 + 1][0], bf[nxt][nt2 + 1][1],
-                                gqa_prefill_swz_addr(k_lane_base + static_cast<unsigned>(nt2) * EightRows,
-                                                     ck, k_as, k_r));
-                }
-            }
-#pragma unroll
-            for (int nt = 0; nt < QKNt; ++nt) {
-                mma_bf16(score[nt][0], score[nt][1], score[nt][2], score[nt][3],
-                         af[cur][0], af[cur][1], af[cur][2], af[cur][3], bf[cur][nt][0], bf[cur][nt][1]);
-            }
-            widen_slice(v_s, v_code_raw, v_scale_raw, cur_slot, (k * GroupsPerThr) / QKKs,
-                        ((k + 1) * GroupsPerThr) / QKKs);
-        }
-
-#pragma unroll
-        for (int nt = 0; nt < QKNt; ++nt) {
-            score[nt][0] *= args.scale;
-            score[nt][1] *= args.scale;
-            score[nt][2] *= args.scale;
-            score[nt][3] *= args.scale;
-        }
+        nvfp4_warp_qk_f16<HeadDim, QKNt, 0>(q_lane_base, q_as, q_r, k_code_raw, k_scale_raw, lane,
+                                            score);
 
         const int k0 = cur_kb * Bc;
         const bool full_score_tile = !Sparse && !Gather && (BrTok <= tile_tok_count) &&
@@ -715,6 +589,10 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
         if (full_score_tile) {
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
+                score[nt][0] *= qsc0;
+                score[nt][1] *= qsc0;
+                score[nt][2] *= qsc1;
+                score[nt][3] *= qsc1;
                 bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
                 bm1 = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }
@@ -738,10 +616,10 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
                 const bool vis3 = (!Gather || key1 >= 0) && (lt1 < tile_tok_count) &&
                                   key1 >= qf1 && key1 <= ql1 &&
                                   (!Sparse || nvfp4_block_visible(mask1, key1, sb, sshift));
-                score[nt][0] = vis0 ? score[nt][0] : -CUDART_INF_F;
-                score[nt][1] = vis1 ? score[nt][1] : -CUDART_INF_F;
-                score[nt][2] = vis2 ? score[nt][2] : -CUDART_INF_F;
-                score[nt][3] = vis3 ? score[nt][3] : -CUDART_INF_F;
+                score[nt][0] = vis0 ? (score[nt][0] * qsc0) : -CUDART_INF_F;
+                score[nt][1] = vis1 ? (score[nt][1] * qsc0) : -CUDART_INF_F;
+                score[nt][2] = vis2 ? (score[nt][2] * qsc1) : -CUDART_INF_F;
+                score[nt][3] = vis3 ? (score[nt][3] * qsc1) : -CUDART_INF_F;
                 bm0          = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
                 bm1          = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }
@@ -751,10 +629,10 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
 
         const float nm0    = fmaxf(m0, bm0);
         const float nm1    = fmaxf(m1, bm1);
-        const float base0  = (nm0 == -CUDART_INF_F) ? 0.0f : nm0 * Log2E;
-        const float base1  = (nm1 == -CUDART_INF_F) ? 0.0f : nm1 * Log2E;
-        const float alpha0 = (m0 == nm0) ? 1.0f : exp2_approx(fmaf(m0, Log2E, -base0));
-        const float alpha1 = (m1 == nm1) ? 1.0f : exp2_approx(fmaf(m1, Log2E, -base1));
+        const float alpha0 = (m0 == -CUDART_INF_F || m0 == nm0) ? (m0 == nm0 ? 1.0f : 0.0f)
+                                                               : exp2_approx(m0 - nm0);
+        const float alpha1 = (m1 == -CUDART_INF_F || m1 == nm1) ? (m1 == nm1 ? 1.0f : 0.0f)
+                                                               : exp2_approx(m1 - nm1);
         m0                 = nm0;
         m1                 = nm1;
 
@@ -762,26 +640,41 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
         unsigned p_frag[PVKs][4];
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
-            const float p00 = exp2_approx(fmaf(score[nt][0], Log2E, -base0));
-            const float p01 = exp2_approx(fmaf(score[nt][1], Log2E, -base0));
-            const float p10 = exp2_approx(fmaf(score[nt][2], Log2E, -base1));
-            const float p11 = exp2_approx(fmaf(score[nt][3], Log2E, -base1));
+            const float p00 = (score[nt][0] > -CUDART_INF_F && nm0 > -CUDART_INF_F)
+                                  ? exp2_approx(score[nt][0] - nm0)
+                                  : 0.0f;
+            const float p01 = (score[nt][1] > -CUDART_INF_F && nm0 > -CUDART_INF_F)
+                                  ? exp2_approx(score[nt][1] - nm0)
+                                  : 0.0f;
+            const float p10 = (score[nt][2] > -CUDART_INF_F && nm1 > -CUDART_INF_F)
+                                  ? exp2_approx(score[nt][2] - nm1)
+                                  : 0.0f;
+            const float p11 = (score[nt][3] > -CUDART_INF_F && nm1 > -CUDART_INF_F)
+                                  ? exp2_approx(score[nt][3] - nm1)
+                                  : 0.0f;
             bl0 += p00 + p01;
             bl1 += p10 + p11;
-            const int pk = nt >> 1;
+            const __half2 h01 = __floats2half2_rn(p00, p01);
+            const __half2 h23 = __floats2half2_rn(p10, p11);
+            const int pk      = nt >> 1;
             if ((nt & 1) == 0) {
-                p_frag[pk][0] = pack_bf16x2(p00, p01);
-                p_frag[pk][1] = pack_bf16x2(p10, p11);
+                p_frag[pk][0] = *reinterpret_cast<const unsigned*>(&h01);
+                p_frag[pk][1] = *reinterpret_cast<const unsigned*>(&h23);
             } else {
-                p_frag[pk][2] = pack_bf16x2(p00, p01);
-                p_frag[pk][3] = pack_bf16x2(p10, p11);
+                p_frag[pk][2] = *reinterpret_cast<const unsigned*>(&h01);
+                p_frag[pk][3] = *reinterpret_cast<const unsigned*>(&h23);
             }
         }
         l0 = fmaf(l0, alpha0, bl0);
         l1 = fmaf(l1, alpha1, bl1);
 
-        // Wait until v_s widening finishes and every warp is done reading k_s.
+        // Wait V(cur) and finish all warp K(cur) reads before overlapping K(nxt).
+        cp_wait<0>();
         __syncthreads();
+        if (nxt_kb < n_block_max) {
+            stage_k_raw(nxt_kb);
+            cp_commit();
+        }
 
         if (__any_sync(FullMask, alpha0 != 1.0f || alpha1 != 1.0f)) {
 #pragma unroll
@@ -793,31 +686,17 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
             }
         }
 
-        constexpr int PvGroups = PVNt / 2;
-#pragma unroll
-        for (int n2 = 0; n2 < PVNt; n2 += 2) {
-#pragma unroll
-            for (int k = 0; k < PVKs; ++k) {
-                unsigned vf[4];
-                const unsigned col = static_cast<unsigned>(n2 << 4);
-                ldmatrix_x4_t(vf[0], vf[1], vf[2], vf[3],
-                              gqa_prefill_swz_addr(v_lane_base + static_cast<unsigned>(k) * SixteenRows,
-                                                   col, v_as, v_r));
-                mma_bf16(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3], p_frag[k][0], p_frag[k][1],
-                         p_frag[k][2], p_frag[k][3], vf[0], vf[1]);
-                mma_bf16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3], p_frag[k][0],
-                         p_frag[k][1], p_frag[k][2], p_frag[k][3], vf[2], vf[3]);
-            }
-            if (nxt_kb < n_block_max) {
-                const int g = n2 >> 1;
-                widen_slice(k_s, k_code_raw, k_scale_raw, nxt_slot, (g * GroupsPerThr) / PvGroups,
-                            ((g + 1) * GroupsPerThr) / PvGroups);
-            }
+        nvfp4_warp_pv_f16<HeadDim, 0, GroupsPerRow, PVKs, 0>(p_frag, v_code_raw, v_scale_raw, lane,
+                                                             acc);
+        __syncthreads();
+        if (nxt_kb < n_block_max) {
+            stage_v_raw(nxt_kb);
+            cp_commit();
         }
 
-        cur_kb   = nxt_kb;
-        nxt_kb   = n2_kb;
-        cur_slot = nxt_slot;
+        cur_kb = nxt_kb;
+        nxt_kb = (cur_kb < n_block_max && cur_kb + 1 < n_block_max) ? next_live_kb(cur_kb + 1)
+                                                                    : n_block_max;
     }
 
     l0 = warp_sum<4>(l0, FullMask);
@@ -887,22 +766,7 @@ __global__ void nvfp4_kv_attend_kernel(Nvfp4AttendArgs args) {
     float acc[kMaxPerLane] = {};
     float maximum          = -CUDART_INF_F;
     float denominator      = 0.0f;
-    const std::uint32_t* words = args.selection.words;
-    const std::int64_t word_row =
-        (static_cast<std::int64_t>(row) * args.width + token) * args.selection.stride;
-
-    for (int key = first + warp; key <= end;) {
-        if (words != nullptr) {
-            const int block = nvfp4_sparse_block_id(key, args.selection.block, args.sparse_shift);
-            const std::uint32_t word = words[word_row + (block >> 5)];
-            if (((word >> (block & 31)) & 1u) == 0u) {
-                const int next_key = (block + 1) * args.selection.block;
-                const int gap      = next_key > key ? next_key - key : 1;
-                const int steps    = (gap + nwarps - 1) / nwarps;
-                key += steps * nwarps;
-                continue;
-            }
-        }
+    const auto accumulate_key = [&](int key) {
         const std::int64_t cell = nvfp4_cell(table, args.kv_heads, kv_head, key);
         float partial           = 0.0f;
         for (int i = 0; i < per_lane; ++i) {
@@ -926,7 +790,40 @@ __global__ void nvfp4_kv_attend_kernel(Nvfp4AttendArgs args) {
                      weight * nvfp4_cached(args.v_codes, args.v_scales, cell, args.head_dim, element);
         }
         maximum = next;
-        key += nwarps;
+    };
+
+    if (args.selection.uses_compact_ids()) {
+        const std::int64_t qrow = static_cast<std::int64_t>(row) * args.width + token;
+        const int sel_cnt       = min(args.selection.selected_stride,
+                                      max(0, args.selection.selected_counts[qrow]));
+        const std::int32_t* sel_row =
+            args.selection.selected_blocks + qrow * args.selection.selected_stride;
+        const int total_keys = sel_cnt * args.selection.block;
+        for (int gk = warp; gk < total_keys; gk += nwarps) {
+            const int blk = sel_row[gk / args.selection.block];
+            const int key = blk * args.selection.block + (gk % args.selection.block);
+            if (key >= first && key <= end) { accumulate_key(key); }
+        }
+    } else {
+        const std::uint32_t* words = args.selection.words;
+        const std::int64_t word_row =
+            (static_cast<std::int64_t>(row) * args.width + token) * args.selection.stride;
+
+        for (int key = first + warp; key <= end;) {
+            if (words != nullptr) {
+                const int block = nvfp4_sparse_block_id(key, args.selection.block, args.sparse_shift);
+                const std::uint32_t word = words[word_row + (block >> 5)];
+                if (((word >> (block & 31)) & 1u) == 0u) {
+                    const int next_key = (block + 1) * args.selection.block;
+                    const int gap      = next_key > key ? next_key - key : 1;
+                    const int steps    = (gap + nwarps - 1) / nwarps;
+                    key += steps * nwarps;
+                    continue;
+                }
+            }
+            accumulate_key(key);
+            key += nwarps;
+        }
     }
 
     smem_max[warp] = maximum;
@@ -1041,7 +938,287 @@ int pow2_shift(int value) {
     return shift;
 }
 
+template <int HeadDim, int GPack, int BrTok, int MaxUnion>
+void launch_compact_prefill_dim(const Nvfp4AttendArgs& args, cudaStream_t stream) {
+    constexpr int smem_bytes = nvfp4_compact_prefill_smem_bytes<HeadDim, GPack, BrTok, MaxUnion>();
+    const auto kernel        = nvfp4_compact_prefill_kernel<HeadDim, GPack, BrTok, MaxUnion>;
+    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+        kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    const dim3 grid(static_cast<unsigned>((args.width + BrTok - 1) / BrTok),
+                    static_cast<unsigned>(args.q_heads / GPack),
+                    static_cast<unsigned>(args.batch));
+    constexpr int kThreads = ((BrTok * GPack) / 16) * 64;
+    kernel<<<grid, kThreads, smem_bytes, stream>>>(
+        args.q, args.positions, args.valid_columns, args.table_rows, args.block_tables,
+        args.table_stride, args.k_codes, args.v_codes, args.k_scales, args.v_scales,
+        args.selection.selected_blocks, args.selection.selected_counts,
+        args.selection.selected_stride, args.q_heads, args.kv_heads, args.width, args.batch,
+        args.selection.block, args.sliding_window, args.scale, args.selection, args.out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+int current_device_max_optin_smem() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { return 49152; }
+    static std::atomic<int> cached[64]{};
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int attr = 0;
+        if (cudaDeviceGetAttribute(&attr, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+            attr <= 0) {
+            (void)cudaGetLastError();
+            attr = 49152;
+        }
+        cached[dev].store(attr, std::memory_order_release);
+        v = attr;
+    }
+    return v;
+}
+
+template <int HeadDim>
+bool try_dispatch_nvfp4_compact_prefill_warp(const Nvfp4AttendArgs& args, cudaStream_t stream) {
+    constexpr int smem_bytes = detail::nvfp4_compact_prefill_warp_smem_bytes<HeadDim>();
+    const auto kernel        = detail::nvfp4_compact_prefill_warp_kernel<HeadDim>;
+    if (current_device_max_optin_smem() < smem_bytes) { return false; }
+    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+        kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    for (int t0 = 0; t0 < args.width; t0 += 65535) {
+        const int slice_w = std::min(65535, args.width - t0);
+        const dim3 grid(static_cast<unsigned>(slice_w), static_cast<unsigned>(args.kv_heads),
+                        static_cast<unsigned>(args.batch));
+        kernel<<<grid, 128, smem_bytes, stream>>>(
+            args.q, args.positions, args.valid_columns, args.table_rows, args.block_tables,
+            args.table_stride, args.k_codes, args.v_codes, args.k_scales, args.v_scales,
+            args.selection.selected_blocks, args.selection.selected_counts,
+            args.selection.selected_stride, args.q_heads, args.kv_heads, args.width, t0,
+            args.batch, args.selection.block, args.sliding_window, args.scale, args.selection,
+            args.out);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+template <int HeadDim>
+bool try_dispatch_nvfp4_compact_prefill(const Nvfp4AttendArgs& args, cudaStream_t stream) {
+    if (!args.selection.uses_compact_ids() || args.selection.image_end != 0 ||
+        args.selection.block <= 0 || args.selection.selected_stride > 516 ||
+        (args.q_heads % args.kv_heads) != 0) {
+        return false;
+    }
+    const int group = args.q_heads / args.kv_heads;
+    if (group <= 16 && try_dispatch_nvfp4_compact_prefill_warp<HeadDim>(args, stream)) {
+        return true;
+    }
+    if (group == 12) {
+        constexpr int kSmemWide =
+            nvfp4_compact_prefill_smem_bytes<HeadDim, 12, 8, kNvfp4CompactPrefillUnion8>();
+        if (args.width >= 680 && current_device_max_optin_smem() >= kSmemWide) {
+            launch_compact_prefill_dim<HeadDim, 12, 8, kNvfp4CompactPrefillUnion8>(args, stream);
+            return true;
+        }
+        launch_compact_prefill_dim<HeadDim, 12, 4, kNvfp4CompactPrefillUnion4>(args, stream);
+        return true;
+    }
+    if ((group % 8) == 0) {
+        launch_compact_prefill_dim<HeadDim, 8, 4, kNvfp4CompactPrefillUnion4>(args, stream);
+        return true;
+    }
+    if ((group % 4) == 0) {
+        launch_compact_prefill_dim<HeadDim, 4, 8, kNvfp4CompactPrefillUnion8>(args, stream);
+        return true;
+    }
+    if ((group % 2) == 0) {
+        launch_compact_prefill_dim<HeadDim, 2, 8, kNvfp4CompactPrefillUnion8>(args, stream);
+        return true;
+    }
+    return false;
+}
+
+int compact_small_t_splits(int kv_heads, int width, int batch, int group,
+                           GqaExecutionEnvelope envelope) {
+    const int sm = std::max(1, current_device_sm_count(170));
+    if (width == 1) {
+        const int max_s   = std::max(1, std::min(85, static_cast<int>((std::min<std::uint32_t>(
+                                                        envelope.max_visible_keys, 2052U) +
+                                                    23U) /
+                                                   24U)));
+        const int per_seq = std::max(1, kv_heads * batch);
+        const int wanted  = std::max(1, (sm + per_seq - 1) / per_seq);
+        return std::min(max_s, wanted);
+    }
+    const int br         = (group * width <= 64) ? 64 : 96;
+    const int row_passes = (group * width + br - 1) / br;
+    const int max_s      = (envelope.max_visible_keys <= 16384U) ? 48 : 64;
+    const int per_wave   = std::max(1, kv_heads * batch * row_passes);
+    const int wanted     = std::max(4, (sm + per_wave - 1) / per_wave);
+    return std::min(max_s, wanted);
+}
+
+std::size_t round_up_256(std::size_t bytes) { return ((bytes + 255U) / 256U) * 256U; }
+
 } // namespace
+
+bool gqa_nvfp4_compact_small_t_supported(std::int32_t head_dim, std::int32_t q_heads,
+                                         std::int32_t kv_heads, std::int32_t width,
+                                         const GqaBlockMask& selection) {
+    return selection.uses_compact_ids() && selection.image_end == 0 && selection.block > 0 &&
+           width >= 1 && width <= kNvfp4CompactVerifyMaxWidth &&
+           (head_dim == 64 || head_dim == 128 || head_dim == 256) && kv_heads > 0 &&
+           q_heads >= kv_heads && (q_heads % kv_heads) == 0 && (q_heads / kv_heads) <= 16 &&
+           (width == 1 || selection.selected_stride <= 544);
+}
+
+std::size_t gqa_nvfp4_compact_small_t_workspace_bytes(
+    std::int32_t head_dim, std::int32_t q_heads, std::int32_t kv_heads,
+    std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width,
+    GqaExecutionEnvelope envelope) {
+    if ((head_dim != 64 && head_dim != 128 && head_dim != 256) || kv_heads <= 0 ||
+        q_heads < kv_heads || (q_heads % kv_heads) != 0 || (q_heads / kv_heads) > 16 ||
+        batch_size <= 0) {
+        return 0;
+    }
+    const int group      = q_heads / kv_heads;
+    const int w_hi       = std::min<int>(max_width, kNvfp4CompactVerifyMaxWidth);
+    std::size_t peak     = 0;
+    for (int w = std::max(1, min_width); w <= w_hi; ++w) {
+        const int splits = compact_small_t_splits(kv_heads, w, batch_size, group, envelope);
+        const std::size_t slots =
+            static_cast<std::size_t>(batch_size) * w * q_heads * splits;
+        std::size_t bytes = round_up_256(slots * head_dim * sizeof(float)) +
+                            2 * round_up_256(slots * sizeof(float));
+        if (w >= 2) {
+            const std::size_t union_stride = static_cast<std::size_t>(w) * 544U;
+            bytes += round_up_256(static_cast<std::size_t>(batch_size) * union_stride *
+                                  sizeof(std::int32_t)) +
+                     round_up_256(static_cast<std::size_t>(batch_size) * union_stride *
+                                  sizeof(std::uint16_t)) +
+                     round_up_256(static_cast<std::size_t>(batch_size) * sizeof(std::int32_t));
+        }
+        peak = std::max(peak, bytes);
+    }
+    return peak;
+}
+
+void gqa_nvfp4_compact_small_t(const Tensor& q, const Tensor& positions,
+                               const Tensor& valid_columns, const Tensor& kv_table_rows,
+                               float scale, const PagedKVBatchLayerView& cache,
+                               GqaExecutionEnvelope envelope, const GqaBlockMask& selection,
+                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+    require_nvfp4_cache(cache, cache.num_kv_heads);
+    const int head_dim = cache.head_dim;
+    const int q_heads  = static_cast<int>(q.ne[1]);
+    const int kv_heads = cache.num_kv_heads;
+    const int width    = static_cast<int>(q.ne[2]);
+    const int batch    = static_cast<int>(q.ne[3]);
+    const int group    = q_heads / kv_heads;
+    if (!gqa_nvfp4_compact_small_t_supported(head_dim, q_heads, kv_heads, width, selection)) {
+        throw std::invalid_argument("gqa_nvfp4_compact_small_t: unsupported compact shape");
+    }
+
+    const int splits = compact_small_t_splits(kv_heads, width, batch, group, envelope);
+    auto scope       = workspace.scope();
+    Tensor partial_acc =
+        workspace.alloc(DType::FP32, {head_dim, splits, q_heads, width * batch});
+    Tensor partial_m = workspace.alloc(DType::FP32, {splits, q_heads, width, batch});
+    Tensor partial_l = workspace.alloc(DType::FP32, {splits, q_heads, width, batch});
+
+    const auto* q_ptr          = static_cast<const __nv_bfloat16*>(q.data);
+    const auto* pos_ptr        = static_cast<const std::int32_t*>(positions.data);
+    const auto* valid_ptr      = device_i32(valid_columns);
+    const auto* trows_ptr      = device_i32(kv_table_rows);
+    const auto* btable_ptr     = static_cast<const std::int32_t*>(cache.block_tables.data);
+    const auto table_stride    = static_cast<std::int32_t>(cache.block_tables.ne[0]);
+    const auto* k_codes_ptr    = static_cast<const std::uint8_t*>(cache.k_pages.data);
+    const auto* v_codes_ptr    = static_cast<const std::uint8_t*>(cache.v_pages.data);
+    const auto* k_scales_ptr   = static_cast<const std::uint8_t*>(cache.k_scale_pages.data);
+    const auto* v_scales_ptr   = static_cast<const std::uint8_t*>(cache.v_scale_pages.data);
+    auto* acc_ptr              = static_cast<float*>(partial_acc.data);
+    auto* m_ptr                = static_cast<float*>(partial_m.data);
+    auto* l_ptr                = static_cast<float*>(partial_l.data);
+    auto* out_ptr              = static_cast<__nv_bfloat16*>(out.data);
+
+    const auto launch_for_dim = [&]<int Dim>() {
+        if (width == 1) {
+            const int smem_w1 = nvfp4_compact_w1_smem_bytes<Dim>(group);
+            const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(splits),
+                            static_cast<unsigned>(batch));
+            nvfp4_compact_decode_w1_kernel<Dim><<<grid, 256, smem_w1, stream>>>(
+                q_ptr, pos_ptr, valid_ptr, trows_ptr, btable_ptr, table_stride, k_codes_ptr,
+                v_codes_ptr, k_scales_ptr, v_scales_ptr, selection.selected_blocks,
+                selection.selected_counts, selection.selected_stride, q_heads, kv_heads, batch,
+                splits, selection.block, envelope.sliding_window, scale, selection, acc_ptr, m_ptr,
+                l_ptr);
+        } else {
+            const int union_stride = width * selection.selected_stride;
+            Tensor union_blocks    = workspace.alloc(DType::I32, {union_stride, batch});
+            Tensor union_masks     = workspace.alloc(DType::BF16, {union_stride, batch}); // 2B/entry
+            Tensor union_counts    = workspace.alloc(DType::I32, {batch});
+            if (width <= 8 && union_stride <= kNvfp4CompactMaxItemsW8) {
+                constexpr int kSmemU = nvfp4_compact_union_smem_bytes<kNvfp4CompactMaxItemsW8>();
+                const auto uk = nvfp4_compact_union_kernel<kNvfp4CompactMaxItemsW8>;
+                CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                    uk, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemU));
+                uk<<<static_cast<unsigned>(batch), 512, kSmemU, stream>>>(
+                    selection.selected_blocks, selection.selected_counts, selection.selected_stride,
+                    valid_ptr, width, batch, static_cast<std::int32_t*>(union_blocks.data),
+                    static_cast<std::uint16_t*>(union_masks.data),
+                    static_cast<std::int32_t*>(union_counts.data), union_stride);
+            } else {
+                constexpr int kSmemU = nvfp4_compact_union_smem_bytes<kNvfp4CompactMaxItemsW16>();
+                const auto uk = nvfp4_compact_union_kernel<kNvfp4CompactMaxItemsW16>;
+                CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                    uk, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemU));
+                uk<<<static_cast<unsigned>(batch), 512, kSmemU, stream>>>(
+                    selection.selected_blocks, selection.selected_counts, selection.selected_stride,
+                    valid_ptr, width, batch, static_cast<std::int32_t*>(union_blocks.data),
+                    static_cast<std::uint16_t*>(union_masks.data),
+                    static_cast<std::int32_t*>(union_counts.data), union_stride);
+            }
+            const auto run_verify = [&]<int Br>() {
+                const int row_passes = (group * width + Br - 1) / Br;
+                constexpr int kSmemV = nvfp4_compact_verify_smem_bytes<Dim, Br>();
+                const auto vk        = nvfp4_compact_verify_kernel<Dim, Br>;
+                CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                    vk, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemV));
+                CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                    vk, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared));
+                const dim3 vgrid(static_cast<unsigned>(kv_heads * row_passes),
+                                 static_cast<unsigned>(splits), static_cast<unsigned>(batch));
+                vk<<<vgrid, (Br / 16) * 32, kSmemV, stream>>>(
+                    q_ptr, pos_ptr, valid_ptr, trows_ptr, btable_ptr, table_stride, k_codes_ptr,
+                    v_codes_ptr, k_scales_ptr, v_scales_ptr,
+                    static_cast<const std::int32_t*>(union_blocks.data),
+                    static_cast<const std::uint16_t*>(union_masks.data),
+                    static_cast<const std::int32_t*>(union_counts.data), union_stride, q_heads,
+                    kv_heads, width, batch, splits, row_passes, selection.block,
+                    envelope.sliding_window, scale, selection, acc_ptr, m_ptr, l_ptr);
+            };
+            if (group * width <= 64) {
+                run_verify.template operator()<64>();
+            } else {
+                run_verify.template operator()<96>();
+            }
+        }
+        const dim3 mgrid(static_cast<unsigned>(q_heads), static_cast<unsigned>(width),
+                         static_cast<unsigned>(batch));
+        nvfp4_compact_merge_kernel<Dim><<<mgrid, Dim, 0, stream>>>(
+            acc_ptr, m_ptr, l_ptr, valid_ptr, q_heads, width, batch, splits, out_ptr);
+    };
+
+    if (head_dim == 256) {
+        launch_for_dim.template operator()<256>();
+    } else if (head_dim == 128) {
+        launch_for_dim.template operator()<128>();
+    } else {
+        launch_for_dim.template operator()<64>();
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void gqa_nvfp4_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                       const Tensor& valid_columns, const Tensor& kv_table_rows,
@@ -1117,6 +1294,21 @@ void gqa_nvfp4_attend(const Tensor& q, const Tensor& positions, const Tensor& va
         .scale          = scale,
         .selection      = selection,
     };
+
+    if (selection.uses_compact_ids()) {
+        if (cache.head_dim == 256 && try_dispatch_nvfp4_compact_prefill<256>(args, stream)) {
+            return;
+        }
+        if (cache.head_dim == 128 && try_dispatch_nvfp4_compact_prefill<128>(args, stream)) {
+            return;
+        }
+        if (cache.head_dim == 64 && try_dispatch_nvfp4_compact_prefill<64>(args, stream)) {
+            return;
+        }
+        nvfp4_kv_attend_kernel<<<static_cast<unsigned>(queries), 512, 0, stream>>>(args);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     const bool gather = selection.words != nullptr && selection.tile_blocks != nullptr &&
                         selection.tile_counts != nullptr &&

@@ -10,6 +10,8 @@ namespace sinfer::ops::detail {
 namespace {
 
 using Output = W8SplitOutput2<8192, 4096>;
+// qwen4exp: 16384 = 10240 qkv + 6144 z at hidden 2560.
+using Output4exp = W8SplitOutput2<10240, 6144>;
 // lumenfold vendor patch (PATCHES.md #13/#16): qwen3.5-0.8b and -2b share the
 // fused qkvz row structure (6144 conv channels + 2048 z rows); only K differs.
 using Output08 = W8SplitOutput2<6144, 2048>;
@@ -56,6 +58,24 @@ make_conv_epilogue(const Tensor& conv_weight, Tensor& conv_states, const Tensor&
     };
 }
 
+template <int Rows, int Hidden, class OutputT, class EpilogueT>
+bool try_launch_w4fp4_gdn_decode(const Tensor& x, const Weight& weight, const OutputT& output,
+                                 const EpilogueT& epilogue, cudaStream_t stream) {
+    if (!w4fp4_dense_decode_enabled() ||
+        w8_prefill_quant_mode() != PrefillQuantMode::Fp4) {
+        return false;
+    }
+    const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
+    if (plane.codes == nullptr) { return false; }
+    constexpr int kFastRows = 4;
+    launch_w4fp4_kernel(
+        dim3(Rows / kFastRows), dim3(kFastRows * 32), stream,
+        w4fp4_decode_u4_kernel<Rows, kFastRows, 1, OutputT, EpilogueT, Hidden, 8>,
+        static_cast<const __nv_bfloat16*>(x.data), plane.codes, plane.sf,
+        plane.row_scales, output, epilogue);
+    return true;
+}
+
 } // namespace
 
 void w8_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
@@ -79,6 +99,32 @@ void w8_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (weight.n == 16384) {
+        constexpr int kRows4exp = 16384;
+        const Output4exp output{static_cast<__nv_bfloat16*>(qkv.data),
+                                static_cast<__nv_bfloat16*>(z.data)};
+        if (w4fp4_dense_decode_enabled() &&
+            w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
+            const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
+            if (plane.codes != nullptr) {
+                constexpr int kFastRows = 4;
+                launch_w4fp4_kernel(
+                    dim3(kRows4exp / kFastRows), dim3(kFastRows * 32), stream,
+                    w4fp4_decode_u4_kernel<kRows4exp, kFastRows, 1, Output4exp,
+                                           W8DecodeStoreEpilogue, 2560, 8>,
+                    static_cast<const __nv_bfloat16*>(x.data), plane.codes, plane.sf,
+                    plane.row_scales, output, W8DecodeStoreEpilogue{});
+                return;
+            }
+        }
+        w8_k2048_decode_kernel<kRows4exp, kRowsPerCta, Output4exp, W8DecodeStoreEpilogue, 2560>
+            <<<kRows4exp / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const std::uint8_t*>(weight.qdata),
+                static_cast<const std::uint8_t*>(weight.scales), output);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     constexpr int kRows = 12288;
     static_assert((8192 % kRowsPerCta) == 0 && (4096 % kRowsPerCta) == 0);
     const Output output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};
@@ -86,16 +132,9 @@ void w8_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q
     // row structure at hidden 2560.
     if (weight.k == 2560) {
         // lumenfold vendor patch (PATCHES.md #22): fp4 profile decode.
-        if (w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
-            const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
-            if (plane.codes != nullptr) {
-                w4fp4_decode_kernel<kRows, kRowsPerCta, Output, W8DecodeStoreEpilogue, 2560>
-                    <<<kRows / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
-                        static_cast<const __nv_bfloat16*>(x.data), plane.codes, plane.sf,
-                        plane.row_scales, output);
-                CUDA_CHECK(cudaGetLastError());
-                return;
-            }
+        if (try_launch_w4fp4_gdn_decode<kRows, 2560>(x, weight, output, W8DecodeStoreEpilogue{},
+                                                     stream)) {
+            return;
         }
         w8_k2048_decode_kernel<kRows, kRowsPerCta, Output, W8DecodeStoreEpilogue, 2560>
             <<<kRows / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
@@ -103,6 +142,10 @@ void w8_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q
                 static_cast<const std::uint8_t*>(weight.qdata),
                 static_cast<const std::uint8_t*>(weight.scales), output);
         CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (try_launch_w4fp4_gdn_decode<kRows, 2048>(x, weight, output, W8DecodeStoreEpilogue{},
+                                                 stream)) {
         return;
     }
     w8_k2048_decode_kernel<kRows, kRowsPerCta>
@@ -144,6 +187,38 @@ void w8_gdn_input_decode_conv_snapshot_launch(
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (weight.n == 16384) {
+        constexpr int kRows4exp = 16384;
+        const Output4exp ignored_output{static_cast<__nv_bfloat16*>(query.data),
+                                        static_cast<__nv_bfloat16*>(z.data)};
+        const W8GdnDecodeConvEpilogue epilogue{
+            make_conv_epilogue(conv_weight, conv_states, valid_columns, initial_slot,
+                               snapshot_base_slot, query, key, value, 10240, 6144),
+            static_cast<__nv_bfloat16*>(z.data),
+            10240,
+        };
+        if (w4fp4_dense_decode_enabled() &&
+            w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
+            const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
+            if (plane.codes != nullptr) {
+                constexpr int kFastRows = 4;
+                launch_w4fp4_kernel(
+                    dim3(kRows4exp / kFastRows), dim3(kFastRows * 32), stream,
+                    w4fp4_decode_u4_kernel<kRows4exp, kFastRows, 1, Output4exp,
+                                           W8GdnDecodeConvEpilogue, 2560, 8>,
+                    static_cast<const __nv_bfloat16*>(x.data), plane.codes, plane.sf,
+                    plane.row_scales, ignored_output, epilogue);
+                return;
+            }
+        }
+        w8_k2048_decode_kernel<kRows4exp, kRowsPerCta, Output4exp, W8GdnDecodeConvEpilogue, 2560>
+            <<<kRows4exp / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const std::uint8_t*>(weight.qdata),
+                static_cast<const std::uint8_t*>(weight.scales), ignored_output, epilogue);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     constexpr int kRows = 12288;
     const Output ignored_output{static_cast<__nv_bfloat16*>(query.data),
                                 static_cast<__nv_bfloat16*>(z.data)};
@@ -157,16 +232,8 @@ void w8_gdn_input_decode_conv_snapshot_launch(
     // row structure at hidden 2560.
     if (weight.k == 2560) {
         // lumenfold vendor patch (PATCHES.md #22): fp4 profile decode.
-        if (w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
-            const W4Fp4Plane plane = w4fp4_plane_for(weight, stream);
-            if (plane.codes != nullptr) {
-                w4fp4_decode_kernel<kRows, kRowsPerCta, Output, W8GdnDecodeConvEpilogue, 2560>
-                    <<<kRows / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
-                        static_cast<const __nv_bfloat16*>(x.data), plane.codes, plane.sf,
-                        plane.row_scales, ignored_output, epilogue);
-                CUDA_CHECK(cudaGetLastError());
-                return;
-            }
+        if (try_launch_w4fp4_gdn_decode<kRows, 2560>(x, weight, ignored_output, epilogue, stream)) {
+            return;
         }
         w8_k2048_decode_kernel<kRows, kRowsPerCta, Output, W8GdnDecodeConvEpilogue, 2560>
             <<<kRows / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
@@ -174,6 +241,9 @@ void w8_gdn_input_decode_conv_snapshot_launch(
                 static_cast<const std::uint8_t*>(weight.qdata),
                 static_cast<const std::uint8_t*>(weight.scales), ignored_output, epilogue);
         CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (try_launch_w4fp4_gdn_decode<kRows, 2048>(x, weight, ignored_output, epilogue, stream)) {
         return;
     }
     w8_k2048_decode_kernel<kRows, kRowsPerCta, Output, W8GdnDecodeConvEpilogue>

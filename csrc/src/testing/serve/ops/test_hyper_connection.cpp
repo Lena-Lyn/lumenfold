@@ -25,6 +25,14 @@
 #include <string>
 #include <vector>
 
+namespace sinfer::ops::detail {
+void hyper_connection_combine_and_mix(const Tensor& block_output, const float* extra,
+                                      const Tensor& combine_inject, Tensor& residual,
+                                      const HyperConnectionWeights& weights, std::int32_t streams,
+                                      float eps, Tensor& mixed, Tensor* inject_out,
+                                      WorkspaceArena& workspace, cudaStream_t stream);
+}
+
 using namespace sinfer;
 using namespace sinfer::test;
 
@@ -241,6 +249,134 @@ int run_case(const Case& item) {
     return failures;
 }
 
+int run_combine_and_mix_case(int streams, int hidden, int rank, int tokens, std::uint32_t seed,
+                             const char* label, int steps = 1) {
+    const int width       = streams * hidden;
+    constexpr double kEps = 1.0e-6;
+    std::vector<float> residual(static_cast<std::size_t>(width) * tokens), gamma(width);
+    std::vector<float> down(static_cast<std::size_t>(rank) * width),
+        up(static_cast<std::size_t>(width) * rank);
+    std::vector<float> inject_w(static_cast<std::size_t>(streams) * width);
+    std::vector<float> block_out(static_cast<std::size_t>(hidden) * tokens);
+    std::vector<float> combine_inj(static_cast<std::size_t>(streams) * tokens);
+    fill_uniform(residual, seed, -3.0f, 3.0f);
+    fill_uniform(gamma, seed + 1, 0.5f, 1.5f);
+    fill_uniform(down, seed + 2, -0.02f, 0.02f);
+    fill_uniform(up, seed + 3, -0.05f, 0.05f);
+    fill_uniform(inject_w, seed + 4, -0.02f, 0.02f);
+    fill_uniform(block_out, seed + 5, -1.5f, 1.5f);
+    fill_uniform(combine_inj, seed + 6, 0.1f, 1.9f);
+    round_to_bf16(residual);
+    round_to_bf16(down);
+    round_to_bf16(up);
+    round_to_bf16(inject_w);
+    round_to_bf16(block_out);
+    const Projection down_weight = make_projection(down, rank, width, true);
+    const Projection up_weight   = make_projection(up, width, rank, true);
+
+    const auto residual_bits  = encode_bf16(residual);
+    const auto inject_bits    = encode_bf16(inject_w);
+    const auto block_out_bits = encode_bf16(block_out);
+    GuardedDeviceBuffer device_res_ref(residual_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_res_fused(residual_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_gamma(gamma.size() * sizeof(float));
+    GuardedDeviceBuffer device_down(down_weight.bytes.size());
+    GuardedDeviceBuffer device_up(up_weight.bytes.size());
+    GuardedDeviceBuffer device_inject_w(inject_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_block_out_ref(block_out_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_block_out_fused(block_out_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_comb_inj(combine_inj.size() * sizeof(float));
+    GuardedDeviceBuffer device_mixed_ref(static_cast<std::size_t>(hidden) * tokens *
+                                         sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_mixed_fused(static_cast<std::size_t>(hidden) * tokens *
+                                           sizeof(std::uint16_t));
+    const std::size_t inj_bytes = static_cast<std::size_t>(streams) * tokens * sizeof(float);
+    GuardedDeviceBuffer device_inj_ref0(inj_bytes), device_inj_ref1(inj_bytes);
+    GuardedDeviceBuffer device_inj_fused0(inj_bytes), device_inj_fused1(inj_bytes);
+
+    device_res_ref.copy_from_host(residual_bits.data(), device_res_ref.bytes());
+    device_res_fused.copy_from_host(residual_bits.data(), device_res_fused.bytes());
+    device_gamma.copy_from_host(gamma.data(), device_gamma.bytes());
+    device_down.copy_from_host(down_weight.bytes.data(), device_down.bytes());
+    device_up.copy_from_host(up_weight.bytes.data(), device_up.bytes());
+    device_inject_w.copy_from_host(inject_bits.data(), device_inject_w.bytes());
+    device_block_out_ref.copy_from_host(block_out_bits.data(), device_block_out_ref.bytes());
+    device_block_out_fused.copy_from_host(block_out_bits.data(), device_block_out_fused.bytes());
+    device_comb_inj.copy_from_host(combine_inj.data(), device_comb_inj.bytes());
+
+    ops::HyperConnectionWeights weights{Tensor(device_gamma.data(), DType::FP32, {width}),
+                                        device_projection(down_weight, device_down, rank, width),
+                                        device_projection(up_weight, device_up, width, rank),
+                                        bf16_weight(device_inject_w.data(), device_inject_w.bytes(),
+                                                    streams, width)};
+    Tensor res_ref(device_res_ref.data(), DType::BF16, {width, tokens});
+    Tensor res_fused(device_res_fused.data(), DType::BF16, {width, tokens});
+    Tensor blk_ref(device_block_out_ref.data(), DType::BF16, {hidden, tokens});
+    Tensor blk_fused(device_block_out_fused.data(), DType::BF16, {hidden, tokens});
+    Tensor cinj_t(device_comb_inj.data(), DType::FP32, {streams, tokens});
+    Tensor mixed_ref(device_mixed_ref.data(), DType::BF16, {hidden, tokens});
+    Tensor mixed_fused(device_mixed_fused.data(), DType::BF16, {hidden, tokens});
+    Tensor inj_ref[2]   = {Tensor(device_inj_ref0.data(), DType::FP32, {streams, tokens}),
+                           Tensor(device_inj_ref1.data(), DType::FP32, {streams, tokens})};
+    Tensor inj_fused[2] = {Tensor(device_inj_fused0.data(), DType::FP32, {streams, tokens}),
+                           Tensor(device_inj_fused1.data(), DType::FP32, {streams, tokens})};
+    WorkspaceArena arena(
+        ops::hyper_connection_mix_workspace_capacity_bytes(streams, hidden, rank, 1, tokens));
+
+    int final_inj_slot = 0;
+    bool check_inject  = true;
+    for (int step = 0; step < steps; ++step) {
+        if (step > 0) {
+            cuda_check(cudaMemcpy(device_block_out_ref.data(), device_mixed_ref.data(),
+                                  device_block_out_ref.bytes(), cudaMemcpyDeviceToDevice),
+                       "cudaMemcpy chained ref block_out");
+            cuda_check(cudaMemcpy(device_block_out_fused.data(), device_mixed_fused.data(),
+                                  device_block_out_fused.bytes(), cudaMemcpyDeviceToDevice),
+                       "cudaMemcpy chained fused block_out");
+        }
+        const int prev_slot   = (step - 1) & 1;
+        const int out_slot    = step & 1;
+        const bool omit_inj   = steps > 1 && (step + 1 == steps);
+        const Tensor& cinj_r  = step == 0 ? cinj_t : inj_ref[prev_slot];
+        const Tensor& cinj_f  = step == 0 ? cinj_t : inj_fused[prev_slot];
+        Tensor* inj_r_out     = omit_inj ? nullptr : &inj_ref[out_slot];
+        Tensor* inj_f_out     = omit_inj ? nullptr : &inj_fused[out_slot];
+        ops::hyper_connection_combine(blk_ref, cinj_r, res_ref, nullptr);
+        ops::hyper_connection_mix(res_ref, weights, streams, static_cast<float>(kEps), mixed_ref,
+                                  inj_r_out, arena, nullptr);
+        ops::detail::hyper_connection_combine_and_mix(
+            blk_fused, nullptr, cinj_f, res_fused, weights, streams, static_cast<float>(kEps),
+            mixed_fused, inj_f_out, arena, nullptr);
+        if (!omit_inj) { final_inj_slot = out_slot; }
+        else { check_inject = false; }
+    }
+    cuda_synchronize();
+
+    int failures = verify_exact(
+        (std::string(label) + " combine residual").c_str(),
+        from_device<std::uint16_t>(device_res_fused.data(), residual_bits.size()),
+        from_device<std::uint16_t>(device_res_ref.data(), residual_bits.size()));
+    const auto ref_mixed =
+        from_device_bf16(device_mixed_ref.data(), static_cast<std::size_t>(hidden) * tokens);
+    const auto got_mixed =
+        from_device_bf16(device_mixed_fused.data(), static_cast<std::size_t>(hidden) * tokens);
+    failures += verify_pointwise((std::string(label) + " combined mixed").c_str(), got_mixed,
+                                 ref_mixed, mixed_criterion());
+    if (check_inject) {
+        const auto& ref_buf = (final_inj_slot == 0) ? device_inj_ref0 : device_inj_ref1;
+        const auto& got_buf = (final_inj_slot == 0) ? device_inj_fused0 : device_inj_fused1;
+        const auto ref_inj =
+            from_device<float>(ref_buf.data(), static_cast<std::size_t>(streams) * tokens);
+        const auto got_inj =
+            from_device<float>(got_buf.data(), static_cast<std::size_t>(streams) * tokens);
+        failures += verify_pointwise((std::string(label) + " combined inject").c_str(),
+                                     std::vector<double>(got_inj.begin(), got_inj.end()),
+                                     std::vector<double>(ref_inj.begin(), ref_inj.end()),
+                                     inject_criterion());
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -263,13 +399,51 @@ int main() {
         // mixer's kernels, and a prefill-width round past them.
         {4, 2560, 320, 1, 59u, "hc W8 decode, 4 streams x 2560", true},
         {4, 2560, 320, 4, 61u, "hc W8 verify 4 tokens", true},
+        {4, 2560, 320, 8, 62u, "hc W8 verify 8 tokens", true},
+        {4, 2560, 320, 16, 63u, "hc W8 verify 16 tokens", true},
+        {4, 2560, 320, 24, 65u, "hc W8 verify 24 tokens", true},
         {4, 2560, 320, 37, 67u, "hc W8 37 tokens", true},
         {4, 2560, 320, 100, 71u, "hc W8 prefill 100 tokens", true},
+        {4, 2560, 320, 577, 72u, "hc W8 prefill 577 tokens", true},
+        {4, 2048, 320, 1, 91u, "hc W8 decode 2048 T=1", true},
+        {4, 2048, 320, 2, 92u, "hc W8 verify 2048 T=2", true},
+        {4, 2048, 320, 3, 93u, "hc W8 verify 2048 T=3", true},
+        {4, 2048, 320, 7, 94u, "hc W8 verify 2048 T=7", true},
+        {4, 2048, 320, 8, 95u, "hc W8 verify 2048 T=8", true},
+        {4, 2048, 32, 1, 101u, "hc W8 qwen4exp r=32 T=1", true},
+        {4, 2048, 32, 4, 102u, "hc W8 qwen4exp r=32 T=4", true},
+        {4, 2048, 32, 8, 103u, "hc W8 qwen4exp r=32 T=8", true},
+        {4, 2048, 32, 32, 104u, "hc W8 qwen4exp r=32 T=32", true},
+        {4, 2048, 32, 64, 105u, "hc W8 qwen4exp r=32 T=64", true},
+        {4, 2048, 32, 128, 106u, "hc W8 qwen4exp r=32 T=128", true},
+        {4, 2048, 32, 256, 107u, "hc W8 qwen4exp r=32 T=256", true},
+        {4, 2048, 32, 513, 108u, "hc W8 qwen4exp r=32 T=513", true},
+        {4, 2048, 32, 577, 112u, "hc W8 qwen4exp r=32 T=577", true},
+        {2, 1024, 32, 560, 113u, "hc W8 non-4s r=32 T=560", true},
+        {4, 2048, 256, 1, 114u, "hc W8 qwen4-35b r=256 T=1", true},
+        {4, 2048, 256, 8, 115u, "hc W8 qwen4-35b r=256 T=8", true},
+        {4, 2048, 256, 64, 116u, "hc W8 qwen4-35b r=256 T=64", true},
+        {4, 2048, 256, 128, 117u, "hc W8 qwen4-35b r=256 T=128", true},
+        {4, 2048, 256, 256, 118u, "hc W8 qwen4-35b r=256 T=256", true},
+        {4, 2048, 256, 513, 119u, "hc W8 qwen4-35b r=256 T=513", true},
         {2, 1032, 64, 5, 73u, "hc W8 two streams, ragged hidden", true},
         {8, 512, 64, 2, 79u, "hc W8 maximum streams", true},
         {1, 256, 8, 3, 83u, "hc W8 one stream, low rank 8", true},
     };
     for (const Case& item : cases) { failures += run_case(item); }
+    failures += run_combine_and_mix_case(4, 2048, 320, 1, 96u, "hc W8 combine_and_mix T=1");
+    failures += run_combine_and_mix_case(4, 2048, 320, 3, 97u, "hc W8 combine_and_mix T=3");
+    failures += run_combine_and_mix_case(4, 2048, 320, 8, 98u, "hc W8 combine_and_mix T=8");
+    failures += run_combine_and_mix_case(4, 2048, 32, 1, 109u, "hc W8 qwen4exp combine T=1");
+    failures += run_combine_and_mix_case(4, 2048, 32, 8, 110u, "hc W8 qwen4exp combine T=8");
+    failures += run_combine_and_mix_case(4, 2048, 32, 128, 111u, "hc W8 qwen4exp combine T=128");
+    failures += run_combine_and_mix_case(4, 2048, 256, 1, 120u, "hc W8 qwen4-35b combine T=1");
+    failures += run_combine_and_mix_case(4, 2048, 256, 8, 121u, "hc W8 qwen4-35b combine T=8");
+    failures += run_combine_and_mix_case(4, 2048, 256, 128, 122u, "hc W8 qwen4-35b combine T=128");
+    failures += run_combine_and_mix_case(4, 2048, 256, 1, 123u, "hc W8 qwen4-35b chained4 T=1", 4);
+    failures += run_combine_and_mix_case(4, 2048, 256, 8, 124u, "hc W8 qwen4-35b chained4 T=8", 4);
+    failures += run_combine_and_mix_case(4, 2048, 256, 38, 125u, "hc W8 qwen4-35b chained4 T=38", 4);
+    failures += run_combine_and_mix_case(4, 2048, 256, 128, 126u, "hc W8 qwen4-35b chained4 T=128", 4);
     if (failures != 0) {
         std::cerr << failures << " hyper_connection check(s) failed\n";
         return 1;

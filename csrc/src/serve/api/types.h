@@ -148,6 +148,10 @@ inline constexpr std::uint32_t kSpeculateAtAnyWidth = 0xFFFFFFFFu;
 /// then: the round where the head pays, and the only width at which two verifying flights can
 /// never be in flight together on a pipeline.
 inline constexpr std::uint32_t kDefaultSpeculationLanes = 1;
+/// Default max speculative lanes for non-DSpark DFlash (Qwen4Exp) when `--spec-max-lanes`
+/// is omitted: covers concurrent decode widths up to 32 while capping DFlash graph/workspace
+/// allocation at 32 * 8 = 256 tokens.
+inline constexpr std::uint32_t kDefaultDFlashSpeculationLanes = 32;
 /// The default for a GPU of compute capability `sm`. On a DGX Spark (GB10, sm_121) decode is
 /// bound by its 222 GiB/s of shared memory well past sixteen lanes, so a verify column costs
 /// little and the head pays at every width. Measured there on real text (distinct passages,
@@ -353,6 +357,10 @@ struct EngineOptions {
     // and comes back with a host-to-device copy; 0 keeps nothing on the host. Unset keeps the
     // 512 MiB archive of conversations whose lane another request took.
     std::optional<std::size_t> prefix_cache_host_bytes;
+    // --prefix-cache-disk-gb / --prefix-cache-disk-dir: NVMe L3 file KV-tier budget and backing
+    // directory for FileKvStore spillover/hydration behind HostKvPool. Unset/0 disables disk tier.
+    std::optional<std::size_t> prefix_cache_disk_bytes;
+    std::string prefix_cache_disk_dir;
     SpeculativeOptions speculative;
     // --media-cache-mib. 0: do not retain prepared images for reuse. The serve flag
     // defaults to 0; kDefaultMediaCacheBytes is only the frontend helper default.

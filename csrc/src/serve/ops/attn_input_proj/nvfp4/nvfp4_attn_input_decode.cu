@@ -39,6 +39,8 @@ struct Nvfp4AttentionInputOutput {
     }
 };
 
+using Nvfp4AttnInput4expGeometry = Nvfp4GemvGeometry<13312, 2560>;
+
 } // namespace
 
 template <class Geometry, std::int32_t kQueryRows, std::int32_t kKeyRows>
@@ -69,6 +71,12 @@ void nvfp4_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tenso
     if (resolve_nvfp4_gemv_only_problem(weight.n, weight.k) ==
         Nvfp4GemvOnlyProblem::AttnInput2560) {
         launch<Nvfp4AttnInput2560Geometry, 4096, 1024>(x, weight, q, gate, k, v, stream);
+        return;
+    }
+    if (weight.n == Nvfp4AttnInput4expGeometry::kOutputRows &&
+        weight.k == Nvfp4AttnInput4expGeometry::kInputRows && q.ne[0] == 6144 && k.ne[0] == 512 &&
+        gate.ne[0] == 6144 && v.ne[0] == 512) {
+        launch<Nvfp4AttnInput4expGeometry, 6144, 512>(x, weight, q, gate, k, v, stream);
         return;
     }
     launch<Nvfp4AttnInputGeometry, 6144, 1024>(x, weight, q, gate, k, v, stream);

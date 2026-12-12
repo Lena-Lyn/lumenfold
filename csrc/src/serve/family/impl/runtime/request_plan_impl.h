@@ -525,34 +525,15 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
     auto resident = plan_request_for_sequence(lane, sequences[lane], prompt, base_plan);
     if (base_plan.impl_->target_only) return resident;
     if (base_plan.impl_->allow_prefix_reuse && prompt.identity.reusable) {
-        if (host_tier) { drain_host_losses(); }
-        auto saved = archived_prefixes.match(prompt.token_ids, [&](const ArchivedSequence& value) {
-            return plan_request_for_sequence(lane, value.state, prompt, base_plan, true)
-                .summary().reusable_prompt_tokens;
-        }, speculative_backend == SpeculativeBackend::None &&
-           decoder->linear_attention.layer_count() == 0 && decoder->ple.empty() &&
-           !window_paging()); // a saved window exists at its frontiers only
-        // A host-tier snapshot is usable only while the pool still holds every object of it (another
-        // replica may have needed the room) and they are complete; the plan keeps them until done.
-        std::shared_ptr<family::detail::HostKvPool::Lease> host_lease;
-        if (saved && saved->tier) {
-            host_lease = lease_host_snapshot(*saved);
-            if (!host_lease) { saved.reset(); }
+        if (host_tier) {
+            poll_host_copies();
+            drain_host_losses();
         }
-        if (saved) {
-            auto cached = plan_request_for_sequence(lane, saved->state, prompt, base_plan, true);
-            if (saved && cached.summary().reusable_prompt_tokens > resident.summary().reusable_prompt_tokens) {
-                cached.impl_->summary.host_restore = static_cast<bool>(saved->tier);
-                cached.impl_->archived = std::move(saved);
-                cached.impl_->host_lease = std::move(host_lease);
-                resident = std::move(cached);
-            }
-        }
+        std::optional<RequestPlan> shared_plan;
         const auto& hashes = base_plan.impl_->page_hashes;
         if (hashes && !shared_prefixes.empty()) {
             if (auto entry = find_shared_prefix(prompt, *hashes, base_plan.impl_->lora_slot);
-                entry && entry->tokens > resident.summary().reusable_prompt_tokens &&
-                (!window_paging() || entry->window)) {
+                entry && (!window_paging() || entry->window)) {
                 auto shared = plan_request_for_sequence(lane, entry->state, prompt, base_plan, true);
                 if (shared.impl_->reuse == ReusePath::AppendAtFrontier &&
                     shared.impl_->reuse_base == entry->tokens) {
@@ -565,9 +546,49 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
                             (entry->tokens - 1) / static_cast<std::uint32_t>(kPagedKVPageSize);
                     }
                     shared.impl_->shared_prefix = std::move(entry);
-                    return shared;
+                    shared_plan.emplace(std::move(shared));
                 }
             }
+        }
+        const std::uint32_t resident_reuse = resident.summary().reusable_prompt_tokens;
+        const std::uint32_t shared_reuse =
+            shared_plan ? shared_plan->summary().reusable_prompt_tokens : 0U;
+        const std::uint32_t best_gpu_reuse = std::max(resident_reuse, shared_reuse);
+
+        auto saved = archived_prefixes.match(prompt.token_ids, [&](const ArchivedSequence& value) {
+            return plan_request_for_sequence(lane, value.state, prompt, base_plan, true)
+                .summary().reusable_prompt_tokens;
+        }, speculative_backend == SpeculativeBackend::None &&
+           decoder->linear_attention.layer_count() == 0 && decoder->ple.empty() &&
+           !window_paging()); // a saved window exists at its frontiers only
+        if (saved) {
+            auto cached = plan_request_for_sequence(lane, saved->state, prompt, base_plan, true);
+            const std::uint32_t cached_reuse = cached.summary().reusable_prompt_tokens;
+            // Zero-copy GPU prefix (`resident` or `shared_plan`) strictly wins ties against
+            // an archived host/disk restore (`cached`), avoiding unneeded H2D/disk traffic.
+            if (cached_reuse > best_gpu_reuse) {
+                const bool defer_host_lease =
+                    saved->tier && host_tier_state && host_tier_state->disk_store != nullptr;
+                std::shared_ptr<family::detail::HostKvPool::Lease> host_lease;
+                bool snapshot_ok = true;
+                if (saved->tier) {
+                    if (defer_host_lease) {
+                        snapshot_ok = has_host_snapshot(*saved);
+                    } else {
+                        host_lease  = lease_host_snapshot(*saved);
+                        snapshot_ok = static_cast<bool>(host_lease);
+                    }
+                }
+                if (snapshot_ok) {
+                    cached.impl_->summary.host_restore = static_cast<bool>(saved->tier);
+                    cached.impl_->archived             = std::move(saved);
+                    cached.impl_->host_lease           = std::move(host_lease);
+                    return cached;
+                }
+            }
+        }
+        if (shared_plan && shared_reuse > resident_reuse) {
+            return std::move(*shared_plan);
         }
     }
     return resident;
@@ -708,7 +729,7 @@ RequestPlan ProgramImplCore::plan_request_for_sequence(std::uint32_t lane,
                                             append_frontier, base.lora_slot, lora_generation)) {
             plan->reuse      = ReusePath::AppendAtFrontier;
             plan->reuse_base = append_frontier;
-        } else if ((!archived || decoder->can_acquire_checkpoint(lane)) &&
+        } else if ((!archived || can_acquire_rewrite_checkpoint(lane)) &&
                    sequence.rewrite_checkpoint.valid && sequence.rewrite_checkpoint.frontier != 0 &&
                    sequence.rewrite_checkpoint.frontier <= prompt.token_ids.size() &&
                    family::detail::prefix_matches(prompt, sequence.ledger,
@@ -787,7 +808,7 @@ RequestPlan ProgramImplCore::plan_request_for_sequence(std::uint32_t lane,
     const std::optional<RewriteCheckpointSpec>& desired =
         base.allow_prefix_reuse ? base.rewrite_checkpoint : kNoCheckpoint;
     const bool existing_checkpoint_matches =
-        (!archived || decoder->can_acquire_checkpoint(lane)) &&
+        (!archived || can_acquire_rewrite_checkpoint(lane)) &&
         desired && plan->reuse != ReusePath::FullReset && sequence.rewrite_checkpoint.valid &&
         sequence.rewrite_checkpoint.frontier == desired->frontier &&
         family::detail::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,

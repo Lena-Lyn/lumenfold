@@ -1,11 +1,13 @@
-// File KV-tier back end (api/kv_tier.h). One directory holds the objects: a
-// chunk or a boundary is one file. put and get return before the bytes move;
-// poll reports the ticket. A small caller-owned staging buffer is the copy
-// source and destination -- this store does not allocate a pinned pool.
+// File KV-tier back end (api/kv_tier.h). One directory holds the objects: each
+// chunk or boundary is one 4 KiB-aligned file using O_DIRECT parallel I/O
+// (falling back to buffered pread/pwrite when O_DIRECT is unsupported), verified
+// with xxHash64 integrity checksums and bounded by an LRU disk budget.
 #pragma once
 
 #include "api/kv_tier.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -13,13 +15,18 @@ namespace sinfer::family::detail {
 
 class FileKvStore final : public kvtier::Backend {
 public:
-    explicit FileKvStore(std::string root);
+    explicit FileKvStore(std::string root, std::size_t budget_bytes = 0, std::size_t io_threads = 0);
     ~FileKvStore() override;
 
     FileKvStore(const FileKvStore&)            = delete;
     FileKvStore& operator=(const FileKvStore&) = delete;
 
     [[nodiscard]] const std::string& root() const noexcept { return root_; }
+    void set_budget_bytes(std::size_t budget_bytes);
+    [[nodiscard]] std::size_t budget_bytes() const noexcept;
+    [[nodiscard]] std::size_t used_bytes() const noexcept;
+    [[nodiscard]] std::size_t entry_count() const noexcept;
+    [[nodiscard]] bool direct_io() const noexcept;
 
     /// Deletes `path` and everything under it. Missing paths are not an error.
     static void remove_tree(const std::string& path) noexcept;
@@ -36,9 +43,9 @@ public:
     void set_listener(kvtier::Listener listener) override;
 
 private:
-    struct Worker;
+    struct Impl;
     std::string root_;
-    std::unique_ptr<Worker> worker_;
+    std::unique_ptr<Impl> impl_;
 };
 
 /// The file store as the C table an external back end exports (`sinfer_kvtier_v1`).

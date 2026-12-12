@@ -55,7 +55,10 @@ constexpr int kTuningVersion = 1;
 bool fused_finalize() {
     static const bool value = [] {
         const char* raw = std::getenv("LUMENFOLD_MOE_TRTLLM_FUSED_FINALIZE");
-        return raw != nullptr && std::string(raw) == "1";
+        if (raw == nullptr) {
+            raw = std::getenv("LUMENFOLD_TRTLLM_MOE_FUSED_FINALIZE");
+        }
+        return raw == nullptr || std::string(raw) != "0";
     }();
     return value;
 }
@@ -729,14 +732,17 @@ void prepare(const Geometry& geometry, const Nvfp4RoutedExperts& sample, std::in
     store_cache(geometry);
 }
 
-void run(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
-         const std::int32_t* ids, const float* final_scales, const Nvfp4RoutedExperts& experts,
-         void* workspace, std::size_t workspace_capacity, float* routed_sum, cudaStream_t stream) {
+namespace {
+
+void run_impl(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
+              const std::int32_t* ids, const float* final_scales, const Nvfp4RoutedExperts& experts,
+              void* workspace, std::size_t workspace_capacity, __nv_bfloat16* direct_output,
+              float* routed_sum, cudaStream_t stream) {
     require_geometry(geometry);
     const std::int32_t bucket = bucket_of(tokens);
     State& s                  = state(geometry);
 
-    __nv_bfloat16* output = nullptr;
+    __nv_bfloat16* output = direct_output;
     {
         std::lock_guard<std::mutex> guard(s.mutex);
         if (!s.cache_loaded) { load_cache(geometry); }
@@ -773,13 +779,37 @@ void run(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
             throw std::invalid_argument("trtllm_moe: insufficient workspace");
         }
 
-        auto* base            = static_cast<char*>(workspace);
-        output                = reinterpret_cast<__nv_bfloat16*>(base + layout.output_offset);
+        auto* base = static_cast<char*>(workspace);
+        if (output == nullptr) {
+            output = reinterpret_cast<__nv_bfloat16*>(base + layout.output_offset);
+        }
         auto* permutation_map = reinterpret_cast<std::int32_t*>(base + layout.map_offset);
         launch(geometry, x, tokens, ids, final_scales, experts, base + layout.runner_offset,
                layout.runner_bytes, output, permutation_map, /*verify_workspace=*/false, stream);
     }
-    widen(output, routed_sum, static_cast<std::int64_t>(tokens) * geometry.hidden, stream);
+    if (routed_sum != nullptr) {
+        widen(output, routed_sum, static_cast<std::int64_t>(tokens) * geometry.hidden, stream);
+    }
+}
+
+} // namespace
+
+void run(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
+         const std::int32_t* ids, const float* final_scales, const Nvfp4RoutedExperts& experts,
+         void* workspace, std::size_t workspace_capacity, float* routed_sum, cudaStream_t stream) {
+    run_impl(geometry, x, tokens, ids, final_scales, experts, workspace, workspace_capacity,
+             nullptr, routed_sum, stream);
+}
+
+void run_bf16(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
+              const std::int32_t* ids, const float* final_scales, const Nvfp4RoutedExperts& experts,
+              void* workspace, std::size_t workspace_capacity, __nv_bfloat16* routed_output,
+              cudaStream_t stream) {
+    if (routed_output == nullptr) {
+        throw std::invalid_argument("trtllm_moe: routed_output must not be null");
+    }
+    run_impl(geometry, x, tokens, ids, final_scales, experts, workspace, workspace_capacity,
+             routed_output, nullptr, stream);
 }
 
 } // namespace sinfer::ops::detail::trtllm_moe

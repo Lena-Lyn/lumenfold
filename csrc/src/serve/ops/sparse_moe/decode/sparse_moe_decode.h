@@ -4,6 +4,7 @@
 #include "core/tensor.h"
 #include "api/ops/sparse_moe.h"
 #include "ops/sparse_moe/shared.h"
+#include "ops/sparse_moe/tma_w4a16/tma_w4a16_moe.h"
 #include "api/ops/lora.h"
 
 #include <cuda_runtime.h>
@@ -104,7 +105,9 @@ bool sparse_moe_decode_launch_expert_major(const SparseMoeGeometry& geometry, co
                                            const float* token_alpha, const float* shared_scale,
                                            float* token_activations, int* groups,
                                            std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
-                                           cudaStream_t stream);
+                                           cudaStream_t stream,
+                                           SparseMoeEpilogue epilogue = SparseMoeEpilogue::AddResidual,
+                                           const SparseMoeSharedJoin* shared_join = nullptr);
 void sparse_moe_decode_launch_d3_small_t(const SparseMoeGeometry& geometry, const Tensor& x,
                                          const PreparedSparseMoeWeights& weights, const int* token_ids,
                                          float* token_activations, std::int32_t tokens,
@@ -116,11 +119,14 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeGeometry& geometry,
                                          const float* shared_scale, const float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                                          cudaStream_t stream,
-                                         const int* adaptive_route_jobs = nullptr);
+                                         const int* adaptive_route_jobs = nullptr,
+                                         SparseMoeEpilogue epilogue = SparseMoeEpilogue::AddResidual);
 void sparse_moe_decode_launch(const SparseMoeGeometry& geometry, const Tensor& x,
                               const Tensor& router_x, const PreparedSparseMoeWeights& weights,
                               Tensor& destination, const SparseMoeDecodeWorkspace& workspace,
                               cudaStream_t stream, const SparseMoeRoundHook* hook = nullptr,
-                              const LoraBank* adapters = nullptr, const std::int32_t* adapter_slot = nullptr);
+                              const LoraBank* adapters = nullptr, const std::int32_t* adapter_slot = nullptr,
+                              SparseMoeEpilogue epilogue = SparseMoeEpilogue::AddResidual,
+                              const SparseMoeSharedJoin* shared_join = nullptr);
 
 } // namespace sinfer::ops::detail

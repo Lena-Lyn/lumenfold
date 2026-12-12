@@ -1,4 +1,7 @@
 #include <api/family/decoder_state.h>
+#include "api/ops/qsa_indexer.h"
+#include "core/device.h"
+#include "core/device_memory_error.h"
 #include "core/elastic_kv_region.h"
 
 #include <cstdio>
@@ -28,7 +31,8 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
                               DType indexer_dtype = DType::BF16,
                               std::optional<KvLayerRange> owned_layers = std::nullopt,
                               const std::vector<std::int32_t>& layer_windows = {},
-                              KvWindowClassSize window_class = {}) {
+                              KvWindowClassSize window_class = {},
+                              std::int32_t qsa_tail_head_dim = 0) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0) {
@@ -161,8 +165,19 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         pool_spec.window_floor_pages    = window_class.transient_pages;
         pool_spec.window_lane_charge    = window_class.lane_charge;
     }
+    const auto pool_layout = plan_paged_kv_pool(builder, pool_spec);
+    std::vector<TensorRegion> indexer_tails;
+    if (qsa_tail_head_dim > 0) {
+        const std::int32_t row_elems = ops::qsa_indexer_tail_row_bf16_elems(qsa_tail_head_dim);
+        indexer_tails.reserve(owned.last - owned.first);
+        for (std::uint32_t layer = owned.first; layer < owned.last; ++layer) {
+            indexer_tails.push_back(builder.add_tensor(
+                DType::BF16, {row_elems, ops::kQsaIndexerTailRingTokens, table_rows}, 256,
+                "QSA indexer tail"));
+        }
+    }
     return PagedKVCacheLayout{
-        .pool        = plan_paged_kv_pool(builder, pool_spec),
+        .pool        = pool_layout,
         .first_layer = owned.first,
         .layers      = owned.last - owned.first,
         .max_context = capacity,
@@ -170,7 +185,9 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         .head_dim    = head_dim,
         .dtype        = dtype,
         .quant_group  = quant_group,
-        .indexer_head_dim = indexer_head_dim,
+        .indexer_head_dim  = indexer_head_dim,
+        .qsa_tail_head_dim = qsa_tail_head_dim,
+        .indexer_tails     = std::move(indexer_tails),
         .layer_dtypes = {layer_dtypes.begin() + owned.first, layer_dtypes.begin() + owned.last},
         .layer_kv_heads = second_geometry ? std::vector<std::int32_t>{
                                               layer_kv_heads.begin() + owned.first,
@@ -195,11 +212,16 @@ public:
         LinearAttentionStatePool linear;
         NgramPleStatePool ple;
         std::unique_ptr<CyclicKVCache> dflash;
+        std::vector<Tensor> indexer_tails;
 
         Slot(std::uint32_t page_id, DeviceSpan backing, const DecoderCheckpointLayout& layout)
             : page(page_id), linear(backing, layout.linear_attention) {
             if (layout.ple) { ple = NgramPleStatePool(backing, *layout.ple); }
             if (layout.dflash) { dflash = std::make_unique<CyclicKVCache>(backing, *layout.dflash); }
+            indexer_tails.reserve(layout.qsa_indexer_tails.size());
+            for (const TensorRegion& r : layout.qsa_indexer_tails) {
+                indexer_tails.push_back(r.bind(backing));
+            }
         }
     };
 
@@ -236,7 +258,7 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
                                 spec.text_physical_page_cap, spec.elastic_kv_overcommit,
                                 spec.global_kv_heads, spec.global_attention_head_dim,
                                 spec.global_geometry_layers, spec.indexer_dtype, spec.text_kv_layers,
-                                spec.layer_windows, spec.window_class);
+                                spec.layer_windows, spec.window_class, spec.qsa_tail_head_dim);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_heads,
                                    spec.attention_head_dim, spec.kv_dtype, spec.kv_quant_group,
@@ -257,7 +279,12 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout,
       kv_heads_(layout.kv_heads), head_dim_(layout.head_dim), dtype_(layout.dtype),
       quant_group_(layout.quant_group), indexer_head_dim_(layout.indexer_head_dim),
       layer_dtypes_(layout.layer_dtypes), layer_kv_heads_(layout.layer_kv_heads),
-      layer_head_dim_(layout.layer_head_dim), layer_windows_(layout.layer_windows) {}
+      layer_head_dim_(layout.layer_head_dim), layer_windows_(layout.layer_windows) {
+    indexer_tails_.reserve(layout.indexer_tails.size());
+    for (const TensorRegion& region : layout.indexer_tails) {
+        indexer_tails_.push_back(region.bind(backing));
+    }
+}
 
 PagedKVCacheView::PagedKVCacheView(const PagedKVCache& cache, Tensor block_table,
                                    Tensor window_block_table) noexcept
@@ -301,6 +328,9 @@ PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer, Tensor block_tabl
         .k_scale_pages = scaled ? pool_.plane(base + 2) : Tensor(),
         .v_scale_pages = scaled ? pool_.plane(base + 3) : Tensor(),
         .indexer_pages = indexer_head_dim_ > 0 ? pool_.plane(base + (scaled ? 4ULL : 2ULL)) : Tensor(),
+        .indexer_tail  = (layer < indexer_tails_.size() && indexer_tails_[layer].ne[2] == 1)
+                             ? indexer_tails_[layer]
+                             : Tensor(),
         .block_table   = block_table,
         .head_dim      = layer_head_dim(layer),
         .num_kv_heads  = layer_kv_heads(layer),
@@ -328,12 +358,24 @@ PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer) const 
         .k_scale_pages = scaled ? pool_.plane(base + 2) : Tensor(),
         .v_scale_pages = scaled ? pool_.plane(base + 3) : Tensor(),
         .indexer_pages = indexer_head_dim_ > 0 ? pool_.plane(base + (scaled ? 4ULL : 2ULL)) : Tensor(),
+        .indexer_tail  = layer < indexer_tails_.size() ? indexer_tails_[layer] : Tensor(),
         .block_tables  = windowed ? pool_.window_block_tables() : pool_.block_tables(),
         .head_dim      = layer_head_dim(layer),
         .num_kv_heads  = layer_kv_heads(layer),
         .dtype         = layer_dtype(layer),
         .quant_group   = quant_group_,
     };
+}
+
+Tensor PagedKVCache::indexer_tail_slot(std::uint32_t layer, std::int32_t slot) const {
+    if (layer >= indexer_tails_.size()) {
+        throw std::out_of_range("QSA indexer tail layer is out of range");
+    }
+    const Tensor& tail = indexer_tails_[layer];
+    if (slot < 0 || slot >= tail.ne[2]) {
+        throw std::out_of_range("QSA indexer tail slot is out of range");
+    }
+    return tail.slice(2, slot, 1);
 }
 
 std::size_t DecoderStateLayout::kv_payload_bytes() const noexcept {
@@ -377,16 +419,21 @@ bool DecoderState::try_acquire_checkpoint(std::uint32_t lane) {
     if (store.slots[lane]) { return true; }
     if (store.free.empty()) { return false; }
     const auto page = store.free.back();
-    DeviceSpan backing{};
-    if (store.region) {
-        store.region->acquire_page(static_cast<std::int32_t>(page));
-        store.peak_bytes = std::max(store.peak_bytes, store.region->mapped_bytes());
-        backing = {static_cast<std::byte*>(store.region->base()) + page * store.layout.slot_bytes,
-                   store.layout.slot_bytes};
-    }
+    DeviceSpan backing;
     try {
+        if (store.region) {
+            store.region->acquire_page(static_cast<std::int32_t>(page));
+            store.peak_bytes = std::max(store.peak_bytes, store.region->mapped_bytes());
+            backing = {static_cast<std::byte*>(store.region->base()) + page * store.layout.slot_bytes,
+                       store.layout.slot_bytes};
+        }
         store.slots[lane] = std::make_unique<DecoderCheckpointStore::Slot>(page, backing, store.layout);
+    } catch (const DeviceOutOfMemory&) {
+        store.slots[lane].reset();
+        if (store.region) { store.region->release_page(static_cast<std::int32_t>(page)); }
+        return false;
     } catch (...) {
+        store.slots[lane].reset();
         if (store.region) { store.region->release_page(static_cast<std::int32_t>(page)); }
         throw;
     }
@@ -425,6 +472,13 @@ CyclicKVCache& DecoderState::checkpoint_dflash(std::uint32_t lane) {
     return *checkpoints_->slots[lane]->dflash;
 }
 
+Tensor DecoderState::checkpoint_indexer_tail(std::uint32_t lane, std::uint32_t layer) const {
+    if (!has_checkpoint(lane) || layer >= checkpoints_->slots[lane]->indexer_tails.size()) {
+        throw std::logic_error("QSA indexer tail checkpoint is not allocated");
+    }
+    return checkpoints_->slots[lane]->indexer_tails[layer];
+}
+
 std::size_t DecoderState::checkpoint_mapped_bytes() const noexcept {
     return checkpoints_ && checkpoints_->region ? checkpoints_->region->mapped_bytes() : 0;
 }
@@ -457,6 +511,26 @@ void DecoderState::copy_state_slot(std::int32_t src, std::int32_t dst, cudaStrea
     if (trace) { std::fprintf(stderr, "round-trace: copy_state_slot %d -> %d\n", src, dst); }
     linear_attention.copy_slot(src, dst, stream);
     if (!ple.empty()) { ple.copy_slot(src, dst, stream); }
+    const std::uint32_t qsa_layers = text_kv.qsa_tail_layers();
+    if (qsa_layers > 0 && src != dst) {
+        const std::int32_t live_rows = text_kv.qsa_tail_slots();
+        const auto slot_tensor = [&](std::int32_t slot, std::uint32_t layer) -> Tensor {
+            if (slot >= 0 && slot < live_rows) { return text_kv.indexer_tail_slot(layer, slot); }
+            if (slot > live_rows) {
+                return checkpoint_indexer_tail(static_cast<std::uint32_t>(slot - (live_rows + 1)),
+                                               layer);
+            }
+            return {};
+        };
+        for (std::uint32_t layer = 0; layer < qsa_layers; ++layer) {
+            const Tensor src_t = slot_tensor(src, layer);
+            const Tensor dst_t = slot_tensor(dst, layer);
+            if (src_t.data != nullptr && dst_t.data != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(dst_t.data, src_t.data, dst_t.bytes(),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+    }
 }
 
 void DecoderState::reset_state_slot(std::int32_t slot, cudaStream_t stream) {
@@ -464,6 +538,22 @@ void DecoderState::reset_state_slot(std::int32_t slot, cudaStream_t stream) {
     if (trace) { std::fprintf(stderr, "round-trace: reset_state_slot %d\n", slot); }
     linear_attention.zero_slot(slot, stream);
     if (!ple.empty()) { ple.reset_slot(slot, stream); }
+    const std::uint32_t qsa_layers = text_kv.qsa_tail_layers();
+    if (qsa_layers > 0) {
+        const std::int32_t live_rows = text_kv.qsa_tail_slots();
+        if (slot >= 0 && slot < live_rows) {
+            for (std::uint32_t layer = 0; layer < qsa_layers; ++layer) {
+                const Tensor t = text_kv.indexer_tail_slot(layer, slot);
+                CUDA_CHECK(cudaMemsetAsync(t.data, 0, t.bytes(), stream));
+            }
+        } else if (slot > live_rows) {
+            const auto lane = static_cast<std::uint32_t>(slot - (live_rows + 1));
+            for (std::uint32_t layer = 0; layer < qsa_layers; ++layer) {
+                const Tensor t = checkpoint_indexer_tail(lane, layer);
+                CUDA_CHECK(cudaMemsetAsync(t.data, 0, t.bytes(), stream));
+            }
+        }
+    }
 }
 
 PagedKVCache* DecoderState::mtp_cache() noexcept { return mtp_kv ? &*mtp_kv : nullptr; }

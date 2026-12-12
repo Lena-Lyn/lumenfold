@@ -563,6 +563,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/linear_attention/gated_delta_net/gated_delta_net.cpp
   ${SERVE_ROOT}/ops/linear_attention/gated_delta_net/replay.cpp
   ${SERVE_ROOT}/ops/linear_attention/gated_delta_net/recurrent.cu
+  ${SERVE_ROOT}/ops/linear_attention/gated_delta_net/mid_chain.cu
   ${SERVE_ROOT}/ops/linear_attention/kimi_delta_net/kimi_delta_net.cpp
   ${SERVE_ROOT}/ops/linear_attention/kimi_delta_net/recurrent.cu
   ${SERVE_ROOT}/ops/linear_attention/gated_delta_net/chunked/launch.cu
@@ -729,6 +730,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/sparse_moe/prefill/sparse_moe_prefill_plan.cpp
   ${SERVE_ROOT}/ops/sparse_moe/small_t/sparse_moe_small_t_kernels.cu
   ${SERVE_ROOT}/ops/sparse_moe/small_t/sparse_moe_small_t_plan.cpp
+  ${SERVE_ROOT}/ops/sparse_moe/tma_w4a16/tma_w4a16_moe.cu
   # Inkling-2-Mini's mixture (api/ops/inkling_moe.h).
   ${SERVE_ROOT}/ops/sparse_moe/inkling/inkling_moe_kernels.cu
   ${SERVE_ROOT}/ops/sparse_moe/inkling/inkling_nvfp4_gemm.cu

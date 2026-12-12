@@ -627,6 +627,54 @@ int main() {
     failures += check(serve_usage_text("sinfer-serve").find("--decision-attempts") != std::string::npos,
                       "serve help omits --decision-attempts");
 
+    // --prefix-cache-disk-gb / --prefix-cache-disk-dir: disk KV cache tier budget & directory.
+    failures += check(!defaults.prefix_cache_disk_bytes.has_value() && defaults.prefix_cache_disk_dir.empty(),
+                      "disk prefix cache should default to unset and empty dir");
+    {
+        const auto disk = parse({"sinfer-serve", "model.sinfer", "--prefix-cache-disk-gb", "64",
+                                 "--prefix-cache-disk-dir", "/tmp/lumenfold-kv-disk"});
+        failures += check(disk.prefix_cache_disk_bytes == (std::size_t{64} << 30) &&
+                              disk.prefix_cache_disk_dir == "/tmp/lumenfold-kv-disk",
+                          "disk prefix cache options were not parsed");
+        const auto frac_disk = parse({"sinfer-serve", "model.sinfer", "--prefix-cache-disk-gb", "1.5"});
+        failures += check(frac_disk.prefix_cache_disk_bytes ==
+                              static_cast<std::size_t>(1.5 * static_cast<double>(1ULL << 30)),
+                          "--prefix-cache-disk-gb 1.5 fractional GiB failed");
+        const auto max_disk = parse({"sinfer-serve", "model.sinfer", "--prefix-cache-disk-gb", "16384"});
+        failures += check(max_disk.prefix_cache_disk_bytes == (std::size_t{16384} << 30),
+                          "--prefix-cache-disk-gb 16384 upper bound failed");
+        const auto zero_disk = parse({"sinfer-serve", "model.sinfer", "--prefix-cache-disk-gb", "0"});
+        failures += check(zero_disk.prefix_cache_disk_bytes == 0ULL,
+                          "--prefix-cache-disk-gb 0 was rejected");
+        for (const char* bad : {"-1", "16385", "abc", "1.5x", ""}) {
+            bool rejected = false;
+            try { (void)parse({"sinfer-serve", "model.sinfer", "--prefix-cache-disk-gb", bad}); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "invalid --prefix-cache-disk-gb was accepted");
+        }
+        bool empty_dir_rejected = false;
+        try { (void)parse({"sinfer-serve", "model.sinfer", "--prefix-cache-disk-dir", ""}); }
+        catch (const std::invalid_argument&) { empty_dir_rejected = true; }
+        failures += check(empty_dir_rejected, "empty --prefix-cache-disk-dir was accepted");
+        failures += check(serve_usage_text("sinfer-serve").find("--prefix-cache-disk-gb") !=
+                              std::string::npos &&
+                              serve_usage_text("sinfer-serve").find("--prefix-cache-disk-dir") !=
+                                  std::string::npos,
+                          "serve help omits disk prefix cache options");
+    }
+
+    // --spec-max-lanes: unset=0 (defers to family default 32 for non-DSpark DFlash), explicit N or all.
+    failures += check(defaults.speculative.max_lanes == 0,
+                      "omitting --spec-max-lanes must stay unset (0) in options");
+    failures += check(parse({"sinfer-serve", "model.sinfer", "--spec", "dflash", "--draft-tokens", "7",
+                             "--spec-max-lanes", "32"})
+                              .speculative.max_lanes == 32,
+                      "--spec-max-lanes 32 failed");
+    failures += check(parse({"sinfer-serve", "model.sinfer", "--spec", "dflash", "--draft-tokens", "7",
+                             "--spec-max-lanes", "all"})
+                              .speculative.max_lanes == sinfer::kSpeculateAtAnyWidth,
+                      "--spec-max-lanes all failed");
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

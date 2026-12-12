@@ -1073,6 +1073,12 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t head_dim, std::i
     }
     if (max_width > last) { maximum = std::max(maximum, exact_capacity(max_width)); }
 
+    if (cache_dtype == DType::NVFP4) {
+        maximum = std::max(maximum, detail::gqa_nvfp4_compact_small_t_workspace_bytes(
+                                        head_dim, q_heads, kv_heads, batch_size, min_width,
+                                        max_width, envelope));
+    }
+
     return std::max(maximum, rows_bytes);
 }
 
@@ -1113,7 +1119,7 @@ namespace {
 bool nvfp4_tuned_small_t(std::int32_t head_dim, std::int32_t q_heads, std::int32_t kv_heads,
                          std::int32_t width, std::int32_t batch, GqaExecutionEnvelope envelope,
                          const GqaBlockMask& selection) {
-    if (selection.image_end != 0) { return false; }
+    if (selection.image_end != 0 || selection.uses_compact_ids()) { return false; }
     if (selection.words != nullptr && selection.block != 4) { return false; }
     if (head_dim > 256 || !optimized_decode_shape(head_dim, q_heads, kv_heads, DType::NVFP4)) {
         return false;
@@ -1151,6 +1157,12 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
     require_contiguous_nonnull(v, op, "v");
     if (cache.dtype == DType::NVFP4) {
         detail::gqa_nvfp4_append(k, v, positions, valid_columns, kv_table_rows, cache, stream);
+        if (detail::gqa_nvfp4_compact_small_t_supported(head_dim, q.ne[1], kv_heads, width,
+                                                        selection)) {
+            detail::gqa_nvfp4_compact_small_t(q, positions, valid_columns, kv_table_rows, scale,
+                                              cache, envelope, selection, workspace, out, stream);
+            return;
+        }
         if (!nvfp4_tuned_small_t(head_dim, q.ne[1], kv_heads, width, batch, envelope, selection)) {
             detail::gqa_nvfp4_attend(q, positions, valid_columns, kv_table_rows, scale, cache,
                                      envelope, selection, out, stream);
@@ -1275,6 +1287,7 @@ void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
             .k_scale_pages = cache.k_scale_pages,
             .v_scale_pages = cache.v_scale_pages,
             .indexer_pages = cache.indexer_pages,
+            .indexer_tail  = cache.indexer_tail,
             .block_tables  = cache.block_table,
             .head_dim      = cache.head_dim,
             .num_kv_heads  = cache.num_kv_heads,
@@ -1301,6 +1314,12 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
     const std::int32_t batch = q.ne[3];
     require_registered_shape(q.ne[0], q.ne[1], cache.num_kv_heads, op);
     if (cache.dtype == DType::NVFP4) {
+        if (detail::gqa_nvfp4_compact_small_t_supported(q.ne[0], q.ne[1], cache.num_kv_heads, width,
+                                                        selection)) {
+            detail::gqa_nvfp4_compact_small_t(q, positions, valid_columns, kv_table_rows, scale,
+                                              cache, envelope, selection, workspace, out, stream);
+            return;
+        }
         if (!nvfp4_tuned_small_t(q.ne[0], q.ne[1], cache.num_kv_heads, width, batch, envelope,
                                  selection)) {
             detail::gqa_nvfp4_attend(q, positions, valid_columns, kv_table_rows, scale, cache,
@@ -1398,11 +1417,18 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
     const PagedKVBatchLayerView batch_cache{
         .k_pages = cache.k_pages, .v_pages = cache.v_pages,
         .k_scale_pages = cache.k_scale_pages, .v_scale_pages = cache.v_scale_pages,
-        .indexer_pages = cache.indexer_pages, .block_tables = cache.block_table,
+        .indexer_pages = cache.indexer_pages, .indexer_tail = cache.indexer_tail,
+        .block_tables = cache.block_table,
         .head_dim = cache.head_dim, .num_kv_heads = cache.num_kv_heads,
         .dtype = cache.dtype, .quant_group = cache.quant_group,
     };
     if (cache.dtype == DType::NVFP4) {
+        if (detail::gqa_nvfp4_compact_small_t_supported(q.ne[0], q.ne[1], cache.num_kv_heads,
+                                                        q.ne[2], selection)) {
+            detail::gqa_nvfp4_compact_small_t(q, positions, Tensor{}, Tensor{}, scale, batch_cache,
+                                              envelope, selection, workspace, out, stream);
+            return;
+        }
         if (!nvfp4_tuned_small_t(q.ne[0], q.ne[1], cache.num_kv_heads, q.ne[2], 1, envelope,
                                  selection)) {
             detail::gqa_nvfp4_attend(q, positions, Tensor{}, Tensor{}, scale, batch_cache, envelope,

@@ -238,6 +238,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--enforce-eager] [--no-prefix-reuse] [--batch-invariant] "
            "[--enable-sleep-mode] [--elastic-kv|--no-elastic-kv] [--elastic-kv-overcommit] "
            "[--gpu-memory-limit-mib N] [--prefix-cache-host-gb N] "
+           "[--prefix-cache-disk-gb N] [--prefix-cache-disk-dir DIR] "
            "[--model name=path[,key=value...]] [--model-priority high|normal|low] "
            "[--enable-lora] [--lora-modules name=path,...] [--max-loras N] [--max-lora-rank N] [--max-expert-lora-rank N] "
            "[--capture-routing] "
@@ -300,6 +301,9 @@ std::string serve_usage_text(const char* argv0) {
            "                    has to give back in page-locked host RAM (allocated at startup), and\n"
            "                    resumes them with a host-to-device copy instead of a prefill; 0 keeps\n"
            "                    none. Unset: a 512 MiB archive of conversations another request displaced.\n"
+           "       --prefix-cache-disk-gb N keeps up to N GiB of LRU-managed KV objects on disk\n"
+           "                    (4 KiB-aligned O_DIRECT with xxHash64 checks) behind --prefix-cache-host-gb;\n"
+           "                    --prefix-cache-disk-dir DIR selects its cache directory.\n"
            "       --gpu-memory-limit-mib N caps everything this server holds on each of its GPUs\n"
            "                    (weights, cache, workspaces, CUDA context); auto sizing fits in it\n"
            "       --elastic-kv-overcommit guarantees each model only its\n"
@@ -430,7 +434,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--max-model-len") {
             const std::string text = require_value("--max-model-len");
             // `auto` (and the absence of the flag) means: fit the largest context the device's
-            // free memory allows, up to what the weights were trained for.
+            // free memory allows; when that exceeds kNativeContext and no explicit --rope-scaling
+            // is provided, targets/registry.cpp applies automatic static YaRN scaling.
             options.max_context =
                 text == "auto" ? 0U
                                : static_cast<std::uint32_t>(
@@ -667,6 +672,19 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument(std::string("--prefix-cache-host-gb must be a number of GiB in [0, 16384], got ") + text);
             }
             options.prefix_cache_host_bytes = static_cast<std::size_t>(gib * static_cast<double>(1ULL << 30));
+        } else if (arg == "--prefix-cache-disk-gb") {
+            const char* text = require_value("--prefix-cache-disk-gb");
+            char* end        = nullptr;
+            const double gib = std::strtod(text, &end);
+            if (end == text || *end != '\0' || !(gib >= 0.0) || !(gib <= 16384.0)) {
+                throw std::invalid_argument(std::string("--prefix-cache-disk-gb must be a number of GiB in [0, 16384], got ") + text);
+            }
+            options.prefix_cache_disk_bytes = static_cast<std::size_t>(gib * static_cast<double>(1ULL << 30));
+        } else if (arg == "--prefix-cache-disk-dir") {
+            options.prefix_cache_disk_dir = require_value("--prefix-cache-disk-dir");
+            if (options.prefix_cache_disk_dir.empty()) {
+                throw std::invalid_argument("--prefix-cache-disk-dir must not be empty");
+            }
         } else if (arg == "--enforce-eager") {
             options.use_cuda_graph = false;
         } else if (arg == "--no-prefix-reuse") {

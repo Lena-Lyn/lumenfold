@@ -152,6 +152,10 @@ bool supported_shape(const W8AttnInputProblem& problem) noexcept {
                           problem.parent_rows == 10240 && problem.input_rows == 2560 &&
                           problem.padded_k == 2560;
     if (q4b_qkgv) { return true; }
+    const bool q4exp_qkgv = problem.query_rows == 6144 && problem.kv_rows == 512 &&
+                            problem.parent_rows == 13312 && problem.input_rows == 2560 &&
+                            problem.padded_k == 2560;
+    if (q4exp_qkgv) { return true; }
     if (is_qwen3_ungated_shape(problem)) { return true; }
     if (is_tinyllama_ungated_shape(problem)) { return true; }
     if (is_lfm2_ungated_shape(problem)) { return true; }
@@ -218,7 +222,9 @@ W8AttnInputPlan w8_attn_input_resolve_plan(const W8AttnInputProblem& problem) {
     if (problem.parent_rows == 5120 && problem.input_rows == 2048) {
         return resolve_from(kTarget2BRoutes);
     }
-    if (problem.parent_rows == 10240) { return resolve_from(kTarget4BRoutes); }
+    if (problem.parent_rows == 10240 || problem.parent_rows == 13312) {
+        return resolve_from(kTarget4BRoutes);
+    }
     return resolve_from(kTargetRoutes);
 }
 
@@ -229,7 +235,7 @@ void w8_attn_input_execute_plan(const W8AttnInputPlan& plan, const Tensor& x, co
                                      x.ne[1]};
     const W8AttnInputPlan resolved = w8_attn_input_resolve_plan(problem);
     if (!(problem.parent_rows == 9216 || problem.parent_rows == 5120 ||
-          problem.parent_rows == 10240) ||
+          problem.parent_rows == 10240 || problem.parent_rows == 13312) ||
         (problem.kv_rows != 512 && problem.kv_rows != 1024) ||
         resolved.schedule != plan.schedule) {
         throw std::invalid_argument(

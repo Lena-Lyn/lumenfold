@@ -13,23 +13,33 @@
 namespace sinfer::ops::detail::gated_delta_net {
 namespace {
 
+int g_fused_forced = -1;
+
 // The one-kernel prefill (fused.cuh) walks each value head's prompt in one CTA, so it suits a GPU
 // that one CTA a head at least half fills: on a DGX Spark (48 SMs) it runs 4-5x the three staged
 // kernels for the 35B's 32 value heads and the 27B's 48, whose workspace round trips the Spark's
-// memory cannot hide. On larger GPUs the staged path's chunk-parallel stages are unmeasured
-// against it and stay. LUMENFOLD_GDN_PREFILL=fused or =staged overrides.
+// memory cannot hide. On RTX 5090 (sm_count=170) the chunk-parallel staged pipeline measured 2.5x
+// faster (13.4 vs 33.3 ms/chunk) because 8-stripe fused recomputes KKT/solve_tril/W/U 8x per head.
+// LUMENFOLD_GDN_PREFILL=fused or =staged overrides.
 bool fused_prefill(std::int32_t value_heads) {
-    static const int forced = [] {
+    if (g_fused_forced >= 0) { return g_fused_forced == 1; }
+    static const int env_forced = [] {
         const char* text = std::getenv("LUMENFOLD_GDN_PREFILL");
         if (text == nullptr) { return -1; }
         const std::string_view mode(text);
         return mode == "fused" ? 1 : mode == "staged" ? 0 : -1;
     }();
-    if (forced >= 0) { return forced == 1; }
+    if (env_forced >= 0) { return env_forced == 1; }
     return 2 * value_heads >= current_device_sm_count(170);
 }
 
 } // namespace
+
+void chunked_fused_set_forced(int mode) noexcept { g_fused_forced = mode; }
+
+bool chunked_fused_enabled(std::int32_t value_heads) {
+    return fused_prefill(value_heads);
+}
 
 std::size_t chunked_workspace_bytes(std::int32_t value_heads, std::int32_t tokens) {
     if (tokens <= 0) { return 0; }
@@ -42,7 +52,8 @@ std::size_t chunked_workspace_bytes(std::int32_t value_heads, std::int32_t token
 void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                     const Tensor& beta, float scale, const Tensor& ssm_state_in,
                     Tensor& ssm_state_out, Tensor& out, void* workspace,
-                    std::size_t workspace_bytes, cudaStream_t stream) {
+                    std::size_t workspace_bytes, cudaStream_t stream,
+                    bool normalize_qk) {
     if (fused_prefill(v.ne[1])) {
         chunked::fused_config fused{};
         fused.H_qk         = q.ne[1];
@@ -58,6 +69,7 @@ void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
         fused.out          = static_cast<__nv_bfloat16*>(out.data);
         fused.scale        = scale;
         fused.valid_tokens = out.ne[2];
+        fused.normalize_qk = normalize_qk;
         fused.stream       = stream;
         CUDA_CHECK(chunked::launch_fused(fused));
         return;
@@ -70,8 +82,6 @@ void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
     const Tensor g_cumsum = layout.g_cumsum.bind(backing);
     const Tensor W        = layout.W.bind(backing);
     const Tensor U        = layout.U.bind(backing);
-    const Tensor v_new    = layout.v_new.bind(backing);
-    const Tensor h_chunk  = layout.h_chunk.bind(backing);
 
     chunked::prepare_wy_wu_config prepare{};
     prepare.H_qk         = q.ne[1];
@@ -87,6 +97,9 @@ void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
     prepare.valid_tokens = v.ne[2];
     prepare.stream       = stream;
     CUDA_CHECK(chunked::launch_prepare_wy_wu(prepare));
+
+    const Tensor v_new   = layout.v_new.bind(backing);
+    const Tensor h_chunk = layout.h_chunk.bind(backing);
 
     chunked::state_passing_config state{};
     state.H_qk      = q.ne[1];

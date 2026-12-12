@@ -1,5 +1,8 @@
 #include "api/ops/dflash2.h"
+#include "core/device.h"
+#include "ops/launcher/dflash2.h"
 #include "ops/op_tester.h"
+#include "ops/quantized_weight.h"
 
 #include <algorithm>
 #include <cmath>
@@ -168,6 +171,389 @@ int run_walk(int k, int dims) {
     return failures;
 }
 
+int run_walk_stochastic(int k, int dims) {
+    constexpr int vocab = 64, positions = 3, batch = 2, columns = positions * batch;
+    std::vector<float> predecessor(static_cast<std::size_t>(vocab) * dims, 0.0F);
+    std::vector<float> successor(static_cast<std::size_t>(vocab) * dims, 0.0F);
+    std::vector<float> hidden(static_cast<std::size_t>(dims) * columns, 0.0F);
+    std::vector<float> values(static_cast<std::size_t>(k) * columns);
+    std::vector<int> ids(static_cast<std::size_t>(k) * columns);
+    for (int col = 0; col < columns; ++col) {
+        for (int j = 0; j < k; ++j) {
+            ids[static_cast<std::size_t>(col) * k + j] = (col * 5 + j) % vocab;
+            // Logit gap -0.8 at cooled T_draft = 0.6*0.4 = 0.24 yields exp(-3.33)=0.036;
+            // old top_p=0.95 pruned candidate 1+ to 0.0, whereas untruncated softmax keeps them > 0.
+            values[static_cast<std::size_t>(col) * k + j] = (j == 0) ? 0.0F : (-0.8F - 0.1F * j);
+        }
+    }
+    const std::vector<int> anchors{1, 2};
+    const std::vector<int> frontiers{10, 20};
+    std::vector<ops::SamplingConfig> configs(batch);
+    for (int b = 0; b < batch; ++b) {
+        configs[static_cast<std::size_t>(b)].temperature = 0.6F;
+        configs[static_cast<std::size_t>(b)].top_k       = 20;
+        configs[static_cast<std::size_t>(b)].top_p       = 0.95F;
+        configs[static_cast<std::size_t>(b)].min_p       = 0.05F;
+        configs[static_cast<std::size_t>(b)].seed        = 42U + static_cast<std::uint32_t>(b);
+    }
+    DeviceBuffer anchors_d = to_device(anchors), frontiers_d = to_device(frontiers);
+    DeviceBuffer ids_d = to_device(ids), values_d = to_device(values);
+    DeviceBuffer hidden_d = to_device_bf16(hidden), pred_d = to_device_bf16(predecessor);
+    DeviceBuffer succ_d = to_device_bf16(successor);
+    DeviceBuffer sampling_d(configs.size() * sizeof(ops::SamplingConfig));
+    CUDA_CHECK(cudaMemcpy(sampling_d.p, configs.data(), configs.size() * sizeof(ops::SamplingConfig),
+                          cudaMemcpyHostToDevice));
+    GuardedDeviceBuffer drafts(static_cast<std::size_t>(columns) * sizeof(std::int32_t));
+    GuardedDeviceBuffer dist_ids(static_cast<std::size_t>(k) * columns * sizeof(std::int32_t));
+    GuardedDeviceBuffer dist_probs(static_cast<std::size_t>(k) * columns * sizeof(float));
+    GuardedDeviceBuffer chosen_prob(static_cast<std::size_t>(columns) * sizeof(float));
+
+    Tensor anchors_t(anchors_d.p, DType::I32, {batch});
+    Tensor frontiers_t(frontiers_d.p, DType::I32, {batch});
+    Tensor ids_t(ids_d.p, DType::I32, {k, columns});
+    Tensor values_t(values_d.p, DType::FP32, {k, columns});
+    Tensor hidden_t(hidden_d.p, DType::BF16, {dims, columns});
+    Tensor pred_t(pred_d.p, DType::BF16, {dims, vocab});
+    Tensor succ_t(succ_d.p, DType::BF16, {dims, vocab});
+    Tensor drafts_t(drafts.data(), DType::I32, {columns});
+    Tensor dist_ids_t(dist_ids.data(), DType::I32, {k, positions, batch});
+    Tensor dist_probs_t(dist_probs.data(), DType::FP32, {k, positions, batch});
+    Tensor chosen_prob_t(chosen_prob.data(), DType::FP32, {positions, batch});
+
+    ops::dflash_select_walk(anchors_t, ids_t, values_t, hidden_t, pred_t, succ_t, positions,
+                            drafts_t, nullptr, &frontiers_t,
+                            static_cast<const ops::SamplingConfig*>(sampling_d.p), &dist_ids_t,
+                            &dist_probs_t, &chosen_prob_t);
+    cuda_synchronize();
+
+    int failures = 0;
+    {
+        const auto greedy_drafts = from_device<std::int32_t>(drafts.data(), columns);
+        const auto greedy_dprobs =
+            from_device<float>(dist_probs.data(), static_cast<std::size_t>(k) * columns);
+        const auto greedy_cprob = from_device<float>(chosen_prob.data(), columns);
+        for (int col = 0; col < columns; ++col) {
+            if (greedy_drafts[static_cast<std::size_t>(col)] != ids[static_cast<std::size_t>(col) * k] ||
+                greedy_cprob[static_cast<std::size_t>(col)] != 0.0F) {
+                std::cerr << "run_walk_stochastic default-greedy mismatch col=" << col << '\n';
+                ++failures;
+            }
+            for (int j = 0; j < k; ++j) {
+                if (greedy_dprobs[static_cast<std::size_t>(col) * k + j] != 0.0F) {
+                    std::cerr << "run_walk_stochastic expected zero dist_prob col=" << col << '\n';
+                    ++failures;
+                    break;
+                }
+            }
+        }
+    }
+
+    ops::detail::dflash_select_walk_launch(
+        anchors_t, ids_t, values_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+        &frontiers_t, static_cast<const ops::SamplingConfig*>(sampling_d.p), &dist_ids_t,
+        &dist_probs_t, &chosen_prob_t, 0.4F);
+    cuda_synchronize();
+
+    const auto got_drafts = from_device<std::int32_t>(drafts.data(), columns);
+    const auto got_dids   = from_device<std::int32_t>(dist_ids.data(), static_cast<std::size_t>(k) * columns);
+    const auto got_dprobs = from_device<float>(dist_probs.data(), static_cast<std::size_t>(k) * columns);
+    const auto got_cprob  = from_device<float>(chosen_prob.data(), columns);
+    for (int col = 0; col < columns; ++col) {
+        double sum = 0.0;
+        int nonzero = 0;
+        float match_prob = -1.0F;
+        for (int j = 0; j < k; ++j) {
+            const float p = got_dprobs[static_cast<std::size_t>(col) * k + j];
+            if (!(p >= 0.0F) || !std::isfinite(p)) { ++failures; }
+            sum += p;
+            if (p > 1e-4F) { ++nonzero; }
+            if (got_dids[static_cast<std::size_t>(col) * k + j] == got_drafts[static_cast<std::size_t>(col)]) {
+                match_prob = p;
+            }
+        }
+        if (std::abs(sum - 1.0) > 1e-4 || nonzero < 2 ||
+            std::abs(match_prob - got_cprob[static_cast<std::size_t>(col)]) > 1e-5F) {
+            std::cerr << "run_walk_stochastic col=" << col << " sum=" << sum
+                      << " nonzero=" << nonzero << " match=" << match_prob
+                      << " chosen=" << got_cprob[static_cast<std::size_t>(col)] << '\n';
+            ++failures;
+        }
+    }
+    failures += drafts.verify_guards("walk_stochastic drafts");
+    failures += dist_ids.verify_guards("walk_stochastic dist_ids");
+    failures += dist_probs.verify_guards("walk_stochastic dist_probs");
+    failures += chosen_prob.verify_guards("walk_stochastic chosen_prob");
+    return failures;
+}
+
+int run_fused_topk(int vocab, int n_base, int hidden_dim, int columns, int k, bool use_row_ids,
+                   std::uint32_t seed) {
+    auto w_src = bf16_values(static_cast<std::size_t>(vocab) * hidden_dim, seed, -0.5F, 0.5F);
+    std::vector<std::int32_t> base_ids;
+    std::vector<std::int32_t> prompt_extra{vocab - 1, vocab - 2, vocab - 5, vocab - 11};
+    std::vector<std::int32_t> step1_extra{vocab - 3};
+    std::vector<std::int32_t> step2_extra{vocab - 4};
+    if (use_row_ids) {
+        base_ids.resize(static_cast<std::size_t>(n_base));
+        for (int i = 0; i < n_base; ++i) { base_ids[static_cast<std::size_t>(i)] = (i * 7 + 3) % vocab; }
+        // Bias prompt/step context tokens AND base rows so shortlist upload + top-K ranking are both strictly verified.
+        w_src[static_cast<std::size_t>(vocab - 1) * hidden_dim] += 2.0F * static_cast<float>(k + 12);
+        w_src[static_cast<std::size_t>(vocab - 3) * hidden_dim] += 2.0F * static_cast<float>(k + 11);
+        w_src[static_cast<std::size_t>(vocab - 4) * hidden_dim] += 2.0F * static_cast<float>(k + 10);
+        for (int i = 0; i < k + 6 && i < n_base; ++i) {
+            w_src[static_cast<std::size_t>(base_ids[static_cast<std::size_t>(i)]) * hidden_dim] +=
+                2.0F * static_cast<float>(k + 9 - i);
+        }
+    } else {
+        for (int r = 0; r < k + 8 && r < vocab; ++r) {
+            w_src[static_cast<std::size_t>(r) * hidden_dim] += 2.0F * static_cast<float>(k + 8 - r);
+        }
+    }
+    auto packed = quantized_weight::pack_w8g32_row_split(w_src, vocab, hidden_dim);
+    auto w_ref  = packed.dequant;
+    round_to_bf16(w_ref);
+    const auto hidden = bf16_values(static_cast<std::size_t>(hidden_dim) * columns, seed + 1U, -0.5F, 0.5F);
+    std::vector<float> hidden_unit = hidden;
+    for (int c = 0; c < columns; ++c) { hidden_unit[static_cast<std::size_t>(c) * hidden_dim] = 1.0F; }
+    round_to_bf16(hidden_unit);
+
+    DeviceBuffer w_dev(packed.payload.size());
+    CUDA_CHECK(cudaMemcpy(w_dev.p, packed.payload.data(), packed.payload.size(), cudaMemcpyHostToDevice));
+    Weight head = packed.device_weight(w_dev.p);
+    struct ShortlistGuard {
+        const Weight& head;
+        ~ShortlistGuard() { ops::detail::dflash_shortlist_release(head); }
+    } shortlist_guard{head};
+
+    DeviceBuffer base_ids_d;
+    const Tensor* base_tensor_ptr = nullptr;
+    Tensor base_ids_t{};
+    std::vector<std::int32_t> active_rows;
+    if (use_row_ids) {
+        base_ids_d = to_device(base_ids);
+        base_ids_t = Tensor(base_ids_d.p, DType::I32, {n_base});
+        base_tensor_ptr = &base_ids_t;
+        active_rows = base_ids;
+        if (!ops::detail::dflash_shortlist_prepare(head, base_tensor_ptr, vocab, columns, k)) {
+            std::cerr << "run_fused_topk: dflash_shortlist_prepare failed\n";
+            return 1;
+        }
+        ops::detail::dflash_shortlist_note_tokens(head, prompt_extra.data(), prompt_extra.size(), true);
+        ops::detail::dflash_shortlist_sync_and_upload(head, step1_extra.data(), 1, nullptr);
+        ops::detail::dflash_shortlist_sync_and_upload(head, step2_extra.data(), 1, nullptr);
+        ops::detail::dflash_shortlist_sync_and_upload(head, nullptr, 0, nullptr);
+        cuda_synchronize();
+        active_rows.insert(active_rows.end(), prompt_extra.begin(), prompt_extra.end());
+        active_rows.insert(active_rows.end(), step1_extra.begin(), step1_extra.end());
+        active_rows.insert(active_rows.end(), step2_extra.begin(), step2_extra.end());
+    } else {
+        if (!ops::detail::dflash_shortlist_prepare(head, nullptr, vocab, columns, k)) {
+            std::cerr << "run_fused_topk: dflash_shortlist_prepare (full) failed\n";
+            return 1;
+        }
+        active_rows.resize(static_cast<std::size_t>(vocab));
+        std::iota(active_rows.begin(), active_rows.end(), 0);
+    }
+    const Tensor* row_ids_view = nullptr;
+    const Tensor* scratch_view = nullptr;
+    std::int32_t scored_domain = 0;
+    if (!ops::detail::dflash_shortlist_views(head, base_tensor_ptr, row_ids_view, scratch_view, scored_domain)) {
+        std::cerr << "run_fused_topk: dflash_shortlist_views failed\n";
+        return 1;
+    }
+
+    DeviceBuffer hidden_d = to_device_bf16(hidden_unit);
+    GuardedDeviceBuffer ids(static_cast<std::size_t>(k) * columns * sizeof(std::int32_t));
+    GuardedDeviceBuffer values(static_cast<std::size_t>(k) * columns * sizeof(float));
+    Tensor hidden_t(hidden_d.p, DType::BF16, {hidden_dim, columns});
+    Tensor ids_t(ids.data(), DType::I32, {k, columns});
+    Tensor values_t(values.data(), DType::FP32, {k, columns});
+    ops::dflash_select_top_k_fused(hidden_t, head, row_ids_view, scored_domain, ids_t, values_t,
+                                   *scratch_view, nullptr);
+    cuda_synchronize();
+
+    std::vector<std::int32_t> expected_ids;
+    std::vector<float> expected_vals;
+    for (int col = 0; col < columns; ++col) {
+        std::vector<std::pair<float, int>> scored;
+        scored.reserve(active_rows.size());
+        for (int row : active_rows) {
+            double acc = 0.0;
+            for (int d = 0; d < hidden_dim; ++d) {
+                acc += static_cast<double>(w_ref[static_cast<std::size_t>(row) * hidden_dim + d]) *
+                       static_cast<double>(hidden_unit[static_cast<std::size_t>(col) * hidden_dim + d]);
+            }
+            scored.emplace_back(static_cast<float>(acc), row);
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        for (int i = 0; i < k; ++i) {
+            expected_ids.push_back(scored[static_cast<std::size_t>(i)].second);
+            expected_vals.push_back(scored[static_cast<std::size_t>(i)].first);
+        }
+    }
+    const auto got_ids  = from_device<std::int32_t>(ids.data(), expected_ids.size());
+    const auto got_vals = from_device<float>(values.data(), expected_vals.size());
+    const std::string label = "fused_topk V=" + std::to_string(vocab) + " H=" +
+                              std::to_string(hidden_dim) + " C=" + std::to_string(columns) +
+                              " row_ids=" + std::to_string(use_row_ids ? 1 : 0);
+    int failures = verify_exact((label + " ids").c_str(), got_ids, expected_ids);
+    for (std::size_t i = 0; i < got_vals.size(); ++i) {
+        if (!(std::abs(got_vals[i] - expected_vals[i]) <= 8e-2F)) {
+            std::cerr << label << " value mismatch at " << i << " got " << got_vals[i]
+                      << " expected " << expected_vals[i] << '\n';
+            ++failures;
+            break;
+        }
+    }
+    failures += ids.verify_guards((label + " ids guards").c_str());
+    failures += values.verify_guards((label + " values guards").c_str());
+    return failures;
+}
+
+int run_shortlist_gpu_decode(std::uint32_t seed) {
+    constexpr int vocab      = 1400;
+    constexpr int n_base     = 128;
+    constexpr int hidden_dim = 1024;
+    constexpr int columns    = 7;
+    constexpr int k          = 16;
+    constexpr int batch      = 2;
+    constexpr int width      = 8;
+
+    auto w_src = bf16_values(static_cast<std::size_t>(vocab) * hidden_dim, seed, -0.5F, 0.5F);
+    std::vector<std::int32_t> base_ids(n_base);
+    for (int i = 0; i < n_base; ++i) { base_ids[static_cast<std::size_t>(i)] = (i * 7 + 3) % vocab; }
+
+    std::vector<std::int32_t> prompt_extra{vocab - 1};
+    std::vector<std::int32_t> anchors_h{vocab - 6, base_ids[0]};
+    // Row 0 has count 2 (vocab - 7, vocab - 6 [dup]); Row 1 has count 2 (base_ids[1], vocab - 8);
+    // vocab - 9 sits beyond licensed_counts and must NOT be inserted into row_ids.
+    std::vector<std::int32_t> licensed_h(static_cast<std::size_t>(width) * batch, vocab - 9);
+    licensed_h[0]         = vocab - 7;
+    licensed_h[1]         = vocab - 6;
+    licensed_h[width + 0] = base_ids[1];
+    licensed_h[width + 1] = vocab - 8;
+    std::vector<std::int32_t> counts_h{2, 2};
+
+    w_src[static_cast<std::size_t>(vocab - 1) * hidden_dim] += 2.0F * static_cast<float>(k + 12);
+    w_src[static_cast<std::size_t>(vocab - 6) * hidden_dim] += 2.0F * static_cast<float>(k + 11);
+    w_src[static_cast<std::size_t>(vocab - 7) * hidden_dim] += 2.0F * static_cast<float>(k + 10);
+    w_src[static_cast<std::size_t>(vocab - 8) * hidden_dim] += 2.0F * static_cast<float>(k + 9);
+    w_src[static_cast<std::size_t>(vocab - 9) * hidden_dim] += 2.0F * static_cast<float>(k + 20);
+    for (int i = 0; i < k + 4; ++i) {
+        w_src[static_cast<std::size_t>(base_ids[static_cast<std::size_t>(i)]) * hidden_dim] +=
+            2.0F * static_cast<float>(k + 8 - i);
+    }
+
+    auto packed = quantized_weight::pack_w8g32_row_split(w_src, vocab, hidden_dim);
+    auto w_ref  = packed.dequant;
+    round_to_bf16(w_ref);
+    std::vector<float> hidden_unit(static_cast<std::size_t>(hidden_dim) * columns, 0.0F);
+    for (int c = 0; c < columns; ++c) { hidden_unit[static_cast<std::size_t>(c) * hidden_dim] = 1.0F; }
+    round_to_bf16(hidden_unit);
+
+    DeviceBuffer w_dev(packed.payload.size());
+    CUDA_CHECK(cudaMemcpy(w_dev.p, packed.payload.data(), packed.payload.size(), cudaMemcpyHostToDevice));
+    Weight head = packed.device_weight(w_dev.p);
+    struct ShortlistGuard {
+        const Weight& head;
+        ~ShortlistGuard() { ops::detail::dflash_shortlist_release(head); }
+    } shortlist_guard{head};
+
+    DeviceBuffer base_ids_d = to_device(base_ids);
+    Tensor base_ids_t(base_ids_d.p, DType::I32, {n_base});
+    if (!ops::detail::dflash_shortlist_prepare(head, &base_ids_t, vocab, columns, k)) {
+        std::cerr << "run_shortlist_gpu_decode: dflash_shortlist_prepare failed\n";
+        return 1;
+    }
+    ops::detail::dflash_shortlist_note_tokens(head, prompt_extra.data(), prompt_extra.size(), true);
+    ops::detail::dflash_shortlist_sync_and_upload(head, nullptr, 0, nullptr);
+
+    DeviceBuffer anchors_d  = to_device(anchors_h);
+    DeviceBuffer licensed_d = to_device(licensed_h);
+    DeviceBuffer counts_d   = to_device(counts_h);
+    Tensor anchors_t(anchors_d.p, DType::I32, {batch});
+    Tensor licensed_t(licensed_d.p, DType::I32, {width, batch});
+    Tensor counts_t(counts_d.p, DType::I32, {batch});
+    ops::detail::dflash_shortlist_record_decode(head, &base_ids_t, anchors_t, nullptr, nullptr);
+    ops::detail::dflash_shortlist_record_decode(head, &base_ids_t, licensed_t, &counts_t, nullptr);
+    ops::detail::dflash_shortlist_sync_and_upload(head, nullptr, 0, nullptr);
+
+    const Tensor* row_ids_view = nullptr;
+    const Tensor* scratch_view = nullptr;
+    std::int32_t scored_domain = 0;
+    if (!ops::detail::dflash_shortlist_views(head, &base_ids_t, row_ids_view, scratch_view, scored_domain)) {
+        std::cerr << "run_shortlist_gpu_decode: dflash_shortlist_views failed\n";
+        return 1;
+    }
+
+    DeviceBuffer hidden_d = to_device_bf16(hidden_unit);
+    GuardedDeviceBuffer ids(static_cast<std::size_t>(k) * columns * sizeof(std::int32_t));
+    GuardedDeviceBuffer values(static_cast<std::size_t>(k) * columns * sizeof(float));
+    Tensor hidden_t(hidden_d.p, DType::BF16, {hidden_dim, columns});
+    Tensor ids_t(ids.data(), DType::I32, {k, columns});
+    Tensor values_t(values.data(), DType::FP32, {k, columns});
+    ops::dflash_select_top_k_fused(hidden_t, head, row_ids_view, scored_domain, ids_t, values_t,
+                                   *scratch_view, nullptr);
+    cuda_synchronize();
+
+    std::vector<std::int32_t> active_rows = base_ids;
+    active_rows.push_back(vocab - 1);
+    active_rows.push_back(vocab - 6);
+    active_rows.push_back(vocab - 7);
+    active_rows.push_back(vocab - 8);
+    std::vector<std::int32_t> expected_ids;
+    for (int col = 0; col < columns; ++col) {
+        std::vector<std::pair<float, int>> scored;
+        for (int row : active_rows) {
+            double acc = 0.0;
+            for (int d = 0; d < hidden_dim; ++d) {
+                acc += static_cast<double>(w_ref[static_cast<std::size_t>(row) * hidden_dim + d]) *
+                       static_cast<double>(hidden_unit[static_cast<std::size_t>(col) * hidden_dim + d]);
+            }
+            scored.emplace_back(static_cast<float>(acc), row);
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        for (int i = 0; i < k; ++i) {
+            expected_ids.push_back(scored[static_cast<std::size_t>(i)].second);
+        }
+    }
+    const auto got_ids = from_device<std::int32_t>(ids.data(), expected_ids.size());
+    int failures = verify_exact("shortlist_gpu_decode ids", got_ids, expected_ids);
+    failures += ids.verify_guards("shortlist_gpu_decode ids guards");
+    failures += values.verify_guards("shortlist_gpu_decode values guards");
+
+    // Verify note_tokens + sync_and_upload updates a second shortlist entry sharing the same head.
+    DeviceBuffer base_ids_2_d = to_device(base_ids);
+    Tensor base_ids_2_t(base_ids_2_d.p, DType::I32, {n_base});
+    if (!ops::detail::dflash_shortlist_prepare(head, &base_ids_2_t, vocab, columns, k)) {
+        std::cerr << "run_shortlist_gpu_decode: second dflash_shortlist_prepare failed\n";
+        return failures + 1;
+    }
+    ops::detail::dflash_shortlist_note_tokens(head, prompt_extra.data(), prompt_extra.size(), true);
+    ops::detail::dflash_shortlist_sync_and_upload(head, nullptr, 0, nullptr);
+    const Tensor* row_ids_2 = nullptr;
+    const Tensor* scratch_2 = nullptr;
+    std::int32_t domain_2   = 0;
+    if (!ops::detail::dflash_shortlist_views(head, &base_ids_2_t, row_ids_2, scratch_2, domain_2)) {
+        std::cerr << "run_shortlist_gpu_decode: second dflash_shortlist_views failed\n";
+        return failures + 1;
+    }
+    ops::dflash_select_top_k_fused(hidden_t, head, row_ids_2, domain_2, ids_t, values_t,
+                                   *scratch_2, nullptr);
+    cuda_synchronize();
+    const auto got_ids_2 = from_device<std::int32_t>(ids.data(), static_cast<std::size_t>(k));
+    if (got_ids_2.empty() || got_ids_2[0] != vocab - 1) {
+        std::cerr << "run_shortlist_gpu_decode: second entry missing prompt_extra rank 0 (got "
+                  << (got_ids_2.empty() ? -1 : got_ids_2[0]) << ")\n";
+        ++failures;
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -186,6 +572,11 @@ int main() {
     failures += run_walk(16, 64);
     failures += run_walk(32, 256);
     failures += run_walk(1, 32);
+    failures += run_walk_stochastic(16, 64);
+    failures += run_fused_topk(1400, 128, 1024, 7, 16, true, 101U);
+    failures += run_fused_topk(1400, 128, 2560, 14, 16, true, 102U);
+    failures += run_fused_topk(300, 300, 1024, 7, 16, false, 103U);
+    failures += run_shortlist_gpu_decode(104U);
     if (failures != 0) {
         std::cerr << "dflash2 failures=" << failures << '\n';
         return 1;

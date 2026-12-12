@@ -24,9 +24,41 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                const SamplingConfig* sampling = nullptr,
                                Tensor* draft_dist_ids = nullptr,
                                Tensor* draft_dist_probs = nullptr,
-                               Tensor* draft_chosen_prob = nullptr);
+                               Tensor* draft_chosen_prob = nullptr,
+                               float draw_temp_scale = -1.0F);
 
 void dflash_hc_mean_streams_launch(const Tensor& residual, std::int32_t streams,
                                    Tensor& hidden, cudaStream_t stream);
+
+void dflash_prepare_commit_launch(const Tensor& source, const Tensor& lanes,
+                                  const Tensor& frontiers, const Tensor& valid_columns,
+                                  Tensor& destination, Tensor& positions, Tensor& counts,
+                                  cudaStream_t stream);
+
+void dflash_clamp_committed_counts_launch(const Tensor& raw_counts,
+                                          const Tensor& accepted_drafts, Tensor& committed_counts,
+                                          cudaStream_t stream);
+
+std::size_t dflash_fused_head_top_k_scratch_bytes(std::int64_t rows, std::int32_t max_columns,
+                                                  std::int32_t k) noexcept;
+
+void dflash_fused_head_top_k_prepare_attrs() noexcept;
+
+void dflash_fused_head_top_k_launch(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
+                                    std::int32_t domain, Tensor& ids, Tensor& values,
+                                    const Tensor& scratch, cudaStream_t stream);
+
+void dflash_shortlist_append_launch(const std::int32_t* tokens, const std::int32_t* counts,
+                                    std::int32_t row_stride, std::int32_t batch_or_count,
+                                    bool use_counts, const std::uint32_t* base_bits,
+                                    std::int32_t token_domain, std::int32_t* ring,
+                                    std::int32_t ring_cap, std::uint32_t* cursor,
+                                    cudaStream_t stream);
+
+void dflash_shortlist_record_decode(const Weight& output_head, const Tensor* base_token_ids,
+                                    const Tensor& tokens, const Tensor* counts,
+                                    cudaStream_t stream);
+
+void dflash_shortlist_release(const Weight& output_head) noexcept;
 
 } // namespace sinfer::ops::detail

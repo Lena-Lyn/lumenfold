@@ -896,116 +896,272 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
 
 // Candidate tiles of every verification column a bounded-candidate row licenses, walked
 // by a resident grid over [batch][cols][partial] (see sampling_for_each_unit).
+inline constexpr int kSpecPartialSubItems  = kSamplerGroupTileItems;
+inline constexpr int kSpecPartialSubTiles  = 4;
+inline constexpr int kSpecPartialTileItems = kSpecPartialSubItems * kSpecPartialSubTiles;
+
+// Multi-block partial top-K for narrow truncated stochastic rows (`top_k <= 64`).
+// Scans 8192-logit chunks in 4 sub-tiles of 2048 using vectorized uint4 BF16 loads
+// and threshold pruning against the current CTA top-K floor (`sh_best[cap - 1]`).
 template <typename LogitT>
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_topk_kernel(
     const LogitT* logits, const std::int32_t* drafts, const std::int32_t* current_extents,
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t physical_rows,
     std::int32_t cols, std::int32_t k, std::int32_t batch, SamplingWorkspace workspace,
     std::size_t workspace_row_stride) {
-    __shared__ typename SamplingPartialSort::TempStorage sort_storage;
+    union SortStorage {
+        typename SamplingGroupSort::TempStorage full;
+        typename SamplingPartialSort::TempStorage tiny;
+    };
+    __shared__ SortStorage sort_storage;
     __shared__ SamplingRowAdmission rows;
+    __shared__ unsigned long long sh_best[kSamplerCandidateCap];
+    __shared__ unsigned long long sh_cand[kSamplerPartialTileItems];
+    __shared__ int sh_hits;
     const auto candidate_route = [&](int row) {
         const SamplingConfig& cfg = configs[row];
         return cfg.temperature > 0.0f && !sampling_wide(cfg) && token_domain > kSamplerTileItems;
     };
+    const int spec_chunks = div_up(token_domain, kSpecPartialTileItems);
     // Columns past a row's extent (clamped to [0, k]) are not verified; col <= k always.
-    sampling_for_each_unit(rows, batch, cols, div_up(token_domain, kSamplerPartialTileItems),
-                           current_extents, candidate_route, [&](int row, int col, int partial) {
-        const SamplingConfig cfg             = configs[row];
+    sampling_for_each_unit(rows, batch, cols, spec_chunks, current_extents, candidate_route,
+                           [&](int row, int col, int partial) {
+        const int tid                         = static_cast<int>(threadIdx.x);
+        const SamplingConfig cfg              = configs[row];
         const SamplingWorkspace row_workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
-        if (partial == 0 && threadIdx.x == 0) {
+        if (partial == 0 && tid == 0) {
             row_workspace.group_done[col] = 0;
-            if (col == 0) { *row_workspace.speculative_finalize_count = 0; }
         }
 
-        unsigned long long keys[kSamplerItemsPerThread];
+        const int cap                   = sampling_candidate_cap(cfg, token_domain);
+        const int partial_begin         = partial * kSpecPartialTileItems;
+        const int partial_end           = min(token_domain, partial_begin + kSpecPartialTileItems);
+        const LogitT* col_logits        = logits + (static_cast<std::int64_t>(row) * cols + col) * physical_rows;
+        const std::int32_t* row_drafts  = drafts + row * k;
+        const bool plain_bf16 =
+            std::is_same_v<LogitT, __nv_bfloat16> &&
+            ((reinterpret_cast<std::uintptr_t>(col_logits) & 15u) == 0) &&
+            cfg.logit_bias == nullptr && cfg.token_bitmask == nullptr &&
+            cfg.suppressed_count == 0 && cfg.presence_penalty == 0.0f &&
+            cfg.frequency_penalty == 0.0f && cfg.repetition_penalty == 1.0f;
 
-        const int cap                  = sampling_candidate_cap(cfg, token_domain);
-        const std::int64_t base        = (static_cast<std::int64_t>(row) * cols + col) * physical_rows;
-        const std::int32_t* row_drafts = drafts + row * k;
-        const int tile_start           = partial * kSamplerPartialTileItems;
-        // Column col's penalty overlay is the first `col` drafts (see accept loop);
-        // applying it before top-k selection lets it change the candidate set, not
-        // just the post-truncation probabilities.
+        if (tid < cap) { sh_best[tid] = 0ull; }
+        __syncthreads();
+
+        for (int sub = 0; sub < kSpecPartialSubTiles; ++sub) {
+            const int sub_begin = partial_begin + sub * kSpecPartialSubItems;
+            if (sub_begin >= partial_end) { break; }
+            const int v0                        = sub_begin + tid * kSamplerGroupItemsPerThread;
+            const unsigned long long thresh_key = (sub > 0) ? sh_best[cap - 1] : 0ull;
+            const float thresh_f =
+                (thresh_key != 0ull) ? sampling_key_float(thresh_key) : -CUDART_INF_F;
+            const bool have_thresh = (sub > 0) && (thresh_key != 0ull) && isfinite(thresh_f);
+
+            unsigned long long keys[kSamplerGroupItemsPerThread];
+            bool any_gt = false;
+            if constexpr (std::is_same_v<LogitT, __nv_bfloat16>) {
+                if (plain_bf16 && (v0 + 7) < partial_end) {
+                    const uint4 packed = *reinterpret_cast<const uint4*>(col_logits + v0);
+                    const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
 #pragma unroll
-        for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-            const int v = tile_start + item * blockDim.x + threadIdx.x;
-            if (v < token_domain) {
-                const float x = sampling_adjusted_logit(logit_value(logits[base + v]), v, cfg,
-                                                        row_drafts, col);
-                keys[item]    = sampling_sort_key(x, v);
+                    for (int p = 0; p < 4; ++p) {
+                        const float2 f2 = __bfloat1622float2(pairs[p]);
+                        const int id0   = v0 + 2 * p;
+                        const int id1   = id0 + 1;
+                        if (have_thresh) {
+                            const unsigned long long k0 =
+                                (!(f2.x < thresh_f) && isfinite(f2.x))
+                                    ? sampling_sort_key(f2.x, id0)
+                                    : 0ull;
+                            const unsigned long long k1 =
+                                (!(f2.y < thresh_f) && isfinite(f2.y))
+                                    ? sampling_sort_key(f2.y, id1)
+                                    : 0ull;
+                            keys[2 * p]     = (k0 > thresh_key) ? k0 : 0ull;
+                            keys[2 * p + 1] = (k1 > thresh_key) ? k1 : 0ull;
+                        } else {
+                            keys[2 * p]     = isfinite(f2.x) ? sampling_sort_key(f2.x, id0) : 0ull;
+                            keys[2 * p + 1] = isfinite(f2.y) ? sampling_sort_key(f2.y, id1) : 0ull;
+                        }
+                        if (keys[2 * p] != 0ull || keys[2 * p + 1] != 0ull) { any_gt = true; }
+                    }
+                } else {
+#pragma unroll
+                    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+                        const int v = v0 + item;
+                        if (v < partial_end) {
+                            const float x = sampling_adjusted_logit(
+                                logit_value(col_logits[v]), v, cfg, row_drafts, col);
+                            const unsigned long long ky =
+                                isfinite(x) ? sampling_sort_key(x, v) : 0ull;
+                            keys[item] = (!have_thresh || ky > thresh_key) ? ky : 0ull;
+                            if (keys[item] != 0ull) { any_gt = true; }
+                        } else {
+                            keys[item] = 0ull;
+                        }
+                    }
+                }
             } else {
-                keys[item] = 0ull;
-            }
-        }
-        SamplingPartialSort(sort_storage).Sort(keys, SamplingKeyGreater{});
-
 #pragma unroll
-        for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-            const int rank = threadIdx.x * kSamplerItemsPerThread + item;
-            if (rank < cap) {
-                const int off                   = sampling_partial_offset(row_workspace, col, partial, rank);
-                row_workspace.partial_keys[off] = keys[item];
+                for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+                    const int v = v0 + item;
+                    if (v < partial_end) {
+                        const float x = sampling_adjusted_logit(
+                            logit_value(col_logits[v]), v, cfg, row_drafts, col);
+                        const unsigned long long ky =
+                            isfinite(x) ? sampling_sort_key(x, v) : 0ull;
+                        keys[item] = (!have_thresh || ky > thresh_key) ? ky : 0ull;
+                        if (keys[item] != 0ull) { any_gt = true; }
+                    } else {
+                        keys[item] = 0ull;
+                    }
+                }
+            }
+
+            if (__syncthreads_or(any_gt ? 1 : 0) == 0) { continue; }
+
+            if (sub == 0) {
+                SamplingGroupSort(sort_storage.full).Sort(keys, SamplingKeyGreater{});
+#pragma unroll
+                for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+                    const int rank = tid * kSamplerGroupItemsPerThread + item;
+                    if (rank < cap) { sh_best[rank] = keys[item]; }
+                }
+                __syncthreads();
+            } else {
+                if (tid == 0) { sh_hits = 0; }
+                __syncthreads();
+#pragma unroll
+                for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+                    if (keys[item] != 0ull) {
+                        const int pos = atomicAdd(&sh_hits, 1);
+                        if (cap + pos < kSamplerPartialTileItems) { sh_cand[cap + pos] = keys[item]; }
+                    }
+                }
+                __syncthreads();
+                const int total_hits = sh_hits;
+                if (cap + total_hits <= kSamplerPartialTileItems) {
+                    if (tid < cap) { sh_cand[tid] = sh_best[tid]; }
+                    __syncthreads();
+                    const int n_total = cap + total_hits;
+                    unsigned long long tiny_arr[2];
+                    tiny_arr[0] = (2 * tid < n_total) ? sh_cand[2 * tid] : 0ull;
+                    tiny_arr[1] = (2 * tid + 1 < n_total) ? sh_cand[2 * tid + 1] : 0ull;
+                    SamplingPartialSort(sort_storage.tiny).Sort(tiny_arr, SamplingKeyGreater{});
+                    if (2 * tid < cap) { sh_best[2 * tid] = tiny_arr[0]; }
+                    if (2 * tid + 1 < cap) { sh_best[2 * tid + 1] = tiny_arr[1]; }
+                    __syncthreads();
+                } else {
+                    SamplingGroupSort(sort_storage.full).Sort(keys, SamplingKeyGreater{});
+                    if (tid < cap) { sh_cand[tid] = sh_best[tid]; }
+#pragma unroll
+                    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+                        const int rank = tid * kSamplerGroupItemsPerThread + item;
+                        if (rank < cap) { sh_cand[cap + rank] = keys[item]; }
+                    }
+                    __syncthreads();
+                    unsigned long long tiny_arr[2];
+                    tiny_arr[0] = (2 * tid < 2 * cap) ? sh_cand[2 * tid] : 0ull;
+                    tiny_arr[1] = (2 * tid + 1 < 2 * cap) ? sh_cand[2 * tid + 1] : 0ull;
+                    SamplingPartialSort(sort_storage.tiny).Sort(tiny_arr, SamplingKeyGreater{});
+                    if (2 * tid < cap) { sh_best[2 * tid] = tiny_arr[0]; }
+                    if (2 * tid + 1 < cap) { sh_best[2 * tid + 1] = tiny_arr[1]; }
+                    __syncthreads();
+                }
             }
         }
-        __syncthreads(); // sort_storage is reused by the next tile
+
+        if (tid < cap) {
+            const int off                   = sampling_partial_offset(row_workspace, col, partial, tid);
+            row_workspace.partial_keys[off] = sh_best[tid];
+        }
+        __syncthreads(); // sort_storage & sh_best reused by next unit
     });
 }
 
-__launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group_finalize_kernel(
-    const std::int32_t* target_tokens, const std::int32_t* drafts,
-    const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
-    std::int32_t* licensed_tokens, std::int32_t* licensed_counts, std::int32_t* accepted,
-    const SamplingConfig* configs, std::int32_t token_domain, std::int32_t cols,
-    std::int32_t partial_blocks, std::int32_t group_count, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride, const std::int32_t* draft_dist_ids = nullptr,
-    const float* draft_dist_probs = nullptr, const float* draft_chosen_prob = nullptr,
-    std::int32_t draft_top_k = 0) {
+// Builds truncated top-K support distributions for every active (row, col) in parallel.
+// When `group_count == 1` (vocab <= 262,144 with 8192-item partials), each column finishes
+// in one direct merge without group barriers or extra global rounds.
+__launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_build_dist_kernel(
+    const std::int32_t* current_extents, const SamplingConfig* configs, std::int32_t token_domain,
+    std::int32_t cols, std::int32_t partial_blocks, std::int32_t group_count,
+    SamplingWorkspace workspace, std::size_t workspace_row_stride) {
     const int row   = static_cast<int>(blockIdx.z);
     const int group = static_cast<int>(blockIdx.x);
     const int col   = static_cast<int>(blockIdx.y);
-    const int tid   = threadIdx.x;
+    const int tid   = static_cast<int>(threadIdx.x);
     const int k     = cols - 1;
     int extent      = current_extents[row];
     extent          = extent < 0 ? 0 : (extent > k ? k : extent);
     if (col > extent) { return; }
-    const SamplingConfig cfg        = configs[row];
-    if (sampling_wide(cfg)) { return; }
-    const std::int32_t* row_targets = target_tokens + row * cols;
-    const std::int32_t* row_drafts  = drafts + row * k;
-    std::int32_t* row_tokens        = licensed_tokens + row * cols;
-    if (token_domain <= kSamplerTileItems) { return; }
-
-    if (!(cfg.temperature > 0.0f)) {
-        if (tid == 0 && col == 0 && group == 0) {
-            int a = 0;
-            while (a < extent && row_targets[a] == row_drafts[a]) { ++a; }
-            const int t_star = row_targets[a];
-            for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
-            for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
-            row_tokens[a]        = t_star;
-            const int produced   = a + 1;
-            licensed_counts[row] = produced;
-            accepted[row]        = a;
-            anchors[row]         = t_star;
-            lengths[row] += produced;
-        }
-        return;
-    }
+    const SamplingConfig cfg = configs[row];
+    if (!(cfg.temperature > 0.0f) || sampling_wide(cfg) || token_domain <= kSamplerTileItems) { return; }
 
     workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
 
     __shared__ typename SamplingGroupSort::TempStorage sort_storage;
+    __shared__ unsigned long long cand_keys[kSamplerCandidateCap];
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
     __shared__ int n_support;
+    __shared__ int sh_valid_cap;
     __shared__ int is_last_group;
     unsigned long long keys[kSamplerGroupItemsPerThread];
 
     const int cap = sampling_candidate_cap(cfg, token_domain);
-    // The preceding partial launch initializes all caller-owned counters. CUDA
-    // stream ordering makes those writes visible before this launch begins.
+    const auto finish_column = [&]() {
+#pragma unroll
+        for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+            const int rank = tid * kSamplerGroupItemsPerThread + item;
+            if (rank < cap) { cand_keys[rank] = keys[item]; }
+        }
+        __syncthreads();
+        if (tid < cap && cand_keys[tid] != 0ull) {
+            cand_val[tid] = sampling_key_float(cand_keys[tid]);
+            cand_idx[tid] = sampling_key_index(cand_keys[tid]);
+        }
+        if (tid == 0) {
+            int vc = 0;
+            while (vc < cap && cand_keys[vc] != 0ull) { ++vc; }
+            if (vc == 0) {
+                cand_val[0] = 0.0f;
+                cand_idx[0] = 0;
+                vc          = 1;
+            }
+            sh_valid_cap = vc;
+        }
+        __syncthreads();
+
+        sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, sh_valid_cap);
+
+        if (tid == 0) {
+            workspace.dist_support[col] = n_support;
+            for (int j = 0; j < n_support; ++j) {
+                const int off            = sampling_dist_offset(col, j);
+                workspace.dist_idx[off]  = cand_idx[j];
+                workspace.dist_prob[off] = prob[j];
+            }
+        }
+    };
+
+    if (group_count == 1) {
+        const int total_n = partial_blocks * cap;
+#pragma unroll
+        for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+            const int p = item * blockDim.x + tid;
+            if (p < total_n) {
+                const int partial = p / cap;
+                const int j       = p - partial * cap;
+                keys[item]        = workspace.partial_keys[sampling_partial_offset(workspace, col, partial, j)];
+            } else {
+                keys[item] = 0ull;
+            }
+        }
+        SamplingGroupSort(sort_storage).Sort(keys, SamplingKeyGreater{});
+        finish_column();
+        return;
+    }
 
     const int group_begin = group * kSamplerPartialsPerGroup;
     int group_partials    = partial_blocks - group_begin;
@@ -1059,86 +1215,132 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         }
     }
     SamplingGroupSort(sort_storage).Sort(keys, SamplingKeyGreater{});
+    finish_column();
+    if (tid == 0) { workspace.group_done[col] = 0; }
+}
 
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int rank = tid * kSamplerGroupItemsPerThread + item;
-        if (rank < cap) {
-            cand_val[rank] = sampling_key_float(keys[item]);
-            cand_idx[rank] = sampling_key_index(keys[item]);
-        }
+// Per-row sequential speculative accept + residual resample + bonus walk over prebuilt top-K
+// distributions (and greedy fallback for mixed batches).
+__launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
+    const std::int32_t* target_tokens, const std::int32_t* drafts,
+    const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
+    std::int32_t* licensed_tokens, std::int32_t* licensed_counts, std::int32_t* accepted,
+    const SamplingConfig* configs, std::int32_t token_domain, std::int32_t cols,
+    SamplingWorkspace workspace, std::size_t workspace_row_stride,
+    const std::int32_t* draft_dist_ids = nullptr, const float* draft_dist_probs = nullptr,
+    const float* draft_chosen_prob = nullptr, std::int32_t draft_top_k = 0) {
+    if (threadIdx.x != 0) { return; }
+    const int row   = static_cast<int>(blockIdx.x);
+    const int k     = cols - 1;
+    int extent      = current_extents[row];
+    extent          = extent < 0 ? 0 : (extent > k ? k : extent);
+    const SamplingConfig cfg = configs[row];
+    if (sampling_wide(cfg) || token_domain <= kSamplerTileItems) { return; }
+    const std::int32_t* row_targets = target_tokens + row * cols;
+    const std::int32_t* row_drafts  = drafts + row * k;
+    std::int32_t* row_tokens        = licensed_tokens + row * cols;
+
+    if (!(cfg.temperature > 0.0f)) {
+        int a = 0;
+        while (a < extent && row_targets[a] == row_drafts[a]) { ++a; }
+        const int t_star = row_targets[a];
+        for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
+        for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
+        row_tokens[a]        = t_star;
+        const int produced   = a + 1;
+        licensed_counts[row] = produced;
+        accepted[row]        = a;
+        anchors[row]         = t_star;
+        lengths[row] += produced;
+        return;
     }
-    __syncthreads();
 
-    sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
-
-    if (tid == 0) {
-        workspace.dist_support[col] = n_support;
-        for (int j = 0; j < n_support; ++j) {
-            const int off            = sampling_dist_offset(col, j);
-            workspace.dist_idx[off]  = cand_idx[j];
-            workspace.dist_prob[off] = prob[j];
-        }
-        workspace.group_done[col] = 0;
-        __threadfence();
-        const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
-        if (done_cols == extent + 1) {
-            const int L = lengths[row];
-            int a       = 0;
-            int tstar   = 0;
-            for (int i = 0; i <= extent; ++i) {
-                const int n            = workspace.dist_support[i];
-                const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
-                const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
-                if (i < extent) {
-                    const int d = row_drafts[i];
-                    float pd    = 0.0f;
-                    for (int j = 0; j < n; ++j) {
-                        if (dist_idx[j] == d) {
-                            pd = dist_prob[j];
-                            break;
-                        }
-                    }
-                    const bool has_q = draft_chosen_prob != nullptr && draft_dist_ids != nullptr &&
-                                       draft_dist_probs != nullptr && draft_top_k > 0 &&
-                                       draft_chosen_prob[row * k + i] > 0.0f;
-                    const std::int32_t* col_q_ids = has_q ? draft_dist_ids + (static_cast<std::int64_t>(row) * k + i) * draft_top_k : nullptr;
-                    const float* col_q_probs      = has_q ? draft_dist_probs + (static_cast<std::int64_t>(row) * k + i) * draft_top_k : nullptr;
-                    const float qd = has_q ? speculative_draft_q_prob(col_q_ids, col_q_probs, draft_top_k, d) : 0.0f;
-                    const float accept_p = (has_q && qd > 0.0f) ? (pd >= qd ? 1.0f : (pd / qd)) : pd;
-                    const float u =
-                        sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeAccept, 0u);
-                    if (u < accept_p) {
-                        a = i + 1;
-                        continue;
-                    }
-                    const float ur = sampling_uniform(cfg.seed, L + i + 1,
-                                                      kSamplePurposeSpeculativeCorrection, 0u);
-                    tstar = (has_q && qd > 0.0f)
-                        ? speculative_sample_residual_support(dist_idx, dist_prob, n, col_q_ids, col_q_probs, draft_top_k, d, ur)
-                        : sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
+    workspace   = speculative_workspace_row(workspace, workspace_row_stride, row);
+    const int L = lengths[row];
+    int a       = 0;
+    int tstar   = 0;
+    for (int i = 0; i <= extent; ++i) {
+        const int n            = workspace.dist_support[i];
+        const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
+        const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
+        if (i < extent) {
+            const int d = row_drafts[i];
+            float pd    = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                if (dist_idx[j] == d) {
+                    pd = dist_prob[j];
                     break;
                 }
-                const float u =
-                    sampling_uniform(cfg.seed, L + extent + 1, kSamplePurposeSpeculativeBonus, 0u);
-                tstar = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
             }
-            for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
-            for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
-            row_tokens[a]        = tstar;
-            const int produced   = a + 1;
-            licensed_counts[row] = produced;
-            accepted[row]        = a;
-            anchors[row]         = tstar;
-            lengths[row]         = L + produced;
-            if (cfg.token_counts != nullptr) {
-                for (int i = 0; i < produced; ++i) {
-                    atomicAdd(&cfg.token_counts[row_tokens[i]], 1);
-                }
+            const bool has_q = draft_chosen_prob != nullptr && draft_dist_ids != nullptr &&
+                               draft_dist_probs != nullptr && draft_top_k > 0 &&
+                               draft_chosen_prob[row * k + i] > 0.0f;
+            const std::int32_t* col_q_ids =
+                has_q ? draft_dist_ids + (static_cast<std::int64_t>(row) * k + i) * draft_top_k
+                      : nullptr;
+            const float* col_q_probs =
+                has_q ? draft_dist_probs + (static_cast<std::int64_t>(row) * k + i) * draft_top_k
+                      : nullptr;
+            const float qd =
+                has_q ? speculative_draft_q_prob(col_q_ids, col_q_probs, draft_top_k, d) : 0.0f;
+            const float accept_p = (has_q && qd > 0.0f) ? (pd >= qd ? 1.0f : (pd / qd)) : pd;
+            const float u =
+                sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeAccept, 0u);
+            if (u < accept_p) {
+                a = i + 1;
+                continue;
             }
-            *workspace.speculative_finalize_count = 0;
+            const float ur =
+                sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeCorrection, 0u);
+            tstar = (has_q && qd > 0.0f)
+                        ? speculative_sample_residual_support(
+                              dist_idx, dist_prob, n, col_q_ids, col_q_probs, draft_top_k, d, ur)
+                        : sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
+            break;
         }
+        const float u =
+            sampling_uniform(cfg.seed, L + extent + 1, kSamplePurposeSpeculativeBonus, 0u);
+        tstar = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
     }
+    for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
+    for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
+    row_tokens[a]        = tstar;
+    const int produced   = a + 1;
+    licensed_counts[row] = produced;
+    accepted[row]        = a;
+    anchors[row]         = tstar;
+    lengths[row]         = L + produced;
+    if (cfg.token_counts != nullptr) {
+        for (int i = 0; i < produced; ++i) { atomicAdd(&cfg.token_counts[row_tokens[i]], 1); }
+    }
+}
+
+__global__ void speculative_accept_greedy_only_kernel(
+    const std::int32_t* __restrict__ target_tokens, const std::int32_t* __restrict__ drafts,
+    const std::int32_t* __restrict__ current_extents, std::int32_t* __restrict__ lengths,
+    std::int32_t* __restrict__ anchors, std::int32_t* __restrict__ licensed_tokens,
+    std::int32_t* __restrict__ licensed_counts, std::int32_t* __restrict__ accepted,
+    std::int32_t k, std::int32_t batch, const SamplingConfig* configs = nullptr) {
+    const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= batch) { return; }
+    if (configs != nullptr && configs[row].temperature > 0.0f) { return; }
+    const int cols                  = k + 1;
+    int extent                      = current_extents[row];
+    extent                          = extent < 0 ? 0 : (extent > k ? k : extent);
+    const std::int32_t* row_targets = target_tokens + row * cols;
+    const std::int32_t* row_drafts  = drafts + row * k;
+    std::int32_t* row_tokens        = licensed_tokens + row * cols;
+    int a = 0;
+    while (a < extent && row_targets[a] == row_drafts[a]) { ++a; }
+    const int t_star = row_targets[a];
+    for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
+    for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
+    row_tokens[a]        = t_star;
+    const int produced   = a + 1;
+    licensed_counts[row] = produced;
+    accepted[row]        = a;
+    anchors[row]         = t_star;
+    lengths[row] += produced;
 }
 
 __global__ void speculative_select_accepted_hidden_kernel(const __nv_bfloat16* hidden,

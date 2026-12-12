@@ -51,11 +51,13 @@ struct SparseMoeNvfp4Adapters {
 /// Low-rank rows the adapter deltas stage: the largest rank this route serves.
 inline constexpr std::int32_t kSparseMoeNvfp4MaxLoraRank = 64;
 
-/// The round, `destination += sparse_moe(x)`. The weights are validated by the wrapper; `hook`
-/// may capture the routing (its `resolve` is refused there).
+/// The round, `destination += sparse_moe(x)` (or `destination = sparse_moe(x)` for `Overwrite`).
+/// The weights are validated by the wrapper; `hook` may capture the routing (its `resolve` is
+/// refused there).
 void sparse_moe_nvfp4(const SparseMoeGeometry& geometry, const Tensor& x, const Tensor& router_x,
                       const SparseMoeWeights& weights, Tensor& destination,
                       WorkspaceArena& workspace, cudaStream_t stream,
-                      const SparseMoeRoundHook* hook, const SparseMoeNvfp4Adapters* adapters = nullptr);
+                      const SparseMoeRoundHook* hook, const SparseMoeNvfp4Adapters* adapters = nullptr,
+                      SparseMoeEpilogue epilogue = SparseMoeEpilogue::AddResidual);
 
 } // namespace sinfer::ops::detail

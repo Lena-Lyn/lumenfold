@@ -34,7 +34,9 @@ void launch_wide(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
 
 void w8_gdn_input_wide_splitk_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                     cudaStream_t stream) {
-    if (weight.n == 8192) {
+    if (weight.n == 16384) {
+        launch_wide<2560, 10240, 6144>(x, weight, qkv, z, stream);
+    } else if (weight.n == 8192) {
         if (weight.k == 1024) { launch_wide<1024, 6144, 2048>(x, weight, qkv, z, stream); }
         else { launch_wide<2048, 6144, 2048>(x, weight, qkv, z, stream); }
     } else {

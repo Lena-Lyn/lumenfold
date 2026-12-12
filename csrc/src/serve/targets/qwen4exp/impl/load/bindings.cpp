@@ -431,6 +431,14 @@ void validate_draft_ids(const artifact::Binder& binder, artifact::ObjectHandle h
 
 family::TextGeometry resolved_geometry(const artifact::Reader& reader) {
     auto geometry = family::TextGeometry::resolved_qwen4exp(reader.geometry(), reader.layer_types());
+    if (geometry.layers == 40 && geometry.hidden == 2048 && geometry.experts == 256 &&
+        geometry.max_context == 262144 && std::abs(geometry.rope_theta - 10000000.0F) <= 1.0F &&
+        geometry.rope_yarn_factor == 0.0F) {
+        // Qwen4-35B-A3B is natively trained to 1M context (rope_type = "default"); early
+        // .sinfer conversions inherited Flash-Next's 262,144 max_context ceiling, which caused
+        // automatic KV pool sizing to apply a bogus auto-YaRN stretch.
+        geometry.max_context = 1048576;
+    }
     if (!reader.dflash_geometry().empty()) {
         geometry.dflash = family::DFlashGeometry::resolved(
             reader.dflash_geometry(), reader.dflash_target_layers(),

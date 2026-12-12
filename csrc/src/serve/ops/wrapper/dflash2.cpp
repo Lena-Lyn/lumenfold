@@ -1,10 +1,18 @@
 #include "api/ops/dflash2.h"
 
+#include "core/device.h"
 #include "ops/launcher/dflash2.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace sinfer::ops {
 namespace {
@@ -78,6 +86,656 @@ void dflash_select_top_k(const Tensor& logits, std::int32_t domain, Tensor& ids,
     require(aligned16(logits.data), op, "logits must be 16-byte aligned");
     detail::dflash_select_top_k_launch(logits, domain, ids, values, stream);
 }
+
+void dflash_select_top_k_fused(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
+                               std::int32_t domain, Tensor& ids, Tensor& values,
+                               const Tensor& scratch, cudaStream_t stream) {
+    constexpr const char* op = "dflash_select_top_k_fused";
+    const std::int32_t k       = ids.ne[0];
+    const std::int32_t columns = ids.ne[1];
+    require(k >= 1 && k <= 32, op, "K must be 1..32");
+    require(columns > 0 && matrix(hidden, DType::BF16, head.k, columns), op,
+            "hidden must be a contiguous BF16 [K, columns] matrix");
+    require(head.qdata != nullptr && head.scales != nullptr &&
+                head.qtype == QType::W8G32_F16S && head.layout == QuantLayout::RowSplit &&
+                head.padded_shape[1] == head.k && head.k > 0 && (head.k % 512) == 0,
+            op, "head must be a W8G32_F16S RowSplit weight with K divisible by 512");
+    require(domain >= 1 && (row_ids != nullptr || domain <= head.n), op,
+            "domain is out of range");
+    if (row_ids != nullptr) {
+        require(row_ids->data != nullptr && row_ids->dtype == DType::I32 &&
+                    row_ids->ne[0] >= domain && row_ids->ne[1] == 1 && row_ids->is_contiguous(),
+                op, "row_ids must be a contiguous I32 [>=domain] vector");
+    }
+    require(matrix(ids, DType::I32, k, columns), op, "ids must be a contiguous I32 [K, columns] matrix");
+    require(matrix(values, DType::FP32, k, columns), op,
+            "values must be a contiguous F32 [K, columns] matrix");
+    require(!overlaps(ids, values) && !overlaps(hidden, ids) && !overlaps(hidden, values), op,
+            "outputs must not overlap");
+    require(aligned16(hidden.data) && aligned16(head.qdata), op,
+            "operands must be 16-byte aligned");
+    detail::dflash_fused_head_top_k_launch(hidden, head, row_ids, domain, ids, values, scratch,
+                                           stream);
+}
+
+namespace detail {
+namespace {
+
+// Dynamic shortlist ring for fused draft head (adapted from basalt Dflash2CtxRows / Dflash2VocabMap, MIT).
+struct ShortlistCtxRing {
+    static constexpr std::int64_t kRows       = 1024;
+    static constexpr std::int64_t kPromptRows = 768;
+
+    struct Upload {
+        std::int64_t first[2] = {0, 0};
+        std::int64_t n[2]     = {0, 0};
+        int spans             = 0;
+        std::int64_t upto     = 0;
+    };
+
+    std::vector<std::uint8_t> scored;
+    std::vector<std::int32_t> ring;
+    std::int64_t at   = 0;
+    std::int64_t sent = 0;
+    bool busy         = false;
+
+    void reset(std::int32_t token_domain, const std::int32_t* base, std::int64_t n_base) {
+        scored.assign(static_cast<std::size_t>(std::max<std::int32_t>(token_domain, 1)), 0U);
+        for (std::int64_t i = 0; i < n_base; ++i) {
+            const std::int32_t t = base[i];
+            if (t >= 0 && static_cast<std::size_t>(t) < scored.size()) {
+                scored[static_cast<std::size_t>(t)] = 1U;
+            }
+        }
+        ring.assign(static_cast<std::size_t>(kRows), -1);
+        at   = 0;
+        sent = 0;
+        busy = false;
+    }
+
+    void note(std::int32_t t) noexcept {
+        if (t < 0 || static_cast<std::size_t>(t) >= scored.size() ||
+            scored[static_cast<std::size_t>(t)] != 0U) {
+            return;
+        }
+        std::int32_t& slot = ring[static_cast<std::size_t>(at % kRows)];
+        if (slot >= 0 && static_cast<std::size_t>(slot) < scored.size()) {
+            scored[static_cast<std::size_t>(slot)] = 0U;
+        }
+        slot                                = t;
+        scored[static_cast<std::size_t>(t)] = 2U;
+        ++at;
+    }
+
+    void note_prompt(const std::int32_t* ids, std::size_t n) noexcept {
+        if (ids == nullptr || n == 0 || scored.empty()) { return; }
+        std::size_t from          = 0;
+        std::int64_t distinct     = 0;
+        const std::size_t nv      = scored.size();
+        for (std::size_t rev = n; rev > 0; --rev) {
+            const std::size_t i  = rev - 1;
+            const std::int32_t t = ids[i];
+            if (t < 0 || static_cast<std::size_t>(t) >= nv ||
+                scored[static_cast<std::size_t>(t)] != 0U) {
+                continue;
+            }
+            if (distinct == kPromptRows) {
+                from = i + 1;
+                break;
+            }
+            scored[static_cast<std::size_t>(t)] = 3U;
+            ++distinct;
+        }
+        for (std::size_t i = from; i < n; ++i) {
+            const std::int32_t t = ids[i];
+            if (t < 0 || static_cast<std::size_t>(t) >= nv ||
+                scored[static_cast<std::size_t>(t)] != 3U) {
+                continue;
+            }
+            scored[static_cast<std::size_t>(t)] = 0U;
+            note(t);
+        }
+    }
+
+    Upload stage(std::int32_t* host_stage) {
+        Upload u;
+        const std::int64_t n = std::min(at - sent, kRows);
+        if (busy || n <= 0) { return u; }
+        const std::int64_t first = (at - n) % kRows;
+        const std::int64_t n1    = std::min(n, kRows - first);
+        u.first[0]               = first;
+        u.n[0]                   = n1;
+        u.spans                  = 1;
+        if (n > n1) {
+            u.n[1]  = n - n1;
+            u.spans = 2;
+        }
+        for (int s = 0; s < u.spans; ++s) {
+            std::copy(ring.begin() + static_cast<std::ptrdiff_t>(u.first[s]),
+                      ring.begin() + static_cast<std::ptrdiff_t>(u.first[s] + u.n[s]),
+                      host_stage + u.first[s]);
+        }
+        u.upto = at;
+        busy   = true;
+        return u;
+    }
+
+    void sent_upload(const Upload& u) noexcept { sent = std::max(sent, u.upto); }
+    void released() noexcept { busy = false; }
+};
+
+struct ShortlistEntry {
+    int device_id               = -1;
+    const void* output_head_key = nullptr;
+    const void* base_ids_key    = nullptr;
+    std::int32_t token_domain   = 0;
+    std::int32_t n_base         = 0;
+    std::int32_t n_rows         = 0;
+    std::int32_t max_k          = 0;
+    std::int32_t max_columns    = 0;
+    void* row_ids_dev           = nullptr;
+    Tensor row_ids_tensor;
+    void* d_base_bits           = nullptr;
+    void* d_ring_cursor         = nullptr;
+    void* d_prompt_stage        = nullptr;
+    void* scratch_dev           = nullptr;
+    Tensor scratch_tensor;
+    std::vector<void*> retired_scratch;
+    std::int32_t* h_stage[2]    = {nullptr, nullptr};
+    cudaEvent_t stage_done[2]   = {nullptr, nullptr};
+    bool stage_pending[2]       = {false, false};
+    int stage_slot              = 0;
+    cudaStream_t last_stream    = nullptr;
+    std::mutex ctx_mu;
+    ShortlistCtxRing ctx;
+    std::vector<std::int32_t> pending_tokens;
+    std::atomic<bool> has_pending_uploads{false};
+};
+
+inline std::atomic<std::int64_t> g_shortlist_pending_uploads{0};
+inline std::atomic<std::uint64_t> g_shortlist_epoch{1};
+
+void free_shortlist_entry(ShortlistEntry& entry) noexcept {
+    int cur = -1;
+    if (cudaGetDevice(&cur) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (cur != entry.device_id && cudaSetDevice(entry.device_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (entry.stage_done[i] != nullptr) { (void)cudaEventDestroy(entry.stage_done[i]); }
+        if (entry.h_stage[i] != nullptr) { (void)cudaFreeHost(entry.h_stage[i]); }
+    }
+    if (entry.row_ids_dev != nullptr) { (void)cudaFree(entry.row_ids_dev); }
+    if (entry.d_base_bits != nullptr) { (void)cudaFree(entry.d_base_bits); }
+    if (entry.d_ring_cursor != nullptr) { (void)cudaFree(entry.d_ring_cursor); }
+    if (entry.d_prompt_stage != nullptr) { (void)cudaFree(entry.d_prompt_stage); }
+    if (entry.scratch_dev != nullptr) { (void)cudaFree(entry.scratch_dev); }
+    for (void* old_scratch : entry.retired_scratch) {
+        if (old_scratch != nullptr) { (void)cudaFree(old_scratch); }
+    }
+    if (cur != entry.device_id) { (void)cudaSetDevice(cur); }
+}
+
+struct ShortlistRegistry {
+    std::mutex mu;
+    std::vector<std::unique_ptr<ShortlistEntry>> entries;
+
+    ~ShortlistRegistry() {
+        for (const auto& entry : entries) {
+            if (entry) { free_shortlist_entry(*entry); }
+        }
+    }
+};
+
+ShortlistRegistry& shortlist_registry() {
+    static ShortlistRegistry* r = new ShortlistRegistry();
+    return *r;
+}
+
+} // namespace
+
+bool dflash_fused_head_supported(const Weight& head, std::int32_t k,
+                                 std::int32_t columns) noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_FUSED_HEAD");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    if (!enabled || head.qdata == nullptr || head.scales == nullptr ||
+        head.qtype != QType::W8G32_F16S || head.layout != QuantLayout::RowSplit ||
+        head.n <= 0 || head.k <= 0 || head.padded_shape[1] != head.k || (head.k % 512) != 0 ||
+        k < 1 || k > 32 || columns < 1) {
+        return false;
+    }
+    return ((reinterpret_cast<std::uintptr_t>(head.qdata) |
+             reinterpret_cast<std::uintptr_t>(head.scales)) &
+            15U) == 0U;
+}
+
+bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_token_ids,
+                              std::int32_t token_domain, std::int32_t max_columns,
+                              std::int32_t selector_top_k) {
+    if (!dflash_fused_head_supported(output_head, selector_top_k, std::max(max_columns, 1)) ||
+        token_domain <= 0 || token_domain > output_head.n) {
+        return false;
+    }
+    if (base_token_ids != nullptr &&
+        (base_token_ids->data == nullptr || base_token_ids->dtype != DType::I32 ||
+         base_token_ids->ne[0] <= 0 || !base_token_ids->is_contiguous())) {
+        return false;
+    }
+    dflash_fused_head_top_k_prepare_attrs();
+
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const void* base_key        = base_token_ids != nullptr ? base_token_ids->data : nullptr;
+    const std::int32_t norm_k   = selector_top_k <= 16 ? 16 : 32;
+    const std::int32_t cols_cap = std::max(max_columns, 1);
+
+    struct TlsShortlistPrepared {
+        std::uint64_t epoch     = 0;
+        int dev_id              = -1;
+        const void* head_qdata  = nullptr;
+        const void* base_key    = nullptr;
+        std::int32_t max_k      = 0;
+        std::int32_t max_cols   = 0;
+    };
+    const std::uint64_t cur_epoch = g_shortlist_epoch.load(std::memory_order_acquire);
+    thread_local TlsShortlistPrepared tls_prep{};
+    if (tls_prep.epoch == cur_epoch && tls_prep.dev_id == dev_id &&
+        tls_prep.head_qdata == output_head.qdata && tls_prep.base_key == base_key &&
+        tls_prep.max_k >= norm_k && tls_prep.max_cols >= cols_cap) {
+        return true;
+    }
+
+    auto& reg = shortlist_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    ShortlistEntry* entry = nullptr;
+    for (const auto& existing : reg.entries) {
+        if (existing && existing->device_id == dev_id &&
+            existing->output_head_key == output_head.qdata &&
+            existing->base_ids_key == base_key) {
+            entry = existing.get();
+            break;
+        }
+    }
+
+    if (entry != nullptr && entry->max_k >= norm_k && entry->max_columns >= cols_cap &&
+        entry->scratch_dev != nullptr) {
+        tls_prep = {cur_epoch, dev_id, output_head.qdata, base_key, entry->max_k,
+                    entry->max_columns};
+        return true;
+    }
+
+    if (entry == nullptr) {
+        auto built            = std::make_unique<ShortlistEntry>();
+        built->device_id      = dev_id;
+        built->output_head_key = output_head.qdata;
+        built->base_ids_key   = base_key;
+        built->token_domain   = token_domain;
+        if (base_token_ids != nullptr) {
+            const std::int32_t raw_count = base_token_ids->ne[0];
+            std::vector<std::int32_t> raw_ids(static_cast<std::size_t>(raw_count));
+            CUDA_CHECK(cudaMemcpy(raw_ids.data(), base_token_ids->data,
+                                  static_cast<std::size_t>(raw_count) * sizeof(std::int32_t),
+                                  cudaMemcpyDeviceToHost));
+            std::vector<std::uint8_t> seen(static_cast<std::size_t>(token_domain), 0U);
+            std::vector<std::int32_t> unique_base;
+            unique_base.reserve(static_cast<std::size_t>(raw_count));
+            for (const std::int32_t id : raw_ids) {
+                if (id >= 0 && id < token_domain && seen[static_cast<std::size_t>(id)] == 0U) {
+                    seen[static_cast<std::size_t>(id)] = 1U;
+                    unique_base.push_back(id);
+                }
+            }
+            if (unique_base.empty()) { return false; }
+            static const std::int32_t max_base_rows = [] {
+                const char* raw = std::getenv("LUMENFOLD_DFLASH_BASE_ROWS");
+                return (raw != nullptr && *raw != '\0') ? std::atoi(raw) : 0;
+            }();
+            if (max_base_rows > 0 &&
+                unique_base.size() > static_cast<std::size_t>(max_base_rows)) {
+                unique_base.resize(static_cast<std::size_t>(max_base_rows));
+            }
+            const std::int64_t n_base = static_cast<std::int64_t>(unique_base.size());
+            const std::int64_t n_rows =
+                ((n_base + ShortlistCtxRing::kRows + 127) / 128) * 128;
+            built->n_base = static_cast<std::int32_t>(n_base);
+            built->n_rows = static_cast<std::int32_t>(n_rows);
+            CUDA_CHECK(cudaMalloc(&built->row_ids_dev,
+                                  static_cast<std::size_t>(n_rows) * sizeof(std::int32_t)));
+            CUDA_CHECK(cudaMemcpy(built->row_ids_dev, unique_base.data(),
+                                  static_cast<std::size_t>(n_base) * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemset(static_cast<std::int32_t*>(built->row_ids_dev) + n_base, 0xff,
+                                  static_cast<std::size_t>(n_rows - n_base) * sizeof(std::int32_t)));
+            built->row_ids_tensor =
+                Tensor(built->row_ids_dev, DType::I32, {built->n_rows});
+            const std::size_t bitset_words = static_cast<std::size_t>((token_domain + 31) / 32);
+            std::vector<std::uint32_t> host_base_bits(bitset_words, 0U);
+            for (const std::int32_t id : unique_base) {
+                host_base_bits[static_cast<std::size_t>(id) >> 5] |=
+                    (1U << (static_cast<std::uint32_t>(id) & 31U));
+            }
+            CUDA_CHECK(cudaMalloc(&built->d_base_bits, bitset_words * sizeof(std::uint32_t)));
+            CUDA_CHECK(cudaMemcpy(built->d_base_bits, host_base_bits.data(),
+                                  bitset_words * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&built->d_ring_cursor, sizeof(std::uint32_t)));
+            CUDA_CHECK(cudaMemset(built->d_ring_cursor, 0, sizeof(std::uint32_t)));
+            CUDA_CHECK(cudaMalloc(&built->d_prompt_stage,
+                                  static_cast<std::size_t>(ShortlistCtxRing::kRows) *
+                                      sizeof(std::int32_t)));
+            for (int i = 0; i < 2; ++i) {
+                void* stage_raw = nullptr;
+                CUDA_CHECK(cudaHostAlloc(&stage_raw,
+                                         static_cast<std::size_t>(ShortlistCtxRing::kRows) *
+                                             sizeof(std::int32_t),
+                                         cudaHostAllocDefault));
+                built->h_stage[i] = static_cast<std::int32_t*>(stage_raw);
+                CUDA_CHECK(
+                    cudaEventCreateWithFlags(&built->stage_done[i], cudaEventDisableTiming));
+            }
+            built->ctx.reset(token_domain, unique_base.data(), n_base);
+        } else {
+            built->n_rows = token_domain;
+        }
+        reg.entries.push_back(std::move(built));
+        entry = reg.entries.back().get();
+    }
+
+    const std::int32_t want_k    = std::max(entry->max_k, norm_k);
+    const std::int32_t want_cols = std::max(entry->max_columns, cols_cap);
+    const std::size_t need_bytes =
+        dflash_fused_head_top_k_scratch_bytes(entry->n_rows, want_cols, want_k);
+    if (need_bytes > 0 &&
+        (entry->scratch_dev == nullptr || entry->scratch_tensor.bytes() < need_bytes)) {
+        void* new_scratch = nullptr;
+        if (cudaMalloc(&new_scratch, need_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        // Earlier captured CUDA graphs may still reference the old scratch pointer; keep it alive until shutdown.
+        if (entry->scratch_dev != nullptr) { entry->retired_scratch.push_back(entry->scratch_dev); }
+        entry->scratch_dev    = new_scratch;
+        entry->scratch_tensor = Tensor(new_scratch, DType::U8, {static_cast<std::int32_t>(need_bytes)});
+    }
+    entry->max_k       = want_k;
+    entry->max_columns = want_cols;
+    if (entry->scratch_dev != nullptr) {
+        tls_prep = {cur_epoch, dev_id, output_head.qdata, base_key, want_k, want_cols};
+    }
+    return entry->scratch_dev != nullptr;
+}
+
+void dflash_shortlist_note_tokens(const Weight& output_head, const std::int32_t* ids,
+                                  std::size_t count, bool is_prompt) noexcept {
+    if (output_head.qdata == nullptr || ids == nullptr || count == 0) { return; }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) { return; }
+    auto& reg = shortlist_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (const auto& entry : reg.entries) {
+        if (!entry || entry->device_id != dev_id ||
+            entry->output_head_key != output_head.qdata || entry->row_ids_dev == nullptr) {
+            continue;
+        }
+        const std::lock_guard<std::mutex> ctx_lock(entry->ctx_mu);
+        auto& scored         = entry->ctx.scored;
+        const std::size_t nv = scored.size();
+        if (nv == 0) { continue; }
+        if (is_prompt) {
+            std::size_t from      = 0;
+            std::int64_t distinct = 0;
+            for (std::size_t rev = count; rev > 0; --rev) {
+                const std::size_t i  = rev - 1;
+                const std::int32_t t = ids[i];
+                if (t < 0 || static_cast<std::size_t>(t) >= nv ||
+                    scored[static_cast<std::size_t>(t)] != 0U) {
+                    continue;
+                }
+                if (distinct == ShortlistCtxRing::kPromptRows) {
+                    from = i + 1;
+                    break;
+                }
+                scored[static_cast<std::size_t>(t)] = 3U;
+                ++distinct;
+            }
+            for (std::size_t i = from; i < count; ++i) {
+                const std::int32_t t = ids[i];
+                if (t < 0 || static_cast<std::size_t>(t) >= nv ||
+                    scored[static_cast<std::size_t>(t)] != 3U) {
+                    continue;
+                }
+                scored[static_cast<std::size_t>(t)] = 0U;
+                entry->pending_tokens.push_back(t);
+            }
+        } else {
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::int32_t t = ids[i];
+                if (t >= 0 && static_cast<std::size_t>(t) < nv &&
+                    scored[static_cast<std::size_t>(t)] == 0U) {
+                    entry->pending_tokens.push_back(t);
+                }
+            }
+        }
+        const std::size_t cap = static_cast<std::size_t>(ShortlistCtxRing::kRows);
+        if (entry->pending_tokens.size() > cap) {
+            entry->pending_tokens.erase(
+                entry->pending_tokens.begin(),
+                entry->pending_tokens.end() - static_cast<std::ptrdiff_t>(cap));
+        }
+        if (!entry->pending_tokens.empty() &&
+            !entry->has_pending_uploads.exchange(true, std::memory_order_acq_rel)) {
+            g_shortlist_pending_uploads.fetch_add(1, std::memory_order_release);
+        }
+    }
+}
+
+void dflash_shortlist_sync_and_upload(const Weight& output_head, const std::int32_t* anchors,
+                                      std::int32_t anchor_count, cudaStream_t stream) {
+    if (output_head.qdata == nullptr) { return; }
+    if ((anchors == nullptr || anchor_count <= 0) &&
+        g_shortlist_pending_uploads.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) { return; }
+    std::vector<ShortlistEntry*> targets;
+    {
+        auto& reg = shortlist_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        for (const auto& entry : reg.entries) {
+            if (entry && entry->device_id == dev_id &&
+                entry->output_head_key == output_head.qdata && entry->row_ids_dev != nullptr) {
+                targets.push_back(entry.get());
+            }
+        }
+    }
+    if (targets.empty()) { return; }
+
+    for (ShortlistEntry* target : targets) {
+        const std::lock_guard<std::mutex> ctx_lock(target->ctx_mu);
+        const std::size_t nv = target->ctx.scored.size();
+        if (anchors != nullptr && anchor_count > 0 && nv > 0) {
+            for (std::int32_t i = 0; i < anchor_count; ++i) {
+                const std::int32_t t = anchors[i];
+                if (t >= 0 && static_cast<std::size_t>(t) < nv &&
+                    target->ctx.scored[static_cast<std::size_t>(t)] == 0U) {
+                    target->pending_tokens.push_back(t);
+                }
+            }
+            const std::size_t cap = static_cast<std::size_t>(ShortlistCtxRing::kRows);
+            if (target->pending_tokens.size() > cap) {
+                target->pending_tokens.erase(
+                    target->pending_tokens.begin(),
+                    target->pending_tokens.end() - static_cast<std::ptrdiff_t>(cap));
+            }
+        }
+        if (target->pending_tokens.empty()) {
+            if (target->has_pending_uploads.exchange(false, std::memory_order_acq_rel)) {
+                g_shortlist_pending_uploads.fetch_sub(1, std::memory_order_release);
+            }
+            continue;
+        }
+
+        const int slot  = target->stage_slot & 1;
+        const int other = slot ^ 1;
+        if (target->stage_pending[slot] && target->stage_done[slot] != nullptr) {
+            const cudaError_t q = cudaEventQuery(target->stage_done[slot]);
+            if (q == cudaErrorNotReady) {
+                CUDA_CHECK(cudaEventSynchronize(target->stage_done[slot]));
+            } else {
+                CUDA_CHECK(q);
+            }
+            target->stage_pending[slot] = false;
+        }
+
+        const std::size_t up_count = std::min<std::size_t>(
+            target->pending_tokens.size(), static_cast<std::size_t>(ShortlistCtxRing::kRows));
+        std::copy_n(target->pending_tokens.end() - static_cast<std::ptrdiff_t>(up_count), up_count,
+                    target->h_stage[slot]);
+        target->pending_tokens.clear();
+        if (target->has_pending_uploads.exchange(false, std::memory_order_acq_rel)) {
+            g_shortlist_pending_uploads.fetch_sub(1, std::memory_order_release);
+        }
+
+        if (target->stage_pending[other] && target->stage_done[other] != nullptr) {
+            const cudaError_t q = cudaEventQuery(target->stage_done[other]);
+            if (q == cudaSuccess) {
+                target->stage_pending[other] = false;
+            } else if (q == cudaErrorNotReady) {
+                if (target->last_stream != stream) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, target->stage_done[other], 0));
+                }
+            } else {
+                CUDA_CHECK(q);
+            }
+        }
+
+        CUDA_CHECK(cudaMemcpyAsync(target->d_prompt_stage, target->h_stage[slot],
+                                   up_count * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                   stream));
+        dflash_shortlist_append_launch(
+            static_cast<const std::int32_t*>(target->d_prompt_stage), nullptr, 0,
+            static_cast<std::int32_t>(up_count), false,
+            static_cast<const std::uint32_t*>(target->d_base_bits), target->token_domain,
+            static_cast<std::int32_t*>(target->row_ids_dev) + target->n_base,
+            static_cast<std::int32_t>(ShortlistCtxRing::kRows),
+            static_cast<std::uint32_t*>(target->d_ring_cursor), stream);
+        CUDA_CHECK(cudaEventRecord(target->stage_done[slot], stream));
+        target->stage_pending[slot] = true;
+        target->last_stream         = stream;
+        target->stage_slot          = other;
+    }
+}
+
+void dflash_shortlist_release(const Weight& output_head) noexcept {
+    if (output_head.qdata == nullptr) { return; }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    auto& reg = shortlist_registry();
+    std::vector<std::unique_ptr<ShortlistEntry>> doomed;
+    {
+        std::lock_guard<std::mutex> lock(reg.mu);
+        auto it = reg.entries.begin();
+        while (it != reg.entries.end()) {
+            if (*it && (*it)->device_id == dev_id &&
+                (*it)->output_head_key == output_head.qdata) {
+                doomed.push_back(std::move(*it));
+                it = reg.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        g_shortlist_epoch.fetch_add(1, std::memory_order_release);
+    }
+    for (const auto& entry : doomed) {
+        if (!entry) { continue; }
+        if (entry->has_pending_uploads.exchange(false, std::memory_order_acq_rel)) {
+            g_shortlist_pending_uploads.fetch_sub(1, std::memory_order_release);
+        }
+        free_shortlist_entry(*entry);
+    }
+}
+
+void dflash_shortlist_record_decode(const Weight& output_head, const Tensor* base_token_ids,
+                                    const Tensor& tokens, const Tensor* counts,
+                                    cudaStream_t stream) {
+    if (output_head.qdata == nullptr || tokens.data == nullptr) { return; }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) { return; }
+    const void* base_key   = base_token_ids != nullptr ? base_token_ids->data : nullptr;
+    ShortlistEntry* target = nullptr;
+    {
+        auto& reg = shortlist_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        for (const auto& entry : reg.entries) {
+            if (entry && entry->device_id == dev_id &&
+                entry->output_head_key == output_head.qdata && entry->base_ids_key == base_key &&
+                entry->row_ids_dev != nullptr && entry->d_base_bits != nullptr &&
+                entry->d_ring_cursor != nullptr) {
+                target = entry.get();
+                break;
+            }
+        }
+    }
+    if (target == nullptr) { return; }
+    if (counts != nullptr && counts->data != nullptr) {
+        const std::int32_t batch = tokens.ne[1];
+        const std::int32_t stride = std::max<std::int32_t>(
+            tokens.ne[0], static_cast<std::int32_t>(tokens.nb[1] / sizeof(std::int32_t)));
+        dflash_shortlist_append_launch(
+            static_cast<const std::int32_t*>(tokens.data),
+            static_cast<const std::int32_t*>(counts->data), stride, batch, true,
+            static_cast<const std::uint32_t*>(target->d_base_bits), target->token_domain,
+            static_cast<std::int32_t*>(target->row_ids_dev) + target->n_base,
+            static_cast<std::int32_t>(ShortlistCtxRing::kRows),
+            static_cast<std::uint32_t*>(target->d_ring_cursor), stream);
+    } else {
+        dflash_shortlist_append_launch(
+            static_cast<const std::int32_t*>(tokens.data), nullptr, 0, tokens.ne[0], false,
+            static_cast<const std::uint32_t*>(target->d_base_bits), target->token_domain,
+            static_cast<std::int32_t*>(target->row_ids_dev) + target->n_base,
+            static_cast<std::int32_t>(ShortlistCtxRing::kRows),
+            static_cast<std::uint32_t*>(target->d_ring_cursor), stream);
+    }
+}
+
+bool dflash_shortlist_views(const Weight& output_head, const Tensor* base_token_ids,
+                            const Tensor*& out_row_ids, const Tensor*& out_scratch,
+                            std::int32_t& out_domain) noexcept {
+    out_row_ids = nullptr;
+    out_scratch = nullptr;
+    out_domain  = 0;
+    if (output_head.qdata == nullptr) { return false; }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) { return false; }
+    const void* base_key = base_token_ids != nullptr ? base_token_ids->data : nullptr;
+    auto& reg            = shortlist_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (const auto& entry : reg.entries) {
+        if (entry && entry->device_id == dev_id &&
+            entry->output_head_key == output_head.qdata && entry->base_ids_key == base_key &&
+            entry->scratch_dev != nullptr) {
+            out_row_ids = entry->row_ids_dev != nullptr ? &entry->row_ids_tensor : nullptr;
+            out_scratch = &entry->scratch_tensor;
+            out_domain  = entry->n_rows;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace detail
 
 void dflash_select_walk(const Tensor& anchors, const Tensor& ids, const Tensor& values,
                         const Tensor& hidden, const Tensor& predecessor, const Tensor& successor,

@@ -22,6 +22,7 @@
 #include "ops/linear/bf16/bf16_cublaslt.h"
 #include "api/ops/attn_input_proj.h"
 #include "api/ops/causal_conv1d_silu.h"
+#include "api/ops/dflash2.h"
 #include "api/ops/embedding.h"
 #include "api/ops/gated_delta_net.h"
 #include "api/ops/gated_rmsnorm.h"
@@ -280,22 +281,117 @@ void DFlashFeatureSink::capture_positions(const Tensor& source, cudaStream_t str
                                cudaMemcpyDeviceToDevice, stream));
 }
 
+struct PendingDFlashTap {
+    DFlashFeatureSink* sink = nullptr;
+    int layer               = -1;
+};
+
+inline thread_local PendingDFlashTap g_pending_dflash_tap{};
+
+struct ScopedPendingDFlashTap {
+    PendingDFlashTap previous = g_pending_dflash_tap;
+    ScopedPendingDFlashTap() noexcept { g_pending_dflash_tap = {}; }
+    ~ScopedPendingDFlashTap() { g_pending_dflash_tap = previous; }
+};
+
+inline void flush_pending_dflash_tap(int expected_layer, const Tensor& hidden,
+                                     cudaStream_t stream) {
+    if (g_pending_dflash_tap.sink != nullptr &&
+        (expected_layer < 0 || g_pending_dflash_tap.layer == expected_layer)) {
+        g_pending_dflash_tap.sink->capture_layer(g_pending_dflash_tap.layer, hidden, stream);
+        g_pending_dflash_tap = {};
+    }
+}
+
+template <class Variant>
+inline void flush_residual_if_pending(Tensor& residual, cudaStream_t stream) {
+    if constexpr (requires { Variant::flush_pending_residual_combine(residual, stream); }) {
+        Variant::flush_pending_residual_combine(residual, stream);
+    } else {
+        (void)residual; (void)stream;
+    }
+}
+
+template <class Variant>
+struct ScopedPendingResidualCombine {
+    ScopedPendingResidualCombine() noexcept { clear(); }
+    ~ScopedPendingResidualCombine() { clear(); }
+
+private:
+    static void clear() noexcept {
+        if constexpr (requires { Variant::clear_pending_residual_combine(); }) {
+            Variant::clear_pending_residual_combine();
+        }
+    }
+};
+
+struct DFlashTapsReadyHook {
+    void (*fn)(void*, cudaStream_t) = nullptr;
+    void* ctx                       = nullptr;
+};
+inline thread_local DFlashTapsReadyHook g_dflash_taps_ready_hook{};
+
+struct ScopedDFlashTapsReadyHook {
+    DFlashTapsReadyHook previous = g_dflash_taps_ready_hook;
+    ScopedDFlashTapsReadyHook(void (*fn)(void*, cudaStream_t), void* ctx) noexcept {
+        g_dflash_taps_ready_hook = DFlashTapsReadyHook{fn, ctx};
+    }
+    ~ScopedDFlashTapsReadyHook() { g_dflash_taps_ready_hook = previous; }
+};
+
+template <class Variant, class Tap>
+[[nodiscard]] bool can_defer_dflash_tap(const typename Variant::ModelView& weights, int layer,
+                                        int loop_end, int n_layers, bool stage_finishes,
+                                        bool next_runs_mix, const Tap& tap) noexcept {
+    if constexpr (Tap::enabled && std::is_same_v<std::decay_t<Tap>, DFlashFeatureSink>) {
+        if constexpr (requires {
+            Variant::dflash_tap_reuses_next_mix(weights, layer + 1);
+            Variant::dflash_tap_reuses_output_mix(weights);
+        }) {
+            if (std::find(tap.layers.begin(), tap.layers.end(), layer) == tap.layers.end()) {
+                return false;
+            }
+            if (loop_end >= 0 && layer + 1 < loop_end && next_runs_mix &&
+                Variant::dflash_tap_reuses_next_mix(weights, layer + 1)) {
+                return true;
+            }
+            if (loop_end >= 0 && layer + 1 == n_layers && loop_end == n_layers && stage_finishes &&
+                Variant::dflash_tap_reuses_output_mix(weights)) {
+                return true;
+            }
+        }
+    } else {
+        (void)weights; (void)layer; (void)loop_end; (void)n_layers; (void)stage_finishes;
+        (void)next_runs_mix; (void)tap;
+    }
+    return false;
+}
+
 template <class Variant, class Tap>
 void capture_dflash_feature_if_needed(const typename Variant::ModelView& weights, int layer,
                                       const Tensor& residual, Tap& tap, WorkspaceArena& work,
-                                      std::int32_t hidden_width, cudaStream_t stream) {
+                                      std::int32_t hidden_width, cudaStream_t stream,
+                                      int loop_end = -1, int n_layers = -1,
+                                      bool stage_finishes = false, bool next_runs_mix = false) {
+    if (can_defer_dflash_tap<Variant>(weights, layer, loop_end, n_layers, stage_finishes,
+                                      next_runs_mix, tap)) {
+        g_pending_dflash_tap = PendingDFlashTap{&tap, layer};
+        return;
+    }
     if constexpr (requires {
         Variant::dflash_feature(weights, layer, residual, std::declval<Tensor&>(), work, stream);
     }) {
         if (std::find(tap.layers.begin(), tap.layers.end(), layer) == tap.layers.end()) {
             return;
         }
+        flush_residual_if_pending<Variant>(const_cast<Tensor&>(residual), stream);
         auto scope = work.scope();
         Tensor hidden = work.alloc(DType::BF16, {hidden_width, residual.ne[1]});
         Variant::dflash_feature(weights, layer, residual, hidden, work, stream);
         tap.capture_layer(layer, hidden, stream);
     } else {
         (void)weights; (void)work; (void)hidden_width;
+        flush_residual_if_pending<Variant>(const_cast<Tensor&>(residual), stream);
         tap.capture_layer(layer, residual, stream);
     }
 }
@@ -875,7 +971,7 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
 
         Tensor a = work_.alloc(DType::BF16, {cfg_.head_dim, cfg_.n_q, 1});
         const auto selection = mtp_indexer_selection(ah_last, last_position, envelope.max_visible_keys);
-        if (selection.words != nullptr) {
+        if (selection.words != nullptr || selection.uses_compact_ids()) {
             ops::gqa_attention_cached(qn, last_position, Tensor{}, io_.backend_kv_table_row,
                                       cfg_.attention_scale, batch_mtp_kv_->batch_layer_view(0), envelope,
                                       work_, a, s, selection);
@@ -1103,12 +1199,14 @@ Tensor TextContext::finish_prefill(Tensor& wide, const Tensor& x, cudaStream_t s
         if (wide.ne[0] == weights_.geometry.residual && weights_.geometry.residual != cfg_.hidden) {
             Tensor collapsed = work_.alloc(DType::BF16, {cfg_.hidden, wide.ne[1]});
             Hooks::finish(weights_, x, cfg_.rms_eps, collapsed, work_, stream);
+            flush_pending_dflash_tap(cfg_.n_layers - 1, collapsed, stream);
             CUDA_CHECK(cudaMemcpyAsync(wide.data, x.data, wide.bytes(), cudaMemcpyDeviceToDevice,
                                        stream));
             return collapsed;
         }
     }
     Hooks::finish(weights_, x, cfg_.rms_eps, wide, work_, stream);
+    flush_pending_dflash_tap(cfg_.n_layers - 1, wide, stream);
     return wide;
 }
 
@@ -1165,15 +1263,18 @@ bool TextContext::candidate_logits_from_hidden(const Tensor& hidden,
 /// residual, because that is what the head folds into next; the LM head still reads the
 /// collapsed width, from a scratch. Without one the two are the same tensor, as they always
 /// were.
-template <class Variant, class Hooks, class Model, class Cfg>
-void finish_round_hidden(const Model& weights, const Tensor& x, float eps, Tensor& hidden,
-                         Tensor& logits, const Weight& lm_head, const Cfg& cfg,
-                         WorkspaceArena& work, cudaStream_t stream) {
+template <class Variant, class Hooks, class Model, class Cfg, class AfterMix>
+void finish_round_hidden_with_tap_hook(const Model& weights, const Tensor& x, float eps,
+                                       Tensor& hidden, Tensor& logits, const Weight& lm_head,
+                                       const Cfg& cfg, WorkspaceArena& work, cudaStream_t stream,
+                                       AfterMix&& after_mix) {
     if constexpr (mtp_block_is_trunk_layer<Variant>()) {
         if (hidden.ne[0] == weights.geometry.residual && weights.geometry.residual != cfg.hidden) {
             auto scope       = work.scope();
             Tensor collapsed = work.alloc(DType::BF16, {cfg.hidden, hidden.ne[1]});
             Hooks::finish(weights, x, eps, collapsed, work, stream);
+            flush_pending_dflash_tap(cfg.n_layers - 1, collapsed, stream);
+            after_mix(stream);
             ops::linear(collapsed, lm_head, logits, stream);
             apply_logit_softcap(cfg, logits, stream);
             CUDA_CHECK(cudaMemcpyAsync(hidden.data, x.data, hidden.bytes(),
@@ -1182,7 +1283,17 @@ void finish_round_hidden(const Model& weights, const Tensor& x, float eps, Tenso
         }
     }
     Hooks::finish(weights, x, eps, hidden, work, stream);
+    flush_pending_dflash_tap(cfg.n_layers - 1, hidden, stream);
+    after_mix(stream);
     head_logits<Variant>(weights, hidden, lm_head, cfg, logits, stream);
+}
+
+template <class Variant, class Hooks, class Model, class Cfg>
+void finish_round_hidden(const Model& weights, const Tensor& x, float eps, Tensor& hidden,
+                         Tensor& logits, const Weight& lm_head, const Cfg& cfg,
+                         WorkspaceArena& work, cudaStream_t stream) {
+    finish_round_hidden_with_tap_hook<Variant, Hooks>(
+        weights, x, eps, hidden, logits, lm_head, cfg, work, stream, [](cudaStream_t) {});
 }
 
 void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,
@@ -1223,12 +1334,14 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
         active_ids_ = ids;
         if (stage_embeds()) { Hooks::embed(weights_, ids, x, work_, stream); } else { stage_import(x, stream); }
         capture_per_layer_source(x, stream);
+        ScopedPendingResidualCombine<Variant> combine_scope;
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
         if (stage_finishes()) {
             finish_round_hidden<Variant, Hooks>(weights_, x, cfg_.rms_eps, hidden, logits,
                                                 *lm_head_, cfg_, work_, stream);
         } else {
+            flush_residual_if_pending<Variant>(x, stream);
             stage_export(x, stream);
         }
     }
@@ -1290,19 +1403,36 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         active_ids_ = flat_ids;
         if (stage_embeds()) { Hooks::embed(weights_, flat_ids, x, work_, stream); } else { stage_import(x, stream); }
         capture_per_layer_source(x, stream);
+        ScopedPendingResidualCombine<Variant> combine_scope;
+        ScopedPendingDFlashTap tap_scope;
         if constexpr (Tap::enabled) { tap.begin(x); }
         run_layers(x, Phase::Verify, tap);
-        if constexpr (requires { tap.capture_positions(cache_positions, stream); }) {
-            tap.capture_positions(cache_positions, stream);
-        }
         Tensor flat_hidden = hidden.view({round_hidden_width(), columns});
         Tensor flat_logits = logits.view({cfg_.vocab, columns});
         Tensor flat_tokens = target_tokens.view({columns});
         if (stage_finishes()) {
-            finish_round_hidden<Variant, Hooks>(weights_, x, cfg_.rms_eps, flat_hidden, flat_logits,
-                                                *lm_head_, cfg_, work_, stream);
+            auto after_mix = [&](cudaStream_t s) {
+                if constexpr (requires { tap.capture_positions(cache_positions, s); }) {
+                    tap.capture_positions(cache_positions, s);
+                }
+                if constexpr (Tap::enabled) {
+                    if (g_dflash_taps_ready_hook.fn != nullptr) {
+                        void (*fn)(void*, cudaStream_t) = g_dflash_taps_ready_hook.fn;
+                        void* ctx                       = g_dflash_taps_ready_hook.ctx;
+                        g_dflash_taps_ready_hook        = {};
+                        fn(ctx, s);
+                    }
+                }
+            };
+            finish_round_hidden_with_tap_hook<Variant, Hooks>(
+                weights_, x, cfg_.rms_eps, flat_hidden, flat_logits, *lm_head_, cfg_, work_,
+                stream, after_mix);
             ops::argmax(flat_logits, flat_tokens, cfg_.token_domain, stream);
         } else {
+            if constexpr (requires { tap.capture_positions(cache_positions, stream); }) {
+                tap.capture_positions(cache_positions, stream);
+            }
+            flush_residual_if_pending<Variant>(x, stream);
             stage_export(x, stream);
         }
     }
@@ -1520,6 +1650,7 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
     Tensor h              = projection.hidden;
     debug_probe<Variant>("residual_in", x, cfg_.n_layers, s);
     Hooks::attention_norm(x, *w.input_norm, cfg_.rms_eps, *w.projection, h, work_, s);
+    flush_pending_dflash_tap(layer - 1, h, s);
     debug_probe<Variant>("post_input_norm", h, cfg_.n_layers, s);
 
     const int layer_head_dim = cfg_.layer_head_dim(layer);
@@ -1921,6 +2052,7 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
     Tensor beta        = control.beta;
     Variant::gdn_norm_control_projection(x, *w.input_norm, cfg_.rms_eps, *w.projection, h, g, beta,
                                          work_, s);
+    flush_pending_dflash_tap(-1, h, s);
     if (graph_pad_valid_ != nullptr) {
         // Bucket-padded graph body (PATCHES.md #27): zero g/beta past the real
         // token count. g is the log-decay (0 => decay 1) and beta gates the
@@ -1932,6 +2064,89 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
 
     if (sub_timing) { sub_lap(ftimer.g_ctrl, sub_ctrl); }
     if (v_sub) { v_lap(vtimer->g_ctrl, v_ctrl); }
+    if constexpr (kLinearMixer == family::LinearMixer::GatedDelta) {
+        static const bool dump_residuals = [] {
+            const char* raw = std::getenv("LUMENFOLD_DUMP_RESIDUAL");
+            return raw != nullptr && *raw != '\0';
+        }();
+        Tensor& conv_states      = state_.conv.at(static_cast<std::size_t>(gidx));
+        Tensor& recurrent_states = state_.recurrent.at(static_cast<std::size_t>(gidx));
+        const bool conv_w_ok     = w.conv1d != nullptr && w.conv1d->ne[0] == cfg_.conv_dim &&
+                                   w.conv1d->ne[1] == 4 &&
+                                   (w.conv1d->is_contiguous() ||
+                                    (w.conv1d->nb[0] == 8 && w.conv1d->nb[1] == 2));
+        const bool align_ok      = (reinterpret_cast<std::uintptr_t>(recurrent_states.data) & 7U) == 0U;
+        const bool verify_ok =
+            ph == Phase::Verify && active_sequence_batch_ >= 1 &&
+            active_sequence_batch_ <= 128 && active_sequence_width_ >= 1 &&
+            active_sequence_width_ <= 16 && active_sequence_width_ * active_sequence_batch_ == T &&
+            active_linear_state_slots_ != nullptr &&
+            (gdn_state_action_ == GdnStateAction::RecordForReplay
+                 ? (replay_records_ != nullptr)
+                 : (conv_states.ne[2] >= active_sequence_width_ * active_sequence_batch_ &&
+                    recurrent_states.ne[3] >= active_sequence_width_ * active_sequence_batch_));
+        const bool inplace_ok = ph != Phase::Verify && T >= 1 && T <= 16;
+        if (!sub_timing && !v_sub && !dump_residuals && graph_pad_valid_ == nullptr &&
+            cfg_.gdn_k_dim == 128 && cfg_.gdn_v_dim == 128 && conv_w_ok &&
+            conv_states.dtype == DType::BF16 && conv_states.ne[1] == 3 &&
+            recurrent_states.dtype == DType::BF16 && align_ok && (verify_ok || inplace_ok)) {
+            Tensor z_flat = work_.alloc(DType::BF16, {cfg_.value_dim, T});
+            Tensor on     = workspace_recipe::gdn_normalized_output(work_, cfg_geometry(), T)
+                            .view({cfg_.gdn_v_dim, cfg_.gdn_v_heads, T});
+            if (ph == Phase::Verify) {
+                const std::int32_t width = active_sequence_width_;
+                Tensor g_batch = family::detail::linear_gate_view<Variant>(
+                    g, cfg_.gdn_v_dim, cfg_.gdn_v_heads, width, active_sequence_batch_);
+                Tensor beta_batch = beta.view({cfg_.gdn_v_heads, width, active_sequence_batch_});
+                Tensor z_batch =
+                    z_flat.view({cfg_.gdn_v_dim, cfg_.gdn_v_heads, width, active_sequence_batch_});
+                Tensor out_batch =
+                    on.view({cfg_.gdn_v_dim, cfg_.gdn_v_heads, width, active_sequence_batch_});
+                const Tensor valid =
+                    active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+                if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
+                    GdnReplayRecordLayer records =
+                        replay_records_->layer(gidx, active_sequence_batch_);
+                    Tensor qkv_batch =
+                        records.conv.view({cfg_.conv_dim, width, active_sequence_batch_});
+                    Tensor qkv_flat = qkv_batch.view({cfg_.conv_dim, T});
+                    Variant::gdn_input_projection(h, *w.projection, qkv_flat, z_flat, ph, work_, s);
+                    ops::gdn_mid_chain_record(
+                        qkv_batch, *w.conv1d, conv_states, g_batch, beta_batch, cfg_.gdn_scale,
+                        true, recurrent_states, *w.gdn_norm, z_batch, cfg_.rms_eps,
+                        gdn_output_gate<Variant>(), valid, *active_linear_state_slots_,
+                        records.key, records.value, records.gate, records.pending, out_batch, s);
+                } else {
+                    Tensor qkv_batch =
+                        work_.alloc(DType::BF16, {cfg_.conv_dim, width, active_sequence_batch_});
+                    Tensor qkv_flat = qkv_batch.view({cfg_.conv_dim, T});
+                    Variant::gdn_input_projection(h, *w.projection, qkv_flat, z_flat, ph, work_, s);
+                    ops::gdn_mid_chain_snapshot(
+                        qkv_batch, *w.conv1d, conv_states, g_batch, beta_batch, cfg_.gdn_scale,
+                        true, recurrent_states, *w.gdn_norm, z_batch, cfg_.rms_eps,
+                        gdn_output_gate<Variant>(), valid, *active_linear_state_slots_,
+                        *active_linear_state_slots_, out_batch, s);
+                }
+            } else {
+                Tensor qkv = work_.alloc(DType::BF16, {cfg_.conv_dim, T});
+                Variant::gdn_input_projection(h, *w.projection, qkv, z_flat, ph, work_, s);
+                Tensor conv_state =
+                    state_.conv_slot(static_cast<std::uint32_t>(gidx), linear_state_current_slot_);
+                Tensor recurrent_state = state_.recurrent_slot(static_cast<std::uint32_t>(gidx),
+                                                               linear_state_current_slot_);
+                Tensor g_view = family::detail::linear_gate_view<Variant>(g, cfg_.gdn_v_dim,
+                                                                          cfg_.gdn_v_heads, T);
+                Tensor z_view = z_flat.view({cfg_.gdn_v_dim, cfg_.gdn_v_heads, T});
+                ops::gdn_mid_chain_inplace(qkv, *w.conv1d, conv_state, conv_state, g_view, beta,
+                                           cfg_.gdn_scale, true, recurrent_state, recurrent_state,
+                                           *w.gdn_norm, z_view, cfg_.rms_eps,
+                                           gdn_output_gate<Variant>(), Tensor{}, on, s);
+            }
+            Variant::gdn_output_projection(on.view({cfg_.value_dim, T}), *w.out_proj, x, ph, work_,
+                                           s);
+            return;
+        }
+    }
     const auto projection = workspace_recipe::gdn_projection(work_, cfg_geometry(), T);
     Tensor z              = projection.output_gate.view({cfg_.gdn_v_dim, cfg_.gdn_v_heads, T});
     Tensor qc             = projection.query;
@@ -2390,10 +2605,18 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
             }
         }
         if (deepstack != nullptr && layer < deepstack->ne[2]) {
+            flush_residual_if_pending<Variant>(x, ctx_.stream);
             family::detail::add_visual_embeddings(x, deepstack->slice(2, layer, 1),
                                                   visual_indices, ctx_.stream);
         }
-        if constexpr (Tap::enabled) { capture_dflash_feature_if_needed<Variant>(weights_, layer, x, tap, work_, cfg_.hidden, ctx_.stream); }
+        if constexpr (Tap::enabled) {
+            const bool next_runs_mix =
+                (layer + 1 < end) &&
+                (kLinearMixer != family::LinearMixer::ShortConv || cfg_.is_full(layer + 1));
+            capture_dflash_feature_if_needed<Variant>(weights_, layer, x, tap, work_, cfg_.hidden,
+                                                      ctx_.stream, end, cfg_.n_layers,
+                                                      stage_finishes(), next_runs_mix);
+        }
     }
     if (timing) {
         timer.t_attn += acc_attn; timer.t_mlp_full += acc_mlp_full;
@@ -2483,17 +2706,22 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         }
         cudaStream_t s = ctx_.stream;
         const bool sparse = !ops::qsa_selection_is_dense(keys, geometry);
-        const std::int32_t words = sparse ? ops::qsa_block_mask_words(keys, geometry.block) : 0;
-        Tensor mask = sparse ? work_.alloc(DType::I32, {words, tokens}) : Tensor{};
+        const bool compact_nvfp4 = sparse && cache.dtype == DType::NVFP4;
+        const std::int32_t words = (sparse && !compact_nvfp4) ? ops::qsa_block_mask_words(keys, geometry.block) : 0;
+        Tensor mask = (sparse && !compact_nvfp4) ? work_.alloc(DType::I32, {words, tokens}) : Tensor{};
         // One sequence's prompt chunk also gets, per tile of the prompt kernel's query columns,
         // the blocks its columns selected, so that kernel reads those keys alone. A round of a
         // few columns (decode, a verify) takes the decode kernel, which gathers from the mask.
-        const bool tile_lists = sparse && columns_per_row == tokens && tokens >= 16;
+        const bool tile_lists = sparse && !compact_nvfp4 && columns_per_row == tokens && tokens >= 16;
         const std::int32_t tiles = (tokens + ops::kQsaTileRows - 1) / ops::kQsaTileRows;
         Tensor tile_blocks =
             tile_lists ? work_.alloc(DType::I32, {ops::qsa_tile_union_stride(keys, geometry.block), tiles})
                        : Tensor{};
         Tensor tile_counts = tile_lists ? work_.alloc(DType::I32, {tiles}) : Tensor{};
+        Tensor selected_blocks =
+            compact_nvfp4 ? work_.alloc(DType::I32, {ops::qsa_compact_selected_stride(geometry), tokens})
+                          : Tensor{};
+        Tensor selected_counts = compact_nvfp4 ? work_.alloc(DType::I32, {tokens}) : Tensor{};
         // Only the mask and the lists survive selection. Its inputs and scores can be reused by
         // attention.
         auto scratch = work_.scope();
@@ -2542,6 +2770,16 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
             rope_text(cfg_, indexer_positions, geometry.rotary_dim, geometry.rope_theta, heads_norm, s);
         }
 
+        if (compact_nvfp4) {
+            ops::qsa_indexer_select_compact(heads_norm, column_positions, table_rows,
+                                            columns_per_row, geometry, cache, keys, work_,
+                                            selected_blocks, selected_counts, s);
+            return ops::GqaBlockMask{
+                .block           = geometry.block,
+                .selected_blocks = static_cast<const std::int32_t*>(selected_blocks.data),
+                .selected_counts = static_cast<const std::int32_t*>(selected_counts.data),
+                .selected_stride = selected_blocks.ne[0]};
+        }
         ops::qsa_indexer_select(heads_norm, column_positions, table_rows, columns_per_row, geometry,
                                 cache, keys, work_, mask, s);
         if (!tile_lists) {
@@ -2635,8 +2873,10 @@ void TextContext::stage_export(const Tensor& x, cudaStream_t stream) {
 }
 
 void TextContext::run_layers(Tensor& x, Phase ph) {
+    ScopedPendingResidualCombine<Variant> combine_scope;
     NullTap tap;
     run_layers(x, ph, tap);
+    flush_residual_if_pending<Variant>(x, ctx_.stream);
 }
 
 
@@ -2690,6 +2930,12 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
         throw std::invalid_argument("mixed chunk decode batch is out of range");
     }
     cudaStream_t s   = ctx_.stream;
+    if (lm_head_ != nullptr) {
+        for (const auto& segment : segments) {
+            ops::detail::dflash_shortlist_note_tokens(*lm_head_, segment.ids.data(),
+                                                      segment.ids.size(), true);
+        }
+    }
     int prefill_cols = 0;
     int finalizers   = 0;
     for (const auto& segment : segments) {
@@ -2942,7 +3188,9 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
             run_visit_round(x, no_tap, visit_segments, batch > 0 ? &visit_block : nullptr, false, positions);
         }
     }
+    ScopedPendingResidualCombine<Variant> combine_scope;
     attention_round_.begin();
+    int pending_tap_layer = -1;
     for (int layer = stage_first_; kFamilyLayerLoop && layer < stage_last_; ++layer) {
         Hooks::layer_prologue(weights_, layer, x, prologue_, ple_state_, work_, ctx_.stream);
         if (cfg_.is_full(layer)) {
@@ -2960,6 +3208,10 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                 debug_probe<Variant>("residual_in", x, cfg_.n_layers, s);
                 Hooks::attention_norm(x, *full.input_norm, cfg_.rms_eps, *full.projection, h,
                                       work_, s);
+                if (pending_tap_layer >= 0 && sink != nullptr) {
+                    sink->capture_layer(pending_tap_layer, h, s);
+                    pending_tap_layer = -1;
+                }
                 debug_probe<Variant>("post_input_norm", h, cfg_.n_layers, s);
                 const int layer_head_dim = cfg_.layer_head_dim(layer);
                 const int layer_n_kv     = cfg_.layer_n_kv(layer);
@@ -3065,6 +3317,7 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                     // the other, on their own launches: the second reads the keys the first writes.
                     if (may_pack && !split_prompt[sg] && segment.kv_table_row >= 0 &&
                         selection.words == nullptr &&
+                        !selection.uses_compact_ids() &&
                         selection.image_end == 0 &&
                         ops::gqa_attention_packs_prompt(layer_head_dim, cfg_.n_q, kv_view.num_kv_heads,
                                                         kv_view.dtype, len, envelope)) {
@@ -3154,6 +3407,10 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                 Tensor beta        = control.beta;
                 Variant::gdn_norm_control_projection(x, *gdn.input_norm, cfg_.rms_eps,
                                                      *gdn.projection, h, g, beta, work_, s);
+                if (pending_tap_layer >= 0 && sink != nullptr) {
+                    sink->capture_layer(pending_tap_layer, h, s);
+                    pending_tap_layer = -1;
+                }
 
                 float acc_g_ctrl = 0, acc_g_proj = 0, acc_g_conv = 0, acc_g_extract = 0,
                       acc_g_scan = 0, acc_g_norm = 0, acc_g_out = 0;
@@ -3297,13 +3554,24 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
         for (std::size_t sg = 0; sg < segments.size(); ++sg) {
             const auto* visual = segments[sg].vision;
             if (!visual || !visual->deepstack.data || visual_indices[sg].empty() || layer >= visual->deepstack.ne[2]) { continue; }
+            flush_residual_if_pending<Variant>(x, s);
             Tensor residual = x.slice(1, segment_begin[sg], segments[sg].ids.size());
             Tensor additions = visual->deepstack.slice(1, visual_begins[sg], visual_indices[sg].size()).slice(2, layer, 1);
             family::detail::add_visual_embeddings(residual, additions, visual_indices[sg], s);
         }
-        if (sink) { capture_dflash_feature_if_needed<Variant>(weights_, layer, x, *sink, work_, cfg_.hidden, s); }
+        if (sink) {
+            const bool next_runs_mix =
+                (layer + 1 < stage_last_) &&
+                (kLinearMixer != family::LinearMixer::ShortConv || cfg_.is_full(layer + 1));
+            if (can_defer_dflash_tap<Variant>(weights_, layer, stage_last_, cfg_.n_layers,
+                                              stage_finishes(), next_runs_mix, *sink)) {
+                pending_tap_layer = layer;
+            } else {
+                capture_dflash_feature_if_needed<Variant>(weights_, layer, x, *sink, work_,
+                                                          cfg_.hidden, s);
+            }
+        }
     }
-    if (sink) { sink->capture_positions(positions, s); }
     if (timing) {
         timer.t_attn += acc_attn; timer.t_mlp_full += acc_mlp_full;
         timer.t_gdn += acc_gdn;   timer.t_mlp_gdn += acc_mlp_gdn;
@@ -3327,9 +3595,18 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                     ? matrix_window(prefill_hidden_, total)
                     : work_.alloc(DType::BF16, {cfg_.hidden, total});
     if (!stage_finishes()) {
+        if (sink) { sink->capture_positions(positions, s); }
+        flush_residual_if_pending<Variant>(x, s);
         stage_export(x, s);
     } else {
     Tensor xl = finish_prefill(xf, x, s);
+    if (sink) {
+        if (pending_tap_layer >= 0) {
+            sink->capture_layer(pending_tap_layer, xl, s);
+            pending_tap_layer = -1;
+        }
+        sink->capture_positions(positions, s);
+    }
     if (prefill_cols > 0) {
         debug_next_token_nll(xl, ids_device, prefill_cols, *lm_head_, cfg_.vocab, static_cast<std::int32_t>(kTokenDomain), cfg_.logit_softcap, cfg_.logit_scale, work_, s);
     }
@@ -3561,11 +3838,12 @@ void TextContext::prefill_graph_window(std::int32_t bucket) {
     active_ids_ = ids_device;
     if (stage_embeds()) { Hooks::embed(weights_, ids_device, x, work_, s); } else { stage_import(x, s); }
     capture_per_layer_source(x, s);
-    if (auto* dflash_tap = static_cast<DFlashFeatureSink*>(family.capture_dflash_sink());
-        dflash_tap != nullptr) {
+    ScopedPendingResidualCombine<Variant> combine_scope;
+    ScopedPendingDFlashTap tap_scope;
+    auto* dflash_tap = static_cast<DFlashFeatureSink*>(family.capture_dflash_sink());
+    if (dflash_tap != nullptr) {
         dflash_tap->begin(x);
         run_layers(x, Phase::Prefill, *dflash_tap);
-        dflash_tap->capture_positions(positions, s);
     } else {
         NullTap tap;
         run_layers(x, Phase::Prefill, tap);
@@ -3577,8 +3855,11 @@ void TextContext::prefill_graph_window(std::int32_t bucket) {
     Tensor xf = matrix_window(prefill_hidden_, bucket);
     if (stage_finishes()) {
         Tensor xl = finish_prefill(xf, x, s);
+        if (dflash_tap != nullptr) { dflash_tap->capture_positions(positions, s); }
         debug_next_token_nll(xl, ids_device, bucket, *lm_head_, cfg_.vocab, static_cast<std::int32_t>(kTokenDomain), cfg_.logit_softcap, cfg_.logit_scale, work_, s);
     } else {
+        if (dflash_tap != nullptr) { dflash_tap->capture_positions(positions, s); }
+        flush_residual_if_pending<Variant>(x, s);
         stage_export(x, s);
     }
 }
@@ -3682,6 +3963,7 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
         std::fprintf(stderr, "stage-trace: layers [%d, %d) of %d, columns %d\n", stage_first_,
                      stage_last_, cfg_.n_layers, x.ne[1]);
     }
+    ScopedPendingResidualCombine<Variant> combine_scope;
     attention_round_.begin();
     for (int layer = stage_first_; layer < stage_last_; ++layer) {
         Hooks::layer_prologue(weights_, layer, x, prologue_, ple_state_, work_, ctx_.stream);
@@ -3930,6 +4212,7 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
     }
     Tensor xf = matrix_window(prefill_hidden_, total);
     if (!stage_finishes()) {
+        flush_residual_if_pending<Variant>(x, s);
         stage_export(x, s);
         return;
     }
@@ -4180,6 +4463,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         throw std::overflow_error("TextContext::prefill token count exceeds int32");
     }
     cudaStream_t s           = ctx_.stream;
+    if (lm_head_ != nullptr) {
+        ops::detail::dflash_shortlist_note_tokens(*lm_head_, ids.data(), ids.size(), true);
+    }
     const int T              = static_cast<int>(ids.size());
     const int chunk          = static_cast<int>(prefill_chunk_);
     const std::uint32_t base = text_kv_base_;
@@ -4382,6 +4668,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     x = image_text->residual;
                 }
             }
+            ScopedPendingResidualCombine<Variant> combine_scope;
+            ScopedPendingDFlashTap tap_scope;
             try {
                 run_layers(x, Phase::Prefill, tap, deepstack.data ? &deepstack : nullptr,
                            local_scatter_indices, image_text ? image_text->next_layer : -1,
@@ -4398,14 +4686,12 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 image_text->next_layer = std::min(cfg_.n_layers,
                     image_text->next_layer + kImageTextLayersPerSlice);
                 if (image_text->next_layer < cfg_.n_layers) {
+                    flush_residual_if_pending<Variant>(x, s);
                     if (!stage_finishes()) { stage_export(x, s); }
                     ctx_.synchronize();
                     work_.reset();
                     return PrefillChunkResult{.layer_slice_pending = true};
                 }
-            }
-            if constexpr (requires { tap.capture_positions(positions, s); }) {
-                tap.capture_positions(positions, s);
             }
 
             Tensor xf = prefill_hidden_.data != nullptr
@@ -4415,10 +4701,17 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 stage_checksum("finish-input", stage_first_, stage_last_, x.data, cfg_.residual,
                                len, s);
                 Tensor xl = finish_prefill(xf, x, s);
+                if constexpr (requires { tap.capture_positions(positions, s); }) {
+                    tap.capture_positions(positions, s);
+                }
                 stage_checksum("finish-output", stage_first_, stage_last_, xl.data, xl.ne[0],
                                xl.ne[1], s);
                 debug_next_token_nll(xl, ids_device, len, *lm_head_, cfg_.vocab, static_cast<std::int32_t>(kTokenDomain), cfg_.logit_softcap, cfg_.logit_scale, work_, s);
             } else {
+                if constexpr (requires { tap.capture_positions(positions, s); }) {
+                    tap.capture_positions(positions, s);
+                }
+                flush_residual_if_pending<Variant>(x, s);
                 stage_export(x, s);
             }
 

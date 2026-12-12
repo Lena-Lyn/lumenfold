@@ -61,6 +61,8 @@ bool& speculative_exact_split() {
 
 namespace {
 
+thread_local int g_speculative_round_tier_hint = 0;
+
 // One verification round for logits of element type LogitT (BF16 or FP32). The routes,
 // their launch order and the workspace are the same for both; only the logit loads differ.
 template <typename LogitT>
@@ -78,20 +80,43 @@ void speculative_accept_greedy_drafts_launch_typed(
     const std::int32_t physical_rows     = logits.ne[0];
     const std::int32_t cols              = draft_count + 1;
     const std::int32_t batch             = drafts.ne[1];
+    const int tier                       = g_speculative_round_tier_hint;
+    if (tier == 1 && target_tokens.data != nullptr) {
+        constexpr int kGreedyBlock = 128;
+        const int greedy_grid      = std::max(1, div_up(batch, kGreedyBlock));
+        speculative_accept_greedy_only_kernel<<<greedy_grid, kGreedyBlock, 0, stream>>>(
+            static_cast<const std::int32_t*>(target_tokens.data),
+            static_cast<const std::int32_t*>(drafts.data),
+            static_cast<const std::int32_t*>(current_extents.data),
+            static_cast<std::int32_t*>(lengths.data),
+            static_cast<std::int32_t*>(anchors.data),
+            static_cast<std::int32_t*>(licensed_tokens.data),
+            static_cast<std::int32_t*>(licensed_counts.data),
+            static_cast<std::int32_t*>(accepted.data), draft_count, batch, configs);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, cols);
     const SamplingWorkspace scratch = layout.bind(workspace);
-    const auto* sorted = sampling_sort_launch(logits, token_domain, configs,
-        static_cast<const int32_t*>(drafts.data), static_cast<const int32_t*>(current_extents.data),
-        cols, batch, scratch, layout.bytes, stream);
+    const bool need_sort            = (tier == 0);
+    const auto* sorted              = need_sort
+        ? sampling_sort_launch(logits, token_domain, configs,
+                               static_cast<const int32_t*>(drafts.data),
+                               static_cast<const int32_t*>(current_extents.data),
+                               cols, batch, scratch, layout.bytes, stream)
+        : nullptr;
     // Untruncated stochastic rows of a target that opts in (split_routes): the split routes (exact split / coupled)
     // unless switched off; the wide kernel then skips them. Every other target launches exactly M7's kernels. Always
     // the same launches for a shape, so a captured graph keeps one node set. The chunk partials sit after the batch's
     // sampling layouts (speculative_split_partial_row_bytes per row).
     const std::size_t partial_row_bytes = speculative_split_partial_row_bytes(token_domain, cols);
-    const bool exact_split = split_routes && partial_row_bytes != 0 && speculative_exact_split();
+    const bool exact_split = (tier == 0 || tier == 3) && split_routes &&
+                             partial_row_bytes != 0 && speculative_exact_split();
     auto* const partials   = exact_split ? reinterpret_cast<unsigned long long*>(
                                              static_cast<unsigned char*>(workspace.data) + layout.bytes * batch)
                                          : nullptr;
+    const bool need_wide = (tier == 0) || (tier == 3 && !exact_split);
+    if (need_wide) {
     speculative_accept_wide_kernel<LogitT><<<batch, kSamplerBlock, 0, stream>>>(
         static_cast<const LogitT*>(logits.data), static_cast<const int32_t*>(drafts.data),
         static_cast<const int32_t*>(current_extents.data), static_cast<int32_t*>(lengths.data),
@@ -100,6 +125,7 @@ void speculative_accept_greedy_drafts_launch_typed(
         token_domain, physical_rows, draft_count, sorted, layout.bytes, exact_split ? 1 : 0,
         d_ids, d_probs, d_chosen, d_top_k);
     CUDA_CHECK(cudaGetLastError());
+    }
     if (exact_split) {
         const std::int32_t chunks = div_up(token_domain, kSamplerFullVocabChunkItems);
         const std::int64_t units  = static_cast<std::int64_t>(chunks) * cols * batch;
@@ -140,6 +166,21 @@ void speculative_accept_greedy_drafts_launch_typed(
             d_ids, d_probs, d_chosen, d_top_k);
         CUDA_CHECK(cudaGetLastError());
     }
+    if (tier == 3 && target_tokens.data != nullptr) {
+        constexpr int kGreedyBlock = 128;
+        const int greedy_grid      = std::max(1, div_up(batch, kGreedyBlock));
+        speculative_accept_greedy_only_kernel<<<greedy_grid, kGreedyBlock, 0, stream>>>(
+            static_cast<const std::int32_t*>(target_tokens.data),
+            static_cast<const std::int32_t*>(drafts.data),
+            static_cast<const std::int32_t*>(current_extents.data),
+            static_cast<std::int32_t*>(lengths.data),
+            static_cast<std::int32_t*>(anchors.data),
+            static_cast<std::int32_t*>(licensed_tokens.data),
+            static_cast<std::int32_t*>(licensed_counts.data),
+            static_cast<std::int32_t*>(accepted.data), draft_count, batch, configs);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (!layout.multiblock) {
         speculative_accept_greedy_drafts_kernel<LogitT><<<batch, kSamplerBlock, 0, stream>>>(
             static_cast<const std::int32_t*>(target_tokens.data),
@@ -154,34 +195,44 @@ void speculative_accept_greedy_drafts_launch_typed(
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
-    const std::int32_t groups         = sampler_group_count(partial_blocks);
+    const std::int32_t spec_chunks = div_up(token_domain, kSpecPartialTileItems);
+    const std::int32_t spec_groups = sampler_group_count(spec_chunks);
     const unsigned int partial_grid = sampling_resident_grid(
         speculative_sampling_partial_topk_kernel<LogitT>,
-        static_cast<std::int64_t>(partial_blocks) * cols * batch);
+        static_cast<std::int64_t>(spec_chunks) * cols * batch);
     speculative_sampling_partial_topk_kernel<LogitT><<<partial_grid, kSamplerBlock, 0, stream>>>(
         static_cast<const LogitT*>(logits.data),
         static_cast<const std::int32_t*>(drafts.data),
         static_cast<const std::int32_t*>(current_extents.data), configs, token_domain,
         physical_rows, cols, draft_count, batch, scratch, layout.bytes);
     CUDA_CHECK(cudaGetLastError());
-    const dim3 batched_group_grid(static_cast<unsigned int>(groups),
-                                  static_cast<unsigned int>(cols),
-                                  static_cast<unsigned int>(batch));
-    speculative_sampling_group_finalize_kernel<<<batched_group_grid, kSamplerGroupBlock, 0,
-                                                 stream>>>(
+    const dim3 build_grid(static_cast<unsigned int>(spec_groups),
+                          static_cast<unsigned int>(cols),
+                          static_cast<unsigned int>(batch));
+    speculative_sampling_build_dist_kernel<<<build_grid, kSamplerGroupBlock, 0, stream>>>(
+        static_cast<const std::int32_t*>(current_extents.data), configs, token_domain, cols,
+        spec_chunks, spec_groups, scratch, layout.bytes);
+    CUDA_CHECK(cudaGetLastError());
+    speculative_sampling_accept_topk_kernel<<<static_cast<unsigned int>(batch), 32, 0, stream>>>(
         static_cast<const std::int32_t*>(target_tokens.data),
         static_cast<const std::int32_t*>(drafts.data),
         static_cast<const std::int32_t*>(current_extents.data),
         static_cast<std::int32_t*>(lengths.data), static_cast<std::int32_t*>(anchors.data),
         static_cast<std::int32_t*>(licensed_tokens.data),
         static_cast<std::int32_t*>(licensed_counts.data), static_cast<std::int32_t*>(accepted.data),
-        configs, token_domain, cols, partial_blocks, groups, scratch, layout.bytes,
-        d_ids, d_probs, d_chosen, d_top_k);
+        configs, token_domain, cols, scratch, layout.bytes, d_ids, d_probs, d_chosen, d_top_k);
     CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
+
+void speculative_round_set_tier_hint(int tier) noexcept {
+    g_speculative_round_tier_hint = tier;
+}
+
+int speculative_round_get_tier_hint() noexcept {
+    return g_speculative_round_tier_hint;
+}
 
 void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const Tensor& logits,
                                              const Tensor& drafts, const Tensor& current_extents,

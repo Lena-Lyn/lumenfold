@@ -44,7 +44,8 @@ void roundtrip() {
     std::filesystem::remove_all(root);
     auto store = std::make_unique<FileKvStore>(root.string());
     auto table = sinfer::family::detail::file_store_c_table(store.get());
-    CBackend backend(&table);
+    {
+        CBackend backend(&table);
     const auto caps = backend.caps();
     assert(caps.chunk_tokens == kvtier::kChunkTokens);
     assert(caps.async == 1);
@@ -103,15 +104,145 @@ void roundtrip() {
     backend.contains(std::span<const kvtier::ObjectRef>(refs + 1, 1), std::span<std::uint8_t>(present + 1, 1));
     assert(present[1] == 0);
     assert(removed == 2);
+    }
 
     store.reset();
     std::filesystem::remove_all(root);
     std::cout << "file KV store: OK\n";
 }
 
+void checksum_and_lru_budget() {
+    const auto root = std::filesystem::temp_directory_path() / "lumenfold-file-kv-store-lru-test";
+    std::filesystem::remove_all(root);
+    // Each 4096-byte payload occupies 8192 bytes on disk (4096B aligned header + 4096B aligned payload).
+    constexpr std::size_t kPayloadBytes = 4096;
+    constexpr std::size_t kBudgetBytes  = 16384; // Fits exactly 2 objects, evicts on 3rd.
+    auto store = std::make_unique<FileKvStore>(root.string(), kBudgetBytes, 4);
+    auto table = sinfer::family::detail::file_store_c_table(store.get());
+    {
+        CBackend backend(&table);
+        std::size_t stored  = 0;
+        std::size_t removed = 0;
+        std::vector<kvtier::Key> removed_keys;
+        backend.set_listener([&](std::span<const kvtier::ObjectRef> objects, bool is_stored) {
+            if (is_stored) {
+                stored += objects.size();
+            } else {
+                removed += objects.size();
+                for (const auto& obj : objects) { removed_keys.push_back(obj.key); }
+            }
+        });
+
+        const auto make_buf = [](std::uint8_t seed) {
+            std::vector<std::uint8_t> data(kPayloadBytes);
+            for (std::size_t i = 0; i < data.size(); ++i) {
+                data[i] = static_cast<std::uint8_t>((i * 17 + seed) & 0xffU);
+            }
+            return data;
+        };
+
+        const auto r1 = object(kvtier::Kind::Chunk, 11, kPayloadBytes);
+        const auto r2 = object(kvtier::Kind::Chunk, 22, kPayloadBytes);
+        const auto r3 = object(kvtier::Kind::Chunk, 33, kPayloadBytes);
+        auto d1       = make_buf(11);
+        auto d2       = make_buf(22);
+        auto d3       = make_buf(33);
+
+        const kvtier::Span s1{d1.data(), d1.size()};
+        const kvtier::Span s2{d2.data(), d2.size()};
+        const kvtier::Span s3{d3.data(), d3.size()};
+        assert(wait_poll(backend, backend.put(std::span(&r1, 1), std::span(&s1, 1))) == SINFER_KVTIER_DONE);
+        assert(wait_poll(backend, backend.put(std::span(&r2, 1), std::span(&s2, 1))) == SINFER_KVTIER_DONE);
+        assert(stored == 2 && removed == 0);
+        assert(store->used_bytes() == 16384 && store->entry_count() == 2);
+
+        // Touch r1 via get() so r2 becomes the LRU victim when r3 arrives.
+        std::vector<std::uint8_t> out(kPayloadBytes, 0);
+        const kvtier::Span sout{out.data(), out.size()};
+        assert(wait_poll(backend, backend.get(std::span(&r1, 1), std::span(&sout, 1))) == SINFER_KVTIER_DONE);
+        assert(out == d1);
+
+        assert(wait_poll(backend, backend.put(std::span(&r3, 1), std::span(&s3, 1))) == SINFER_KVTIER_DONE);
+        assert(stored == 3 && removed == 1);
+        assert(removed_keys.size() == 1 && removed_keys[0] == r2.key);
+        assert(store->used_bytes() <= kBudgetBytes && store->entry_count() == 2);
+
+        const kvtier::ObjectRef all_refs[3] = {r1, r2, r3};
+        std::uint8_t present[3]            = {};
+        backend.contains(all_refs, present);
+        assert(present[0] == 1 && present[1] == 0 && present[2] == 1);
+
+        // Corrupt 1 payload byte on disk for r1 and verify xxHash64 catches it cleanly.
+        for (const auto& entry : std::filesystem::directory_iterator(root / "obj")) {
+            const std::string fname = entry.path().filename().string();
+            if (fname.rfind("0b0b", 0) == 0) {
+                FILE* fp = std::fopen(entry.path().c_str(), "r+b");
+                assert(fp != nullptr);
+                assert(std::fseek(fp, 4100, SEEK_SET) == 0);
+                int byte = std::fgetc(fp);
+                assert(byte != EOF);
+                assert(std::fseek(fp, 4100, SEEK_SET) == 0);
+                assert(std::fputc(byte ^ 0x55, fp) != EOF);
+                std::fclose(fp);
+                break;
+            }
+        }
+        std::fill(out.begin(), out.end(), 0);
+        assert(wait_poll(backend, backend.get(std::span(&r1, 1), std::span(&sout, 1))) == SINFER_KVTIER_FAILED);
+    }
+
+    // Reopen existing directory and verify scan_existing_objects drops corrupted r1 and retains r3.
+    {
+        auto reopened = std::make_unique<FileKvStore>(root.string(), kBudgetBytes, 4);
+        assert(reopened->entry_count() == 1);
+        assert(reopened->used_bytes() == 8192);
+    }
+
+    // Also test parallel multi-object aligned/unaligned batch put + get (>4 MiB + small objects).
+    {
+        constexpr std::size_t kBigBytes = 5ULL << 20;
+        std::vector<std::uint8_t> big(kBigBytes);
+        for (std::size_t i = 0; i < big.size(); ++i) { big[i] = static_cast<std::uint8_t>((i * 29 + 7) & 0xffU); }
+        std::vector<kvtier::ObjectRef> batch_refs;
+        std::vector<kvtier::Span> batch_spans;
+        std::vector<std::vector<std::uint8_t>> smalls(6, std::vector<std::uint8_t>(2049, 0x3C));
+        batch_refs.push_back(object(kvtier::Kind::Chunk, 44, big.size()));
+        batch_spans.push_back(kvtier::Span{big.data(), big.size()});
+        for (std::uint8_t i = 0; i < 6; ++i) {
+            batch_refs.push_back(object(kvtier::Kind::Boundary, static_cast<std::uint8_t>(50 + i), smalls[i].size()));
+            batch_spans.push_back(kvtier::Span{smalls[i].data(), smalls[i].size()});
+        }
+        auto unlimited = std::make_unique<FileKvStore>(root.string(), 0, 4);
+        const auto pt = unlimited->put(batch_refs, batch_spans);
+        while (unlimited->poll(pt) == SINFER_KVTIER_PENDING) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::vector<std::uint8_t> big_out(kBigBytes, 0);
+        std::vector<std::vector<std::uint8_t>> small_outs(6, std::vector<std::uint8_t>(2049, 0));
+        std::vector<kvtier::Span> out_spans;
+        out_spans.push_back(kvtier::Span{big_out.data(), big_out.size()});
+        for (std::size_t i = 0; i < 6; ++i) {
+            out_spans.push_back(kvtier::Span{small_outs[i].data(), small_outs[i].size()});
+        }
+        const auto gt = unlimited->get(batch_refs, out_spans);
+        int st = SINFER_KVTIER_PENDING;
+        while ((st = unlimited->poll(gt)) == SINFER_KVTIER_PENDING) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        assert(st == SINFER_KVTIER_DONE);
+        assert(big_out == big);
+        for (std::size_t i = 0; i < 6; ++i) { assert(small_outs[i] == smalls[i]); }
+    }
+
+    store.reset();
+    std::filesystem::remove_all(root);
+    std::cout << "file KV store xxHash64 + LRU budget + parallel batch: OK\n";
+}
+
 } // namespace
 
 int main() {
     roundtrip();
+    checksum_and_lru_budget();
     return 0;
 }

@@ -27,6 +27,7 @@
 #include "family/impl/runtime/prefix_identity.h"
 #include "family/impl/runtime/routing_rows.h"
 #include "family/impl/archive_storage.h"
+#include "family/impl/kv_tier/file_store.h"
 #include "family/impl/kv_tier/host_pool.h"
 #include "family/impl/kv_tier/keys.h"
 #include "family/impl/radix_prefix_cache.h"
@@ -35,13 +36,14 @@
 #include "family/impl/runtime/vision_prefill.h"
 #include "family/vision_fp8.h"
 
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <string>
-#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -372,6 +374,8 @@ struct SharedPrefix {
     std::shared_ptr<const PagedKVWindowImage> window;
     std::uint64_t last_use = 0;
     std::uint32_t hits = 0;
+    bool host_offloaded = false;
+    mutable std::atomic<std::uint32_t> async_copy_pins{0};
     ~SharedPrefix() { if (storage) storage->free.push_back(slot); }
 };
 
@@ -399,6 +403,14 @@ struct HostSnapshot {
     std::vector<std::uint32_t> window_logical, checkpoint_window_logical;
     std::vector<Piece> window, checkpoint_window;
     std::uint64_t bytes = 0;                    ///< bytes this snapshot wrote (new objects only)
+    bool state_has_draft  = true;
+    bool state_has_hidden = true;
+    bool resident_in_ram  = true;
+    std::uint64_t shared_prefix_hash = 0;
+    std::vector<kvtier::ObjectRef> disk_objects;
+    std::vector<std::uint32_t> disk_chunk_blocks;
+    std::uint32_t disk_boundary_blocks   = 0;
+    std::uint32_t disk_checkpoint_blocks = 0;
     ~HostSnapshot() {
         if (pool && entry != 0) { pool->drop_entry(entry); }
     }
@@ -492,6 +504,8 @@ struct RequestControl {
         // A shared-prefix capture: the chunk stops here and the lane's state is kept.
         std::optional<std::uint32_t> shared_capture;
         std::uint64_t shared_capture_hash = 0;
+        std::shared_ptr<const std::vector<std::uint64_t>> page_hashes;
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> pending_shared_captures;
         bool shared_restore = false; // resumed from a shared prefix (reported, not a path)
         [[nodiscard]] std::optional<std::uint32_t> chunk_boundary() const noexcept {
             std::optional<std::uint32_t> boundary;
@@ -560,6 +574,7 @@ public:
     [[nodiscard]] std::string last_mixed_round_description(std::size_t row) const;
     void set_round_burst_limit(std::uint32_t limit) noexcept { round_burst_limit = limit; }
     [[nodiscard]] std::uint32_t reusable_append_frontier(const SequenceState& sequence) const noexcept;
+    [[nodiscard]] bool can_acquire_rewrite_checkpoint(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool acquire_rewrite_checkpoint(SequenceState& sequence);
     /// The KV generation of what adapter `slot` holds now (ops::lora_slot_kv_generation; 0 for
     /// the base model): a resident, archived or shared prefix is reused only by a request whose
@@ -583,7 +598,6 @@ public:
                (lane < checkpoint_revisions.size() ? checkpoint_revisions[lane] : 0) +
                ::sinfer::ops::lora_kv_generation_clock();
     }
-    static void burst_egress_copy_host(void* user) noexcept;
     void resolve_prefill_lane(std::uint32_t lane, bool terminal);
     void resolve_pending_batch(std::span<const std::uint32_t> lanes,
                                std::span<const std::uint32_t> accepted_tokens,
@@ -900,18 +914,33 @@ public:
     struct HostTier;
     std::unique_ptr<HostTier> host_tier_state;
     bool host_tier = false;
-    void configure_host_tier(const std::optional<std::size_t>& budget, std::uint64_t weights_identity);
-    /// Round boundary: completes finished copies, unindexes what the pool dropped, and copies one
-    /// finished conversation to the host when the copy stream is free.
+    void configure_host_tier(const std::optional<std::size_t>& budget, std::uint64_t weights_identity,
+                             const std::optional<std::size_t>& disk_budget = std::nullopt,
+                             const std::string& disk_dir = {});
+    /// Round boundary: completes finished copies, unindexes what the pool dropped, and copies
+    /// finished conversations or shared prefixes to the host while the copy stream is free.
     void background_offload() noexcept;
+    [[nodiscard]] bool has_pending_background_offload() const noexcept;
     /// Copies a retained lane's conversation to the host tier; false when it did not fit.
     bool snapshot_lane(std::uint32_t lane, int reason);
+    bool snapshot_shared_prefix(const std::shared_ptr<SharedPrefix>& entry);
+    bool snapshot_sequence_to_host(
+        const SequenceState& seq_state, std::span<const std::int32_t> text_ids,
+        std::span<const std::int32_t> backend_ids, std::span<const KvWindowSlot> window_slots,
+        std::span<const Tensor> state_now, bool state_has_draft, bool state_has_hidden,
+        bool has_checkpoint, std::uint32_t checkpoint_frontier,
+        std::span<const KvWindowSlot> ckpt_window_slots, std::span<const Tensor> state_saved,
+        std::uint32_t copy_lane, int reason, kvkeys::BoundaryKind boundary_kind,
+        std::uint64_t shared_hash, std::shared_ptr<const SharedPrefix> shared_pin = {});
     [[nodiscard]] bool lane_has_current_snapshot(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool has_host_snapshot(const ArchivedSequence& image) noexcept;
     void restore_host_snapshot(SequenceState& sequence, const RequestPlanImpl& plan);
     /// The compute stream waits for a copy still reading or writing this lane's pages or state.
     void fence_lane_copies(std::uint32_t lane) noexcept;
     void poll_host_copies() noexcept;
+    void flush_pending_disk_erases() noexcept;
     void drain_host_losses();
+    [[nodiscard]] bool wait_for_host_room(std::chrono::steady_clock::time_point deadline) noexcept;
     [[nodiscard]] std::shared_ptr<family::detail::HostKvPool::Lease> lease_host_snapshot(const ArchivedSequence& image);
     /// Prompt tokens requests reused, by where they came from (HostKvStats).
     std::uint64_t reuse_tokens_gpu = 0, reuse_tokens_shared = 0, reuse_tokens_host = 0;
@@ -949,6 +978,14 @@ public:
     void restore_shared_prefix(SequenceState& sequence, const RequestPlanImpl& plan);
     [[nodiscard]] std::uint32_t shared_prefix_pages() const noexcept;
     void drop_shared_prefixes() noexcept;
+    [[nodiscard]] bool drop_oldest_shared_prefix() noexcept;
+    [[nodiscard]] std::uint32_t shared_prefix_min_tokens() const noexcept;
+    [[nodiscard]] std::optional<family::InFlightPrefillPrefix>
+    prefill_prefix_state(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool promote_shared_prefix_capture(std::uint32_t lane, std::uint32_t boundary_tokens,
+                                                     std::uint64_t boundary_hash) noexcept;
+    [[nodiscard]] std::vector<std::span<const TokenId>> non_lane_prefix_tokens();
+    [[nodiscard]] std::size_t shared_prefix_count() const noexcept { return shared_prefixes.size(); }
     [[nodiscard]] static ReusePath reported_reuse(const RequestControl::Prefill& staged) noexcept {
         return staged.shared_restore ? ReusePath::SharedPrefix : staged.reuse;
     }
@@ -956,21 +993,13 @@ public:
     DecodeGraphFlavors ordinary_graphs;
     // Round chaining (PATCHES.md #32): the chained flavor of every ordinary
     // profile, plus the device 1-scalar its in-graph increments read and the
-    // host-side burst plumbing (per-round egress copies via stream host
-    // functions, row-major token assembly for the ragged round result).
+    // host-side burst plumbing (pinned per-round egress buffers filled via
+    // async D2H DMA for rounds before the tail, row-major token assembly for
+    // the ragged round result).
     DecodeGraphFlavors ordinary_chained_graphs;
     void* chain_one_storage = nullptr;
     Tensor chain_one;
     static constexpr std::uint32_t kChainBurstLimit = 8;
-    struct BurstEgressCopy {
-        TokenId* destination           = nullptr;
-        const TokenId* source          = nullptr;
-        float* logprob_destination     = nullptr;
-        const float* logprob_source    = nullptr;
-        RawTokenScores* score_destination = nullptr;
-        const RawTokenScores* score_source = nullptr;
-        std::int32_t count             = 0;
-    };
         // Round lifecycle state (runtime/contract/round_lifecycle.h): what the
     // launch half hands the consume half. Depth is one today; overlap means
     // rotating these per in-flight round.
@@ -1018,13 +1047,9 @@ public:
     MixedInFlight mixed_in_flight_{};
     std::uint64_t mixed_in_flight_counter_ = 0;
 
-    std::array<TokenId, kMaximumBatchColumns * kChainBurstLimit> burst_rounds{};
     std::array<TokenId, kMaximumBatchColumns * kChainBurstLimit> burst_tokens{};
     std::array<float, kMaximumBatchColumns * kChainBurstLimit> burst_logprobs{};
-    std::array<float, kMaximumBatchColumns * kChainBurstLimit> burst_rounds_logprobs{};
-    std::array<RawTokenScores, kMaximumBatchColumns * kChainBurstLimit> burst_rounds_scores{};
     std::array<std::int32_t, kMaximumBatchColumns> burst_counts{};
-    std::array<BurstEgressCopy, kChainBurstLimit> burst_copy_ctx{};
     std::uint32_t round_burst_limit = 1;
     // Prefill CUDA graphs (PATCHES.md #27); engaged in prepare_graphs when the
     // backend is plain decode and LUMENFOLD_PREFILL_GRAPH != 0.
@@ -1060,6 +1085,8 @@ float* host_token_logprob = nullptr;
     std::optional<PinnedHostBuffer> ordinary_host;
     family::OrdinaryDecodeIngress* ordinary_host_ingress = nullptr;
     family::OrdinaryDecodeEgress* ordinary_host_egress   = nullptr;
+    std::optional<PinnedHostBuffer> ordinary_burst_host;
+    family::OrdinaryDecodeEgress* ordinary_burst_host_egress = nullptr;
     std::optional<PinnedHostBuffer> mtp_host;
     family::MtpDecodeIngress* mtp_host_ingress = nullptr;
     family::MtpDecodeEgress* mtp_host_egress   = nullptr;
@@ -1072,6 +1099,7 @@ float* host_token_logprob = nullptr;
 private:
     void clear_lane(SequenceState& sequence, RequestControl& request) noexcept;
     void release_ended_sequence(SequenceState& sequence) noexcept;
+    void finish_terminal_sequence(SequenceState& sequence, RequestControl& request);
     void ordered_reset(SequenceState& sequence);
     [[nodiscard]] RequestPlan plan_request_for_sequence(std::uint32_t lane,
         const SequenceState& sequence, const PreparedPromptData& prompt,
@@ -1209,6 +1237,44 @@ struct ProgramImplCore::HostTier {
     std::size_t block_bytes = 0;
     /// Byte offset of each plane's 16 pages inside a chunk block.
     std::vector<std::size_t> text_offset, backend_offset;
+    static constexpr int kCopyBackground = 0;
+    static constexpr int kCopySpill      = 1;
+    static constexpr int kCopyTakeover   = 2;
+    static constexpr int kCopyRestore    = 3;
+    struct SharedCopyPin {
+        std::shared_ptr<const SharedPrefix> entry;
+        SharedCopyPin() noexcept = default;
+        explicit SharedCopyPin(std::shared_ptr<const SharedPrefix> p) noexcept
+            : entry(std::move(p)) {
+            if (entry) { entry->async_copy_pins.fetch_add(1U, std::memory_order_relaxed); }
+        }
+        SharedCopyPin(const SharedCopyPin& other) noexcept : entry(other.entry) {
+            if (entry) { entry->async_copy_pins.fetch_add(1U, std::memory_order_relaxed); }
+        }
+        SharedCopyPin(SharedCopyPin&& other) noexcept = default;
+        SharedCopyPin& operator=(const SharedCopyPin& other) noexcept {
+            if (this != &other) {
+                reset();
+                entry = other.entry;
+                if (entry) { entry->async_copy_pins.fetch_add(1U, std::memory_order_relaxed); }
+            }
+            return *this;
+        }
+        SharedCopyPin& operator=(SharedCopyPin&& other) noexcept {
+            if (this != &other) {
+                reset();
+                entry = std::move(other.entry);
+            }
+            return *this;
+        }
+        ~SharedCopyPin() { reset(); }
+        void reset() noexcept {
+            if (entry) {
+                entry->async_copy_pins.fetch_sub(1U, std::memory_order_release);
+                entry.reset();
+            }
+        }
+    };
     struct Copy {
         cudaEvent_t start = nullptr, done = nullptr;
         int reason        = 0;
@@ -1216,7 +1282,20 @@ struct ProgramImplCore::HostTier {
         std::vector<family::detail::HostKvPool::ObjectId> created;
         std::shared_ptr<family::detail::HostKvPool::Lease> lease;
         std::uint64_t bytes = 0;
+        std::weak_ptr<const ArchivedSequence> archived;
+        SharedCopyPin shared_pin;
     };
+    struct DiskPut {
+        kvtier::Ticket ticket = 0;
+        std::shared_ptr<family::detail::HostKvPool::Lease> lease;
+        std::vector<std::vector<std::byte>> staging;
+        std::vector<kvtier::Key> keys;
+    };
+    std::shared_ptr<family::detail::FileKvStore> disk_store;
+    std::deque<DiskPut> disk_puts;
+    std::mutex disk_mutex;
+    std::vector<kvtier::Key> disk_evicted;
+    std::vector<kvtier::Key> pending_disk_erases;
     std::deque<Copy> copies;
     /// Per lane: the last copy that reads or writes its pages or state, null once it has run.
     std::vector<cudaEvent_t> lane_copy;

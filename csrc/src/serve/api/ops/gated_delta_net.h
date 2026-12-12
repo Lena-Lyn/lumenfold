@@ -1,5 +1,6 @@
 #pragma once
 
+#include "api/ops/gated_rmsnorm.h"
 #include "core/gdn_replay_records.h"
 
 #include "core/arena.h"
@@ -122,5 +123,48 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                                    Tensor& value_record, Tensor& gate_record,
                                    const GdnPendingFoldLayer& pending, Tensor& out,
                                    cudaStream_t stream);
+
+/**
+ * Fused short-window (T in [1, 16]) GDN mid-chain: depthwise causal conv1d + SiLU on raw `qkv`
+ * ([2*Hqk*128 + Hv*128, T]), optional L2 norm on q/k, GDN recurrence preserving BF16 state
+ * storage [128, 128, Hv], and GatedRMSNorm (`norm_weight` BF16 [128], `z` BF16 [128, Hv, T]).
+ * `conv_state_in`/`conv_state_out` ([C, 3]) and `ssm_state_in`/`ssm_state_out` ([128, 128, Hv])
+ * may each alias identically or be disjoint. `valid_columns` may be empty or I32 [1].
+ */
+void gdn_mid_chain_inplace(const Tensor& qkv, const Tensor& conv_weight,
+                           const Tensor& conv_state_in, Tensor& conv_state_out, const Tensor& g,
+                           const Tensor& beta, float scale, bool normalize_qk,
+                           const Tensor& ssm_state_in, Tensor& ssm_state_out,
+                           const Tensor& norm_weight, const Tensor& z, float rms_eps,
+                           GatedRmsGate gate, const Tensor& valid_columns, Tensor& out,
+                           cudaStream_t stream);
+
+/**
+ * Snapshot form of gdn_mid_chain for B independent sequences of width W in [1, 16]:
+ * `qkv` [C, W, B], `conv_states` [C, 3, Slots], `g`/`beta` [Hv, W, B],
+ * `ssm_states` [128, 128, Hv, Slots], `norm_weight` [128], `z`/`out` [128, Hv, W, B].
+ * Produces outputs and state snapshots matching causal_conv1d_silu_snapshot +
+ * gated_delta_net_snapshot + gated_rmsnorm.
+ */
+void gdn_mid_chain_snapshot(const Tensor& qkv, const Tensor& conv_weight, Tensor& conv_states,
+                            const Tensor& g, const Tensor& beta, float scale, bool normalize_qk,
+                            Tensor& ssm_states, const Tensor& norm_weight, const Tensor& z,
+                            float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
+                            const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
+                            Tensor& out, cudaStream_t stream);
+
+/**
+ * Replay-record form of gdn_mid_chain for speculative verify (B >= 1, W in [1, 16]).
+ * Reads `conv_states` without mutating it; writes raw post-conv BF16 `key_record` ([128, Hqk, W, B])
+ * and `value_record` ([128, Hv, W, B]), FP32 {g,beta} `gate_record` ([2, Hv, W, B]), optionally
+ * folds `pending` stashed transitions before verifying, and writes GatedRMSNorm `out`.
+ */
+void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
+                          const Tensor& g, const Tensor& beta, float scale, bool normalize_qk,
+                          const Tensor& ssm_states, const Tensor& norm_weight, const Tensor& z,
+                          float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
+                          const Tensor& initial_state_slots, Tensor& key_record,
+                          Tensor& value_record, Tensor& gate_record,
+                          const GdnPendingFoldLayer& pending, Tensor& out, cudaStream_t stream);
 
 } // namespace sinfer::ops

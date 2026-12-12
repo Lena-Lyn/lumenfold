@@ -1,9 +1,15 @@
 #include "api/ops/gqa_workspace.h"
+#include "api/ops/qsa_indexer.h"
 #include "core/device.h"
+#include "ops/kernel/nvfp4_kv.h"
 #include "ops/op_tester.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <random>
 #include <set>
+#include <vector>
 
 using namespace sinfer;
 using namespace sinfer::test;
@@ -150,6 +156,480 @@ int verify(int dim, int heads, int kv_heads, DType dtype, int batch, int width, 
     CUDA_CHECK(cudaStreamDestroy(stream));
     return failures;
 }
+
+int verify_nvfp4(int dim, int heads, int kv_heads, int batch, int width, bool sparse, bool compact) {
+    DeviceArena arena(128U << 20);
+    Tensor q             = arena.alloc(DType::BF16, {dim, heads, width, batch});
+    Tensor positions     = arena.alloc(DType::I32, {width, batch});
+    Tensor valid_columns = arena.alloc(DType::I32, {batch});
+    Tensor rows          = arena.alloc(DType::I32, {batch});
+    Tensor out           = arena.alloc(DType::BF16, {dim, heads, width, batch});
+
+    PagedKVBatchLayerView cache;
+    cache.head_dim      = dim;
+    cache.num_kv_heads  = kv_heads;
+    cache.dtype         = DType::NVFP4;
+    cache.quant_group   = ops::kNvfp4KvGroup;
+    cache.k_pages       = arena.alloc(DType::NVFP4, {dim / 2, kPagedKVPageSize, kv_heads, kPhysicalPages});
+    cache.v_pages       = arena.alloc(DType::NVFP4, {dim / 2, kPagedKVPageSize, kv_heads, kPhysicalPages});
+    cache.k_scale_pages = arena.alloc(DType::FP8_E4M3FN, {dim / 16, kPagedKVPageSize, kv_heads, kPhysicalPages});
+    cache.v_scale_pages = arena.alloc(DType::FP8_E4M3FN, {dim / 16, kPagedKVPageSize, kv_heads, kPhysicalPages});
+    cache.block_tables  = arena.alloc(DType::I32, {kPages, batch});
+
+    const std::size_t page_cells =
+        static_cast<std::size_t>(kPhysicalPages) * kv_heads * kPagedKVPageSize;
+    std::vector<std::uint8_t> h_k_codes(page_cells * (dim / 2));
+    std::vector<std::uint8_t> h_v_codes(page_cells * (dim / 2));
+    std::vector<std::uint8_t> h_k_scales(page_cells * (dim / 16));
+    std::vector<std::uint8_t> h_v_scales(page_cells * (dim / 16));
+    std::vector<float> h_k_ref(page_cells * dim);
+    std::vector<float> h_v_ref(page_cells * dim);
+
+    std::mt19937 rng(4242 + dim * 7 + heads * 13 + width * 3);
+    std::uniform_real_distribution<float> kv_dist(-1.2F, 1.2F);
+    for (std::size_t c = 0; c < page_cells; ++c) {
+        for (int g = 0; g < dim / 16; ++g) {
+            float kv16[16], vv16[16];
+            for (int i = 0; i < 16; ++i) {
+                kv16[i] = kv_dist(rng);
+                vv16[i] = kv_dist(rng);
+            }
+            const auto kq = ops::quantize_nvfp4_kv_group(kv16);
+            const auto vq = ops::quantize_nvfp4_kv_group(vv16);
+            h_k_scales[c * (dim / 16) + g] = kq.scale;
+            h_v_scales[c * (dim / 16) + g] = vq.scale;
+            for (int i = 0; i < 8; ++i) {
+                h_k_codes[c * (dim / 2) + g * 8 + i] = kq.codes[i];
+                h_v_codes[c * (dim / 2) + g * 8 + i] = vq.codes[i];
+            }
+            for (int i = 0; i < 16; ++i) {
+                h_k_ref[c * dim + g * 16 + i] = ops::dequantize_nvfp4_kv(kq.codes[i / 2], i & 1, kq.scale);
+                h_v_ref[c * dim + g * 16 + i] = ops::dequantize_nvfp4_kv(vq.codes[i / 2], i & 1, vq.scale);
+            }
+        }
+    }
+    copy(cache.k_pages, h_k_codes.data());
+    copy(cache.v_pages, h_v_codes.data());
+    copy(cache.k_scale_pages, h_k_scales.data());
+    copy(cache.v_scale_pages, h_v_scales.data());
+
+    std::vector<int> tables(kPages * batch), row_ids(batch);
+    for (int row = 0; row < batch; ++row) {
+        row_ids[row] = batch - 1 - row;
+        for (int page = 0; page < kPages; ++page) {
+            tables[row * kPages + page] = (page * 17 + row * 29) % kPhysicalPages;
+        }
+    }
+    copy(cache.block_tables, tables.data());
+    copy(rows, row_ids.data());
+
+    const int q_elems = batch * width * heads * dim;
+    std::vector<float> h_q(q_elems);
+    std::vector<std::uint16_t> h_q_bf16(q_elems);
+    std::uniform_real_distribution<float> q_dist(-1.0F, 1.0F);
+    for (int i = 0; i < q_elems; ++i) {
+        // Vary magnitudes across heads/rows cleanly to exercise exponent scaling.
+        const float boost = ((i / dim) % 3 == 0) ? 12.0F : (((i / dim) % 3 == 1) ? 0.05F : 1.0F);
+        const std::uint16_t bits = f32_to_bf16(q_dist(rng) * boost);
+        h_q_bf16[i]              = bits;
+        h_q[i]                   = bf16_to_f32(bits);
+    }
+    copy(q, h_q_bf16.data());
+
+    constexpr int kMaskStride    = kContext / 4 / 32;
+    constexpr int kCompactStride = 516;
+    Tensor mask        = (sparse && !compact) ? arena.alloc(DType::I32, {kMaskStride, width, batch}) : Tensor{};
+    Tensor sel_blocks  = (sparse && compact) ? arena.alloc(DType::I32, {kCompactStride, width * batch}) : Tensor{};
+    Tensor sel_counts  = (sparse && compact) ? arena.alloc(DType::I32, {width * batch}) : Tensor{};
+    ops::GqaBlockMask selection;
+    if (sparse && compact) {
+        selection.block           = 4;
+        selection.selected_blocks = static_cast<const std::int32_t*>(sel_blocks.data);
+        selection.selected_counts = static_cast<const std::int32_t*>(sel_counts.data);
+        selection.selected_stride = kCompactStride;
+    } else if (sparse) {
+        selection = {static_cast<std::uint32_t*>(mask.data), kMaskStride, 4};
+    }
+
+    const ops::GqaExecutionEnvelope envelope{1, kContext};
+    WorkspaceArena scratch(std::max<std::size_t>(
+        256, ops::gqa_attention_history_workspace_capacity_bytes(dim, heads, kv_heads, DType::NVFP4,
+                                                                 envelope, batch, width, width)));
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    cudaGraph_t graph          = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    int failures               = 0;
+
+    const std::vector<int> contexts =
+        sparse ? std::vector<int>{262144, 262145, kContext, 300}
+               : std::vector<int>{std::max(width, 9), 64, 300};
+    for (int context : contexts) {
+        std::vector<int> h_valid(batch, width);
+        if (batch > 1 && width > 1) { h_valid[batch - 1] = std::max(1, width - 1); }
+        copy(valid_columns, h_valid.data());
+
+        std::vector<int> pos(batch * width);
+        std::vector<std::uint32_t> bits(sparse && !compact ? mask.numel() : 0, 0);
+        std::vector<std::int32_t> c_blocks(sparse && compact ? sel_blocks.numel() : 0, 0);
+        std::vector<std::int32_t> c_counts(sparse && compact ? sel_counts.numel() : 0, 0);
+        std::vector<double> expected(static_cast<std::size_t>(batch) * width * heads * dim, 0.0);
+        const float attn_scale = 1.0F / std::sqrt(static_cast<float>(dim));
+        const int g_group      = heads / kv_heads;
+
+        for (int row = 0; row < batch; ++row) {
+            const int vcols = h_valid[row];
+            for (int col = 0; col < width; ++col) {
+                const int lane = row * width + col;
+                const int last = std::max(0, context - width - row * 19 + col);
+                pos[lane]      = last;
+                if (col >= vcols) { continue; }
+                std::vector<int> active_keys;
+                if (sparse) {
+                    const int last_blk = last / 4;
+                    std::set<int> chosen{0, 1, last_blk};
+                    const int step = std::max(1, last_blk / 510);
+                    for (int blk = 0; blk < last_blk && static_cast<int>(chosen.size()) < 512;
+                         blk += step) {
+                        chosen.insert(blk);
+                    }
+                    int idx = 0;
+                    for (int blk : chosen) {
+                        if (compact) {
+                            c_blocks[static_cast<std::size_t>(lane) * kCompactStride + idx++] = blk;
+                        } else {
+                            bits[static_cast<std::size_t>(lane) * kMaskStride + blk / 32] |=
+                                1U << (blk % 32);
+                        }
+                        for (int k = blk * 4; k < blk * 4 + 4 && k <= last; ++k) {
+                            active_keys.push_back(k);
+                        }
+                    }
+                    if (compact) { c_counts[lane] = idx; }
+                } else {
+                    active_keys.reserve(last + 1);
+                    for (int k = 0; k <= last; ++k) { active_keys.push_back(k); }
+                }
+
+                for (int h = 0; h < heads; ++h) {
+                    const int kvh     = h / g_group;
+                    const float* qrow = &h_q[(static_cast<std::size_t>(lane) * heads + h) * dim];
+                    double max_s      = -1e30;
+                    std::vector<double> scores(active_keys.size());
+                    for (std::size_t ki = 0; ki < active_keys.size(); ++ki) {
+                        const int key    = active_keys[ki];
+                        const int phys   = tables[row_ids[row] * kPages + key / kPagedKVPageSize];
+                        const std::size_t cell =
+                            (static_cast<std::size_t>(phys) * kv_heads + kvh) * kPagedKVPageSize +
+                            (key & (kPagedKVPageSize - 1));
+                        double dot = 0.0;
+                        for (int d = 0; d < dim; ++d) {
+                            dot += static_cast<double>(qrow[d]) * h_k_ref[cell * dim + d];
+                        }
+                        scores[ki] = dot * attn_scale;
+                        max_s      = std::max(max_s, scores[ki]);
+                    }
+                    double sum_w = 0.0;
+                    std::vector<double> acc(dim, 0.0);
+                    for (std::size_t ki = 0; ki < active_keys.size(); ++ki) {
+                        const double w = std::exp(scores[ki] - max_s);
+                        sum_w += w;
+                        const int key  = active_keys[ki];
+                        const int phys = tables[row_ids[row] * kPages + key / kPagedKVPageSize];
+                        const std::size_t cell =
+                            (static_cast<std::size_t>(phys) * kv_heads + kvh) * kPagedKVPageSize +
+                            (key & (kPagedKVPageSize - 1));
+                        for (int d = 0; d < dim; ++d) { acc[d] += w * h_v_ref[cell * dim + d]; }
+                    }
+                    for (int d = 0; d < dim; ++d) {
+                        expected[(static_cast<std::size_t>(lane) * heads + h) * dim + d] =
+                            sum_w > 0.0 ? acc[d] / sum_w : 0.0;
+                    }
+                }
+            }
+        }
+        copy(positions, pos.data());
+        if (sparse && compact) {
+            copy(sel_blocks, c_blocks.data());
+            copy(sel_counts, c_counts.data());
+        } else if (sparse) {
+            copy(mask, bits.data());
+        }
+
+        const auto run = [&] {
+            ops::gqa_attention_cached(q, positions, valid_columns, rows, attn_scale, cache,
+                                      envelope, scratch, out, stream, selection);
+        };
+        const auto check = [&](const char* phase) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const auto actual = from_device_bf16(out.data, out.numel());
+            double worst      = 0.0;
+            for (int i = 0; i < q_elems; ++i) {
+                const float got   = actual[i];
+                const double want = expected[i];
+                if (!std::isfinite(got)) {
+                    std::cerr << "nvfp4 NaN/Inf at " << phase << " ctx=" << context << " B=" << batch
+                              << " W=" << width << " compact=" << compact << "\n";
+                    ++failures;
+                    return;
+                }
+                const double err = std::abs(static_cast<double>(got) - want);
+                worst            = std::max(worst, err);
+                const double tol = 0.03 * std::abs(want) + 0.015;
+                if (err > tol) {
+                    std::cerr << "nvfp4 mismatch phase=" << phase << " ctx=" << context
+                              << " dim=" << dim << " G=" << g_group << " B=" << batch
+                              << " W=" << width << " sparse=" << sparse << " compact=" << compact
+                              << " got=" << got << " want=" << want << " err=" << err << "\n";
+                    ++failures;
+                    return;
+                }
+            }
+        };
+
+        run();
+        check("eager");
+        if (!graph) {
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            run();
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        }
+        CUDA_CHECK(cudaGraphLaunch(executable, stream));
+        check("graph");
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return failures;
+}
+
+// Covers the exact real-model append + attend + decode paths missing from `verify_nvfp4`:
+// `ops::gqa_attention` (`nvfp4_kv_append_kernel`), `ops::gqa_attention_packed_prompts`,
+// `valid_columns == nullptr`, and the single-seq `PagedKVLayerView` overload, checked tightly
+// against CPU FP64 softmax over `quantize_nvfp4_kv_group`.
+int verify_nvfp4_append(int dim, int heads, int kv_heads, int width, bool packed) {
+    DeviceArena arena(32U << 20);
+    const int kAppendPages = 4;
+    Tensor q               = arena.alloc(DType::BF16, {dim, heads, width, 1});
+    Tensor k               = arena.alloc(DType::BF16, {dim, kv_heads, width, 1});
+    Tensor v               = arena.alloc(DType::BF16, {dim, kv_heads, width, 1});
+    Tensor positions       = arena.alloc(DType::I32, {width, 1});
+    Tensor rows            = arena.alloc(DType::I32, {1});
+    Tensor out             = arena.alloc(DType::BF16, {dim, heads, width, 1});
+
+    Tensor q_dec   = arena.alloc(DType::BF16, {dim, heads, 1, 1});
+    Tensor k_dec   = arena.alloc(DType::BF16, {dim, kv_heads, 1, 1});
+    Tensor v_dec   = arena.alloc(DType::BF16, {dim, kv_heads, 1, 1});
+    Tensor pos_dec = arena.alloc(DType::I32, {1, 1});
+    Tensor out_dec = arena.alloc(DType::BF16, {dim, heads, 1, 1});
+
+    PagedKVBatchLayerView cache;
+    cache.head_dim      = dim;
+    cache.num_kv_heads  = kv_heads;
+    cache.dtype         = DType::NVFP4;
+    cache.quant_group   = ops::kNvfp4KvGroup;
+    cache.k_pages       = arena.alloc(DType::NVFP4, {dim / 2, kPagedKVPageSize, kv_heads, kAppendPages});
+    cache.v_pages       = arena.alloc(DType::NVFP4, {dim / 2, kPagedKVPageSize, kv_heads, kAppendPages});
+    cache.k_scale_pages = arena.alloc(DType::FP8_E4M3FN, {dim / 16, kPagedKVPageSize, kv_heads, kAppendPages});
+    cache.v_scale_pages = arena.alloc(DType::FP8_E4M3FN, {dim / 16, kPagedKVPageSize, kv_heads, kAppendPages});
+    cache.block_tables  = arena.alloc(DType::I32, {kAppendPages, 2});
+
+    int dev = 0;
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+    const bool hw_e2m1_rn = prop.major >= 10;
+
+    std::vector<int> h_tables(static_cast<std::size_t>(kAppendPages) * 2, 0);
+    for (int p = 0; p < kAppendPages; ++p) {
+        h_tables[p]                = (p + 2) % kAppendPages;
+        // Non-contiguous page mapping {1, 0, 3, 2} exposes page-crossing address errors.
+        h_tables[kAppendPages + p] = p ^ 1;
+    }
+    copy(cache.block_tables, h_tables.data());
+    const int table_row = 1;
+    copy(rows, &table_row);
+
+    const int total_tok = width + 1;
+    std::mt19937 rng(9173 + dim * 5 + heads * 11 + width * 17 + (packed ? 1 : 0));
+    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+    auto fill_bf16 = [&](int count, float spread_hi, float spread_lo, std::vector<float>& f_out,
+                         std::vector<std::uint16_t>& b_out) {
+        f_out.resize(count);
+        b_out.resize(count);
+        for (int i = 0; i < count; ++i) {
+            const float scale = ((i / 16) % 4 == 0) ? spread_hi
+                                                    : (((i / 16) % 4 == 1) ? spread_lo : 1.0F);
+            const std::uint16_t bits = f32_to_bf16(dist(rng) * scale);
+            b_out[i]                 = bits;
+            f_out[i]                 = bf16_to_f32(bits);
+        }
+    };
+
+    std::vector<float> h_q, h_k, h_v, h_q_dec, h_k_dec, h_v_dec;
+    std::vector<std::uint16_t> b_q, b_k, b_v, b_q_dec, b_k_dec, b_v_dec;
+    fill_bf16(width * heads * dim, 8.0F, 0.08F, h_q, b_q);
+    fill_bf16(width * kv_heads * dim, 4.0F, 0.1F, h_k, b_k);
+    fill_bf16(width * kv_heads * dim, 3.0F, 0.1F, h_v, b_v);
+    fill_bf16(heads * dim, 8.0F, 0.08F, h_q_dec, b_q_dec);
+    fill_bf16(kv_heads * dim, 4.0F, 0.1F, h_k_dec, b_k_dec);
+    fill_bf16(kv_heads * dim, 3.0F, 0.1F, h_v_dec, b_v_dec);
+
+    copy(q, b_q.data());
+    copy(k, b_k.data());
+    copy(v, b_v.data());
+    copy(q_dec, b_q_dec.data());
+    copy(k_dec, b_k_dec.data());
+    copy(v_dec, b_v_dec.data());
+
+    std::vector<int> h_pos(width);
+    for (int t = 0; t < width; ++t) { h_pos[t] = t; }
+    copy(positions, h_pos.data());
+    const int dec_pos = width;
+    copy(pos_dec, &dec_pos);
+
+    std::vector<float> ref_k(static_cast<std::size_t>(total_tok) * kv_heads * dim);
+    std::vector<float> ref_v(static_cast<std::size_t>(total_tok) * kv_heads * dim);
+    auto quant_group_hw = [&](const float* vals, float* out_deq) {
+        auto g = ops::quantize_nvfp4_kv_group(vals);
+        if (g.scale == 0) {
+            for (int i = 0; i < 16; ++i) { out_deq[i] = 0.0F; }
+            return;
+        }
+        const float sc = ops::nvfp4_e4m3_to_float(g.scale);
+        for (int i = 0; i < 16; ++i) {
+            if (hw_e2m1_rn && std::fabs(vals[i] / sc) == 0.25F) {
+                out_deq[i] = 0.0F;
+            } else {
+                out_deq[i] = ops::dequantize_nvfp4_kv(g.codes[i / 2], i & 1, g.scale);
+            }
+        }
+    };
+    for (int t = 0; t < total_tok; ++t) {
+        for (int kvh = 0; kvh < kv_heads; ++kvh) {
+            const float* ks =
+                (t < width) ? &h_k[(t * kv_heads + kvh) * dim] : &h_k_dec[kvh * dim];
+            const float* vs =
+                (t < width) ? &h_v[(t * kv_heads + kvh) * dim] : &h_v_dec[kvh * dim];
+            for (int g = 0; g < dim / 16; ++g) {
+                const std::size_t off =
+                    (static_cast<std::size_t>(t) * kv_heads + kvh) * dim + g * 16;
+                quant_group_hw(ks + g * 16, &ref_k[off]);
+                quant_group_hw(vs + g * 16, &ref_v[off]);
+            }
+        }
+    }
+
+    const float attn_scale = 1.0F / std::sqrt(static_cast<float>(dim));
+    const int g_group      = heads / kv_heads;
+    auto eval_ref          = [&](const std::vector<float>& qv, int q_tok0, int q_n) {
+        std::vector<double> expected(static_cast<std::size_t>(q_n) * heads * dim, 0.0);
+        for (int lt = 0; lt < q_n; ++lt) {
+            const int last = q_tok0 + lt;
+            for (int h = 0; h < heads; ++h) {
+                const int kvh     = h / g_group;
+                const float* qrow = &qv[(lt * heads + h) * dim];
+                double max_s      = -1e30;
+                std::vector<double> scores(last + 1);
+                for (int key = 0; key <= last; ++key) {
+                    const float* krow = &ref_k[(key * kv_heads + kvh) * dim];
+                    double dot        = 0.0;
+                    for (int d = 0; d < dim; ++d) { dot += static_cast<double>(qrow[d]) * krow[d]; }
+                    scores[key] = dot * attn_scale;
+                    max_s       = std::max(max_s, scores[key]);
+                }
+                double sum_w = 0.0;
+                std::vector<double> acc(dim, 0.0);
+                for (int key = 0; key <= last; ++key) {
+                    const double w    = std::exp(scores[key] - max_s);
+                    sum_w += w;
+                    const float* vrow = &ref_v[(key * kv_heads + kvh) * dim];
+                    for (int d = 0; d < dim; ++d) { acc[d] += w * vrow[d]; }
+                }
+                for (int d = 0; d < dim; ++d) {
+                    expected[(lt * heads + h) * dim + d] = sum_w > 0.0 ? acc[d] / sum_w : 0.0;
+                }
+            }
+        }
+        return expected;
+    };
+
+    const auto exp_prefill = eval_ref(h_q, 0, width);
+    const auto exp_decode  = eval_ref(h_q_dec, width, 1);
+
+    const ops::GqaExecutionEnvelope env{1, static_cast<std::uint32_t>(total_tok)};
+    WorkspaceArena scratch(std::max<std::size_t>(
+        256, ops::gqa_attention_workspace_capacity_bytes(dim, heads, kv_heads, DType::NVFP4, env,
+                                                         1, 1, width)));
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+
+    int failures     = 0;
+    auto check_tight = [&](const char* label, const Tensor& got_t, const std::vector<double>& want_v) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto actual = from_device_bf16(got_t.data, got_t.numel());
+        for (std::size_t i = 0; i < want_v.size(); ++i) {
+            const float got   = actual[i];
+            const double want = want_v[i];
+            if (!std::isfinite(got)) {
+                std::cerr << "nvfp4 append NaN/Inf at " << label << "\n";
+                ++failures;
+                return;
+            }
+            const double err = std::abs(static_cast<double>(got) - want);
+            const double tol = 0.008 * std::abs(want) + 0.003;
+            if (err > tol) {
+                std::cerr << "nvfp4 append mismatch at " << label << " dim=" << dim
+                          << " G=" << g_group << " W=" << width << " got=" << got
+                          << " want=" << want << " err=" << err << "\n";
+                ++failures;
+                return;
+            }
+        }
+    };
+
+    if (packed) {
+        Tensor q3 = q.view({dim, heads, width});
+        Tensor k3 = k.view({dim, kv_heads, width});
+        Tensor v3 = v.view({dim, kv_heads, width});
+        Tensor p1 = positions.view({width});
+        Tensor o3 = out.view({dim, heads, width});
+        std::vector<ops::GqaPackedSegment> segs{{0, width, table_row, env}};
+        ops::gqa_attention_packed_prompts(q3, k3, v3, p1, segs, attn_scale, cache, scratch, o3,
+                                          stream);
+    } else {
+        ops::gqa_attention(q, k, v, positions, Tensor{}, rows, attn_scale, cache, env, scratch, out,
+                           stream);
+    }
+    check_tight(packed ? "packed_prefill" : "gqa_attention_prefill", out, exp_prefill);
+
+    ops::gqa_attention(q_dec, k_dec, v_dec, pos_dec, Tensor{}, rows, attn_scale, cache, env,
+                       scratch, out_dec, stream);
+    check_tight("append_then_decode_w1", out_dec, exp_decode);
+
+    PagedKVLayerView single_view{
+        .k_pages       = cache.k_pages,
+        .v_pages       = cache.v_pages,
+        .k_scale_pages = cache.k_scale_pages,
+        .v_scale_pages = cache.v_scale_pages,
+        .indexer_pages = {},
+        .indexer_tail  = {},
+        .block_table   = cache.block_tables.slice(1, table_row, 1).view({kAppendPages}),
+        .head_dim      = dim,
+        .num_kv_heads  = kv_heads,
+        .dtype         = DType::NVFP4,
+        .quant_group   = ops::kNvfp4KvGroup,
+    };
+    Tensor q3_dec = q_dec.view({dim, heads, 1});
+    Tensor p1_dec = pos_dec.view({1});
+    Tensor o3_dec = out_dec.view({dim, heads, 1});
+    ops::gqa_attention_cached(q3_dec, p1_dec, attn_scale, single_view, env, scratch, o3_dec, stream);
+    check_tight("single_layer_view_cached_w1", out_dec, exp_decode);
+
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return failures;
+}
 }
 
 int main() {
@@ -172,6 +652,34 @@ int main() {
             failures += verify(128, 32, 8, dtype, 3, 1, false);
             failures += verify(256, 16, 2, dtype, 2, 4, false);
         }
+        failures += verify_nvfp4(256, 24, 2, 1, 1, true, true);
+        failures += verify_nvfp4(256, 24, 2, 2, 1, true, true);
+        failures += verify_nvfp4(256, 24, 2, 1, 8, true, true);
+        failures += verify_nvfp4(256, 24, 2, 2, 8, true, true);
+        failures += verify_nvfp4(256, 24, 2, 1, 16, true, true);
+        failures += verify_nvfp4(256, 24, 2, 1, 32, true, true);
+        failures += verify_nvfp4(256, 24, 2, 1, 691, true, true);
+        failures += verify_nvfp4(256, 24, 2, 1, 32, false, false);
+        failures += verify_nvfp4(256, 24, 2, 1, 38, false, false);
+        failures += verify_nvfp4(256, 24, 2, 1, 1, false, false);
+        failures += verify_nvfp4(256, 24, 2, 1, 8, false, false);
+        failures += verify_nvfp4(256, 24, 2, 2, 8, false, false);
+        failures += verify_nvfp4(256, 24, 2, 1, 9, false, false);
+        failures += verify_nvfp4(128, 16, 4, 1, 38, false, false);
+        failures += verify_nvfp4(128, 8, 8, 2, 15, false, false);
+        failures += verify_nvfp4(64, 4, 4, 1, 38, false, false);
+        failures += verify_nvfp4(64, 12, 4, 2, 15, false, false);
+        failures += verify_nvfp4(256, 16, 2, 1, 8, true, true);
+        failures += verify_nvfp4(256, 16, 2, 1, 16, true, true);
+        failures += verify_nvfp4(256, 16, 2, 1, 350, true, true);
+        failures += verify_nvfp4(256, 16, 2, 2, 16, true, true);
+        failures += verify_nvfp4(128, 16, 4, 1, 32, true, true);
+        failures += verify_nvfp4(64, 12, 4, 1, 32, true, true);
+        failures += verify_nvfp4_append(256, 24, 2, 38, false);
+        failures += verify_nvfp4_append(256, 24, 2, 38, true);
+        failures += verify_nvfp4_append(256, 16, 2, 38, true);
+        failures += verify_nvfp4_append(256, 24, 2, 128, false);
+        failures += verify_nvfp4_append(256, 16, 2, 128, false);
         std::cout << "long-context attention: " << (failures ? "FAIL" : "PASS") << '\n';
         return failures != 0;
     } catch (const std::exception& error) {

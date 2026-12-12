@@ -85,6 +85,14 @@ bool is_27(const Bf16GdnGatingProblem& problem) noexcept {
     return problem.heads == 48 && problem.input_rows == 5120;
 }
 
+bool is_q4exp(const Bf16GdnGatingProblem& problem) noexcept {
+    return problem.heads == 48 && problem.input_rows == 2560;
+}
+
+bool is_48_family(const Bf16GdnGatingProblem& problem) noexcept {
+    return is_27(problem) || is_q4exp(problem);
+}
+
 // lumenfold vendor patch (PATCHES.md #18): qwen3.5-4b needs its own route table
 // (split-16 is illegal at k 2560).
 bool is_4b(const Bf16GdnGatingProblem& problem) noexcept {
@@ -185,7 +193,7 @@ bool cooperative_35_grid_is_resident(Bf16GdnGatingScheduleId schedule, std::int3
 bool candidate_is_legal(Bf16GdnGatingScheduleId schedule,
                         const Bf16GdnGatingProblem& problem) noexcept {
     if (!bf16_gdn_gating_admits(problem)) { return false; }
-    if (is_27(problem)) {
+    if (is_48_family(problem)) {
         switch (schedule) {
         case Bf16GdnGatingScheduleId::GemvPairedRows:
             return problem.cols == 1;
@@ -387,7 +395,7 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
 
 bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept {
     if (problem.cols < 1) { return false; }
-    return is_27(problem) || is_35(problem) || is_08(problem);
+    return is_48_family(problem) || is_35(problem) || is_08(problem);
 }
 
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
@@ -411,7 +419,7 @@ Bf16GdnGatingPlan bf16_gdn_gating_resolve_plan(const Bf16GdnGatingProblem& probl
         throw std::invalid_argument(
             "BF16 GDN gating: exact problem or column count is not admitted");
     }
-    if (is_27(problem)) {
+    if (is_48_family(problem)) {
         for (const RouteSpec& route : k27Routes) {
             if (route.cols.contains(problem.cols)) {
                 return bf16_gdn_gating_resolve_candidate(route.schedule, problem);
@@ -436,7 +444,7 @@ std::size_t bf16_gdn_gating_capacity_workspace_bytes(std::int32_t heads, std::in
     const Bf16GdnGatingProblem base{heads, input_rows, 1};
     (void)bf16_gdn_gating_resolve_plan({heads, input_rows, min_cols});
     (void)bf16_gdn_gating_resolve_plan({heads, input_rows, max_cols});
-    if (is_27(base)) { return route_capacity(k27Routes, base, min_cols, max_cols); }
+    if (is_48_family(base)) { return route_capacity(k27Routes, base, min_cols, max_cols); }
     return is_4b(base) ? route_capacity(k4BRoutes, base, min_cols, max_cols)
                        : route_capacity(k35Routes, base, min_cols, max_cols);
 }

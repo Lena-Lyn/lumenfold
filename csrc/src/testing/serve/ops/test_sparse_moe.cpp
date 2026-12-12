@@ -37,13 +37,20 @@ namespace {
 // post-mixer and therefore contributes no second SparseMoe geometry.
 /// Which codecs a run exercises. Independent of the mixture, so it is declared once and both
 /// instantiations below take it.
+inline std::int32_t effective_trtllm_min_tokens() noexcept {
+    const char* raw = std::getenv("LUMENFOLD_MOE_TRTLLM_MIN");
+    if (raw == nullptr || *raw == '\0') { return ops::kSparseMoeTrtllmMinTokens; }
+    const long parsed = std::strtol(raw, nullptr, 10);
+    return parsed > 0 ? static_cast<std::int32_t>(parsed) : ops::kSparseMoeTrtllmMinTokens;
+}
+
 struct CodecProfile {
     const char* name;
     QType routed_gate_up;
     QType routed_down;
     std::span<const std::int32_t> token_cases;
     bool verify_graph_replay;
-    std::int32_t runner_min_tokens = ops::kSparseMoeTrtllmMinTokens;
+    std::int32_t runner_min_tokens = effective_trtllm_min_tokens();
 };
 
 /// One registered mixture's constants, as the kernels' own instantiation blocks spell them.
@@ -145,7 +152,7 @@ int main(int argc, char** argv) {
         if (!nvfp4_device("sparse_moe nvfp4 small-T")) { return 77; }
         constexpr std::array<std::int32_t, 7> tokens{{1, 2, 4, 15, 16, 17, 31}};
         const CodecProfile profile{"nvfp4 small-T crossover", QType::NVFP4,
-                                   QType::NVFP4, tokens, true, sinfer::ops::kSparseMoeTrtllmMinTokens};
+                                   QType::NVFP4, tokens, true};
         return qwen36::run_profile(profile) ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--prefill-warp-skew") {

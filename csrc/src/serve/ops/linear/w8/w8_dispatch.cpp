@@ -2,7 +2,12 @@
 #include "ops/linear/w8/cert_w8_head.h"
 
 #include "ops/linear/w8/w8_rowsplit_wgmma_sm90.h"
+#include "ops/linear/w8a8/w4fp4_plane.h"
 #include "ops/linear/w8a8/w8a8_dispatch.h"
+
+namespace sinfer::ops::detail {
+bool w4fp4_dense_decode_enabled() noexcept;
+} // namespace sinfer::ops::detail
 
 #include <cstdlib>
 #include <stdexcept>
@@ -73,6 +78,10 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         // Qwen3.8-Flash-Next attention/GDN output projections (2560 x 6144).
         if (n == 2560) {
             if (t <= 8) { return launch_w8_simt_r8_c4; }
+            if (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                w4fp4_dense_decode_enabled()) {
+                return launch_w8_simt_r8_c4;
+            }
             if (t <= 16) { return launch_w8_consistent; }
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
@@ -102,6 +111,10 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         break;
     case 4096:
         if (n == 2048) {
+            if (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                w4fp4_dense_decode_enabled()) {
+                return launch_w8_simt_r8_c4;
+            }
             if (t <= 64) { return launch_w8_small_t; }
             if (t <= 895) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
@@ -127,12 +140,22 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
         }
+        if (n == 6144 || n == 512) {
+            if (t <= 8 || (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                           w4fp4_dense_decode_enabled())) {
+                return launch_w8_simt_r8_c4;
+            }
+        }
         // Qwen3.8-Flash-Next fused projections at hidden 2560: attention
         // q|k|gate|v (13312 rows) and GDN qkv|z (16384 rows) ride the generic
         // routes; the fused input-projection families are not extended for them.
         if (n == 13312 || n == 16384) {
             if (t <= 8) { return launch_w8_simt_r8_c4; }
-            if (t <= 16) { return launch_w8_small_t; }
+            if (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                w4fp4_dense_decode_enabled()) {
+                return launch_w8_simt_r8_c4;
+            }
+            if (t <= 16) { return launch_w8_consistent; }
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
         }
@@ -254,7 +277,10 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         // T=2..32 uses compile-time K-unrolled small-T schedules; T=33..64 avoids BN=128 waste.
         case 248320:
         case 131072:
-            if (t == 1) { return launch_w8_simt_r8_c4; }
+            if (t == 1 || (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                           w4fp4_dense_decode_enabled())) {
+                return launch_w8_simt_r8_c4;
+            }
             if (t <= 32) { return launch_w8_small_t; }
             if (t <= 48) { return launch_w8_mma_r64x16_c48_k128_a1; }
             if (t <= 64) { return launch_w8_mma_r32_c64; }
@@ -280,13 +306,19 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
             if (t <= 64) { return launch_w8_mma_r32_c64; }
             return launch_w8_mma_r64_c128;
         case 9216:
-            if (t == 1) { return launch_w8_simt_r8_c4; }
+            if (t == 1 || (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                           w4fp4_dense_decode_enabled())) {
+                return launch_w8_simt_r8_c4;
+            }
             if (t <= 32) { return launch_w8_small_t; }
             if (t <= 64) { return launch_w8_mma_r32_c64; }
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
         case 12288:
-            if (t == 1) { return launch_w8_simt_r8_c4; }
+            if (t == 1 || (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                           w4fp4_dense_decode_enabled())) {
+                return launch_w8_simt_r8_c4;
+            }
             if (t <= 32) { return launch_w8_small_t; }
             if (t <= 64) { return launch_w8_mma_r32_c64; }
             return launch_w8_mma_r64_c128;

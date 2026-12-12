@@ -98,51 +98,52 @@ bool sparse_moe_decode_launch_expert_major(const SparseMoeGeometry& geometry, co
                                            const float* token_alpha, const float* shared_scale,
                                            float* token_activations, int* groups,
                                            std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
-                                           cudaStream_t stream) {
+                                           cudaStream_t stream, SparseMoeEpilogue epilogue,
+                                           const SparseMoeSharedJoin* shared_join) {
     if (geometry == kSparseMoeQwen36Geometry) {
         return geometry_qwen36::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     if (geometry == kSparseMoeQwen35_122BGeometry) {
         return geometry_qwen35_122b::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     if (geometry == kSparseMoeFlashNextGeometry) {
         return geometry_flash_next::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     if (geometry == kSparseMoeQwen3MoeGeometry) {
         return geometry_qwen3_moe::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     if (geometry == kSparseMoeQwen3Moe235BGeometry) {
         return geometry_qwen3_moe_235b::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     if (geometry == kSparseMoeGlm53Geometry) {
         return geometry_glm53::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     if (geometry == kSparseMoeGemma4Geometry) {
         return geometry_gemma4::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     if (geometry == kSparseMoeLfm2Moe32Geometry) {
         return geometry_lfm2_moe32::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     if (geometry == kSparseMoeLfm2Moe64Geometry) {
         return geometry_lfm2_moe64::decode_launch_expert_major(x, weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, groups,
-                                                tokens, schedule, stream);
+                                                tokens, schedule, stream, epilogue, shared_join);
     }
     return false;
 }
@@ -212,60 +213,61 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeGeometry& geometry,
                                          const int* token_ids, const float* token_alpha,
                                          const float* shared_scale, const float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
-                                         cudaStream_t stream, const int* adaptive_route_jobs) {
+                                         cudaStream_t stream, const int* adaptive_route_jobs,
+                                         SparseMoeEpilogue epilogue) {
     if (geometry == kSparseMoeQwen36Geometry) {
         geometry_qwen36::decode_launch_d4_small_t(weights, destination, token_ids, token_alpha,
                                                   shared_scale, token_activations, tokens,
-                                                  schedule, stream, adaptive_route_jobs);
+                                                  schedule, stream, adaptive_route_jobs, epilogue);
         return;
     }
     if (geometry == kSparseMoeQwen35_122BGeometry) {
         geometry_qwen35_122b::decode_launch_d4_small_t(weights, destination, token_ids, token_alpha,
                                                   shared_scale, token_activations, tokens,
-                                                  schedule, stream, adaptive_route_jobs);
+                                                  schedule, stream, adaptive_route_jobs, epilogue);
         return;
     }
     if (geometry == kSparseMoeFlashNextGeometry) {
         geometry_flash_next::decode_launch_d4_small_t(weights, destination, token_ids,
                                                       token_alpha, shared_scale,
                                                       token_activations, tokens, schedule,
-                                                      stream, adaptive_route_jobs);
+                                                      stream, adaptive_route_jobs, epilogue);
         return;
     }
     if (geometry == kSparseMoeQwen3MoeGeometry) {
         geometry_qwen3_moe::decode_launch_d4_small_t(weights, destination, token_ids, token_alpha,
                                                      shared_scale, token_activations, tokens,
-                                                     schedule, stream, adaptive_route_jobs);
+                                                     schedule, stream, adaptive_route_jobs, epilogue);
         return;
     }
     if (geometry == kSparseMoeQwen3Moe235BGeometry) {
         geometry_qwen3_moe_235b::decode_launch_d4_small_t(weights, destination, token_ids, token_alpha,
                                                      shared_scale, token_activations, tokens,
-                                                     schedule, stream, adaptive_route_jobs);
+                                                     schedule, stream, adaptive_route_jobs, epilogue);
         return;
     }
     if (geometry == kSparseMoeGlm53Geometry) {
         geometry_glm53::decode_launch_d4_small_t(weights, destination, token_ids, token_alpha,
                                                      shared_scale, token_activations, tokens,
-                                                     schedule, stream, adaptive_route_jobs);
+                                                     schedule, stream, adaptive_route_jobs, epilogue);
         return;
     }
     if (geometry == kSparseMoeGemma4Geometry) {
         geometry_gemma4::decode_launch_d4_small_t(weights, destination, token_ids, token_alpha,
                                                      shared_scale, token_activations, tokens,
-                                                     schedule, stream, adaptive_route_jobs);
+                                                     schedule, stream, adaptive_route_jobs, epilogue);
         return;
     }
     if (geometry == kSparseMoeLfm2Moe32Geometry) {
         geometry_lfm2_moe32::decode_launch_d4_small_t(weights, destination, token_ids, token_alpha,
                                                      shared_scale, token_activations, tokens,
-                                                     schedule, stream, adaptive_route_jobs);
+                                                     schedule, stream, adaptive_route_jobs, epilogue);
         return;
     }
     if (geometry == kSparseMoeLfm2Moe64Geometry) {
         geometry_lfm2_moe64::decode_launch_d4_small_t(weights, destination, token_ids, token_alpha,
                                                      shared_scale, token_activations, tokens,
-                                                     schedule, stream, adaptive_route_jobs);
+                                                     schedule, stream, adaptive_route_jobs, epilogue);
         return;
     }
     throw std::invalid_argument("sparse_moe: geometry has no compiled decode kernels");
@@ -275,41 +277,42 @@ void sparse_moe_decode_launch(const SparseMoeGeometry& geometry, const Tensor& x
                               const Tensor& router_x, const PreparedSparseMoeWeights& weights,
                               Tensor& destination, const SparseMoeDecodeWorkspace& workspace,
                               cudaStream_t stream, const SparseMoeRoundHook* hook,
-                              const LoraBank* adapters, const std::int32_t* adapter_slot) {
+                              const LoraBank* adapters, const std::int32_t* adapter_slot,
+                              SparseMoeEpilogue epilogue, const SparseMoeSharedJoin* shared_join) {
     if (geometry == kSparseMoeQwen36Geometry) {
-        geometry_qwen36::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_qwen36::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeQwen35_122BGeometry) {
-        geometry_qwen35_122b::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_qwen35_122b::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeFlashNextGeometry) {
-        geometry_flash_next::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_flash_next::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeQwen3MoeGeometry) {
-        geometry_qwen3_moe::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_qwen3_moe::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeQwen3Moe235BGeometry) {
-        geometry_qwen3_moe_235b::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_qwen3_moe_235b::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeGlm53Geometry) {
-        geometry_glm53::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_glm53::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeGemma4Geometry) {
-        geometry_gemma4::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_gemma4::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeLfm2Moe32Geometry) {
-        geometry_lfm2_moe32::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_lfm2_moe32::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     if (geometry == kSparseMoeLfm2Moe64Geometry) {
-        geometry_lfm2_moe64::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot);
+        geometry_lfm2_moe64::decode_launch(x, router_x, weights, destination, workspace, stream, hook, adapters, adapter_slot, epilogue, shared_join);
         return;
     }
     throw std::invalid_argument("sparse_moe: geometry has no compiled decode kernels");

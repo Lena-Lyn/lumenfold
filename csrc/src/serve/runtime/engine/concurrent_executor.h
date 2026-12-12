@@ -117,7 +117,11 @@ public:
     /// Returns false when this program has no shared-prefix cache.
     bool drop_shared_prefixes_for_admission() noexcept {
         if (!idle_kv_release_enabled()) { return false; }
-        if constexpr (requires(typename Package::Program& p) { p.drop_shared_prefixes(); }) {
+        if constexpr (requires(typename Package::Program& p) { p.drop_oldest_shared_prefix(); }) {
+            if (!instance_.program->drop_oldest_shared_prefix()) { return false; }
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) { invalidate_lane_plans(lane); }
+            return true;
+        } else if constexpr (requires(typename Package::Program& p) { p.drop_shared_prefixes(); }) {
             instance_.program->drop_shared_prefixes();
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) { invalidate_lane_plans(lane); }
             return true;
@@ -131,16 +135,12 @@ public:
     /// it would take with everything that lane borrows, and only evicting another lane dropped the
     /// shared prefixes. What still holds pages is idle KV: the shared prefixes and the retained
     /// lanes, the head's own candidate lane included (--max-num-seqs 1 refused every request that
-    /// needed the pages its own retained conversation held). Gives back one piece -- the shared
-    /// prefixes once per head, then the retained lane released longest ago, to the host tier
-    /// where there is one -- and returns true; the head re-plans and tries again. False when
-    /// nothing idle is left, and only then is the head refused.
+    /// needed the pages its own retained conversation held). Gives back one piece -- first the
+    /// retained lane released longest ago (preserving shared prefixes & host tier), then an
+    /// unborrowed shared prefix when no retained lane remains -- and returns true; the head
+    /// re-plans and tries again. False when nothing idle is left, and only then is the head refused.
     bool release_idle_kv_for_head(const std::shared_ptr<Request>& head) {
         if (!idle_kv_release_enabled()) { return false; }
-        if (idle_release_head_ != head->id) {
-            idle_release_head_ = head->id;
-            if (drop_shared_prefixes_for_admission()) { return true; }
-        }
         std::optional<std::uint32_t> oldest;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] == nullptr && instance_.program->has_retained_lane(lane) &&
@@ -148,10 +148,13 @@ public:
                 oldest = lane;
             }
         }
-        if (!oldest) { return false; }
-        take_back_retained_lane(*oldest);
-        invalidate_lane_plans(*oldest);
-        return true;
+        if (oldest) {
+            take_back_retained_lane(*oldest);
+            invalidate_lane_plans(*oldest);
+            return true;
+        }
+        idle_release_head_ = head->id;
+        return drop_shared_prefixes_for_admission();
     }
     std::uint64_t idle_release_head_ = ~std::uint64_t{0}; ///< the head the shared prefixes last went for
 
@@ -625,9 +628,15 @@ private:
 
     void publish_runtime_stats() {
         RuntimeStats snapshot = cumulative_stats_;
+        published_lanes_scratch_.clear();
         {
             std::lock_guard lock(queue_mutex_);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
+            for (const auto& waiting : pending_) {
+                if (waiting == nullptr) { continue; }
+                snapshot.kv_preempted_waiting += waiting->kv_preemptions != 0 ? 1U : 0U;
+                published_lanes_scratch_.push_back(lane_snapshot(*waiting, "waiting"));
+            }
         }
         snapshot.prefilling_requests = static_cast<std::uint32_t>(prefill_lanes_.size());
         const auto kv                       = instance_.program->kv_occupancy();
@@ -652,15 +661,6 @@ private:
         if constexpr (requires(const typename Package::Program& p) { p.host_kv_stats(); }) {
             snapshot.host_kv = instance_.program->host_kv_stats();
         }
-        std::vector<LaneSnapshot> lanes;
-        {
-            std::lock_guard lock(queue_mutex_);
-            for (const auto& waiting : pending_) {
-                if (waiting == nullptr) { continue; }
-                snapshot.kv_preempted_waiting += waiting->kv_preemptions != 0 ? 1U : 0U;
-                lanes.push_back(lane_snapshot(*waiting, "waiting"));
-            }
-        }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] == nullptr) { continue; }
             ++snapshot.running_requests;
@@ -673,11 +673,11 @@ private:
             } else if (slots_[lane]->decode_ready) {
                 state = "running";
             }
-            lanes.push_back(lane_snapshot(*slots_[lane], state));
+            published_lanes_scratch_.push_back(lane_snapshot(*slots_[lane], state));
         }
         std::lock_guard lock(stats_mutex_);
         published_stats_ = snapshot;
-        published_lanes_ = std::move(lanes);
+        published_lanes_.swap(published_lanes_scratch_);
     }
 
     GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
@@ -820,6 +820,7 @@ private:
         std::vector<std::uint64_t> lane_plan_versions;
         AdmissionResources admission_resources;
         std::uint64_t remaining_service_work = 0;
+        std::optional<Clock::time_point> coalesce_wait_until;
         /// Prompt tokens its prefill has still to compute, and the size class it was staged in
         /// (`stage_prefill`).
         std::uint32_t prefill_remaining      = 0;
@@ -1212,10 +1213,10 @@ private:
         if (oldest) {
             take_back_retained_lane(*oldest);
             invalidate_lane_plans(*oldest);
-            prefixes_dropped = true;
             return true;
         }
         if (prefixes_dropped) { return false; }
+        if (drop_shared_prefixes_for_admission()) { return true; }
         prefixes_dropped = true;
         instance_.program->evict_archived_prefixes();
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) { invalidate_lane_plans(lane); }
@@ -1800,61 +1801,106 @@ private:
         request->lane_prompts[lane].reset();
         auto default_plan =
             instance_.program->plan_request_for_lane(lane, request->prompt, *request->base_plan);
-        if constexpr (requires {
-                          instance_.program->retained_prefix_tokens(lane);
-                          instance_.loaded->frontend.token_texts(std::span<const TokenId>{});
-                      }) {
-            if (respell_prefix_enabled()) {
-                const auto held = instance_.program->retained_prefix_tokens(lane);
+        if constexpr (requires { instance_.loaded->frontend.token_texts(std::span<const TokenId>{}); }) {
+            if (respell_prefix_enabled() && request->options.execution.allow_prefix_reuse) {
                 const auto& view = family::PreparedPromptAccess::view(request->prompt);
                 const std::uint32_t default_reuse = default_plan.summary().reusable_prompt_tokens;
-                if (!held.empty() && default_reuse < held.size() &&
-                    !view.has_media() && view.identity.reusable &&
+                if (!view.has_media() && view.identity.reusable &&
                     view.token_ids.size() == view.token_types.size() &&
                     view.positions.size() == 3 * view.token_ids.size()) {
-                    const auto h = static_cast<std::int64_t>(held.size());
-                    const auto n = static_cast<std::int64_t>(view.token_ids.size());
-                    auto bytes_of = [&](TokenId id) -> std::string {
-                        auto out = instance_.loaded->frontend.token_texts(
-                            std::span<const TokenId>(&id, 1));
-                        return out.empty() ? std::string{} : std::move(out.front());
-                    };
-                    const auto meet = engine::meet_held(
-                        view.token_ids.data(), n, held.data(), h, /*respell=*/true, bytes_of);
-                    if (meet.held == h && meet.resume != meet.held && meet.resume <= n &&
-                        held.size() + static_cast<std::size_t>(n - meet.resume) <= instance_.capacity) {
-                        family::PreparedPromptData spliced = view;
-                        const std::size_t tail = static_cast<std::size_t>(n - meet.resume);
-                        const std::size_t new_len = held.size() + tail;
-                        spliced.token_ids.clear();
-                        spliced.token_ids.reserve(new_len);
-                        spliced.token_ids.insert(spliced.token_ids.end(), held.begin(), held.end());
-                        spliced.token_ids.insert(spliced.token_ids.end(),
-                                                 view.token_ids.begin() + meet.resume,
-                                                 view.token_ids.end());
-                        spliced.token_types.assign(new_len, 0);
-                        spliced.positions.resize(new_len * 3);
-                        for (int axis = 0; axis < 3; ++axis) {
-                            for (std::size_t i = 0; i < new_len; ++i) {
-                                spliced.positions[static_cast<std::size_t>(axis) * new_len + i] =
-                                    static_cast<std::int32_t>(i);
+                    std::vector<std::span<const TokenId>> candidates;
+                    if constexpr (requires { instance_.program->retained_prefix_tokens(lane); }) {
+                        const auto held_lane = instance_.program->retained_prefix_tokens(lane);
+                        if (!held_lane.empty() && default_reuse < held_lane.size()) {
+                            candidates.push_back(held_lane);
+                        }
+                    }
+                    if constexpr (requires(typename Package::Program& p) { p.non_lane_prefix_tokens(); }) {
+                        auto extra = instance_.program->non_lane_prefix_tokens();
+                        candidates.reserve(candidates.size() + extra.size());
+                        for (const auto span : extra) {
+                            if (!span.empty() && default_reuse < span.size()) {
+                                candidates.push_back(span);
                             }
                         }
-                        if (spliced.identity.rewrite_checkpoint) {
-                            const std::int64_t f = spliced.identity.rewrite_checkpoint->frontier;
-                            if (f >= meet.resume) {
-                                spliced.identity.rewrite_checkpoint->frontier =
-                                    static_cast<std::uint32_t>(h + (f - meet.resume));
-                            } else {
-                                spliced.identity.rewrite_checkpoint.reset();
+                    }
+                    if (!candidates.empty()) {
+                        std::stable_sort(candidates.begin(), candidates.end(),
+                                         [](std::span<const TokenId> a, std::span<const TokenId> b) {
+                                             return a.size() > b.size();
+                                         });
+                        auto bytes_of = [&](TokenId id) -> std::string {
+                            auto out = instance_.loaded->frontend.token_texts(
+                                std::span<const TokenId>(&id, 1));
+                            return out.empty() ? std::string{} : std::move(out.front());
+                        };
+                        const auto n = static_cast<std::int64_t>(view.token_ids.size());
+                        std::optional<family::PreparedPrompt> best_prompt;
+                        std::optional<typename Package::RequestPlan> best_plan;
+                        std::uint32_t best_reuse = default_reuse;
+                        for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
+                            const auto held = candidates[idx];
+                            if (held.size() <= best_reuse) { break; }
+                            bool dup = false;
+                            for (std::size_t prev = 0; prev < idx; ++prev) {
+                                if (candidates[prev].size() == held.size() &&
+                                    (candidates[prev].data() == held.data() ||
+                                     std::equal(held.begin(), held.end(), candidates[prev].begin()))) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (dup) { continue; }
+                            const auto h = static_cast<std::int64_t>(held.size());
+                            const auto meet = engine::meet_held(
+                                view.token_ids.data(), n, held.data(), h, /*respell=*/true, bytes_of);
+                            if (meet.held == h && meet.resume != meet.held && meet.resume <= n &&
+                                held.size() + static_cast<std::size_t>(n - meet.resume) <= instance_.capacity) {
+                                family::PreparedPromptData spliced = view;
+                                const std::size_t tail = static_cast<std::size_t>(n - meet.resume);
+                                const std::size_t new_len = held.size() + tail;
+                                spliced.token_ids.clear();
+                                spliced.token_ids.reserve(new_len);
+                                spliced.token_ids.insert(spliced.token_ids.end(), held.begin(), held.end());
+                                spliced.token_ids.insert(spliced.token_ids.end(),
+                                                         view.token_ids.begin() + meet.resume,
+                                                         view.token_ids.end());
+                                spliced.token_types.assign(new_len, 0);
+                                spliced.positions.resize(new_len * 3);
+                                for (int axis = 0; axis < 3; ++axis) {
+                                    for (std::size_t i = 0; i < new_len; ++i) {
+                                        spliced.positions[static_cast<std::size_t>(axis) * new_len + i] =
+                                            static_cast<std::int32_t>(i);
+                                    }
+                                }
+                                if (spliced.identity.rewrite_checkpoint) {
+                                    const std::int64_t f = spliced.identity.rewrite_checkpoint->frontier;
+                                    if (f >= meet.resume) {
+                                        spliced.identity.rewrite_checkpoint->frontier =
+                                            static_cast<std::uint32_t>(h + (f - meet.resume));
+                                    } else {
+                                        spliced.identity.rewrite_checkpoint.reset();
+                                    }
+                                }
+                                auto spliced_prompt = family::PreparedPromptAccess::make(std::move(spliced));
+                                auto spliced_base = instance_.program->plan_request_base(
+                                    spliced_prompt, request->options.execution);
+                                auto spliced_plan = instance_.program->plan_request_for_lane(
+                                    lane, spliced_prompt, spliced_base);
+                                const std::uint32_t spliced_reuse =
+                                    spliced_plan.summary().reusable_prompt_tokens;
+                                if (spliced_reuse > best_reuse &&
+                                    admission_resources_fit(spliced_plan.summary().reservation,
+                                                            admission_capacity_)) {
+                                    best_reuse = spliced_reuse;
+                                    best_prompt.emplace(std::move(spliced_prompt));
+                                    best_plan.emplace(std::move(spliced_plan));
+                                }
                             }
                         }
-                        auto spliced_prompt = family::PreparedPromptAccess::make(std::move(spliced));
-                        auto spliced_plan = instance_.program->plan_request_for_lane(
-                            lane, spliced_prompt, *request->base_plan);
-                        if (spliced_plan.summary().reusable_prompt_tokens > default_reuse) {
-                            request->lane_prompts[lane].emplace(std::move(spliced_prompt));
-                            request->lane_plans[lane].emplace(std::move(spliced_plan));
+                        if (best_plan) {
+                            request->lane_prompts[lane].emplace(std::move(*best_prompt));
+                            request->lane_plans[lane].emplace(std::move(*best_plan));
                             request->lane_plan_versions[lane] = version;
                             return;
                         }
@@ -1864,6 +1910,177 @@ private:
         }
         request->lane_plans[lane].emplace(std::move(default_plan));
         request->lane_plan_versions[lane] = version;
+    }
+
+    [[nodiscard]] static std::uint64_t prefix_coalesce_max_ms() noexcept {
+        static const std::uint64_t value = [] {
+            const char* enabled = std::getenv("LUMENFOLD_PREFIX_COALESCE");
+            if (enabled != nullptr && std::strcmp(enabled, "0") == 0) { return std::uint64_t{0}; }
+            const char* raw = std::getenv("LUMENFOLD_PREFIX_COALESCE_MAX_MS");
+            if (raw == nullptr) { return std::uint64_t{15000}; }
+            return static_cast<std::uint64_t>(std::strtoull(raw, nullptr, 10));
+        }();
+        return value;
+    }
+
+    [[nodiscard]] bool should_coalesce_with_active_prefill(const std::shared_ptr<Request>& request,
+                                                           std::uint32_t target_lane) {
+        const std::uint64_t max_ms = prefix_coalesce_max_ms();
+        if (max_ms == 0 || !request || !request->base_plan ||
+            target_lane >= request->lane_plans.size() || !request->lane_plans[target_lane]) {
+            return false;
+        }
+        const auto& exec = request->options.execution;
+        if (!exec.allow_prefix_reuse || exec.gpu_prefix || exec.save_gpu_prefix ||
+            dflash_candidate_readout(speculative_backend_, exec)) {
+            return false;
+        }
+        if constexpr (requires(const typename Package::Program& p,
+                               typename Package::Program& mp) {
+                          p.prefill_prefix_state(0U);
+                          mp.promote_shared_prefix_capture(0U, 0U, std::uint64_t{0});
+                      }) {
+            const auto& view = family::PreparedPromptAccess::view(request->prompt);
+            if (view.has_media() || !view.identity.reusable || view.token_ids.empty()) {
+                return false;
+            }
+            const auto hashes = request->base_plan->shared_prefix_page_hashes();
+            if (hashes.empty()) { return false; }
+            const auto now = Clock::now();
+            if (request->coalesce_wait_until && now >= *request->coalesce_wait_until) {
+                return false;
+            }
+            const std::uint32_t planned_reuse =
+                request->lane_plans[target_lane]->summary().reusable_prompt_tokens;
+            for (const std::uint32_t active_lane : prefill_lanes_.span()) {
+                if (active_lane == target_lane) { continue; }
+                const auto info = instance_.program->prefill_prefix_state(active_lane);
+                if (!info || info->min_tokens == 0 || info->page_tokens == 0 ||
+                    info->page_hashes.empty() || info->lora_slot != exec.lora_slot) {
+                    continue;
+                }
+                const std::uint32_t page_tokens = info->page_tokens;
+                const std::size_t min_pages =
+                    (static_cast<std::size_t>(info->min_tokens) + page_tokens - 1U) / page_tokens;
+                const std::size_t max_shared =
+                    std::min<std::size_t>(info->prompt_tokens, view.token_ids.size());
+                if (max_shared <= 1U) { continue; }
+                const std::size_t max_pages = std::min({hashes.size(), info->page_hashes.size(),
+                                                        (max_shared - 1U) / page_tokens});
+                if (max_pages < min_pages) { continue; }
+                for (std::size_t p = max_pages; p >= min_pages; --p) {
+                    const std::uint32_t boundary = static_cast<std::uint32_t>(p * page_tokens);
+                    if (boundary <= planned_reuse) { break; }
+                    if (hashes[p - 1] != info->page_hashes[p - 1] ||
+                        info->tokens.size() < boundary ||
+                        !std::equal(view.token_ids.begin(),
+                                    view.token_ids.begin() + boundary,
+                                    info->tokens.begin())) {
+                        continue;
+                    }
+                    const bool promoted =
+                        boundary > info->cursor &&
+                        instance_.program->promote_shared_prefix_capture(
+                            active_lane, boundary, hashes[p - 1]);
+                    const bool existing_uncrossed =
+                        info->shared_capture > info->cursor &&
+                        info->shared_capture <= boundary &&
+                        info->shared_capture > planned_reuse;
+                    if (promoted || existing_uncrossed) {
+                        if (!request->coalesce_wait_until) {
+                            const auto rem = request->deadline > now
+                                                 ? (request->deadline - now)
+                                                 : Clock::duration::zero();
+                            const auto wait_span = std::min(
+                                std::chrono::duration_cast<Clock::duration>(
+                                    std::chrono::milliseconds(max_ms)),
+                                rem / 2);
+                            if (wait_span <= std::chrono::milliseconds(1)) { return false; }
+                            request->coalesce_wait_until = now + wait_span;
+                        }
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
+    void promote_capture_from_pending_peers(std::uint32_t lane,
+                                            const std::shared_ptr<Request>& admitted_request) {
+        if (prefix_coalesce_max_ms() == 0 || !admitted_request) { return; }
+        const auto& exec = admitted_request->options.execution;
+        if (!exec.allow_prefix_reuse || exec.gpu_prefix || exec.save_gpu_prefix ||
+            dflash_candidate_readout(speculative_backend_, exec)) {
+            return;
+        }
+        if constexpr (requires(const typename Package::Program& p,
+                               typename Package::Program& mp) {
+                          p.prefill_prefix_state(0U);
+                          mp.promote_shared_prefix_capture(0U, 0U, std::uint64_t{0});
+                      }) {
+            const auto info = instance_.program->prefill_prefix_state(lane);
+            if (!info || info->min_tokens == 0 || info->page_tokens == 0 ||
+                info->page_hashes.empty() || info->prompt_tokens <= info->cursor + 1U) {
+                return;
+            }
+            std::vector<std::shared_ptr<Request>> peers;
+            {
+                std::lock_guard lock(queue_mutex_);
+                peers.reserve(pending_.size());
+                for (const auto& entry : pending_) { peers.push_back(entry); }
+            }
+            if (peers.empty()) { return; }
+            const std::uint32_t page_tokens = info->page_tokens;
+            const std::size_t min_pages =
+                (static_cast<std::size_t>(info->min_tokens) + page_tokens - 1U) / page_tokens;
+            std::size_t best_pages = 0;
+            for (const auto& peer : peers) {
+                if (!peer || peer->cancelled.load(std::memory_order_acquire)) { continue; }
+                const auto& pexec = peer->options.execution;
+                if (!pexec.allow_prefix_reuse || pexec.lora_slot != info->lora_slot ||
+                    pexec.gpu_prefix || pexec.save_gpu_prefix ||
+                    dflash_candidate_readout(speculative_backend_, pexec)) {
+                    continue;
+                }
+                const auto& pview = family::PreparedPromptAccess::view(peer->prompt);
+                if (pview.has_media() || !pview.identity.reusable || pview.token_ids.empty()) {
+                    continue;
+                }
+                const std::size_t max_shared =
+                    std::min<std::size_t>(info->prompt_tokens, pview.token_ids.size());
+                if (max_shared <= 1U) { continue; }
+                const std::size_t cap_pages =
+                    std::min(info->page_hashes.size(), (max_shared - 1U) / page_tokens);
+                if (cap_pages < min_pages || cap_pages <= best_pages) { continue; }
+                if (info->tokens.size() < cap_pages * page_tokens) { continue; }
+                const std::size_t min_boundary = min_pages * page_tokens;
+                if (!std::equal(pview.token_ids.begin(),
+                                pview.token_ids.begin() + min_boundary,
+                                info->tokens.begin())) {
+                    continue;
+                }
+                std::size_t matched = min_pages;
+                while (matched < cap_pages) {
+                    const std::size_t off = matched * page_tokens;
+                    if (!std::equal(pview.token_ids.begin() + off,
+                                    pview.token_ids.begin() + off + page_tokens,
+                                    info->tokens.begin() + off)) {
+                        break;
+                    }
+                    ++matched;
+                }
+                if (matched > best_pages) { best_pages = matched; }
+            }
+            if (best_pages >= min_pages) {
+                const std::uint32_t boundary = static_cast<std::uint32_t>(best_pages * page_tokens);
+                if (boundary > info->cursor && boundary < info->prompt_tokens) {
+                    (void)instance_.program->promote_shared_prefix_capture(
+                        lane, boundary, info->page_hashes[best_pages - 1]);
+                }
+            }
+        }
     }
 
     /// LUMENFOLD_ADMIT_TRACE=1: one line for each admission step that takes 5 ms or more.
@@ -2045,8 +2262,13 @@ private:
             if (!evicted && idle_release_head_ != request->id &&
                 !instance_.program->can_admit_lane(lane, *request->lane_plans[lane])) {
                 idle_release_head_ = request->id;
-                if (drop_shared_prefixes_for_admission()) {
-                    trace_blocked_head(request, "dropped the shared prefixes, re-plans");
+                bool dropped_shared = false;
+                while (!instance_.program->can_admit_lane(lane, *request->lane_plans[lane]) &&
+                       drop_shared_prefixes_for_admission()) {
+                    dropped_shared = true;
+                }
+                if (dropped_shared) {
+                    trace_blocked_head(request, "dropped unborrowed shared prefixes, re-plans");
                     return AdmissionProgress::ControlProgress;
                 }
             }
@@ -2151,6 +2373,7 @@ private:
                 stage_prefill(lane);
             }
             publish_runtime_stats();
+            request->coalesce_wait_until.reset();
             target_started                = true;
             const auto start_started      = Clock::now();
             const PrefillStepResult first = instance_.program->start_prefill_lane(
@@ -2162,6 +2385,9 @@ private:
                 // pipeline stages do this to preserve execution order). Register it
                 // even though there were no suffix tokens to reserve above.
                 stage_prefill(lane);
+            }
+            if (!first.complete && prefill_lanes_.contains(lane)) {
+                promote_capture_from_pending_peers(lane, request);
             }
             const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
             const bool ran = first.processed_prompt_tokens != 0 || first.complete;
@@ -2403,6 +2629,7 @@ private:
             std::vector<ArrivalWaiter> waiters;
             collect_arrival_waiters(waiters);
             if (waiters.empty()) {
+                coalescing_pending_ = false;
                 protection_.reset();
                 return control_progress ? AdmissionProgress::ControlProgress : AdmissionProgress::None;
             }
@@ -2439,9 +2666,11 @@ private:
 
             std::vector<std::uint64_t> arrival;
             std::vector<std::uint8_t> fits;
+            std::vector<std::uint8_t> coalescing(waiters.size(), 0);
             arrival.reserve(waiters.size());
             fits.reserve(waiters.size());
-            bool restart = false;
+            bool restart        = false;
+            bool any_coalescing = false;
             for (std::size_t i = 0; i < waiters.size(); ++i) {
                 ArrivalWaiter& waiter = waiters[i];
                 WaiterProbe probe     = WaiterProbe::Miss;
@@ -2460,6 +2689,12 @@ private:
                     restart          = true;
                     break;
                 }
+                if (probe == WaiterProbe::Hit && !waiter.frozen && waiter.choice &&
+                    should_coalesce_with_active_prefill(waiter.request, waiter.choice->lane)) {
+                    coalescing[i]  = 1;
+                    any_coalescing = true;
+                    probe          = WaiterProbe::Miss;
+                }
                 arrival.push_back(waiter.order);
                 fits.push_back(probe == WaiterProbe::Hit ? std::uint8_t{1} : std::uint8_t{0});
                 if (probe != WaiterProbe::Hit) { continue; }
@@ -2469,6 +2704,7 @@ private:
                 if (chosen != i) {
                     throw std::logic_error("admission skipped an earlier waiter that fits");
                 }
+                coalescing_pending_ = any_coalescing;
                 if (waiter.frozen) {
                     if (resume_frozen_waiter(waiter.lane, waiter.request)) {
                         return AdmissionProgress::ControlProgress;
@@ -2481,13 +2717,15 @@ private:
                 return admit_planned_request(waiter.request, *waiter.choice, BackfillClass::None, 0);
             }
             if (restart) { continue; }
+            coalescing_pending_ = any_coalescing;
 
             // Nobody fit. Idle prefixes are not a running lane. Give one piece
             // back and look again from the front. A request that still does not
             // fit stays pending until pages show up or its own deadline.
             if (!any_page_holder()) {
-                for (const ArrivalWaiter& waiter : waiters) {
-                    if (waiter.frozen || waiter.request == nullptr) { continue; }
+                for (std::size_t i = 0; i < waiters.size(); ++i) {
+                    const ArrivalWaiter& waiter = waiters[i];
+                    if (waiter.frozen || waiter.request == nullptr || coalescing[i] != 0) { continue; }
                     if (release_idle_kv_for_head(waiter.request)) {
                         trace_blocked_head(waiter.request, "released idle KV, re-plans");
                         control_progress = true;
@@ -2497,8 +2735,12 @@ private:
                 }
             }
             if (restart) { continue; }
-            for (const ArrivalWaiter& waiter : waiters) {
-                if (waiter.frozen || waiter.request == nullptr || !waiter.request->base_plan) { continue; }
+            for (std::size_t i = 0; i < waiters.size(); ++i) {
+                const ArrivalWaiter& waiter = waiters[i];
+                if (waiter.frozen || waiter.request == nullptr || !waiter.request->base_plan ||
+                    coalescing[i] != 0) {
+                    continue;
+                }
                 const bool device_wait = instance_.program->kv_under_pressure() ||
                                          instance_.request_memory.summary().used_bytes != 0;
                 const char* why = device_wait              ? "waits for device memory"
@@ -3133,6 +3375,13 @@ private:
                     invalidate_lane_plans(lane);
                 }
             }
+            if constexpr (requires(typename Package::Program& p) { p.drop_oldest_shared_prefix(); }) {
+                while (instance_.program->drop_oldest_shared_prefix()) {
+                    for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                        invalidate_lane_plans(lane);
+                    }
+                }
+            }
             instance_.program->kv_settle();
         } catch (...) {
         }
@@ -3587,7 +3836,18 @@ private:
         // scratch, LoRA banks) in this engine's context -- the same one target
         // construction bound, so captured-graph addresses and eager calls agree.
         if (ops_context_ != nullptr) { ops::bind_ops_context(ops_context_); }
-        bool previous_unit_was_decode = false;
+        bool previous_unit_was_decode    = false;
+        bool idle_offload_done           = false;
+        std::uint32_t idle_offload_polls = 0;
+        std::uint64_t idle_offload_seen  = 0;
+        const auto offload_progress_count = [&]() noexcept -> std::uint64_t {
+            if constexpr (requires(const typename Package::Program& p) { p.host_kv_stats(); }) {
+                const auto stats = instance_.program->host_kv_stats();
+                return stats.offloads + stats.spills + stats.entries;
+            } else {
+                return 0ULL;
+            }
+        };
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex_);
@@ -3611,18 +3871,48 @@ private:
                     bool working = false;
                     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) { working = working || lane_busy(lane); }
                     const bool file_busy = lane_file_busy_.load(std::memory_order_acquire) != 0;
-                    if (!working && lane_ops_.empty() && !file_busy) {
+                    bool need_offload = false;
+                    if (!working && lane_ops_.empty() && !file_busy && !idle_offload_done) {
+                        if constexpr (requires(const typename Package::Program& p) {
+                                          { p.has_pending_background_offload() } -> std::same_as<bool>;
+                                      }) {
+                            need_offload = instance_.program->has_pending_background_offload();
+                        }
+                    }
+                    if (!working && lane_ops_.empty() && !file_busy && !need_offload) {
+                        idle_offload_done  = false;
+                        idle_offload_polls = 0;
                         queue_cv_.wait(lock, [&] {
                             return stopping_ || !lane_ops_.empty() ||
                                    lane_file_busy_.load(std::memory_order_acquire) != 0 ||
                                    (!pending_.empty() && !asleep_);
                         });
-                    } else if (!working && lane_ops_.empty() && file_busy) {
-                        queue_cv_.wait_for(lock, std::chrono::milliseconds(2), [&] {
-                            return stopping_ || !lane_ops_.empty() || !pending_.empty();
-                        });
+                    } else if (!working && lane_ops_.empty() && (file_busy || need_offload)) {
+                        if (need_offload && !file_busy) {
+                            const std::uint64_t cur = offload_progress_count();
+                            if (idle_offload_polls == 0 || cur != idle_offload_seen) {
+                                idle_offload_seen  = cur;
+                                idle_offload_polls = 1;
+                            } else {
+                                queue_cv_.wait_for(lock, std::chrono::milliseconds(2), [&] {
+                                    return stopping_ || !lane_ops_.empty() || !pending_.empty();
+                                });
+                                if (++idle_offload_polls >= 64U) {
+                                    idle_offload_done = true;
+                                }
+                            }
+                        } else {
+                            queue_cv_.wait_for(lock, std::chrono::milliseconds(2), [&] {
+                                return stopping_ || !lane_ops_.empty() || !pending_.empty();
+                            });
+                        }
+                    } else {
+                        idle_offload_done  = false;
+                        idle_offload_polls = 0;
                     }
                 } else if (!stopping_ && !pending_.empty()) {
+                    idle_offload_done  = false;
+                    idle_offload_polls = 0;
                     // Nothing is decoding and the last pass could not place a waiter
                     // (or the device gate is short). Retry a few milliseconds later
                     // instead of planning that queue in a tight loop.
@@ -3636,6 +3926,9 @@ private:
                             return stopping_ || !lane_ops_.empty() || pending_.size() != queued;
                         });
                     }
+                } else {
+                    idle_offload_done  = false;
+                    idle_offload_polls = 0;
                 }
                 if (stopping_) {
                     lock.unlock();
@@ -3744,7 +4037,8 @@ private:
                     }
                     // Let the staged set grow before spending a round on it (#88). Bounded, so
                     // a prompt whose neighbours never arrive still goes out promptly.
-                    if (have_pending && prefill_lanes_.size() < mixed_prefill_batch_target() &&
+                    if (!coalescing_pending_ && have_pending &&
+                        prefill_lanes_.size() < mixed_prefill_batch_target() &&
                         !prefill_lanes_.full() && !membership.empty() &&
                         deferred_mixed_rounds_ < mixed_prefill_batch_wait_rounds()) {
                         ++deferred_mixed_rounds_;
@@ -4246,6 +4540,7 @@ private:
     RuntimeStats cumulative_stats_;
     RuntimeStats published_stats_;
     std::vector<LaneSnapshot> published_lanes_;
+    std::vector<LaneSnapshot> published_lanes_scratch_;
     bool stopping_ = false;
     bool failed_   = false;
     std::uint64_t device_oom_rounds_ = 0; ///< rounds recovered from out of device memory
@@ -4256,6 +4551,8 @@ private:
     /// The last pass left waiters queued and nothing decoding. The worker sleeps
     /// briefly instead of planning that same queue in a tight loop.
     bool admission_paused_ = false;
+    /// At least one queued waiter is coalescing behind an active prefill boundary.
+    bool coalescing_pending_ = false;
     /// Decode-ready lanes left out of this round because growth could not entitle them. Their KV stays.
     std::vector<std::uint8_t> kv_stalled_;
     /// Dedupes the pool-short stderr line across rounds that still hold the same lanes.

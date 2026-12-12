@@ -17,7 +17,7 @@ inline std::vector<GraphExecutionProfile> dflash_graph_profiles(std::uint32_t ca
     const auto add_target_boundary = [&](std::uint32_t visible_end) {
         if (visible_end >= block) { ends.push_back(visible_end - block); }
     };
-    for (const std::uint32_t visible_end : {128U, 512U, 2048U, 4096U, 8198U, 16390U, 32768U}) {
+    for (const std::uint32_t visible_end : {128U, 512U, 2051U, 4096U, 8198U, 16390U, 32768U}) {
         add_target_boundary(visible_end);
     }
     if (draft_window >= 6 && draft_window <= 15) {
@@ -34,25 +34,32 @@ inline std::vector<GraphExecutionProfile> dflash_graph_profiles(std::uint32_t ca
         const bool chunked_target =
             tokens > 6U && (batch_size > 1U || target_max > (tokens <= 12U ? 512U : 1024U));
         const bool bidir_wide_block    = tokens > 8U && profile.max > 65536U;
-        // QSA sparse selection switches kernel topology at dense->sparse (>2048) and
-        // non-pruned->pruned (>32768, kPruneMinBlocks = 8192), and splits into multiple
-        // row-tile launches when rows * (target_max / 4) exceeds the 16 MiB score scratch.
-        const bool qsa_sparse          = target_max > 2048U;
-        const bool qsa_pruned          = target_max > 32768U;
-        std::uint32_t qsa_tile_iters   = 0U;
-        if (qsa_sparse) {
-            const std::uint64_t rows   = static_cast<std::uint64_t>(batch_size) * tokens;
-            const std::uint64_t blocks = (static_cast<std::uint64_t>(target_max) + 3ULL) / 4ULL;
+        // QSA sparse selection switches kernel topology at dense->sparse (>2051),
+        // single-CTA->cluster/partitioned (blocks > 8192, matching kTopkSingleMaxBlocks),
+        // cluster->partitioned (rows > 16 || blocks > 294912, kTopkClusterMaxBlocks), and
+        // multi-chunk partitioned scans every 32768 blocks (kMaxScoreChunkBlocks).
+        const bool qsa_sparse          = target_max > 2051U;
+        const std::uint64_t rows       = static_cast<std::uint64_t>(batch_size) * tokens;
+        const std::uint64_t blocks     = (static_cast<std::uint64_t>(target_max) + 3ULL) / 4ULL;
+        const bool qsa_cluster =
+            qsa_sparse && blocks > 8192ULL && rows <= 16ULL && blocks <= 294912ULL;
+        std::uint32_t qsa_tile_iters = 0U;
+        if (qsa_sparse && (rows > 16ULL || blocks > 294912ULL)) {
+            const std::uint64_t chunk_blocks = std::min<std::uint64_t>(blocks, 32768ULL);
+            const std::uint64_t fit = std::max<std::uint64_t>(
+                1ULL, (8ULL << 20) / std::max<std::uint64_t>(1ULL, chunk_blocks));
             const std::uint64_t tile =
-                std::max<std::uint64_t>(1ULL, (4ULL << 20) / std::max<std::uint64_t>(1ULL, blocks));
-            const std::uint64_t iters = (rows + tile - 1ULL) / tile;
-            if (iters > 1ULL) {
-                qsa_tile_iters = static_cast<std::uint32_t>(std::min<std::uint64_t>(iters - 1ULL, 15ULL));
-            }
+                std::min<std::uint64_t>(rows, std::min<std::uint64_t>(fit, 1024ULL));
+            const std::uint64_t iters     = (rows + tile - 1ULL) / tile;
+            const std::uint64_t chunks    = (blocks + chunk_blocks - 1ULL) / chunk_blocks;
+            const std::uint64_t part_flag = blocks > 8192ULL ? 1ULL : 0ULL;
+            qsa_tile_iters = static_cast<std::uint32_t>(
+                (std::min<std::uint64_t>(iters - 1ULL, 15ULL) << 7U) | (part_flag << 6U) |
+                std::min<std::uint64_t>(chunks, 63ULL));
         }
         profile.topology_class = (qsa_tile_iters << 5U) |
                                  (bidir_wide_block ? 16U : 0U) |
-                                 (qsa_pruned ? 8U : 0U) |
+                                 (qsa_cluster ? 8U : 0U) |
                                  (qsa_sparse ? 4U : 0U) |
                                  (chunked_target ? 2U : 0U) |
                                  (split_swa ? 1U : 0U);

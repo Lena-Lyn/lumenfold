@@ -1,6 +1,8 @@
 #include "ops/parallel_rows.h"
 #include "ops/nvfp4_device.h"
 #include "api/ops/attn_input_proj.h"
+#include "ops/linear/w8a8/w4fp4_plane.h"
+#include "ops/linear/w8a8/w8fp8_plane.h"
 
 #include "ops/direct_bf16_weight.h"
 #include "ops/input_projection_test_common.h"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <string>
 #include <thread>
@@ -754,6 +757,255 @@ int run_w8_generic_gated() {
     return failures;
 }
 
+int run_w8_q4exp_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
+                      bool with_workspace) {
+    constexpr std::int32_t kParentRows = 13312;
+    constexpr std::int32_t kHidden     = 2560;
+    constexpr std::int32_t kQueryRows  = 6144;
+    constexpr std::int32_t kKeyRows    = 512;
+    constexpr std::int32_t kGateRows   = 6144;
+    constexpr std::int32_t kValueRows  = 512;
+    const std::string label = std::string("attn_input_proj W8 q4exp ") +
+                              (policy == ops::LinearPolicy::AllowA8 ? "AllowA8 " : "A16Only ") +
+                              (with_workspace ? "ws " : "conv ") + "T=" + std::to_string(tokens);
+    const std::vector<float> activation =
+        make_bf16_activation(kHidden, tokens, 0x41a8e01U + static_cast<std::uint32_t>(tokens));
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_x                            = to_device_bf16(activation);
+    GuardedBf16Tensor q(kQueryRows, tokens);
+    GuardedBf16Tensor gate(kGateRows, tokens);
+    GuardedBf16Tensor k(kKeyRows, tokens);
+    GuardedBf16Tensor v(kValueRows, tokens);
+
+    Tensor x_view(device_x.p, DType::BF16, {kHidden, tokens});
+    Tensor q_view    = q.tensor();
+    Tensor gate_view = gate.tensor();
+    Tensor k_view    = k.tensor();
+    Tensor v_view    = v.tensor();
+
+    if (!with_workspace) {
+        ops::attn_input_proj(x_view, parent.view(), q_view, gate_view, k_view, v_view, nullptr);
+    } else {
+        const std::size_t capacity = ops::attn_input_proj_workspace_capacity_bytes(
+            QType::W8G32_F16S, kParentRows, kHidden, policy, tokens, tokens);
+        WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+        ops::attn_input_proj(x_view, parent.view(), q_view, gate_view, k_view, v_view, policy,
+                             workspace, nullptr);
+    }
+    cuda_synchronize();
+
+    const bool fp4_active =
+        ops::detail::w8fp8_plane_enabled() &&
+        ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4;
+    const bool uses_low_prec =
+        (policy == ops::LinearPolicy::AllowA8 &&
+         (tokens >= 224 || (fp4_active && tokens >= 32)));
+    const bool uses_w4fp4 =
+        fp4_active && ((policy == ops::LinearPolicy::AllowA8 && tokens >= 32) || tokens <= 16);
+    const std::int32_t sample_count = (uses_low_prec || uses_w4fp4) ? kA4SampleRows : 7;
+    constexpr ReductionCriterion kW8A4Tolerance{0.22, 1.0 / 256.0, 0.28};
+    const ReductionCriterion criterion =
+        uses_w4fp4 ? kW8A4Tolerance
+                   : (uses_low_prec ? kAttnInputProjA8Tolerance : kAttnInputProjW8UlpTolerance);
+
+    int failures = 0;
+    failures += q.verify_guards(label + " q");
+    failures += gate.verify_guards(label + " gate");
+    failures += k.verify_guards(label + " k");
+    failures += v.verify_guards(label + " v");
+    failures += q.verify_fully_written(label + " q");
+    failures += gate.verify_fully_written(label + " gate");
+    failures += k.verify_fully_written(label + " k");
+    failures += v.verify_fully_written(label + " v");
+    failures += compare(
+        label + " q", gather_rows(q.values(), kQueryRows, 0, kQueryRows, tokens, sample_count),
+        projection_oracle(parent.host, 0, kQueryRows, activation, kHidden, tokens, sample_count),
+        criterion);
+    failures += compare(label + " k",
+                        gather_rows(k.values(), kKeyRows, 0, kKeyRows, tokens, sample_count),
+                        projection_oracle(parent.host, kQueryRows, kKeyRows, activation, kHidden,
+                                          tokens, sample_count),
+                        criterion);
+    failures += compare(
+        label + " gate", gather_rows(gate.values(), kGateRows, 0, kGateRows, tokens, sample_count),
+        projection_oracle(parent.host, kQueryRows + kKeyRows, kGateRows, activation, kHidden,
+                          tokens, sample_count),
+        criterion);
+    failures += compare(
+        label + " v", gather_rows(v.values(), kValueRows, 0, kValueRows, tokens, sample_count),
+        projection_oracle(parent.host, kQueryRows + kKeyRows + kGateRows, kValueRows, activation,
+                          kHidden, tokens, sample_count),
+        criterion);
+    failures += verify_preserved(label, device_x, activation_bits);
+    failures += parent.verify_preserved(label);
+    return failures;
+}
+
+int run_w8_q4exp() {
+    DevicePackedWeight parent(quantized_weight::make_patterned_weight(
+        QType::W8G32_F16S, 13312, 2560, 0x41a8e01U,
+        {quantized_weight::RowSplitScalePattern::Small,
+         quantized_weight::RowSplitCodePattern::Hashed}));
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 2, 8, 16, 38, 48, 49, 98, 128, 129}) {
+        failures += run_w8_q4exp_case(parent, tokens, ops::LinearPolicy::A16Only, false);
+    }
+    failures += run_w8_q4exp_case(parent, 8, ops::LinearPolicy::A16Only, true);
+    for (const std::int32_t tokens : {8, 224, 300}) {
+        failures += run_w8_q4exp_case(parent, tokens, ops::LinearPolicy::AllowA8, true);
+    }
+    struct ScopedDerivedPlane {
+        bool prev = ops::detail::w8fp8_plane_enabled();
+        ~ScopedDerivedPlane() { ops::detail::w8fp8_plane_set_enabled(prev); }
+    } derived_plane_guard;
+    ops::detail::w8fp8_plane_set_enabled(true);
+    DevicePackedWeight fp4_parent(quantized_weight::make_patterned_weight(
+        QType::W8G32_F16S, 13312, 2560, 0x41a8e02U,
+        {quantized_weight::RowSplitScalePattern::Small,
+         quantized_weight::RowSplitCodePattern::Hashed}));
+    for (const std::int32_t tokens : {1, 2, 3, 4, 8, 12, 16, 32, 64, 128, 224, 300}) {
+        failures += run_w8_q4exp_case(fp4_parent, tokens, ops::LinearPolicy::AllowA8, true);
+    }
+    return failures;
+}
+
+int run_w8_fp4_fused_case(DevicePackedWeight& parent, std::int32_t hidden, std::int32_t q_rows,
+                            std::int32_t kv_rows, std::int32_t tokens, const char* name) {
+    const std::vector<float> activation = make_bf16_activation(hidden, tokens, 811U + tokens);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_activation                   = to_device(activation_bits);
+
+    GuardedBf16Tensor query(q_rows, tokens);
+    GuardedBf16Tensor gate(q_rows, tokens);
+    GuardedBf16Tensor key(kv_rows, tokens);
+    GuardedBf16Tensor value(kv_rows, tokens);
+    Tensor x(device_activation.p, DType::BF16, {hidden, tokens});
+    Tensor q = query.tensor();
+    Tensor g = gate.tensor();
+    Tensor k = key.tensor();
+    Tensor v = value.tensor();
+    ops::attn_input_proj(x, parent.view(), q, g, k, v, nullptr);
+    cuda_synchronize();
+
+    constexpr ReductionCriterion kW8A4Tolerance{0.22, 1.0 / 256.0, 0.28};
+    const std::string suffix = std::string(" W8 FP4 ") + name + " T=" + std::to_string(tokens);
+    int failures             = 0;
+    failures += verify_output("attn q" + suffix, query, parent.host, 0, q_rows, activation, hidden,
+                              tokens, kW8A4Tolerance, kA4SampleRows);
+    failures += verify_output("attn k" + suffix, key, parent.host, q_rows, kv_rows, activation,
+                              hidden, tokens, kW8A4Tolerance, kA4SampleRows);
+    failures += verify_output("attn gate" + suffix, gate, parent.host, q_rows + kv_rows, q_rows,
+                              activation, hidden, tokens, kW8A4Tolerance, kA4SampleRows);
+    failures += verify_output("attn value" + suffix, value, parent.host, 2 * q_rows + kv_rows,
+                              kv_rows, activation, hidden, tokens, kW8A4Tolerance, kA4SampleRows);
+    failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
+    failures += parent.verify_preserved("attn parent weight" + suffix);
+    return failures;
+}
+
+int run_w8_non128_split_t300_case(DevicePackedWeight& parent, bool fp4_enabled) {
+    constexpr std::int32_t kHidden     = 3072;
+    constexpr std::int32_t kQRows      = 2016; // % 32 == 0, % 128 != 0
+    constexpr std::int32_t kKvRows     = 544;  // % 32 == 0, % 128 != 0
+    constexpr std::int32_t kParentRows = 2 * kQRows + 2 * kKvRows;
+    constexpr std::int32_t kTokens     = 300;
+    const std::vector<float> activation = make_bf16_activation(kHidden, kTokens, 907U);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_activation                   = to_device(activation_bits);
+
+    GuardedBf16Tensor query(kQRows, kTokens);
+    GuardedBf16Tensor gate(kQRows, kTokens);
+    GuardedBf16Tensor key(kKvRows, kTokens);
+    GuardedBf16Tensor value(kKvRows, kTokens);
+    Tensor x(device_activation.p, DType::BF16, {kHidden, kTokens});
+    Tensor q = query.tensor();
+    Tensor g = gate.tensor();
+    Tensor k = key.tensor();
+    Tensor v = value.tensor();
+
+    const std::size_t capacity = ops::attn_input_proj_workspace_capacity_bytes(
+        QType::W8G32_F16S, kParentRows, kHidden, ops::LinearPolicy::AllowA8, kTokens, kTokens);
+    WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+    ops::attn_input_proj(x, parent.view(), q, g, k, v, ops::LinearPolicy::AllowA8, workspace,
+                         nullptr);
+    cuda_synchronize();
+
+    const ReductionCriterion criterion =
+        fp4_enabled ? kAttnInputProjW8UlpTolerance : kAttnInputProjA8Tolerance;
+    const std::int32_t samples = fp4_enabled ? 7 : kA8SampleRows;
+    const std::string suffix =
+        std::string(" W8 non128 T=300 fp4=") + (fp4_enabled ? "1" : "0");
+    int failures = 0;
+    failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation, kHidden,
+                              kTokens, criterion, samples);
+    failures += verify_output("attn k" + suffix, key, parent.host, kQRows, kKvRows, activation,
+                              kHidden, kTokens, criterion, samples);
+    failures += verify_output("attn gate" + suffix, gate, parent.host, kQRows + kKvRows, kQRows,
+                              activation, kHidden, kTokens, criterion, samples);
+    failures += verify_output("attn value" + suffix, value, parent.host, 2 * kQRows + kKvRows,
+                              kKvRows, activation, kHidden, kTokens, criterion, samples);
+    failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
+    failures += parent.verify_preserved("attn parent weight" + suffix);
+    return failures;
+}
+
+int run_w8_fp4_coverage() {
+    int failures = 0;
+    {
+        DevicePackedWeight non128_parent(quantized_weight::make_patterned_weight(
+            QType::W8G32_F16S, 5120, 3072, 0x7101U,
+            {quantized_weight::RowSplitScalePattern::Small,
+             quantized_weight::RowSplitCodePattern::Hashed}));
+        failures += run_w8_non128_split_t300_case(non128_parent, false);
+        struct ScopedDerivedPlane {
+            bool prev_en   = ops::detail::w8fp8_plane_enabled();
+            ops::detail::PrefillQuantMode prev_mode = ops::detail::w8_prefill_quant_mode();
+            ~ScopedDerivedPlane() {
+                ops::detail::w8_prefill_quant_set_mode(prev_mode);
+                ops::detail::w8fp8_plane_set_enabled(prev_en);
+            }
+        } guard;
+        ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp4);
+        ops::detail::w8fp8_plane_set_enabled(true);
+        failures += run_w8_non128_split_t300_case(non128_parent, true);
+    }
+
+    struct ScopedDerivedPlane {
+        bool prev_en   = ops::detail::w8fp8_plane_enabled();
+        ops::detail::PrefillQuantMode prev_mode = ops::detail::w8_prefill_quant_mode();
+        ~ScopedDerivedPlane() {
+            ops::detail::w8_prefill_quant_set_mode(prev_mode);
+            ops::detail::w8fp8_plane_set_enabled(prev_en);
+        }
+    } guard;
+    ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp4);
+    ops::detail::w8fp8_plane_set_enabled(true);
+
+    struct FusedShape {
+        std::int32_t parent_rows, hidden, q_rows, kv_rows;
+        const char* name;
+        std::uint32_t seed;
+    };
+    std::vector<std::unique_ptr<DevicePackedWeight>> held_parents;
+    for (const FusedShape& s : {
+             FusedShape{5120, 1024, 2048, 512, "q08b", 0x8101U},
+             FusedShape{10240, 2560, 4096, 1024, "q4b", 0x8102U},
+             FusedShape{9216, 2048, 4096, 512, "q35b", 0x8103U},
+         }) {
+        held_parents.push_back(std::make_unique<DevicePackedWeight>(
+            quantized_weight::make_patterned_weight(
+                QType::W8G32_F16S, s.parent_rows, s.hidden, s.seed,
+                {quantized_weight::RowSplitScalePattern::Small,
+                 quantized_weight::RowSplitCodePattern::Hashed})));
+        DevicePackedWeight& parent = *held_parents.back();
+        for (const std::int32_t tokens : {1, 2, 3, 4, 8, 12, 16}) {
+            failures +=
+                run_w8_fp4_fused_case(parent, s.hidden, s.q_rows, s.kv_rows, tokens, s.name);
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -773,6 +1025,8 @@ int main() {
     failures += run_w8_companion();
     failures += run_w8_ungated();
     failures += run_w8_generic_gated();
+    failures += run_w8_q4exp();
+    failures += run_w8_fp4_coverage();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " attn_input_proj\n";
     return failures == 0 ? 0 : 1;
 }

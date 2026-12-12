@@ -84,7 +84,7 @@ public:
             if (concurrent_windows_.empty()) { concurrent_windows_.push_back(maximum); }
         }
         for (std::size_t b = 0; b < histories_.size(); ++b) {
-            const auto initial = b < 2 ? maximum : std::min(3U, maximum);
+            const auto initial = b < 32 ? maximum : std::min(3U, maximum);
             for (auto& h : histories_[b]) { h.incumbent = initial; }
         }
     }

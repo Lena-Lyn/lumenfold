@@ -141,21 +141,37 @@ std::vector<float> reference_block_key(const std::vector<float>& raw, int first,
 struct Cache {
     int pages;
     DeviceBuffer plane;
+    DeviceBuffer tail;
     DeviceBuffer table;
     std::vector<int> table_host;
-    explicit Cache(int pages_in) : pages(pages_in), plane(0), table(0) {
+    explicit Cache(int pages_in, bool attach_tail = true)
+        : pages(pages_in), plane(0), tail(0), table(0) {
         plane = DeviceBuffer(static_cast<std::size_t>(pages) * kPageSize * ops::kQsaIndexerStorageHeadDim);
         cudaMemset(plane.p, 0, plane.bytes);
+        if (attach_tail) {
+            const std::size_t tail_elems =
+                static_cast<std::size_t>(ops::qsa_indexer_tail_row_bf16_elems(kHeadDim)) *
+                ops::kQsaIndexerTailRingTokens;
+            tail = DeviceBuffer(tail_elems * sizeof(std::uint16_t));
+            cudaMemset(tail.p, 0, tail.bytes);
+        }
         table_host.resize(static_cast<std::size_t>(pages));
         std::iota(table_host.begin(), table_host.end(), 0);
         // Shuffle the pages so the test exercises the block table rather than an identity map.
         std::reverse(table_host.begin(), table_host.end());
         table = to_device_i32(table_host);
     }
+    Tensor tail_tensor() const {
+        if (tail.p == nullptr) { return Tensor(); }
+        return Tensor(const_cast<void*>(tail.p), DType::BF16,
+                      {ops::qsa_indexer_tail_row_bf16_elems(kHeadDim),
+                       ops::kQsaIndexerTailRingTokens, 1});
+    }
     PagedKVLayerView layer_view() const {
         PagedKVLayerView view;
         view.indexer_pages = Tensor(const_cast<void*>(plane.p), DType::FP8_E4M3FN,
                                     {ops::kQsaIndexerStorageHeadDim, kPageSize, pages});
+        view.indexer_tail  = tail_tensor();
         view.block_table   = Tensor(const_cast<void*>(table.p), DType::I32, {pages});
         view.head_dim      = kHeadDim;
         view.num_kv_heads  = 1;
@@ -165,6 +181,7 @@ struct Cache {
         PagedKVBatchLayerView view;
         view.indexer_pages = Tensor(const_cast<void*>(plane.p), DType::FP8_E4M3FN,
                                     {ops::kQsaIndexerStorageHeadDim, kPageSize, pages});
+        view.indexer_tail  = tail_tensor();
         view.block_tables  = Tensor(const_cast<void*>(table.p), DType::I32, {pages, 1});
         view.head_dim      = kHeadDim;
         view.num_kv_heads  = 1;
@@ -173,12 +190,12 @@ struct Cache {
     std::size_t pooled_key_offset(int position) const {
         const int page = table_host[static_cast<std::size_t>(position / kPageSize)];
         return static_cast<std::size_t>(page) * kPageSize * ops::kQsaIndexerStorageHeadDim +
-               8704 + ((position % kPageSize) / kBlock) * kHeadDim;
+               ops::kQsaIndexerPooledKeysPageOffset + ((position % kPageSize) / kBlock) * kHeadDim;
     }
     std::size_t pooled_scale_offset(int position) const {
         const int page = table_host[static_cast<std::size_t>(position / kPageSize)];
         return static_cast<std::size_t>(page) * kPageSize * ops::kQsaIndexerStorageHeadDim +
-               10752 + ((position % kPageSize) / kBlock) * 8;
+               ops::kQsaIndexerPooledScalesPageOffset + ((position % kPageSize) / kBlock) * 8;
     }
     double read_pooled_component(const std::vector<std::uint8_t>& bytes, int position, int d) const {
         const std::size_t kbase = pooled_key_offset(position);
@@ -250,13 +267,7 @@ int run_case(bool mrope, const sinfer::ops::RopeYarn* yarn = nullptr) {
                                         cache.batch_view(), nullptr, mrope ? rope_t : Tensor{});
         cudaStreamSynchronize(nullptr);
     };
-    append(0, 257);
-    for (int t = 257; t < tokens; ++t) { append(t, 1); }
-    expect(cudaGetLastError() == cudaSuccess, "append launched cleanly");
-
-    // A rejected speculative suffix can start inside an already folded block.
-    // Replace its keys and replay it, including suffixes crossing physical pages.
-    for (const auto [begin, count] : {std::pair{13, 3}, {62, 6}, {127, 5}, {254, 2}}) {
+    const auto replay_suffix = [&](int begin, int count) {
         for (int token = begin; token < begin + count; ++token) {
             for (int d = 0; d < kHeadDim; ++d) { raw[token * kHeadDim + d] = dist(rng); }
         }
@@ -265,7 +276,17 @@ int run_case(bool mrope, const sinfer::ops::RopeYarn* yarn = nullptr) {
         append(begin, count);
         const auto replay = from_device_bytes(cache.plane, cache.plane.bytes);
         expect(first == replay, "re-appending a speculative suffix must be idempotent");
-    }
+    };
+    // Speculative suffixes across physical page boundaries & inside idx_tail's 32-token frontier.
+    append(0, 66);
+    replay_suffix(62, 6);
+    append(68, 63);
+    replay_suffix(125, 6);
+    append(131, 126);
+    replay_suffix(254, 3);
+    for (int t = 257; t < tokens; ++t) { append(t, 1); }
+    replay_suffix(294, 6);
+    expect(cudaGetLastError() == cudaSuccess, "append launched cleanly");
 
     // Every complete block has a pooled key separate from its raw cells.
     const std::vector<std::uint8_t> plane_bytes = from_device_bytes(cache.plane, cache.plane.bytes);
@@ -388,7 +409,8 @@ struct LongCache {
     int sequences;
     DeviceBuffer plane;
     DeviceBuffer table;
-    LongCache(int keys, int sequences_in, std::uint32_t seed, bool zero, std::vector<float>* host)
+    LongCache(int keys, int sequences_in, std::uint32_t seed, bool zero, std::vector<float>* host,
+              int repeat_period_blocks = 0)
         : pages_per_sequence(keys / kPageSize + 1), sequences(sequences_in) {
         const std::size_t page_elements = static_cast<std::size_t>(kPageSize) * ops::kQsaIndexerStorageHeadDim;
         const std::size_t sequence_elements = page_elements * pages_per_sequence;
@@ -402,8 +424,28 @@ struct LongCache {
             const int position = b * kBlock;
             const std::size_t page_base = static_cast<std::size_t>(position / kPageSize) * page_elements;
             const int slot = (position % kPageSize) / kBlock;
-            const std::size_t kbase = page_base + 8704 + slot * kHeadDim;
-            const std::size_t sbase = page_base + 10752 + slot * 8;
+            const std::size_t kbase =
+                page_base + ops::kQsaIndexerPooledKeysPageOffset + slot * kHeadDim;
+            const std::size_t sbase =
+                page_base + ops::kQsaIndexerPooledScalesPageOffset + slot * 8;
+            if (repeat_period_blocks > 0 && b >= repeat_period_blocks) {
+                const int src_b          = b % repeat_period_blocks;
+                const int src_pos        = src_b * kBlock;
+                const std::size_t src_pb = static_cast<std::size_t>(src_pos / kPageSize) * page_elements;
+                const int src_slot       = (src_pos % kPageSize) / kBlock;
+                const std::size_t src_kb =
+                    src_pb + ops::kQsaIndexerPooledKeysPageOffset + src_slot * kHeadDim;
+                const std::size_t src_sb =
+                    src_pb + ops::kQsaIndexerPooledScalesPageOffset + src_slot * 8;
+                std::memcpy(&bits[kbase], &bits[src_kb], kHeadDim);
+                std::memcpy(&bits[sbase], &bits[src_sb], 8);
+                if (host != nullptr) {
+                    std::memcpy(&(*host)[static_cast<std::size_t>(b) * kHeadDim],
+                                &(*host)[static_cast<std::size_t>(src_b) * kHeadDim],
+                                kHeadDim * sizeof(float));
+                }
+                continue;
+            }
             for (int g = 0; g < 4; ++g) {
                 std::memcpy(&bits[sbase + g * 2], &one_scale, sizeof(one_scale));
             }
@@ -614,6 +656,197 @@ void run_tile_union_case() {
     }
 }
 
+// Without an attached `idx_tail` ring, open partial boundaries (and page-end blocks) fall back
+// transparently to the page's embedded tail slots at `kQsaIndexerPageTailFallbackOffset`.
+void run_tail_fallback_case() {
+    std::mt19937 rng(73);
+    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+    const int tokens = 132;
+    const int pages  = (tokens + kPageSize - 1) / kPageSize + 1;
+    Cache cache(pages, /*attach_tail=*/false);
+
+    std::vector<float> raw(static_cast<std::size_t>(tokens) * kHeadDim);
+    for (auto& v : raw) { v = dist(rng); }
+    std::vector<float> gain(kHeadDim);
+    for (auto& v : gain) { v = 0.5F + 0.5F * dist(rng); }
+    DeviceBuffer d_gain = to_device_bf16(gain);
+    Tensor gain_t(d_gain.p, DType::BF16, {kHeadDim});
+    auto g = geometry(2048);
+
+    const auto append = [&](int begin, int count) {
+        std::vector<float> chunk(raw.begin() + static_cast<std::size_t>(begin) * kHeadDim,
+                                 raw.begin() + static_cast<std::size_t>(begin + count) * kHeadDim);
+        std::vector<int> pos(count);
+        std::iota(pos.begin(), pos.end(), begin);
+        DeviceBuffer d_keys = to_device_bf16(chunk);
+        DeviceBuffer d_pos  = to_device_i32(pos);
+        DeviceBuffer d_rows = to_device_i32(std::vector<int>(1, 0));
+        Tensor keys(d_keys.p, DType::BF16, {kHeadDim, count});
+        Tensor pos_t(d_pos.p, DType::I32, {count});
+        Tensor rows_t(d_rows.p, DType::I32, {1});
+        sinfer::ops::qsa_indexer_append(keys, pos_t, rows_t, count, gain_t, g, cache.batch_view(),
+                                        nullptr);
+        cudaStreamSynchronize(nullptr);
+    };
+
+    append(0, 62);
+    append(62, 3);  // crosses page 0 (62, 63) -> page 1 (64)
+    append(65, 2);  // leaves partial block 16 (64..66) open
+    append(67, 65); // completes block 16 and extends to 132
+
+    const std::vector<std::uint8_t> plane_bytes = from_device_bytes(cache.plane, cache.plane.bytes);
+    double worst                                = 0.0;
+    for (int b = 0; b * kBlock + kBlock <= tokens; ++b) {
+        const std::vector<float> want = reference_block_key(raw, b * kBlock, gain, false, nullptr, 0);
+        for (int d = 0; d < kHeadDim; ++d) {
+            const double got       = cache.read_pooled_component(plane_bytes, b * kBlock, d);
+            const double tolerance = 0.14 * std::abs(want[d]) + 0.03;
+            worst                  = std::max(worst, std::abs(got - want[d]) / tolerance);
+        }
+    }
+    expect(worst < 1.0, "page fallback tail folds boundary blocks accurately (worst=" +
+                            std::to_string(worst) + ")");
+}
+
+// Verifies `qsa_indexer_select_compact` equivalence against `qsa_indexer_select` bitmask on both
+// SM120 cluster-TopK (`<=16` rows, `>8192` blocks) and multi-chunk partitioned-TopK (`>65536` blocks).
+void run_compact_select_case() {
+    for (const auto [keys, rows, sequences, force_zero_q, repeat_period] :
+         {std::tuple{20003, 8, 1, false, 0}, std::tuple{40003, 6, 1, false, 0},
+          std::tuple{40003, 72, 1, false, 0}, std::tuple{36003, 64, 1, true, 0},
+          std::tuple{131075, 40, 1, false, 0}, std::tuple{200003, 72, 1, false, 0},
+          std::tuple{200003, 72, 1, false, 4096}, std::tuple{200003, 64, 1, true, 0},
+          std::tuple{270003, 20, 2, false, 0}, std::tuple{530003, 4, 1, false, 0}}) {
+        const auto g = geometry(2048);
+        std::vector<float> host;
+        LongCache cache(keys, sequences, 91 + rows, false, &host, repeat_period);
+        std::mt19937 rng(109 + keys);
+        std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+        std::vector<float> q(static_cast<std::size_t>(rows) * kHeads * kHeadDim);
+        for (int r = 0; r < rows; ++r) {
+            const float row_scale = (r % 3 == 0) ? 0.05F : ((r % 3 == 1) ? 1.0F : 8.0F);
+            for (int h = 0; h < kHeads; ++h) {
+                const float head_scale = (h == 0) ? 0.01F : ((h == 1) ? 1.0F : ((h == 2) ? 16.0F : 64.0F));
+                const float sc         = row_scale * head_scale;
+                for (int d = 0; d < kHeadDim; ++d) {
+                    const std::size_t idx = (static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + d;
+                    q[idx] = force_zero_q ? 0.0F : bf16_round(dist(rng) * sc);
+                }
+            }
+        }
+        const int per_seq = rows / sequences;
+        std::vector<int> q_pos(rows);
+        for (int r = 0; r < rows; ++r) {
+            q_pos[r] = keys - 1 - (r % per_seq) * 7 - (r / per_seq) * 31;
+        }
+        if (keys == 200003 && !force_zero_q && repeat_period == 0 && rows >= 8) {
+            q_pos[2] = 60000;
+            q_pos[3] = 70000;
+            q_pos[4] = 1500;
+        }
+        std::vector<int> q_rows(sequences);
+        std::iota(q_rows.begin(), q_rows.end(), 0);
+
+        DeviceBuffer d_q    = to_device_bf16(q);
+        DeviceBuffer d_qpos = to_device_i32(q_pos);
+        DeviceBuffer d_qrow = to_device_i32(q_rows);
+        const int words     = sinfer::ops::qsa_block_mask_words(keys, kBlock);
+        const int stride    = sinfer::ops::qsa_compact_selected_stride(g);
+        DeviceBuffer d_mask(static_cast<std::size_t>(words) * rows * sizeof(std::uint32_t));
+        DeviceBuffer d_sel(static_cast<std::size_t>(stride) * rows * sizeof(std::int32_t));
+        DeviceBuffer d_cnt(static_cast<std::size_t>(rows) * sizeof(std::int32_t));
+        WorkspaceArena mask_arena(sinfer::ops::qsa_indexer_select_workspace_capacity_bytes(rows, keys, g));
+        WorkspaceArena compact_arena(
+            sinfer::ops::qsa_indexer_select_compact_workspace_capacity_bytes(rows, keys, g));
+
+        Tensor q_t(d_q.p, DType::BF16, {kHeadDim, kHeads, rows});
+        Tensor qpos_t(d_qpos.p, DType::I32, {rows});
+        Tensor qrow_t(d_qrow.p, DType::I32, {sequences});
+        Tensor mask_t(d_mask.p, DType::I32, {words, rows});
+        Tensor sel_t(d_sel.p, DType::I32, {stride, rows});
+        Tensor cnt_t(d_cnt.p, DType::I32, {rows});
+
+        sinfer::ops::qsa_indexer_select(q_t, qpos_t, qrow_t, per_seq, g, cache.view(), keys,
+                                        mask_arena, mask_t, nullptr);
+        sinfer::ops::qsa_indexer_select_compact(q_t, qpos_t, qrow_t, per_seq, g, cache.view(),
+                                                keys, compact_arena, sel_t, cnt_t, nullptr);
+        cudaStreamSynchronize(nullptr);
+        expect(cudaGetLastError() == cudaSuccess, "compact select parity launched cleanly");
+
+        const auto mask = from_device_i32(d_mask, static_cast<std::size_t>(words) * rows);
+        const auto sel  = from_device_i32(d_sel, static_cast<std::size_t>(stride) * rows);
+        const auto cnt  = from_device_i32(d_cnt, static_cast<std::size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            std::vector<int> expected;
+            for (int b = 0; b < words * 32; ++b) {
+                const bool bit =
+                    (static_cast<std::uint32_t>(mask[static_cast<std::size_t>(r) * words + (b >> 5)]) >>
+                     (b & 31)) &
+                    1U;
+                if (bit) { expected.push_back(b); }
+            }
+            const int got_cnt = cnt[r];
+            expect(got_cnt == static_cast<int>(expected.size()),
+                   "compact select count mismatch keys=" + std::to_string(keys) +
+                       " row=" + std::to_string(r) + " got=" + std::to_string(got_cnt) +
+                       " want=" + std::to_string(expected.size()));
+            if (got_cnt == static_cast<int>(expected.size())) {
+                const auto begin = sel.begin() + static_cast<std::ptrdiff_t>(r) * stride;
+                const bool exact = std::equal(expected.begin(), expected.end(), begin);
+                expect(exact, "compact select ascending IDs mismatch keys=" + std::to_string(keys) +
+                                  " row=" + std::to_string(r));
+            }
+            const bool check_cpu = (keys <= 50000) || (r < 8) || (r == rows - 1);
+            if (check_cpu) {
+                const int scored  = (q_pos[r] + 1) / kBlock;
+                const int touched = (q_pos[r] + 1 + kBlock - 1) / kBlock;
+                const int budget  = g.top_k / kBlock;
+                std::vector<double> score(static_cast<std::size_t>(scored));
+                for (int b = 0; b < scored; ++b) {
+                    double total = 0.0;
+                    for (int h = 0; h < kHeads; ++h) {
+                        double dot = 0.0;
+                        const std::size_t q_off =
+                            (static_cast<std::size_t>(r) * kHeads + h) * kHeadDim;
+                        for (int d = 0; d < kHeadDim; ++d) {
+                            dot += static_cast<double>(q[q_off + d]) *
+                                   host[static_cast<std::size_t>(b) * kHeadDim + d];
+                        }
+                        total += std::max(dot, 0.0);
+                    }
+                    score[static_cast<std::size_t>(b)] = total;
+                }
+                std::vector<double> sorted(score);
+                std::sort(sorted.begin(), sorted.end(), std::greater<>());
+                const double threshold =
+                    scored <= budget ? 0.0 : sorted[static_cast<std::size_t>(budget - 1)];
+                std::vector<bool> got_set(static_cast<std::size_t>(touched), false);
+                const std::size_t sel_base = static_cast<std::size_t>(r) * stride;
+                for (int i = 0; i < got_cnt; ++i) {
+                    const int id = sel[sel_base + static_cast<std::size_t>(i)];
+                    if (id >= 0 && id < touched) { got_set[static_cast<std::size_t>(id)] = true; }
+                }
+                int wrong = 0;
+                for (int b = 0; b < touched; ++b) {
+                    if (b >= scored) {
+                        if (!got_set[static_cast<std::size_t>(b)]) { ++wrong; }
+                        continue;
+                    }
+                    const double val = score[static_cast<std::size_t>(b)];
+                    const bool near  = std::abs(val - threshold) <= 1.0e-5 * threshold + 1.0e-6;
+                    if (!near && got_set[static_cast<std::size_t>(b)] != (val > threshold)) {
+                        ++wrong;
+                    }
+                }
+                expect(wrong == 0, "compact select differs from CPU score ref at keys=" +
+                                       std::to_string(keys) + " row=" + std::to_string(r) +
+                                       " wrong=" + std::to_string(wrong));
+            }
+        }
+    }
+    if (failures == 0) { std::cout << "qsa_indexer: compact select parity OK\n"; }
+}
+
 int main(int argc, char** argv) {
     if (cuda_unavailable()) { return 77; }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
@@ -627,7 +860,9 @@ int main(int argc, char** argv) {
     const sinfer::ops::RopeYarn yarn = sinfer::ops::rope_yarn(kRotary, kTheta, 4.0F, 262'144);
     run_case(false, &yarn);
     run_case(true, &yarn);
+    run_tail_fallback_case();
     run_long_case();
+    run_compact_select_case();
     run_tile_union_case();
     return failures ? 1 : 0;
 }

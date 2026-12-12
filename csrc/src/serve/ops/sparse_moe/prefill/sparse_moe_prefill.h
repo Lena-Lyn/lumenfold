@@ -6,6 +6,7 @@
 #include "ops/sparse_moe/fp8_sm90/fp8_moe_sm90.h"
 #include "ops/sparse_moe/shared.h"
 #include "ops/sparse_moe/trtllm/trtllm_moe.h"
+#include "ops/sparse_moe/tma_w4a16/tma_w4a16_moe.h"
 
 #include <cuda_runtime.h>
 
@@ -268,6 +269,8 @@ void sparse_moe_prefill_launch(const SparseMoeGeometry& geometry, const Tensor& 
                                const Tensor& router_x, const PreparedSparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
                                const SparseMoePrefillWorkspace& workspace, cudaStream_t stream,
-                               const SparseMoeRoundHook* hook = nullptr);
+                               const SparseMoeRoundHook* hook = nullptr,
+                               SparseMoeEpilogue epilogue = SparseMoeEpilogue::AddResidual,
+                               const SparseMoeSharedJoin* shared_join = nullptr);
 
 } // namespace sinfer::ops::detail

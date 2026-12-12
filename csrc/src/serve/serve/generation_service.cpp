@@ -632,6 +632,8 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.elastic_kv_overcommit    = options_.elastic_kv_overcommit;
     engine_options.gpu_memory_limit_bytes   = options_.gpu_memory_limit_bytes;
     engine_options.prefix_cache_host_bytes  = options_.prefix_cache_host_bytes;
+    engine_options.prefix_cache_disk_bytes  = options_.prefix_cache_disk_bytes;
+    engine_options.prefix_cache_disk_dir    = options_.prefix_cache_disk_dir;
     engine_options.enable_vision            = options_.enable_vision;
     engine_options.use_cuda_graph           = options_.use_cuda_graph;
     engine_options.speculative              = options_.speculative;

@@ -151,53 +151,97 @@ compute_nvfp4_rows(const __nv_bfloat16* __restrict__ x, const std::uint8_t* __re
                    const std::uint8_t* __restrict__ scales,
                    const Nvfp4GemvSharedStorage<Geometry, Schedule>& shared,
                    float inverse_weight_divisor, const int (&parent_rows)[Schedule::kRowsPerWarp],
-                   int flat_row0, int lane,
+                   int flat_row0, int warp_in_group, int lane,
                    float (&accumulators)[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains]) {
-    constexpr int kValuesPerPhase = 32 * Schedule::kValuesPerLane;
-    constexpr int kPhases         = Geometry::kInputRows / kValuesPerPhase;
+    constexpr int kValuesPerWarpPhase = 32 * Schedule::kValuesPerLane;
+    constexpr int kValuesPerPhase     = Schedule::kWarpsPerGroup * kValuesPerWarpPhase;
+    constexpr int kPhases             = Geometry::kInputRows / kValuesPerPhase;
     constexpr int kGroupsPerLane =
         Schedule::kValuesPerLane < 16 ? 1 : Schedule::kValuesPerLane / 16;
     static_assert((Geometry::kInputRows % kValuesPerPhase) == 0);
-    const auto* activation_pairs = reinterpret_cast<const std::uint32_t*>(x);
 
 #pragma unroll
     for (int phase = 0; phase < kPhases; ++phase) {
+        const int warp_phase = phase * Schedule::kWarpsPerGroup + warp_in_group;
         float coefficients[Schedule::kRowsPerWarp][kGroupsPerLane];
         Nvfp4CodePack<Schedule::kValuesPerLane> row_codes[Schedule::kRowsPerWarp];
 #pragma unroll
         for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
             load_nvfp4_coefficients<Geometry, Schedule>(
-                scales, shared, parent_rows[local_row], flat_row0 + local_row, phase, lane,
+                scales, shared, parent_rows[local_row], flat_row0 + local_row, warp_phase, lane,
                 inverse_weight_divisor, coefficients[local_row]);
             const std::int64_t code_offset =
                 static_cast<std::int64_t>(parent_rows[local_row]) * Geometry::kCodeBytesPerRow +
-                phase * (kValuesPerPhase / 2) + lane * (Schedule::kValuesPerLane / 2);
+                warp_phase * (kValuesPerWarpPhase / 2) + lane * (Schedule::kValuesPerLane / 2);
             row_codes[local_row] = load_nvfp4_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(
                 codes + code_offset);
         }
 
+        if constexpr (Schedule::kValuesPerLane == 16) {
+            // One 16-element UE4M3 group per lane: load activations with 128-bit LDGs and apply
+            // the block coefficient once per 16 elements rather than per element.
+            const int act_k        = warp_phase * kValuesPerWarpPhase + lane * 16;
+            const uint4 act0       = load_vec<uint4>(x + act_k);
+            const uint4 act1       = load_vec<uint4>(x + act_k + 8);
+            const std::uint32_t act_pairs[8] = {
+                act0.x, act0.y, act0.z, act0.w, act1.x, act1.y, act1.z, act1.w,
+            };
+            float group_acc[Schedule::kRowsPerWarp][2] = {};
 #pragma unroll
-        for (int pair = 0; pair < Schedule::kPairsPerLane; ++pair) {
-            const int activation_index =
-                phase * (kValuesPerPhase / 2) + lane * Schedule::kPairsPerLane + pair;
-            const float2 activation = bf16x2_bits_to_float2(activation_pairs[activation_index]);
-            const int group         = ((lane * Schedule::kValuesPerLane & 15) + pair * 2) / 16;
+            for (int pair = 0; pair < 8; ++pair) {
+                const float2 activation = bf16x2_bits_to_float2(act_pairs[pair]);
+#pragma unroll
+                for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+                    const std::uint32_t word  = row_codes[local_row].words[pair / 4];
+                    const std::uint8_t packed = static_cast<std::uint8_t>(word >> (8 * (pair & 3)));
+                    const float2 code         = decode_nvfp4_e2m1x2(packed);
+                    group_acc[local_row][0] = fmaf(code.x, activation.x, group_acc[local_row][0]);
+                    group_acc[local_row][1] = fmaf(code.y, activation.y, group_acc[local_row][1]);
+                }
+            }
 #pragma unroll
             for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
-                const std::uint32_t word  = row_codes[local_row].words[pair / 4];
-                const std::uint8_t packed = static_cast<std::uint8_t>(word >> (8 * (pair & 3)));
-                const float2 code         = decode_nvfp4_e2m1x2(packed);
-                const float coefficient   = coefficients[local_row][group];
-                constexpr int kChainMask  = Schedule::kAccumulatorChains - 1;
-                accumulators[local_row][(2 * pair) & kChainMask] =
-                    fmaf(code.x * coefficient, activation.x,
-                         accumulators[local_row][(2 * pair) & kChainMask]);
-                accumulators[local_row][(2 * pair + 1) & kChainMask] =
-                    fmaf(code.y * coefficient, activation.y,
-                         accumulators[local_row][(2 * pair + 1) & kChainMask]);
+                const float group_sum = group_acc[local_row][0] + group_acc[local_row][1];
+                accumulators[local_row][0] = fmaf(group_sum, coefficients[local_row][0],
+                                                  accumulators[local_row][0]);
+            }
+        } else {
+            const auto* activation_pairs = reinterpret_cast<const std::uint32_t*>(x);
+#pragma unroll
+            for (int pair = 0; pair < Schedule::kPairsPerLane; ++pair) {
+                const int activation_index =
+                    warp_phase * (kValuesPerWarpPhase / 2) + lane * Schedule::kPairsPerLane + pair;
+                const float2 activation = bf16x2_bits_to_float2(activation_pairs[activation_index]);
+                const int group         = ((lane * Schedule::kValuesPerLane & 15) + pair * 2) / 16;
+#pragma unroll
+                for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+                    const std::uint32_t word  = row_codes[local_row].words[pair / 4];
+                    const std::uint8_t packed = static_cast<std::uint8_t>(word >> (8 * (pair & 3)));
+                    const float2 code         = decode_nvfp4_e2m1x2(packed);
+                    const float coefficient   = coefficients[local_row][group];
+                    constexpr int kChainMask  = Schedule::kAccumulatorChains - 1;
+                    accumulators[local_row][(2 * pair) & kChainMask] =
+                        fmaf(code.x * coefficient, activation.x,
+                             accumulators[local_row][(2 * pair) & kChainMask]);
+                    accumulators[local_row][(2 * pair + 1) & kChainMask] =
+                        fmaf(code.y * coefficient, activation.y,
+                             accumulators[local_row][(2 * pair + 1) & kChainMask]);
+                }
             }
         }
     }
+}
+
+template <class Geometry, class Schedule>
+__device__ __forceinline__ void
+compute_nvfp4_rows(const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+                   const std::uint8_t* __restrict__ scales,
+                   const Nvfp4GemvSharedStorage<Geometry, Schedule>& shared,
+                   float inverse_weight_divisor, const int (&parent_rows)[Schedule::kRowsPerWarp],
+                   int flat_row0, int lane,
+                   float (&accumulators)[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains]) {
+    compute_nvfp4_rows<Geometry, Schedule>(x, codes, scales, shared, inverse_weight_divisor,
+                                           parent_rows, flat_row0, 0, lane, accumulators);
 }
 
 template <class Geometry, class Schedule, class Epilogue, class Output>
@@ -210,15 +254,22 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     static_assert((128 % Schedule::kRowsPerCta) == 0);
 
     __shared__ Nvfp4GemvSharedStorage<Geometry, Schedule> shared;
-    constexpr int kCtasPerM128 = 128 / Schedule::kRowsPerCta;
+    constexpr int kPartialGroups = Schedule::kWarpsPerGroup > 1 ? Schedule::kGroupsPerCta : 1;
+    constexpr int kPartialRows   = Schedule::kWarpsPerGroup > 1 ? Schedule::kRowsPerWarp : 1;
+    constexpr int kPartialWarps  = Schedule::kWarpsPerGroup > 1 ? Schedule::kWarpsPerGroup : 1;
+    __shared__ float partials[kPartialGroups][kPartialRows][kPartialWarps];
+    constexpr int kCtasPerM128   = 128 / Schedule::kRowsPerCta;
     const int m_tile           = static_cast<int>(blockIdx.x) / kCtasPerM128;
     const int cta_in_tile      = static_cast<int>(blockIdx.x) - m_tile * kCtasPerM128;
     const int rmod_base        = cta_in_tile * (Schedule::kRowsPerCta / 4);
     stage_nvfp4_scales<Geometry, Schedule>(scales, shared, m_tile, rmod_base);
 
-    const int lane      = static_cast<int>(threadIdx.x) & 31;
-    const int warp      = static_cast<int>(threadIdx.x) >> 5;
-    const int flat_row0 = warp * Schedule::kRowsPerWarp;
+    const int tid           = static_cast<int>(threadIdx.x);
+    const int lane          = tid & 31;
+    const int warp          = tid >> 5;
+    const int group_id      = warp / Schedule::kWarpsPerGroup;
+    const int warp_in_group = warp - group_id * Schedule::kWarpsPerGroup;
+    const int flat_row0     = group_id * Schedule::kRowsPerWarp;
     int parent_rows[Schedule::kRowsPerWarp];
 #pragma unroll
     for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
@@ -230,7 +281,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 
     float accumulators[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains] = {};
     compute_nvfp4_rows<Geometry, Schedule>(x, codes, scales, shared, inverse_weight_divisor,
-                                           parent_rows, flat_row0, lane, accumulators);
+                                           parent_rows, flat_row0, warp_in_group, lane,
+                                           accumulators);
 
 #pragma unroll
     for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
@@ -240,8 +292,32 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             total += accumulators[local_row][chain];
         }
         total = warp_reduce_sum(total);
-        if (lane == 0) {
-            const int parent_row = parent_rows[local_row];
+        if constexpr (Schedule::kWarpsPerGroup == 1) {
+            if (lane == 0) {
+                const int parent_row = parent_rows[local_row];
+                output.store(parent_row, 0, epilogue.apply(parent_row, 0, total));
+            }
+        } else {
+            if (lane == 0) {
+                partials[group_id][local_row][warp_in_group] = total;
+            }
+        }
+    }
+
+    if constexpr (Schedule::kWarpsPerGroup > 1) {
+        __syncthreads();
+        if (tid < Schedule::kRowsPerCta) {
+            const int grp       = tid / Schedule::kRowsPerWarp;
+            const int local_row = tid - grp * Schedule::kRowsPerWarp;
+            const int flat_row  = grp * Schedule::kRowsPerWarp + local_row;
+            const int rmod      = rmod_base + flat_row / 4;
+            const int quartile  = flat_row & 3;
+            const int parent_row = m_tile * 128 + rmod + quartile * 32;
+            float total         = 0.0F;
+#pragma unroll
+            for (int w = 0; w < Schedule::kWarpsPerGroup; ++w) {
+                total += partials[grp][local_row][w];
+            }
             output.store(parent_row, 0, epilogue.apply(parent_row, 0, total));
         }
     }

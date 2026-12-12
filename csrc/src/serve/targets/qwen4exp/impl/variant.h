@@ -48,14 +48,15 @@ struct Variant {
     static constexpr std::uint32_t maximum_mtp_draft_tokens    = kMaximumMtpDraftTokens;
     static constexpr std::uint32_t maximum_dflash_draft_tokens = kMaximumDFlashDraftTokens;
     static constexpr std::uint32_t maximum_context             = kNativeContext;
-    // QSA indexer (phase 4): the cache carries one BF16 plane of this width per full-attention
-    // layer, and the selection engages only past TextConfig::dense_exact_context.
-    // --kv-cache-dtype nvfp4 does not quantize this plane.
+    // QSA indexer (phase 4): stored as FP8 E4M3FN with group-32 BF16 scales and per-page
+    // min/max bounds (192 bytes/token = 12,288 bytes/page, see ops/qsa_indexer.h).
+    // Selection engages past TextConfig::dense_exact_context (~2,051 tokens).
     static constexpr bool has_qsa_indexer = true;
     // Full-attention K/V (the growing cache) may be NVFP4. GDN state stays BF16.
     static constexpr bool kv_storage_nvfp4 = true;
     static constexpr bool supports_dflash                      = DFlashConfig::supported;
-    static constexpr bool dflash_causal_local                  = false;
+    /// RadixArk/Qwen4-35B-A3B-Dflash2 was trained with causal block attention (`is_causal: true`).
+    static constexpr bool dflash_causal_local                  = true;
 
     [[nodiscard]] static std::vector<GraphExecutionProfile>
     ordinary_graph_profiles(std::uint32_t capacity);
@@ -78,6 +79,11 @@ struct Variant {
                                 Tensor& hidden, WorkspaceArena& workspace, cudaStream_t stream);
     static void dflash_feature(const ModelView& model, int layer, const Tensor& residual,
                                Tensor& hidden, WorkspaceArena& workspace, cudaStream_t stream);
+    [[nodiscard]] static bool dflash_tap_reuses_next_mix(const ModelView& model,
+                                                         int next_layer) noexcept;
+    [[nodiscard]] static bool dflash_tap_reuses_output_mix(const ModelView& model) noexcept;
+    static void flush_pending_residual_combine(Tensor& residual, cudaStream_t stream);
+    static void clear_pending_residual_combine() noexcept;
     /// Creates the device scratch the mix/combine pair shares and the expert cache of the
     /// current device (`family::ExpertCache`, configured by the package); call before any
     /// graph capture.

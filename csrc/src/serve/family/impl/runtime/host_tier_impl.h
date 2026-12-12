@@ -20,14 +20,24 @@
 #include "api/ops/lora_store.h"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
+#include <thread>
 
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS {
 
 namespace host_tier_detail {
 
-enum Reason : int { kBackground = 0, kSpill = 1, kTakeover = 2, kRestore = 3 };
+enum Reason : int {
+    kBackground = ProgramImplCore::HostTier::kCopyBackground,
+    kSpill      = ProgramImplCore::HostTier::kCopySpill,
+    kTakeover   = ProgramImplCore::HostTier::kCopyTakeover,
+    kRestore    = ProgramImplCore::HostTier::kCopyRestore,
+};
 
 inline constexpr std::uint32_t kChunkPages = kvtier::kChunkTokens / static_cast<std::uint32_t>(kPagedKVPageSize);
 
@@ -148,6 +158,18 @@ struct ProgramImplCore::HostTier::ActiveSpill {
 
 ProgramImplCore::HostTier::~HostTier() {
     if (copy_stream != nullptr) { (void)cudaStreamSynchronize(copy_stream); }
+    if (disk_store) {
+        disk_store->set_listener({});
+        while (!disk_puts.empty()) {
+            const int st = disk_store->poll(disk_puts.front().ticket);
+            if (st != SINFER_KVTIER_PENDING) {
+                disk_puts.pop_front();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        }
+        disk_store.reset();
+    }
     for (auto& copy : copies) {
         if (copy.start) { (void)cudaEventDestroy(copy.start); }
         if (copy.done) { (void)cudaEventDestroy(copy.done); }
@@ -159,13 +181,31 @@ ProgramImplCore::HostTier::~HostTier() {
     if (pool) { pool->drop_owner(owner); }
 }
 
-void ProgramImplCore::configure_host_tier(const std::optional<std::size_t>& budget, std::uint64_t weights_identity) {
+void ProgramImplCore::configure_host_tier(const std::optional<std::size_t>& budget,
+                                          std::uint64_t weights_identity,
+                                          const std::optional<std::size_t>& disk_budget,
+                                          const std::string& disk_dir) {
     using namespace host_tier_detail;
     spill_weights_identity_ = weights_identity;
-    if (!budget) { return; }
+    std::optional<std::size_t> resolved_disk_budget = disk_budget;
+    if (!resolved_disk_budget) {
+        if (const char* raw = std::getenv("LUMENFOLD_PREFIX_CACHE_DISK_GB");
+            raw != nullptr && *raw != '\0') {
+            char* end        = nullptr;
+            const double gib = std::strtod(raw, &end);
+            if (end != raw && *end == '\0' && gib >= 0.0 && gib <= 16384.0) {
+                resolved_disk_budget = static_cast<std::size_t>(gib * static_cast<double>(1ULL << 30));
+            }
+        }
+    }
+    std::optional<std::size_t> effective_budget = budget;
+    if (!effective_budget && resolved_disk_budget && *resolved_disk_budget > 0) {
+        effective_budget = kArchivedPrefixBytes;
+    }
+    if (!effective_budget) { return; }
     host_tier  = true;
     auto tier  = std::make_unique<HostTier>();
-    tier->budget = *budget;
+    tier->budget = *effective_budget;
     // The pool decides what stays; the index only finds it.
     archived_prefixes.configure(std::numeric_limits<std::size_t>::max() / 4, std::size_t{1} << 20);
     const auto& text_pool           = decoder->text_kv.pool();
@@ -205,25 +245,59 @@ void ProgramImplCore::configure_host_tier(const std::optional<std::size_t>& budg
     tier->lane_parent.resize(max_concurrency);
     tier->lane_started.assign(max_concurrency, 0);
     tier->active_spills.resize(max_concurrency);
-    if (*budget != 0) {
+    if (*effective_budget != 0) {
         const auto started = std::chrono::steady_clock::now();
         std::string error;
-        tier->pool = family::detail::HostKvPool::attach(tier->block_bytes, *budget, &error);
+        tier->pool = family::detail::HostKvPool::attach(tier->block_bytes, *effective_budget, &error);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         if (!tier->pool) {
             std::fprintf(stderr,
                          "host prefix cache: %.1f GiB for GPU %d not available (%s); conversations the KV "
                          "cache gives back are dropped\n",
-                         static_cast<double>(*budget) / (1ULL << 30), device.device, error.c_str());
+                         static_cast<double>(*effective_budget) / (1ULL << 30), device.device, error.c_str());
         } else {
             tier->owner = tier->pool->add_owner();
             CUDA_CHECK(cudaStreamCreateWithFlags(&tier->copy_stream, cudaStreamNonBlocking));
             std::fprintf(stderr,
                          "host prefix cache: %.1f GiB page-locked for GPU %d in %.1f s (%.1f MiB blocks, "
                          "process pool %.1f GiB)\n",
-                         static_cast<double>(*budget) / (1ULL << 30), device.device, seconds,
+                         static_cast<double>(*effective_budget) / (1ULL << 30), device.device, seconds,
                          static_cast<double>(tier->block_bytes) / (1 << 20),
                          static_cast<double>(tier->pool->capacity_bytes()) / (1ULL << 30));
+            if (resolved_disk_budget && *resolved_disk_budget > 0) {
+                std::string dir = disk_dir;
+                if (dir.empty()) {
+                    if (const char* env_dir = std::getenv("LUMENFOLD_PREFIX_CACHE_DISK_DIR");
+                        env_dir != nullptr && *env_dir != '\0') {
+                        dir = env_dir;
+                    } else if (const char* xdg = std::getenv("XDG_CACHE_HOME");
+                               xdg != nullptr && *xdg != '\0') {
+                        dir = (std::filesystem::path(xdg) / "lumenfold" / "kv_tier").string();
+                    } else if (const char* home = std::getenv("HOME");
+                               home != nullptr && *home != '\0') {
+                        dir = (std::filesystem::path(home) / ".cache" / "lumenfold" / "kv_tier").string();
+                    } else {
+                        dir = "/tmp/lumenfold-kv-tier";
+                    }
+                }
+                try {
+                    tier->disk_store = std::make_shared<family::detail::FileKvStore>(dir, *resolved_disk_budget);
+                    HostTier* raw    = tier.get();
+                    tier->disk_store->set_listener(
+                        [raw](std::span<const kvtier::ObjectRef> objects, bool stored) {
+                            if (stored) { return; }
+                            std::lock_guard lock(raw->disk_mutex);
+                            for (const auto& obj : objects) { raw->disk_evicted.push_back(obj.key); }
+                        });
+                    std::fprintf(stderr,
+                                 "disk prefix cache: %.1f GiB at %s (O_DIRECT=%s, xxHash64, LRU)\n",
+                                 static_cast<double>(*resolved_disk_budget) / (1ULL << 30), dir.c_str(),
+                                 tier->disk_store->direct_io() ? "on" : "fallback");
+                } catch (const std::exception& err) {
+                    std::fprintf(stderr, "disk prefix cache disabled (%s): %s\n", dir.c_str(), err.what());
+                    tier->disk_store.reset();
+                }
+            }
         }
     }
     host_tier_state = std::move(tier);
@@ -235,9 +309,19 @@ bool ProgramImplCore::lane_has_current_snapshot(std::uint32_t lane) const noexce
     if (!image || !image->tier || !host_tier_state->pool) { return false; }
     const SequenceState& sequence = sequences[lane];
     try {
-        return sequence.retained && image->state.ledger.size() == sequence.ledger.size() &&
-               image->state.execution_frontier == sequence.execution_frontier &&
-               host_tier_state->pool->alive(image->tier->entry);
+        if (!sequence.retained || image->state.ledger.size() != sequence.ledger.size() ||
+            image->state.execution_frontier != sequence.execution_frontier) {
+            return false;
+        }
+        if (image->tier->resident_in_ram && host_tier_state->pool->alive(image->tier->entry)) {
+            return true;
+        }
+        if (host_tier_state->disk_store && !image->tier->disk_objects.empty()) {
+            std::vector<std::uint8_t> present(image->tier->disk_objects.size(), 0);
+            host_tier_state->disk_store->contains(image->tier->disk_objects, present);
+            return std::all_of(present.begin(), present.end(), [](std::uint8_t p) { return p != 0; });
+        }
+        return false;
     } catch (...) {
         return false;
     }
@@ -269,6 +353,65 @@ void ProgramImplCore::poll_host_copies() noexcept {
         }
         try {
             if (!copy.created.empty() && tier.pool) { tier.pool->mark_ready(copy.created); }
+            if (copy.reason != host_tier_detail::kRestore && tier.disk_store && tier.pool) {
+                if (const auto image = copy.archived.lock();
+                    image && image->tier && image->tier->resident_in_ram &&
+                    !image->tier->disk_objects.empty() && tier.pool->alive(image->tier->entry)) {
+                    const auto& snap = *image->tier;
+                    const auto& refs = snap.disk_objects;
+                    std::vector<family::detail::HostKvPool::ObjectId> obj_ids;
+                    obj_ids.reserve(refs.size());
+                    for (auto cid : snap.chunk_objects) { obj_ids.push_back(cid); }
+                    if (snap.boundary != 0) { obj_ids.push_back(snap.boundary); }
+                    if (snap.has_checkpoint && snap.checkpoint != 0) { obj_ids.push_back(snap.checkpoint); }
+                    if (obj_ids.size() == refs.size()) {
+                        std::vector<std::uint8_t> present(refs.size(), 0);
+                        tier.disk_store->contains(refs, present);
+                        std::vector<kvtier::ObjectRef> put_refs;
+                        std::vector<kvtier::Span> put_spans;
+                        std::vector<std::vector<std::byte>> staging;
+                        for (std::size_t i = 0; i < refs.size(); ++i) {
+                            if (present[i] != 0) { continue; }
+                            const auto oid = obj_ids[i];
+                            const std::size_t bc = tier.pool->block_count(oid);
+                            if (bc == 1) {
+                                put_refs.push_back(refs[i]);
+                                put_spans.push_back(kvtier::Span{
+                                    tier.pool->block(oid, 0).data(), refs[i].bytes});
+                            } else if (bc > 1) {
+                                staging.emplace_back(refs[i].bytes);
+                                std::size_t copied = 0;
+                                for (std::size_t b = 0; b < bc && copied < refs[i].bytes; ++b) {
+                                    auto blk = tier.pool->block(oid, b);
+                                    const std::size_t n = std::min<std::size_t>(blk.size(), refs[i].bytes - copied);
+                                    std::memcpy(staging.back().data() + copied, blk.data(), n);
+                                    copied += n;
+                                }
+                                put_refs.push_back(refs[i]);
+                                put_spans.push_back(kvtier::Span{staging.back().data(), refs[i].bytes});
+                            }
+                        }
+                        if (!put_refs.empty()) {
+                            auto lease = std::make_shared<family::detail::HostKvPool::Lease>(
+                                tier.pool->hold(snap.entry));
+                            if (*lease) {
+                                std::vector<kvtier::Key> boundary_keys;
+                                for (const auto& pr : put_refs) {
+                                    if (pr.kind == kvtier::Kind::Boundary) {
+                                        boundary_keys.push_back(pr.key);
+                                    }
+                                }
+                                HostTier::DiskPut dp;
+                                dp.lease   = std::move(lease);
+                                dp.staging = std::move(staging);
+                                dp.keys    = std::move(boundary_keys);
+                                dp.ticket  = tier.disk_store->put(put_refs, put_spans);
+                                tier.disk_puts.push_back(std::move(dp));
+                            }
+                        }
+                    }
+                }
+            }
         } catch (...) {}
         if (copy.lane < tier.lane_copy.size() && tier.lane_copy[copy.lane] == copy.done) {
             tier.lane_copy[copy.lane] = nullptr;
@@ -277,92 +420,346 @@ void ProgramImplCore::poll_host_copies() noexcept {
         tier.recycle(copy.done);
         tier.copies.pop_front();
     }
+    if (tier.disk_store) {
+        for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
+            if (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
+                ++it;
+            } else {
+                it = tier.disk_puts.erase(it);
+            }
+        }
+        flush_pending_disk_erases();
+    }
 }
 
 void ProgramImplCore::drain_host_losses() {
     if (!host_tier_state || !host_tier_state->pool) { return; }
-    auto dropped = host_tier_state->pool->take_dropped(host_tier_state->owner);
-    if (dropped.empty()) { return; }
-    std::sort(dropped.begin(), dropped.end());
-    (void)archived_prefixes.erase_if([&](const ArchivedSequence& value) {
-        return value.tier && std::binary_search(dropped.begin(), dropped.end(), value.tier->entry);
-    });
+    auto& tier          = *host_tier_state;
+    auto clear_shared   = [&](std::uint64_t hash) {
+        if (hash == 0) { return; }
+        const auto it = shared_prefixes.find(hash);
+        if (it != shared_prefixes.end() && it->second) { it->second->host_offloaded = false; }
+    };
+    auto dropped = tier.pool->take_dropped(tier.owner);
+    if (!dropped.empty()) {
+        std::sort(dropped.begin(), dropped.end());
+        (void)archived_prefixes.erase_if([&](const ArchivedSequence& value) {
+            if (!value.tier || !value.tier->resident_in_ram ||
+                !std::binary_search(dropped.begin(), dropped.end(), value.tier->entry)) {
+                return false;
+            }
+            if (tier.disk_store && !value.tier->disk_objects.empty()) {
+                std::vector<std::uint8_t> present(value.tier->disk_objects.size(), 0);
+                tier.disk_store->contains(value.tier->disk_objects, present);
+                const bool all_on_disk = std::all_of(present.begin(), present.end(),
+                                                     [](std::uint8_t p) { return p != 0; });
+                if (all_on_disk) {
+                    value.tier->resident_in_ram = false;
+                    value.tier->entry           = 0;
+                    value.tier->chunk_objects.clear();
+                    value.tier->boundary   = 0;
+                    value.tier->checkpoint = 0;
+                    return false;
+                }
+            }
+            clear_shared(value.tier->shared_prefix_hash);
+            return true;
+        });
+    }
+    if (tier.disk_store) {
+        std::vector<kvtier::Key> disk_lost;
+        {
+            std::lock_guard lock(tier.disk_mutex);
+            disk_lost.swap(tier.disk_evicted);
+        }
+        if (!disk_lost.empty()) {
+            const auto key_less = [](const kvtier::Key& a, const kvtier::Key& b) {
+                return std::memcmp(a.bytes.data(), b.bytes.data(), a.bytes.size()) < 0;
+            };
+            std::sort(disk_lost.begin(), disk_lost.end(), key_less);
+            (void)archived_prefixes.erase_if([&](const ArchivedSequence& value) {
+                if (!value.tier || value.tier->resident_in_ram) { return false; }
+                for (const auto& obj : value.tier->disk_objects) {
+                    if (std::binary_search(disk_lost.begin(), disk_lost.end(), obj.key, key_less)) {
+                        clear_shared(value.tier->shared_prefix_hash);
+                        return true;
+                    }
+                }
+                return false;
+            });
+        }
+    }
+}
+
+void ProgramImplCore::flush_pending_disk_erases() noexcept {
+    if (!host_tier_state || !host_tier_state->disk_store) { return; }
+    auto& tier = *host_tier_state;
+    if (tier.pending_disk_erases.empty()) { return; }
+    try {
+        const auto key_less = [](const kvtier::Key& a, const kvtier::Key& b) {
+            return std::memcmp(a.bytes.data(), b.bytes.data(), a.bytes.size()) < 0;
+        };
+        const auto key_eq = [](const kvtier::Key& a, const kvtier::Key& b) {
+            return a.bytes == b.bytes;
+        };
+        std::sort(tier.pending_disk_erases.begin(), tier.pending_disk_erases.end(), key_less);
+        tier.pending_disk_erases.erase(
+            std::unique(tier.pending_disk_erases.begin(), tier.pending_disk_erases.end(), key_eq),
+            tier.pending_disk_erases.end());
+
+        std::vector<kvtier::Key> in_flight_keys;
+        for (const auto& copy : tier.copies) {
+            if (const auto arch = copy.archived.lock(); arch && arch->tier) {
+                for (const auto& obj : arch->tier->disk_objects) {
+                    if (obj.kind == kvtier::Kind::Boundary) { in_flight_keys.push_back(obj.key); }
+                }
+            }
+        }
+        for (const auto& dp : tier.disk_puts) {
+            for (const auto& key : dp.keys) { in_flight_keys.push_back(key); }
+        }
+        std::sort(in_flight_keys.begin(), in_flight_keys.end(), key_less);
+
+        std::vector<kvtier::Key> live_archived_keys;
+        (void)archived_prefixes.erase_if([&](const ArchivedSequence& value) {
+            if (value.tier) {
+                for (const auto& obj : value.tier->disk_objects) {
+                    if (obj.kind == kvtier::Kind::Boundary) { live_archived_keys.push_back(obj.key); }
+                }
+            }
+            return false;
+        });
+        std::sort(live_archived_keys.begin(), live_archived_keys.end(), key_less);
+
+        std::vector<kvtier::Key> defer;
+        std::vector<kvtier::Key> to_erase;
+        for (const auto& key : tier.pending_disk_erases) {
+            if (std::binary_search(in_flight_keys.begin(), in_flight_keys.end(), key, key_less)) {
+                defer.push_back(key);
+            } else if (!std::binary_search(live_archived_keys.begin(), live_archived_keys.end(), key, key_less)) {
+                to_erase.push_back(key);
+            }
+        }
+        tier.pending_disk_erases.swap(defer);
+        if (!to_erase.empty()) {
+            tier.disk_store->erase(to_erase);
+            std::sort(to_erase.begin(), to_erase.end(), key_less);
+            std::lock_guard lock(tier.disk_mutex);
+            tier.disk_evicted.erase(
+                std::remove_if(tier.disk_evicted.begin(), tier.disk_evicted.end(),
+                               [&](const kvtier::Key& k) {
+                                   return std::binary_search(to_erase.begin(), to_erase.end(), k, key_less);
+                               }),
+                tier.disk_evicted.end());
+        }
+    } catch (...) {}
+}
+
+bool ProgramImplCore::wait_for_host_room(std::chrono::steady_clock::time_point deadline) noexcept {
+    if (!host_tier_state || !host_tier_state->pool) { return false; }
+    auto& tier = *host_tier_state;
+    const auto total_pins = [&]() noexcept {
+        return tier.copies.size() + (tier.disk_store ? tier.disk_puts.size() : std::size_t{0});
+    };
+    const std::size_t init_pins = total_pins();
+    if (init_pins == 0) { return false; }
+    poll_host_copies();
+    try { drain_host_losses(); } catch (...) {}
+    if (total_pins() < init_pins) { return true; }
+    while (std::chrono::steady_clock::now() < deadline && total_pins() > 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        poll_host_copies();
+        try { drain_host_losses(); } catch (...) {}
+        if (total_pins() < init_pins) { return true; }
+    }
+    return false;
+}
+
+bool ProgramImplCore::has_host_snapshot(const ArchivedSequence& image) noexcept {
+    if (!image.tier || !host_tier_state || !host_tier_state->pool) { return false; }
+    poll_host_copies();
+    try { drain_host_losses(); } catch (...) { return false; }
+    const auto& tier = *host_tier_state;
+    if (image.tier->resident_in_ram) {
+        return tier.pool->alive(image.tier->entry);
+    }
+    if (!tier.disk_store || image.tier->disk_objects.empty()) { return false; }
+    try {
+        std::vector<std::uint8_t> present(image.tier->disk_objects.size(), 0);
+        tier.disk_store->contains(image.tier->disk_objects, present);
+        return std::all_of(present.begin(), present.end(), [](std::uint8_t p) { return p != 0; });
+    } catch (...) {
+        return false;
+    }
 }
 
 std::shared_ptr<family::detail::HostKvPool::Lease> ProgramImplCore::lease_host_snapshot(const ArchivedSequence& image) {
     if (!image.tier || !host_tier_state || !host_tier_state->pool) { return nullptr; }
-    auto lease = host_tier_state->pool->lease(image.tier->entry, host_tier_state->owner);
+    poll_host_copies();
+    drain_host_losses();
+    auto& tier = *host_tier_state;
+    if (!image.tier->resident_in_ram) {
+        if (!tier.disk_store || image.tier->disk_objects.empty()) { return nullptr; }
+        const auto& refs = image.tier->disk_objects;
+        std::vector<std::uint8_t> present(refs.size(), 0);
+        tier.disk_store->contains(refs, present);
+        for (const std::uint8_t p : present) {
+            if (p == 0) { return nullptr; }
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        std::vector<family::detail::HostKvPool::Placement> placements;
+        std::vector<family::detail::HostKvPool::ObjectId> objects;
+        std::vector<family::detail::HostKvPool::ObjectId> created;
+        std::vector<kvtier::ObjectRef> fetch_refs;
+        std::vector<kvtier::Span> fetch_spans;
+        std::vector<std::pair<family::detail::HostKvPool::ObjectId, std::vector<std::byte>>> multi_block_targets;
+        for (;;) {
+            placements.clear();
+            objects.clear();
+            created.clear();
+            fetch_refs.clear();
+            fetch_spans.clear();
+            multi_block_targets.clear();
+            placements.reserve(refs.size());
+            objects.reserve(refs.size());
+            bool room_ok = true;
+            for (std::size_t i = 0; i < refs.size(); ++i) {
+                auto placement = tier.pool->acquire(refs[i], tier.owner);
+                if (!placement) {
+                    tier.pool->release_objects(placements);
+                    room_ok = false;
+                    break;
+                }
+                placements.push_back(*placement);
+                objects.push_back(placement->object);
+                if (placement->created) {
+                    created.push_back(placement->object);
+                    fetch_refs.push_back(refs[i]);
+                    const std::size_t bc = tier.pool->block_count(placement->object);
+                    if (bc == 1) {
+                        fetch_spans.push_back(kvtier::Span{
+                            tier.pool->block(placement->object, 0).data(), refs[i].bytes});
+                    } else {
+                        multi_block_targets.emplace_back(
+                            placement->object, std::vector<std::byte>(refs[i].bytes));
+                        fetch_spans.push_back(kvtier::Span{
+                            multi_block_targets.back().second.data(), refs[i].bytes});
+                    }
+                }
+            }
+            if (room_ok) { break; }
+            if (!wait_for_host_room(deadline)) { return nullptr; }
+        }
+        if (!fetch_refs.empty()) {
+            const auto ticket = tier.disk_store->get(fetch_refs, fetch_spans);
+            int st = SINFER_KVTIER_PENDING;
+            while ((st = tier.disk_store->poll(ticket)) == SINFER_KVTIER_PENDING) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            if (st != SINFER_KVTIER_DONE) {
+                tier.pool->release_objects(placements);
+                return nullptr;
+            }
+            for (const auto& [obj_id, buf] : multi_block_targets) {
+                std::size_t off = 0;
+                const std::size_t bc = tier.pool->block_count(obj_id);
+                for (std::size_t b = 0; b < bc && off < buf.size(); ++b) {
+                    auto blk = tier.pool->block(obj_id, b);
+                    const std::size_t n = std::min(blk.size(), buf.size() - off);
+                    std::memcpy(blk.data(), buf.data() + off, n);
+                    off += n;
+                }
+            }
+            tier.pool->mark_ready(created);
+        }
+        if (objects.size() < image.tier->chunks + 1U) {
+            tier.pool->release_objects(placements);
+            return nullptr;
+        }
+        image.tier->chunk_objects.assign(objects.begin(), objects.begin() + image.tier->chunks);
+        image.tier->boundary = objects[image.tier->chunks];
+        if (image.tier->has_checkpoint && objects.size() > image.tier->chunks + 1U) {
+            image.tier->checkpoint = objects[image.tier->chunks + 1U];
+        }
+        image.tier->entry           = tier.pool->add_entry(tier.owner, std::move(objects));
+        image.tier->resident_in_ram = true;
+    }
+    auto lease = tier.pool->lease(image.tier->entry, tier.owner);
     if (!lease) { return nullptr; }
     return std::make_shared<family::detail::HostKvPool::Lease>(std::move(lease));
 }
 
-bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
+bool ProgramImplCore::snapshot_sequence_to_host(
+    const SequenceState& seq_state, std::span<const std::int32_t> text_ids,
+    std::span<const std::int32_t> backend_ids, std::span<const KvWindowSlot> window_slots,
+    std::span<const Tensor> state_now, bool state_has_draft, bool state_has_hidden,
+    bool checkpoint, std::uint32_t checkpoint_frontier,
+    std::span<const KvWindowSlot> ckpt_window_slots, std::span<const Tensor> state_saved,
+    std::uint32_t copy_lane, int reason, kvkeys::BoundaryKind boundary_kind,
+    std::uint64_t shared_hash, std::shared_ptr<const SharedPrefix> shared_pin) {
     using namespace host_tier_detail;
-    if (!host_tier_state || !host_tier_state->pool || lane >= max_concurrency) { return false; }
+    if (!host_tier_state || !host_tier_state->pool) { return false; }
     auto& tier = *host_tier_state;
-    const SequenceState& sequence = sequences[lane];
-    if (sequence.target_only || !sequence.retained || !sequence.cacheable || !sequence.kv || sequence.ledger.empty() ||
-        !sequence.prefix_identity.text_only()) {
+    if (seq_state.target_only || !seq_state.retained || !seq_state.cacheable ||
+        seq_state.ledger.empty() || !seq_state.prefix_identity.text_only()) {
         return false;
     }
-    // KV computed under adapter bytes its slot no longer holds (an in-place swap since): keyed
-    // under the slot's present identity it would be served as the new adapter's.
-    if (!adapter_kv_current(sequence.prefix_identity)) { return false; }
-    const std::uint32_t frontier = reusable_append_frontier(sequence);
-    if (frontier == 0 || frontier > sequence.ledger.size()) { return false; }
+    if (!adapter_kv_current(seq_state.prefix_identity)) { return false; }
+    const std::uint32_t frontier = reusable_append_frontier(seq_state);
+    if (frontier == 0 || frontier > seq_state.ledger.size()) { return false; }
     drain_host_losses();
-    // Window-bounded KV: the windows behind the frontier and the checkpoint travel in their
-    // boundary objects, so a boundary whose window the lane no longer holds is not saved.
-    if (!window_reusable(sequence, frontier, false)) { return false; }
-    const bool checkpoint = sequence.rewrite_checkpoint.valid && decoder->has_checkpoint(lane) &&
-                            sequence.rewrite_checkpoint.frontier != 0 &&
-                            sequence.rewrite_checkpoint.frontier <= frontier &&
-                            window_reusable(sequence, sequence.rewrite_checkpoint.frontier, false);
-    const std::uint32_t checkpoint_frontier = checkpoint ? sequence.rewrite_checkpoint.frontier : 0;
+    const bool archived_window = shared_hash != 0;
+    if (!window_reusable(seq_state, frontier, archived_window)) { return false; }
+    if (checkpoint &&
+        (checkpoint_frontier == 0 || checkpoint_frontier > frontier ||
+         !window_reusable(seq_state, checkpoint_frontier, archived_window))) {
+        checkpoint          = false;
+        checkpoint_frontier = 0;
+    }
     const auto& text_pool           = decoder->text_kv.pool();
-    const bool draft_pages          = sequence.kv->backend.has_value();
+    const bool draft_pages          = !backend_ids.empty();
     const PagedKVPool* backend_pool = draft_pages ? &backend_kv_cache()->pool() : nullptr;
-    const auto text_ids             = sequence.kv->text.page_ids();
-    const auto backend_ids          = draft_pages ? sequence.kv->backend->page_ids() : std::span<const std::int32_t>{};
-    // KV through the frontier; the draft head's through the token before it (its last column
-    // pairs with the next token, which the next turn's bridge writes).
-    const std::uint32_t text_pages    = std::min<std::uint32_t>(static_cast<std::uint32_t>(text_ids.size()), pages_for(frontier));
+    const std::uint32_t text_pages =
+        std::min<std::uint32_t>(static_cast<std::uint32_t>(text_ids.size()), pages_for(frontier));
     const std::uint32_t draft_tokens  = draft_pages ? frontier - 1 : 0;
-    const std::uint32_t backend_pages = std::min<std::uint32_t>(static_cast<std::uint32_t>(backend_ids.size()), pages_for(draft_tokens));
-    if (text_pages < pages_for(frontier) || (draft_pages && backend_pages < pages_for(draft_tokens))) { return false; }
-    // Whole chunks only where every plane of them is complete.
+    const std::uint32_t backend_pages = std::min<std::uint32_t>(
+        static_cast<std::uint32_t>(backend_ids.size()), pages_for(draft_tokens));
+    if (text_pages < pages_for(frontier) || (draft_pages && backend_pages < pages_for(draft_tokens))) {
+        return false;
+    }
     std::uint32_t chunks = (draft_pages ? draft_tokens : frontier) / kvtier::kChunkTokens;
     chunks = std::min({chunks, text_pages / kChunkPages, draft_pages ? backend_pages / kChunkPages : chunks});
 
-    const std::int32_t slot = sequence.prefix_identity.lora_slot();
+    const std::int32_t slot = seq_state.prefix_identity.lora_slot();
     kvkeys::AdapterDigest adapter{};
     if (slot >= 0) {
         adapter = ops::lora_store_for_current_device().slot_identity(slot);
         if (adapter == kvkeys::AdapterDigest{}) {
-            // An adapter of unknown content (one the trainer shares in place): this program's own
-            // name for the slot until the next invalidation.
             std::vector<std::uint8_t> bytes;
             append_u64(bytes, static_cast<std::uint64_t>(slot));
             append_u64(bytes, tier.epoch);
             append_u64(bytes, tier.owner);
-            append_u64(bytes, sequence.prefix_identity.lora_generation());
+            append_u64(bytes, seq_state.prefix_identity.lora_generation());
             adapter = kvkeys::adapter_digest(bytes);
         }
     }
-    const auto root  = kvkeys::namespace_root(tier.model, adapter);
-    const auto ledger = std::span<const std::int32_t>(sequence.ledger);
-    const auto chain = kvkeys::chunk_chain(root, ledger, frontier / kvtier::kChunkTokens);
+    const auto root   = kvkeys::namespace_root(tier.model, adapter);
+    const auto ledger = std::span<const std::int32_t>(seq_state.ledger);
+    const auto chain  = kvkeys::chunk_chain(root, ledger, frontier / kvtier::kChunkTokens);
 
     auto snapshot = std::make_unique<HostSnapshot>();
-    // The window pages behind the frontier and behind the checkpoint (empty without windows).
+    snapshot->state_has_draft    = state_has_draft;
+    snapshot->state_has_hidden   = state_has_hidden;
+    snapshot->shared_prefix_hash = shared_hash;
+
     std::vector<std::int32_t> window_physical, checkpoint_window_physical;
     if (window_paging()) {
-        const auto slots = sequence.kv->text.window_slots();
-        const auto collect = [&](std::uint32_t at, std::vector<std::uint32_t>& logical,
+        const auto collect = [&](std::span<const KvWindowSlot> slots, std::uint32_t at,
+                                 std::vector<std::uint32_t>& logical,
                                  std::vector<std::int32_t>& physical) {
             const std::uint32_t window = text_pool.window_tokens();
-            for (std::uint32_t page = KvWindowPages::keep_first_page(at, window); page < KvWindowPages::pages_for(at);
-                 ++page) {
+            for (std::uint32_t page = KvWindowPages::keep_first_page(at, window);
+                 page < KvWindowPages::pages_for(at); ++page) {
                 const auto it = std::lower_bound(slots.begin(), slots.end(), page,
                     [](const KvWindowSlot& slot, std::uint32_t value) { return slot.logical < value; });
                 if (it == slots.end() || it->logical != page) { return false; }
@@ -371,10 +768,10 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
             }
             return true;
         };
-        if (!collect(frontier, snapshot->window_logical, window_physical) ||
-            (checkpoint && !collect(checkpoint_frontier, snapshot->checkpoint_window_logical,
-                                    checkpoint_window_physical))) {
-            return false; // window_reusable said yes; the keep margin makes this unreachable
+        if (!collect(window_slots, frontier, snapshot->window_logical, window_physical) ||
+            (checkpoint && !collect(ckpt_window_slots, checkpoint_frontier,
+                                    snapshot->checkpoint_window_logical, checkpoint_window_physical))) {
+            return false;
         }
     }
     snapshot->chunks        = chunks;
@@ -386,21 +783,6 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
         ++host_refused;
         return false;
     };
-    for (std::uint32_t c = 0; c < chunks; ++c) {
-        kvtier::ObjectRef ref;
-        ref.key = kvkeys::chunk_key(chain[c], draft_pages ? std::optional<std::int32_t>(ledger[(c + 1) * kvtier::kChunkTokens])
-                                                          : std::nullopt);
-        ref.kind        = kvtier::Kind::Chunk;
-        ref.first_token = c * kvtier::kChunkTokens;
-        ref.tokens      = kvtier::kChunkTokens;
-        ref.bytes       = tier.block_bytes;
-        auto placement  = tier.pool->acquire(ref, tier.owner);
-        if (!placement) { return give_back(); }
-        placements.push_back(*placement);
-        snapshot->chunk_objects.push_back(placement->object);
-    }
-    const auto state_now   = prefix_state_tensors(sequence, false);
-    const auto state_saved = checkpoint ? prefix_state_tensors(sequence, true) : std::vector<Tensor>{};
     const std::uint32_t tail_first = chunks * kChunkPages;
     Packer boundary_pack{tier.block_bytes};
     for (std::size_t plane = 0; plane < text_pool.full_plane_count(); ++plane) {
@@ -429,20 +811,31 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
             checkpoint_pack.place(text_pool.window_image_plane_bytes(plane, checkpoint_window_physical.size())));
     }
     if (!boundary_pack.fits || !checkpoint_pack.fits) { return give_back(); }
+
+    std::vector<kvtier::ObjectRef> acquire_refs;
+    acquire_refs.reserve(chunks + 1U + (checkpoint ? 1U : 0U));
+    for (std::uint32_t c = 0; c < chunks; ++c) {
+        kvtier::ObjectRef ref;
+        ref.key = kvkeys::chunk_key(
+            chain[c], draft_pages ? std::optional<std::int32_t>(ledger[(c + 1) * kvtier::kChunkTokens])
+                                  : std::nullopt);
+        ref.kind        = kvtier::Kind::Chunk;
+        ref.first_token = c * kvtier::kChunkTokens;
+        ref.tokens      = kvtier::kChunkTokens;
+        ref.bytes       = tier.block_bytes;
+        acquire_refs.push_back(ref);
+    }
     const std::uint32_t tail_tokens_first = chunks * kvtier::kChunkTokens;
     {
         kvtier::ObjectRef ref;
         ref.key = kvkeys::boundary_key(chunks ? chain[chunks - 1] : root,
                                        ledger.subspan(tail_tokens_first, frontier - tail_tokens_first),
-                                       kvkeys::BoundaryKind::AppendFrontier, frontier);
+                                       boundary_kind, frontier);
         ref.kind        = kvtier::Kind::Boundary;
         ref.first_token = tail_tokens_first;
         ref.tokens      = frontier - tail_tokens_first;
         ref.bytes       = boundary_pack.total();
-        auto placement  = tier.pool->acquire(ref, tier.owner);
-        if (!placement) { return give_back(); }
-        placements.push_back(*placement);
-        snapshot->boundary = placement->object;
+        acquire_refs.push_back(ref);
     }
     if (checkpoint) {
         const std::uint32_t whole = checkpoint_frontier / kvtier::kChunkTokens;
@@ -455,14 +848,33 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
         ref.first_token = whole * kvtier::kChunkTokens;
         ref.tokens      = checkpoint_frontier - ref.first_token;
         ref.bytes       = checkpoint_pack.total();
-        auto placement  = tier.pool->acquire(ref, tier.owner);
-        if (!placement) { return give_back(); }
-        placements.push_back(*placement);
-        snapshot->checkpoint     = placement->object;
-        snapshot->has_checkpoint = true;
+        acquire_refs.push_back(ref);
     }
+    snapshot->has_checkpoint = checkpoint;
+    snapshot->disk_objects   = acquire_refs;
 
-    // The copies: behind everything the compute stream has done to these pages and this state.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    for (;;) {
+        placements.clear();
+        placements.reserve(acquire_refs.size());
+        bool room_ok = true;
+        for (const auto& ref : acquire_refs) {
+            auto placement = tier.pool->acquire(ref, tier.owner);
+            if (!placement) {
+                tier.pool->release_objects(placements);
+                placements.clear();
+                room_ok = false;
+                break;
+            }
+            placements.push_back(*placement);
+        }
+        if (room_ok) { break; }
+        if (reason != host_tier_detail::kSpill || !wait_for_host_room(deadline)) { return give_back(); }
+    }
+    for (std::uint32_t c = 0; c < chunks; ++c) { snapshot->chunk_objects.push_back(placements[c].object); }
+    snapshot->boundary = placements[chunks].object;
+    if (checkpoint) { snapshot->checkpoint = placements[chunks + 1U].object; }
+
     cudaEvent_t ordered = tier.event();
     cudaEvent_t start   = nullptr;
     cudaEvent_t done    = nullptr;
@@ -533,8 +945,6 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
         ordered = nullptr;
         snapshot->bytes = bytes;
     } catch (...) {
-        // Copies already enqueued finish into blocks we still hold; wait for them, then give the
-        // objects back unfinished.
         (void)cudaStreamSynchronize(tier.copy_stream);
         (void)cudaGetLastError();
         tier.recycle(ordered);
@@ -552,46 +962,120 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
     auto writer = std::make_shared<family::detail::HostKvPool::Lease>(tier.pool->hold(snapshot->entry));
 
     auto image = std::make_shared<ArchivedSequence>();
-    image->state.copy_metadata(sequence);
+    image->state.copy_metadata(seq_state);
     if (!checkpoint) { image->state.rewrite_checkpoint = {}; }
     image->text_pages    = text_pages;
     image->backend_pages = backend_pages;
     const std::uint64_t bytes = snapshot->bytes;
     image->tier = std::move(snapshot);
-    // An older snapshot of the same conversation is dead weight once this one has moved past it.
-    // Agents resend the conversation and append: after the answer as generated (this ledger
-    // extends the old one), or after their own rendering of it, from the old one's rewrite
-    // checkpoint -- then the old frontier is never asked for again, but only the snapshot this
-    // lane descends from can be told apart from a parallel attempt that shares the prompt.
-    const auto parent = tier.lane_parent[lane].lock();
-    host_superseded += archived_prefixes.erase_if([&](const ArchivedSequence& value) {
-        const auto& old = value.state.ledger;
-        if (old.size() <= sequence.ledger.size() && std::equal(old.begin(), old.end(), sequence.ledger.begin()) &&
-            value.state.prefix_identity.is_prefix_of(sequence.prefix_identity)) {
-            return true;
-        }
-        if (&value != parent.get() || !value.state.rewrite_checkpoint.valid) { return false; }
-        const std::size_t through = std::min<std::size_t>(value.state.rewrite_checkpoint.frontier, old.size());
-        return through != 0 && through < sequence.ledger.size() &&
-               std::equal(old.begin(), old.begin() + static_cast<std::ptrdiff_t>(through), sequence.ledger.begin());
-    });
-    tier.lane_parent[lane].reset();
+    std::vector<kvtier::Key> superseded_boundary_keys;
+    if (copy_lane < max_concurrency) {
+        const auto parent = tier.lane_parent[copy_lane].lock();
+        host_superseded += archived_prefixes.erase_if([&](const ArchivedSequence& value) {
+            bool superseded = false;
+            const auto& old = value.state.ledger;
+            if (old.size() <= seq_state.ledger.size() &&
+                std::equal(old.begin(), old.end(), seq_state.ledger.begin()) &&
+                value.state.prefix_identity.is_prefix_of(seq_state.prefix_identity)) {
+                superseded = true;
+            } else if (&value == parent.get() && value.state.rewrite_checkpoint.valid) {
+                const std::size_t through = std::min<std::size_t>(value.state.rewrite_checkpoint.frontier, old.size());
+                superseded = through != 0 && through < seq_state.ledger.size() &&
+                             std::equal(old.begin(), old.begin() + static_cast<std::ptrdiff_t>(through),
+                                        seq_state.ledger.begin());
+            }
+            if (superseded && value.tier && tier.disk_store) {
+                for (const auto& obj : value.tier->disk_objects) {
+                    if (obj.kind == kvtier::Kind::Boundary) {
+                        superseded_boundary_keys.push_back(obj.key);
+                    }
+                }
+            }
+            return superseded;
+        });
+        tier.lane_parent[copy_lane].reset();
+    }
     std::vector<std::uint32_t> boundaries{frontier};
     if (checkpoint && checkpoint_frontier != frontier) { boundaries.push_back(checkpoint_frontier); }
-    // The index is only an index here: its byte count is the metadata the image keeps on the heap.
-    const std::size_t index_bytes = sizeof(ArchivedSequence) + sequence.ledger.size() * (9 * sizeof(TokenId) + 1);
+    const std::size_t index_bytes = sizeof(ArchivedSequence) + seq_state.ledger.size() * (9 * sizeof(TokenId) + 1);
     if (!archived_prefixes.insert(image->state.ledger, boundaries, image, index_bytes)) {
-        ++host_refused; // the copies still run; the image is unreachable and goes with its writer lease
+        ++host_refused;
     } else {
         ++host_archived;
     }
-    tier.copies.push_back(HostTier::Copy{start, done, reason, lane, std::move(created), std::move(writer), bytes});
-    tier.lane_copy[lane]     = done;
-    tier.lane_snapshot[lane] = image;
+    tier.copies.push_back(HostTier::Copy{start, done, reason, copy_lane, std::move(created),
+                                         std::move(writer), bytes, image,
+                                         HostTier::SharedCopyPin{std::move(shared_pin)}});
+    if (copy_lane < tier.lane_copy.size()) {
+        tier.lane_copy[copy_lane]     = done;
+        tier.lane_snapshot[copy_lane] = image;
+    }
+    if (!superseded_boundary_keys.empty() && tier.disk_store) {
+        tier.pending_disk_erases.insert(tier.pending_disk_erases.end(),
+                                        superseded_boundary_keys.begin(),
+                                        superseded_boundary_keys.end());
+        flush_pending_disk_erases();
+    }
     tier.offload_bytes += bytes;
     if (reason == kBackground) { ++tier.offloads; }
     if (reason == kSpill) { ++tier.spills; }
     return true;
+}
+
+bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
+    if (!host_tier_state || !host_tier_state->pool || lane >= max_concurrency) { return false; }
+    const SequenceState& sequence = sequences[lane];
+    if (!sequence.kv) { return false; }
+    const std::uint32_t frontier = reusable_append_frontier(sequence);
+    const bool checkpoint = sequence.rewrite_checkpoint.valid && decoder->has_checkpoint(lane) &&
+                            sequence.rewrite_checkpoint.frontier != 0 &&
+                            sequence.rewrite_checkpoint.frontier <= frontier;
+    const std::uint32_t checkpoint_frontier = checkpoint ? sequence.rewrite_checkpoint.frontier : 0;
+    const auto text_ids    = sequence.kv->text.page_ids();
+    const auto backend_ids = sequence.kv->backend ? sequence.kv->backend->page_ids()
+                                                  : std::span<const std::int32_t>{};
+    std::vector<KvWindowSlot> window_slots_buf;
+    std::span<const KvWindowSlot> window_slots;
+    if (window_paging()) {
+        const auto s = sequence.kv->text.window_slots();
+        window_slots_buf.assign(s.begin(), s.end());
+        window_slots = window_slots_buf;
+    }
+    const auto state_now   = prefix_state_tensors(sequence, false);
+    const auto state_saved = checkpoint ? prefix_state_tensors(sequence, true) : std::vector<Tensor>{};
+    return snapshot_sequence_to_host(sequence, text_ids, backend_ids, window_slots, state_now,
+                                     /*state_has_draft=*/true, /*state_has_hidden=*/true,
+                                     checkpoint, checkpoint_frontier, window_slots, state_saved,
+                                     lane, reason, kvkeys::BoundaryKind::AppendFrontier, 0);
+}
+
+bool ProgramImplCore::snapshot_shared_prefix(const std::shared_ptr<SharedPrefix>& entry) {
+    if (!entry || !host_tier_state || !host_tier_state->pool || entry->host_offloaded ||
+        !entry->pages || entry->tokens < kvtier::kChunkTokens) {
+        return false;
+    }
+    const bool dflash_local =
+        speculative_backend == SpeculativeBackend::DFlash && dflash && !dflash->full;
+    const std::size_t dflash_tensors =
+        (dflash && dflash_local) ? (2ULL * dflash->local.layer_count() + 1ULL) : 0ULL;
+    std::vector<Tensor> state_now = entry->current;
+    const bool has_hidden         = entry->hidden.data != nullptr && state_now.size() >= dflash_tensors;
+    if (has_hidden) {
+        state_now.insert(state_now.begin() + static_cast<std::ptrdiff_t>(state_now.size() - dflash_tensors),
+                         entry->hidden);
+    }
+    const auto text_ids    = entry->pages->page_ids();
+    const auto backend_ids = entry->backend_pages ? entry->backend_pages->page_ids()
+                                                  : std::span<const std::int32_t>{};
+    const auto window_slots = entry->window ? entry->window->slots() : std::span<const KvWindowSlot>{};
+    const bool ok = snapshot_sequence_to_host(
+        entry->state, text_ids, backend_ids, window_slots, state_now,
+        /*state_has_draft=*/dflash_local, /*state_has_hidden=*/has_hidden,
+        /*checkpoint=*/false, /*checkpoint_frontier=*/0, {}, {},
+        max_concurrency, host_tier_detail::kBackground, kvkeys::BoundaryKind::SharedPrefix,
+        entry->hash, entry);
+    if (ok) { entry->host_offloaded = true; }
+    return ok;
 }
 
 void ProgramImplCore::restore_host_snapshot(SequenceState& sequence, const RequestPlanImpl& plan) {
@@ -693,9 +1177,10 @@ void ProgramImplCore::restore_host_snapshot(SequenceState& sequence, const Reque
                                        cudaMemcpyHostToDevice, tier.copy_stream));
         }
     };
-    upload(snapshot.boundary, snapshot.state, prefix_state_tensors(sequence, false));
+    upload(snapshot.boundary, snapshot.state,
+           prefix_state_tensors(sequence, false, snapshot.state_has_draft, snapshot.state_has_hidden));
     if (sequence.rewrite_checkpoint.valid) {
-        if (snapshot.has_checkpoint && decoder->try_acquire_checkpoint(sequence.lane)) {
+        if (snapshot.has_checkpoint && acquire_rewrite_checkpoint(sequence)) {
             upload(snapshot.checkpoint, snapshot.checkpoint_state, prefix_state_tensors(sequence, true));
         } else {
             sequence.rewrite_checkpoint = {};
@@ -718,33 +1203,91 @@ void ProgramImplCore::restore_host_snapshot(SequenceState& sequence, const Reque
     ++checkpoint_revisions[sequence.lane];
 }
 
+bool ProgramImplCore::has_pending_background_offload() const noexcept {
+    if (!host_tier_state || !host_tier_state->pool) { return false; }
+    if (!host_tier_state->copies.empty() || !host_tier_state->disk_puts.empty()) { return true; }
+    static const std::uint32_t min_tokens = [] {
+        const char* raw = std::getenv("LUMENFOLD_HOST_TIER_MIN_TOKENS");
+        return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10))
+                   : std::min<std::uint32_t>(kvtier::kChunkTokens, 1024U);
+    }();
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        const SequenceState& sequence = sequences[lane];
+        if (sequence.retained && sequence.cacheable && !sequence.target_only && sequence.kv &&
+            adapter_kv_current(sequence.prefix_identity) &&
+            sequence.ledger.size() >= min_tokens &&
+            requests[lane].lifecycle != Lifecycle::Prefilling &&
+            requests[lane].lifecycle != Lifecycle::Active &&
+            requests[lane].lifecycle != Lifecycle::Pending && !lane_has_current_snapshot(lane)) {
+            return true;
+        }
+    }
+    for (const auto& [unused, entry] : shared_prefixes) {
+        if (entry && !entry->host_offloaded && entry->tokens >= min_tokens && entry->pages &&
+            adapter_kv_current(entry->state.prefix_identity)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ProgramImplCore::background_offload() noexcept {
     if (!host_tier_state || !host_tier_state->pool) { return; }
     auto& tier = *host_tier_state;
     try {
         poll_host_copies();
         drain_host_losses();
-        // One background copy in flight: the stream stays free for restores and spills.
+        std::size_t bg_in_flight = 0;
         for (const auto& copy : tier.copies) {
-            if (copy.reason == host_tier_detail::kBackground) { return; }
+            if (copy.reason != host_tier_detail::kBackground) {
+                // Leave the copy stream free when a foreground spill or restore is active.
+                return;
+            }
+            ++bg_in_flight;
         }
         static const std::uint32_t min_tokens = [] {
             const char* raw = std::getenv("LUMENFOLD_HOST_TIER_MIN_TOKENS");
-            return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : kvtier::kChunkTokens;
+            return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10))
+                       : std::min<std::uint32_t>(kvtier::kChunkTokens, 1024U);
         }();
-        std::optional<std::uint32_t> pick;
-        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-            const SequenceState& sequence = sequences[lane];
-            if (!sequence.retained || !sequence.cacheable || sequence.target_only || !sequence.kv ||
-                !adapter_kv_current(sequence.prefix_identity) ||
-                sequence.ledger.size() < min_tokens || requests[lane].lifecycle == Lifecycle::Prefilling ||
-                requests[lane].lifecycle == Lifecycle::Active || requests[lane].lifecycle == Lifecycle::Pending ||
-                lane_has_current_snapshot(lane)) {
+        constexpr std::size_t kMaxBackgroundInFlight = 4U;
+        const std::size_t max_bg_in_flight = tier.disk_store
+            ? std::max<std::size_t>(1U, std::min<std::size_t>(
+                  kMaxBackgroundInFlight, tier.pool->capacity_bytes() / (512ULL << 20)))
+            : kMaxBackgroundInFlight;
+        std::size_t bg_pending = bg_in_flight + (tier.disk_store ? tier.disk_puts.size() : std::size_t{0});
+        while (bg_pending < max_bg_in_flight) {
+            std::optional<std::uint32_t> pick;
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                const SequenceState& sequence = sequences[lane];
+                if (!sequence.retained || !sequence.cacheable || sequence.target_only || !sequence.kv ||
+                    !adapter_kv_current(sequence.prefix_identity) ||
+                    sequence.ledger.size() < min_tokens ||
+                    requests[lane].lifecycle == Lifecycle::Prefilling ||
+                    requests[lane].lifecycle == Lifecycle::Active ||
+                    requests[lane].lifecycle == Lifecycle::Pending || lane_has_current_snapshot(lane)) {
+                    continue;
+                }
+                if (!pick || tier.lane_started[lane] < tier.lane_started[*pick]) { pick = lane; }
+            }
+            if (pick) {
+                if (!snapshot_lane(*pick, host_tier_detail::kBackground)) { break; }
+                ++bg_pending;
                 continue;
             }
-            if (!pick || tier.lane_started[lane] < tier.lane_started[*pick]) { pick = lane; }
+            std::shared_ptr<SharedPrefix> pick_shared;
+            for (const auto& [unused, entry] : shared_prefixes) {
+                if (!entry || entry->host_offloaded || entry->tokens < min_tokens || !entry->pages ||
+                    !adapter_kv_current(entry->state.prefix_identity)) {
+                    continue;
+                }
+                if (!pick_shared || entry->last_use < pick_shared->last_use) {
+                    pick_shared = entry;
+                }
+            }
+            if (!pick_shared || !snapshot_shared_prefix(pick_shared)) { break; }
+            ++bg_pending;
         }
-        if (pick) { (void)snapshot_lane(*pick, host_tier_detail::kBackground); }
     } catch (...) {
         // Opportunistic: the lane keeps its GPU copy, and a spill can still take one.
         (void)cudaGetLastError();

@@ -42,6 +42,12 @@ struct Bf16Gdn27Geometry {
     static constexpr int kBlockN = 128;
 };
 
+struct Bf16GdnQ4expGeometry {
+    static constexpr int kHeads  = 48;
+    static constexpr int kHidden = 2560;
+    static constexpr int kBlockN = 128;
+};
+
 struct Bf16Gdn35Geometry {
     static constexpr int kHeads  = 32;
     static constexpr int kHidden = 2048;
@@ -70,6 +76,7 @@ struct Bf16Gdn4BGeometry {
 };
 
 static_assert(Bf16Gdn27Geometry::kHidden % kBf16GdnBlockK == 0);
+static_assert(Bf16GdnQ4expGeometry::kHidden % kBf16GdnBlockK == 0);
 static_assert(Bf16Gdn35Geometry::kHidden % kBf16GdnBlockK == 0);
 static_assert(Bf16Gdn08Geometry::kHidden % kBf16GdnBlockK == 0);
 static_assert(Bf16Gdn2BGeometry::kHidden % kBf16GdnBlockK == 0);
