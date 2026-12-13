@@ -211,6 +211,8 @@ public:
     virtual runtime::control::SessionActionResult control_evict_session(const std::string&, runtime::control::TierTarget, bool) = 0;
     virtual runtime::control::QosSnapshot control_qos() = 0;
     virtual runtime::control::QosUpdateResult control_set_qos(const runtime::control::QosConfig&) = 0;
+    virtual runtime::control::PrefixCacheClearResult
+    control_clear_prefix_cache(runtime::control::TierTarget) = 0;
 };
 
 void register_engine_control_proxy(const Engine* key, const std::shared_ptr<EngineControlProxy>& proxy);
@@ -410,6 +412,10 @@ public:
     runtime::control::QosUpdateResult
     control_set_qos(const runtime::control::QosConfig& config) override {
         return with_exec([&](auto& exec) { return exec.control_set_qos(config); });
+    }
+    runtime::control::PrefixCacheClearResult
+    control_clear_prefix_cache(runtime::control::TierTarget tier) override {
+        return with_exec([&](auto& exec) { return exec.control_clear_prefix_cache(tier); });
     }
 };
 
@@ -1167,6 +1173,10 @@ QosSnapshot get_qos(const Engine& engine) {
 
 QosUpdateResult set_qos(const Engine& engine, const QosConfig& config) {
     return require_engine_control_proxy(engine)->control_set_qos(config);
+}
+
+PrefixCacheClearResult clear_prefix_cache(const Engine& engine, TierTarget tier) {
+    return require_engine_control_proxy(engine)->control_clear_prefix_cache(tier);
 }
 
 } // namespace runtime::control

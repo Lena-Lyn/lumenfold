@@ -257,7 +257,8 @@ void run_http_integration_tests(const char* artifact_path) {
     options.max_context            = 1024;
     options.kv_capacity            = KvCapacityPolicy::explicit_capacity(1024);
     options.max_concurrency        = 1;
-    options.max_pending_requests   = 8;
+    options.max_pending_requests   = 256;
+    options.control_port           = unused_port();
     options.pending_timeout_ms     = 10000;
     options.prefix_cache_host_bytes = 1ULL << 30;
     options.prefix_cache_disk_bytes = 2ULL << 30;
@@ -287,14 +288,27 @@ void run_http_integration_tests(const char* artifact_path) {
         cli->set_read_timeout(30, 0);
         return cli;
     };
+    auto make_control_client = [&] {
+        auto cli = std::make_unique<httplib::Client>("127.0.0.1", options.control_port);
+        cli->set_read_timeout(30, 0);
+        cli->set_keep_alive(true);
+        return cli;
+    };
     const httplib::Headers auth = {{"Authorization", "Bearer cp-secret"}};
 
-    auto client = make_client();
+    auto client         = make_client();
+    auto control_client = make_control_client();
 
-    // 1. Auth enforcement on /v1/control/*
+    // 1. Auth enforcement on /v1/control/* & isolated control port surface
     {
         auto res = client->Get("/v1/control/telemetry");
         assert(res && res->status == 401);
+        auto cres_unauth = control_client->Get("/v1/control/telemetry");
+        assert(cres_unauth && cres_unauth->status == 401);
+        auto chealth = control_client->Get("/health");
+        assert(chealth && chealth->status == 200);
+        auto cinfer = control_client->Post("/v1/chat/completions", auth, "{}", "application/json");
+        assert(cinfer && cinfer->status == 404);
     }
 
     // 2. Telemetry schema baseline
@@ -318,6 +332,13 @@ void run_http_integration_tests(const char* artifact_path) {
         assert(tel.at("active_lanes").get<std::uint32_t>() == 0);
         assert(tel.at("queued_requests").get<std::uint32_t>() == 0);
         assert(tel.at("max_model_len").get<std::uint64_t>() == 1024);
+        assert(tel.contains("yarn_enabled") && tel.at("yarn_enabled").is_boolean());
+        assert(tel.contains("rope_scaling_factor") && tel.at("rope_scaling_factor").is_number());
+        assert(tel.contains("max_num_seqs_auto") && tel.at("max_num_seqs_auto").is_boolean());
+        assert(tel.contains("virtual_slot_capacity") &&
+               tel.at("virtual_slot_capacity").is_number_unsigned());
+        assert(tel.contains("mapped_slot_vram_bytes") &&
+               tel.at("mapped_slot_vram_bytes").is_number_unsigned());
     }
 
     // 3. Turn 1 in VRAM -> park(host) -> park(disk) -> thaw(host) -> thaw(vram) -> evict(all)
@@ -593,9 +614,9 @@ void run_http_integration_tests(const char* artifact_path) {
     assert(final_tel.at("active_lanes").get<std::uint32_t>() == 0);
     assert(final_tel.at("queued_requests").get<std::uint32_t>() == 0);
 
-    // /v1/control/qos lifecycle & validation
+    // /v1/control/qos lifecycle & validation (via isolated --control-port)
     {
-        auto g0 = client->Get("/v1/control/qos", auth);
+        auto g0 = control_client->Get("/v1/control/qos", auth);
         assert(g0 && g0->status == 200);
         const Json q0 = Json::parse(g0->body);
         assert(!q0.at("enabled").get<bool>());
@@ -603,27 +624,34 @@ void run_http_integration_tests(const char* artifact_path) {
         assert(q0.at("background_decode_stride").get<std::uint32_t>() == 1);
         assert(q0.at("background_prefill_chunk_cap").is_null());
         assert(!q0.at("defer_background_prefill").get<bool>());
+        assert(q0.at("isolate_vip_batch").get<bool>());
+        assert(q0.at("vip_prefill_lanes").get<std::uint32_t>() == 0);
+        assert(q0.at("queued_vip_requests").get<std::uint32_t>() == 0);
+        assert(q0.contains("vip_only_rounds") && q0.contains("background_only_rounds"));
 
-        // Reject invalid parameters cleanly (HTTP 400)
-        assert(client->Post("/v1/control/qos", auth,
-                            Json{{"background_decode_stride", 0}}.dump(),
-                            "application/json")->status == 400);
-        assert(client->Post("/v1/control/qos", auth,
-                            Json{{"background_prefill_chunk_cap", 0}}.dump(),
-                            "application/json")->status == 400);
-        assert(client->Post("/v1/control/qos", auth,
-                            Json{{"enabled", true}}.dump(),
-                            "application/json")->status == 400);
-        assert(client->Post("/v1/control/qos", auth,
-                            Json{{"enabled", false}, {"vip_priority_threshold", 50}}.dump(),
-                            "application/json")->status == 400);
+        // Reject invalid parameters cleanly (HTTP 400, including < 64 chunk cap)
+        assert(control_client->Post("/v1/control/qos", auth,
+                                    Json{{"background_decode_stride", 0}}.dump(),
+                                    "application/json")->status == 400);
+        assert(control_client->Post("/v1/control/qos", auth,
+                                    Json{{"background_prefill_chunk_cap", 0}}.dump(),
+                                    "application/json")->status == 400);
+        assert(control_client->Post("/v1/control/qos", auth,
+                                    Json{{"background_prefill_chunk_cap", 32}}.dump(),
+                                    "application/json")->status == 400);
+        assert(control_client->Post("/v1/control/qos", auth,
+                                    Json{{"enabled", true}}.dump(),
+                                    "application/json")->status == 400);
+        assert(control_client->Post("/v1/control/qos", auth,
+                                    Json{{"enabled", false}, {"vip_priority_threshold", 50}}.dump(),
+                                    "application/json")->status == 400);
 
-        // Configure QoS policy and verify roundtrip + partial update + reset OFF
-        auto p1 = client->Post(
+        // Configure QoS policy (legacy JSON omitting isolate_vip_batch defaults true) & verify >= 64
+        auto p1 = control_client->Post(
             "/v1/control/qos", auth,
             Json{{"vip_priority_threshold", 50},
                  {"background_decode_stride", 4},
-                 {"background_prefill_chunk_cap", 256},
+                 {"background_prefill_chunk_cap", 64},
                  {"defer_background_prefill", true}}
                 .dump(),
             "application/json");
@@ -632,12 +660,17 @@ void run_http_integration_tests(const char* artifact_path) {
         assert(q1.at("enabled").get<bool>());
         assert(q1.at("vip_priority_threshold").get<std::int32_t>() == 50);
         assert(q1.at("background_decode_stride").get<std::uint32_t>() == 4);
-        assert(q1.at("background_prefill_chunk_cap").get<std::uint32_t>() == 256);
+        assert(q1.at("background_prefill_chunk_cap").get<std::uint32_t>() == 64);
         assert(q1.at("defer_background_prefill").get<bool>());
+        assert(q1.at("isolate_vip_batch").get<bool>());
 
-        auto p2 = client->Post("/v1/control/qos", auth,
-                               Json{{"defer_background_prefill", false}}.dump(),
-                               "application/json");
+        auto p2 = control_client->Post(
+            "/v1/control/qos", auth,
+            Json{{"defer_background_prefill", false},
+                 {"background_prefill_chunk_cap", 256},
+                 {"isolate_vip_batch", false}}
+                .dump(),
+            "application/json");
         assert(p2 && p2->status == 200);
         const Json q2 = Json::parse(p2->body);
         assert(q2.at("enabled").get<bool>());
@@ -645,13 +678,15 @@ void run_http_integration_tests(const char* artifact_path) {
         assert(q2.at("background_decode_stride").get<std::uint32_t>() == 4);
         assert(q2.at("background_prefill_chunk_cap").get<std::uint32_t>() == 256);
         assert(!q2.at("defer_background_prefill").get<bool>());
+        assert(!q2.at("isolate_vip_batch").get<bool>());
 
-        auto p3 = client->Post(
+        auto p3 = control_client->Post(
             "/v1/control/qos", auth,
             Json{{"enabled", false},
                  {"background_decode_stride", nullptr},
                  {"background_prefill_chunk_cap", nullptr},
-                 {"defer_background_prefill", false}}
+                 {"defer_background_prefill", false},
+                 {"isolate_vip_batch", true}}
                 .dump(),
             "application/json");
         assert(p3 && p3->status == 200);
@@ -661,6 +696,161 @@ void run_http_integration_tests(const char* artifact_path) {
         assert(q3.at("background_decode_stride").get<std::uint32_t>() == 1);
         assert(q3.at("background_prefill_chunk_cap").is_null());
         assert(!q3.at("defer_background_prefill").get<bool>());
+        assert(q3.at("isolate_vip_batch").get<bool>());
+
+        // Live VIP execution under isolate_vip_batch increments vip_only_rounds cleanly
+        assert(control_client->Post("/v1/control/qos", auth,
+                                    Json{{"vip_priority_threshold", 50},
+                                         {"background_decode_stride", 4},
+                                         {"isolate_vip_batch", true}}
+                                        .dump(),
+                                    "application/json")
+                   ->status == 200);
+        auto vip_live = client->Post(
+            "/v1/chat/completions", auth,
+            Json{{"model", "cp-test"},
+                 {"priority", 100},
+                 {"max_tokens", 4},
+                 {"temperature", 0.0},
+                 {"messages", {{{"role", "user"}, {"content", "Reply with one word."}}}}}
+                .dump(),
+            "application/json");
+        assert(vip_live && vip_live->status == 200);
+        const Json q_after_vip = Json::parse(control_client->Get("/v1/control/qos", auth)->body);
+        assert(q_after_vip.at("vip_only_rounds").get<std::uint64_t>() > 0);
+        assert(control_client->Post("/v1/control/qos", auth,
+                                    Json{{"enabled", false},
+                                         {"background_decode_stride", nullptr},
+                                         {"background_prefill_chunk_cap", nullptr},
+                                         {"defer_background_prefill", false},
+                                         {"isolate_vip_batch", true}}
+                                        .dump(),
+                                    "application/json")
+                   ->status == 200);
+    }
+
+    // Named session zero implicit eviction + POST /v1/control/prefix-cache/clear
+    {
+        const Json pinned_req = {
+            {"model", "cp-test"},
+            {"session_id", "pinned-vip"},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"messages", {{{"role", "user"}, {"content", "Keep this named session pinned."}}}},
+        };
+        auto r = client->Post("/v1/chat/completions", auth, pinned_req.dump(), "application/json");
+        assert(r && r->status == 200);
+
+        auto bad_clear = control_client->Post(
+            "/v1/control/prefix-cache/clear", auth, Json{{"tier", "bogus"}}.dump(),
+            "application/json");
+        assert(bad_clear && bad_clear->status == 400);
+
+        auto clear_res = control_client->Post(
+            "/v1/control/prefix-cache/clear", auth, Json{{"tier", "all"}}.dump(),
+            "application/json");
+        assert(clear_res && clear_res->status == 200);
+        const Json cj = Json::parse(clear_res->body);
+        assert(cj.at("ok").get<bool>());
+        assert(cj.at("tier") == "all");
+        assert(cj.contains("cleared_vram_pages") && cj.contains("cleared_vram_tokens"));
+        assert(cj.contains("cleared_host_entries") && cj.contains("cleared_disk_entries"));
+
+        auto sres = control_client->Get("/v1/control/sessions", auth);
+        assert(sres && sres->status == 200);
+        bool found_pinned = false;
+        for (const auto& s : Json::parse(sres->body).at("sessions")) {
+            if (s.at("session_id") == "pinned-vip") {
+                found_pinned = true;
+                assert(s.at("state") == "retained_vram");
+                assert(s.at("vram_bytes").get<std::uint64_t>() > 0);
+            }
+        }
+        assert(found_pinned);
+        assert(control_client->Delete("/v1/control/sessions/pinned-vip", auth)->status == 200);
+    }
+
+    // Isolated --control-port sub-5ms responsiveness under 200 concurrent inference connections
+    {
+        assert(control_client->Get("/health")->status == 200);
+        const Json jam_blocker = {
+            {"model", "cp-test"},
+            {"session_id", "jam-blocker"},
+            {"max_tokens", 800},
+            {"temperature", 0.0},
+            {"messages", {{{"role", "user"}, {"content", "Write a very long sequence of numbers from one to five hundred."}}}},
+        };
+        auto blocker_fut = std::async(std::launch::async, [&] {
+            auto cli = make_client();
+            cli->set_read_timeout(10, 0);
+            return cli->Post("/v1/chat/completions", auth, jam_blocker.dump(), "application/json");
+        });
+        wait_until([&] {
+            auto r = control_client->Get("/v1/control/requests", auth);
+            if (!r || r->status != 200) { return false; }
+            for (const auto& item : Json::parse(r->body).at("requests")) {
+                if (item.at("session_id") == "jam-blocker" && item.at("state") == "running") {
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        constexpr std::size_t kJamClients = 200;
+        std::vector<std::thread> jam_threads;
+        jam_threads.reserve(kJamClients);
+        for (std::size_t i = 0; i < kJamClients; ++i) {
+            jam_threads.emplace_back([&] {
+                httplib::Client cli("127.0.0.1", options.port);
+                cli.set_connection_timeout(2, 0);
+                cli.set_read_timeout(1, 0);
+                const Json req_body = {
+                    {"model", "cp-test"},
+                    {"max_tokens", 8},
+                    {"temperature", 0.0},
+                    {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+                };
+                (void)cli.Post("/v1/chat/completions", auth, req_body.dump(), "application/json");
+            });
+        }
+        wait_until(
+            [&] {
+                auto r = control_client->Get("/v1/control/requests", auth);
+                if (!r || r->status != 200) { return false; }
+                return Json::parse(r->body).at("requests").size() >= 64;
+            },
+            5000ms);
+
+        double max_control_ms = 0.0;
+        for (int i = 0; i < 10; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto qr       = control_client->Get("/v1/control/qos", auth);
+            auto rr       = control_client->Get("/v1/control/requests", auth);
+            const auto t1 = std::chrono::steady_clock::now();
+            assert(qr && qr->status == 200);
+            assert(rr && rr->status == 200);
+            const double half_ms =
+                std::chrono::duration<double, std::milli>(t1 - t0).count() * 0.5;
+            max_control_ms = std::max(max_control_ms, half_ms);
+        }
+        std::cout << "isolated control-port max RTT/2 under 200 inference conns: " << max_control_ms
+                  << " ms\n";
+        assert(max_control_ms < 5.0);
+
+        for (auto& t : jam_threads) { t.join(); }
+        auto del_blocker = control_client->Post(
+            "/v1/control/sessions/jam-blocker/park", auth,
+            Json{{"target", "host"}, {"preempt", true}}.dump(), "application/json");
+        assert(del_blocker && (del_blocker->status == 200 || del_blocker->status == 404));
+        (void)blocker_fut.get();
+        (void)control_client->Delete("/v1/control/sessions/jam-blocker", auth);
+        wait_until([&] {
+            auto r = control_client->Get("/v1/control/telemetry", auth);
+            if (!r || r->status != 200) { return false; }
+            const Json tj = Json::parse(r->body);
+            return tj.at("active_lanes").get<std::uint32_t>() == 0 &&
+                   tj.at("queued_requests").get<std::uint32_t>() == 0;
+        });
     }
 }
 
@@ -701,11 +891,13 @@ void test_qos_policy_and_scope() {
     assert(dec_off.prefill_chunk_cap == 0);
 
     QosConfig cfg;
+    assert(cfg.isolate_vip_batch);
     cfg.vip_priority_threshold       = 50;
     cfg.background_decode_stride     = 4;
     cfg.background_prefill_chunk_cap = 512;
     cfg.defer_background_prefill     = false;
 
+    // Default isolate_vip_batch = true: pure VIP for (stride - 1) rounds, pure BG on stride-th round.
     for (std::uint64_t r = 0; r < 8; ++r) {
         const auto d = evaluate_qos_round(cfg, mixed_lanes, r);
         assert(d.vip_active);
@@ -713,22 +905,74 @@ void test_qos_policy_and_scope() {
         assert(d.prefill_chunk_cap == 512);
         assert(d.active_vip_lanes == 1 && d.active_background_lanes == 2);
         assert(d.runnable_vip_decode_lanes == 1 && d.runnable_background_decode_lanes == 1);
-        const bool expected_shared = ((r + 1) % 4) == 0;
-        assert(d.include_background_decode == expected_shared);
-        assert(d.isolated_vip_round == !expected_shared);
+        const bool expected_bg_only = ((r + 1) % 4) == 0;
+        assert(d.include_background_decode == expected_bg_only);
+        assert(d.include_vip_decode == !expected_bg_only);
+        assert(d.background_only_round == expected_bg_only);
+        assert(d.vip_only_round == !expected_bg_only);
+        assert(d.isolated_vip_round == !expected_bg_only);
     }
 
-    // Stalled or prefilling VIP lane does not isolate background decode.
+    // stride = 1 with isolate_vip_batch = true alternates pure VIP / pure BG without mixing or starving.
+    {
+        QosConfig stride1_iso = cfg;
+        stride1_iso.background_decode_stride = 1;
+        for (std::uint64_t r = 0; r < 6; ++r) {
+            const auto d = evaluate_qos_round(stride1_iso, mixed_lanes, r);
+            assert(d.vip_active);
+            const bool expect_bg = (r % 2) == 1;
+            assert(d.include_background_decode == expect_bg);
+            assert(d.include_vip_decode == !expect_bg);
+            assert(d.background_only_round == expect_bg);
+            assert(d.vip_only_round == !expect_bg);
+        }
+    }
+
+    // Legacy non-isolated mode when isolate_vip_batch = false.
+    {
+        QosConfig non_iso = cfg;
+        non_iso.isolate_vip_batch = false;
+        for (std::uint64_t r = 0; r < 8; ++r) {
+            const auto d = evaluate_qos_round(non_iso, mixed_lanes, r);
+            assert(d.vip_active);
+            assert(d.include_vip_decode);
+            const bool expected_shared = ((r + 1) % 4) == 0;
+            assert(d.include_background_decode == expected_shared);
+            assert(!d.background_only_round);
+        }
+    }
+
+    // Blind spot ① & ②: prefilling/stalled VIP activates protection immediately with 256-tok default cap.
     const QosLaneState vip_not_decoding[] = {
         {0, 50, false, false, true},
         {1, 50, true, true, false},
         {2, 0, true, false, false},
     };
-    const auto dec_stalled = evaluate_qos_round(cfg, vip_not_decoding, 0);
-    assert(!dec_stalled.vip_active);
-    assert(dec_stalled.include_background_decode);
-    assert(!dec_stalled.isolated_vip_round);
-    assert(dec_stalled.prefill_chunk_cap == 0);
+    QosConfig default_cap_cfg;
+    default_cap_cfg.vip_priority_threshold   = 50;
+    default_cap_cfg.background_decode_stride = 4;
+    const auto dec_stalled = evaluate_qos_round(default_cap_cfg, vip_not_decoding, 0);
+    assert(dec_stalled.vip_active);
+    assert(!dec_stalled.include_background_decode);
+    assert(dec_stalled.vip_prefilling_lanes == 1);
+    assert(dec_stalled.vip_stalled_lanes == 1);
+    assert(dec_stalled.prefill_chunk_cap == 256);
+    const auto dec_stalled_bg_tick = evaluate_qos_round(default_cap_cfg, vip_not_decoding, 3);
+    assert(dec_stalled_bg_tick.vip_active);
+    assert(dec_stalled_bg_tick.include_background_decode);
+    assert(dec_stalled_bg_tick.background_only_round);
+
+    // Queued VIP only: vip_active protects BG prefill while allowing active BG decodes to drain.
+    const QosLaneState bg_only_lanes[] = {
+        {2, 0, true, false, false},
+        {3, 0, false, false, true},
+    };
+    const auto dec_queued_vip = evaluate_qos_round(default_cap_cfg, bg_only_lanes, 0, 1);
+    assert(dec_queued_vip.vip_active);
+    assert(dec_queued_vip.queued_vip_requests == 1);
+    assert(dec_queued_vip.prefill_chunk_cap == 256);
+    assert(dec_queued_vip.include_background_decode);
+    assert(dec_queued_vip.background_only_round);
 
     // defer_background_prefill overrides chunk cap with deferral when VIP decodes.
     cfg.defer_background_prefill = true;
@@ -736,6 +980,15 @@ void test_qos_policy_and_scope() {
     assert(dec_defer.vip_active);
     assert(dec_defer.defer_background_prefill);
     assert(dec_defer.prefill_chunk_cap == 0);
+
+    // Multi-VIP ordering: strictly (priority DESC, arrival_seq ASC).
+    {
+        using sinfer::runtime::control::PriorityArrivalKey;
+        using sinfer::runtime::control::priority_arrival_before;
+        assert(priority_arrival_before(PriorityArrivalKey{100, 10}, PriorityArrivalKey{50, 1}));
+        assert(priority_arrival_before(PriorityArrivalKey{50, 2}, PriorityArrivalKey{50, 5}));
+        assert(!priority_arrival_before(PriorityArrivalKey{50, 5}, PriorityArrivalKey{50, 2}));
+    }
 }
 
 } // namespace
@@ -747,9 +1000,50 @@ int main() {
     test_file_kv_store_shared_chunk_erase();
     test_qos_policy_and_scope();
 
+    std::string discovered_artifact;
     const char* artifact = std::getenv("LUMENFOLD_CONTROL_PLANE_TEST_ARTIFACT");
-    if (artifact == nullptr || *artifact == '\0') {
-        artifact = std::getenv("LUMENFOLD_HOST_KV_TEST_ARTIFACT");
+    if (artifact != nullptr && std::string_view(artifact) == "none") {
+        artifact = nullptr;
+    } else {
+        if (artifact == nullptr || *artifact == '\0') {
+            artifact = std::getenv("LUMENFOLD_HOST_KV_TEST_ARTIFACT");
+        }
+        if (artifact != nullptr && std::string_view(artifact) == "none") {
+            artifact = nullptr;
+        } else if (artifact == nullptr || *artifact == '\0') {
+        namespace fs = std::filesystem;
+        std::vector<fs::path> dirs;
+        if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+            dirs.push_back(fs::path(home) / ".cache/lumenfold/serve");
+        }
+        dirs.emplace_back("/home/lena/.cache/lumenfold/serve");
+        std::string fallback_sinfer;
+        for (const fs::path& dir : dirs) {
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) { continue; }
+            std::vector<fs::path> entries;
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                if (ec) { break; }
+                entries.push_back(entry.path());
+            }
+            std::sort(entries.begin(), entries.end());
+            for (const fs::path& p : entries) {
+                const std::string ext  = p.extension().string();
+                const std::string name = p.filename().string();
+                if (name.rfind("qwen4exp-", 0) == 0 && ext == ".lumenfold") {
+                    discovered_artifact = p.string();
+                    break;
+                }
+                if (name.rfind("qwen4exp-", 0) == 0 && ext == ".sinfer" &&
+                    fallback_sinfer.empty()) {
+                    fallback_sinfer = p.string();
+                }
+            }
+            if (!discovered_artifact.empty()) { break; }
+        }
+        if (discovered_artifact.empty()) { discovered_artifact = fallback_sinfer; }
+        artifact = discovered_artifact.empty() ? nullptr : discovered_artifact.c_str();
+        }
     }
     if (artifact != nullptr && *artifact != '\0') {
         run_http_integration_tests(artifact);

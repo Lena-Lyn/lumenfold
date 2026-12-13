@@ -675,6 +675,24 @@ int main() {
                               .speculative.max_lanes == sinfer::kSpeculateAtAnyWidth,
                       "--spec-max-lanes all failed");
 
+    failures += check(defaults.control_port == 0,
+                      "control_port must default to 0 (disabled)");
+    failures += check(parse({"sinfer-serve", "model.lumenfold", "--control-port", "5095"}).control_port == 5095,
+                      "--control-port 5095 failed");
+    failures += check(parse({"sinfer-serve", "model.lumenfold", "--control-port", "0"}).control_port == 0,
+                      "--control-port 0 failed");
+    for (const auto& bad : std::vector<std::vector<std::string>>{
+             {"sinfer-serve", "model.lumenfold", "--control-port", "65536"},
+             {"sinfer-serve", "model.lumenfold", "--control-port", "-1"},
+             {"sinfer-serve", "model.lumenfold", "--port", "8080", "--control-port", "8080"}}) {
+        bool rejected = false;
+        try { (void)parse(bad); } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "invalid --control-port combination was accepted");
+    }
+    failures += check(serve_usage_text("lumenfold-serve").find("--control-port") != std::string::npos &&
+                          serve_usage_text("lumenfold-serve").find("<model.lumenfold>") != std::string::npos,
+                      "serve usage omits --control-port or <model.lumenfold>");
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

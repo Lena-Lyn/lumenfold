@@ -37,6 +37,7 @@ struct ServeOptions {
     std::vector<BorrowedTensor> borrowed_weights;
     std::string host = "127.0.0.1";
     int port         = 8080;
+    int control_port = 0;
     std::string api_key;                          // empty => no auth
     std::string openrouter_models_file;           // optional provider catalog; separate from /v1/models
     std::optional<std::string> model_id_override; // unset => original model argument

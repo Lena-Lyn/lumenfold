@@ -332,7 +332,8 @@ HttpPoolSizes http_pool_sizes(const ServeOptions& options) {
         serving += (extra.max_num_seqs != 0 ? extra.max_num_seqs : options.max_concurrency)
                    + static_cast<std::size_t>(options.max_pending_requests);
     }
-    return HttpPoolSizes{.workers = serving + 1, .queued = 0};
+    constexpr std::size_t kControlReservedHttpWorkers = 32;
+    return HttpPoolSizes{.workers = serving + kControlReservedHttpWorkers, .queued = 0};
 }
 
 HttpServer::HttpServer(ServeOptions options)
@@ -379,7 +380,19 @@ HttpServer::HttpServer(ServeOptions options)
     server_.set_payload_max_length(options_.max_request_bytes);
     // Before bind(): the listening socket carries the option to every connection.
     disable_nagle(server_);
+    if (options_.control_port != 0) {
+        control_server_ = std::make_unique<httplib::Server>();
+        control_server_->new_task_queue = [] { return new httplib::ThreadPool(16, 0); };
+        control_server_->set_keep_alive_max_count(64);
+        control_server_->set_payload_max_length(options_.max_request_bytes);
+        disable_nagle(*control_server_);
+    }
     register_routes();
+}
+
+HttpServer::~HttpServer() {
+    stop();
+    if (control_thread_.joinable()) { control_thread_.join(); }
 }
 
 void HttpServer::log_line(const std::string& line) {
@@ -535,12 +548,12 @@ void HttpServer::stop_stats_reporter() {
     stats_thread_.join();
 }
 
-void HttpServer::register_routes() {
-    server_.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
+void HttpServer::configure_server_common(httplib::Server& srv, bool is_control_server) {
+    srv.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
         return handle_unrendered_http_error(options_, request, response);
     });
     if (options_.enable_cors) {
-        server_.set_default_headers(
+        srv.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
              {"Access-Control-Allow-Headers",
               "Authorization, Content-Type, X-Request-Id, X-Client-Request-Id, X-Ispar-Attempt-Id, X-Session-Id"},
@@ -548,11 +561,11 @@ void HttpServer::register_routes() {
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
         // request; answer it without auth so the actual GET/POST can carry the key.
-        server_.Options(R"(.*)",
-                        [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
+        srv.Options(R"(.*)",
+                    [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
     }
 
-    server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+    srv.set_pre_routing_handler([this, is_control_server](const httplib::Request& req, httplib::Response& res) {
         // Echo the caller's request id on every response, refusals included, so a gateway can
         // match what it saw to this server's request log.
         if (const std::string id = request_id_of(req); !id.empty()) {
@@ -583,7 +596,7 @@ void HttpServer::register_routes() {
             }
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (req.method == "POST" && req.path.rfind("/v1/control/", 0) != 0) {
+        if (!is_control_server && req.method == "POST" && req.path.rfind("/v1/control/", 0) != 0) {
             auto admission = admission_.acquire();
             if (!admission.accepted) {
                 ApiError error{.status = 429, .type = "rate_limit_error",
@@ -599,7 +612,7 @@ void HttpServer::register_routes() {
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
-    server_.set_exception_handler(
+    srv.set_exception_handler(
         [](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
             try {
                 std::rethrow_exception(ep);
@@ -614,7 +627,7 @@ void HttpServer::register_routes() {
             }
         });
 
-    server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+    srv.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
         // An engine whose worker has died refuses every request, so the server is not healthy,
         // however alive its HTTP side is: a health check, a registry or a load balancer must
         // take it out. The process also exits (server/main.cpp); this covers the moments until.
@@ -630,6 +643,61 @@ void HttpServer::register_routes() {
         }
         res.set_content(nlohmann::json{{"status", "ok"}}.dump(), "application/json");
     });
+}
+
+void HttpServer::register_control_routes(httplib::Server& srv) {
+    srv.Get("/v1/control/telemetry",
+            [this](const httplib::Request& req, httplib::Response& res) {
+                handle_control_telemetry(req, res);
+            });
+    srv.Get("/v1/control/sessions",
+            [this](const httplib::Request& req, httplib::Response& res) {
+                handle_control_sessions(req, res);
+            });
+    srv.Post(R"(/v1/control/sessions/([^/]+)/park)",
+             [this](const httplib::Request& req, httplib::Response& res) {
+                 handle_control_session_park(req, res);
+             });
+    srv.Post(R"(/v1/control/sessions/([^/]+)/thaw)",
+             [this](const httplib::Request& req, httplib::Response& res) {
+                 handle_control_session_thaw(req, res);
+             });
+    srv.Delete(R"(/v1/control/sessions/([^/]+))",
+               [this](const httplib::Request& req, httplib::Response& res) {
+                   handle_control_session_evict(req, res);
+               });
+    srv.Get("/v1/control/requests",
+            [this](const httplib::Request& req, httplib::Response& res) {
+                handle_control_requests(req, res);
+            });
+    srv.Post(R"(/v1/control/requests/([^/]+)/priority)",
+             [this](const httplib::Request& req, httplib::Response& res) {
+                 handle_control_request_priority(req, res);
+             });
+    srv.Delete(R"(/v1/control/requests/([^/]+))",
+               [this](const httplib::Request& req, httplib::Response& res) {
+                   handle_control_request_cancel(req, res);
+               });
+    srv.Get("/v1/control/qos",
+            [this](const httplib::Request& req, httplib::Response& res) {
+                handle_control_qos_get(req, res);
+            });
+    srv.Post("/v1/control/qos",
+             [this](const httplib::Request& req, httplib::Response& res) {
+                 handle_control_qos_post(req, res);
+             });
+    srv.Post("/v1/control/prefix-cache/clear",
+             [this](const httplib::Request& req, httplib::Response& res) {
+                 handle_control_prefix_cache_clear(req, res);
+             });
+}
+
+void HttpServer::register_routes() {
+    configure_server_common(server_, false);
+    if (control_server_ != nullptr) {
+        configure_server_common(*control_server_, true);
+        register_control_routes(*control_server_);
+    }
     server_.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
         handle_models(req, res);
     });
@@ -894,46 +962,7 @@ void HttpServer::register_routes() {
     server_.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
         handle_messages(req, res);
     });
-    server_.Get("/v1/control/telemetry",
-                [this](const httplib::Request& req, httplib::Response& res) {
-                    handle_control_telemetry(req, res);
-                });
-    server_.Get("/v1/control/sessions",
-                [this](const httplib::Request& req, httplib::Response& res) {
-                    handle_control_sessions(req, res);
-                });
-    server_.Post(R"(/v1/control/sessions/([^/]+)/park)",
-                 [this](const httplib::Request& req, httplib::Response& res) {
-                     handle_control_session_park(req, res);
-                 });
-    server_.Post(R"(/v1/control/sessions/([^/]+)/thaw)",
-                 [this](const httplib::Request& req, httplib::Response& res) {
-                     handle_control_session_thaw(req, res);
-                 });
-    server_.Delete(R"(/v1/control/sessions/([^/]+))",
-                   [this](const httplib::Request& req, httplib::Response& res) {
-                       handle_control_session_evict(req, res);
-                   });
-    server_.Get("/v1/control/requests",
-                [this](const httplib::Request& req, httplib::Response& res) {
-                    handle_control_requests(req, res);
-                });
-    server_.Post(R"(/v1/control/requests/([^/]+)/priority)",
-                 [this](const httplib::Request& req, httplib::Response& res) {
-                     handle_control_request_priority(req, res);
-                 });
-    server_.Delete(R"(/v1/control/requests/([^/]+))",
-                   [this](const httplib::Request& req, httplib::Response& res) {
-                       handle_control_request_cancel(req, res);
-                   });
-    server_.Get("/v1/control/qos",
-                [this](const httplib::Request& req, httplib::Response& res) {
-                    handle_control_qos_get(req, res);
-                });
-    server_.Post("/v1/control/qos",
-                 [this](const httplib::Request& req, httplib::Response& res) {
-                     handle_control_qos_post(req, res);
-                 });
+    register_control_routes(server_);
 }
 
 nlohmann::json HttpServer::model_listing() const {
@@ -1069,6 +1098,11 @@ void write_lane_status(httplib::Response& res, const LaneControlStatus& status) 
         {"active_lanes", t.active_lanes},
         {"queued_requests", t.queued_requests},
         {"max_model_len", t.max_model_len},
+        {"yarn_enabled", t.yarn_enabled},
+        {"rope_scaling_factor", t.rope_scaling_factor},
+        {"max_num_seqs_auto", t.max_num_seqs_auto},
+        {"virtual_slot_capacity", t.virtual_slot_capacity},
+        {"mapped_slot_vram_bytes", t.mapped_slot_vram_bytes},
     };
 }
 
@@ -1077,11 +1111,16 @@ void write_lane_status(httplib::Response& res, const LaneControlStatus& status) 
         {"enabled", q.enabled},
         {"background_decode_stride", q.background_decode_stride},
         {"defer_background_prefill", q.defer_background_prefill},
+        {"isolate_vip_batch", q.isolate_vip_batch},
         {"active_vip_lanes", q.active_vip_lanes},
         {"active_background_lanes", q.active_background_lanes},
+        {"vip_prefill_lanes", q.vip_prefill_lanes},
+        {"queued_vip_requests", q.queued_vip_requests},
         {"vip_decode_rounds", q.vip_decode_rounds},
         {"background_strided_rounds", q.background_strided_rounds},
         {"background_prefill_deferred_rounds", q.background_prefill_deferred_rounds},
+        {"vip_only_rounds", q.vip_only_rounds},
+        {"background_only_rounds", q.background_only_rounds},
     };
     item["vip_priority_threshold"] =
         q.vip_priority_threshold ? nlohmann::json(*q.vip_priority_threshold) : nlohmann::json(nullptr);
@@ -1255,6 +1294,11 @@ void HttpServer::handle_control_telemetry(const httplib::Request& req, httplib::
         total.max_num_seqs += part.max_num_seqs;
         total.active_lanes += part.active_lanes;
         total.queued_requests += part.queued_requests;
+        total.yarn_enabled           = total.yarn_enabled || part.yarn_enabled;
+        total.rope_scaling_factor    = std::max(total.rope_scaling_factor, part.rope_scaling_factor);
+        total.max_num_seqs_auto      = total.max_num_seqs_auto || part.max_num_seqs_auto;
+        total.virtual_slot_capacity += part.virtual_slot_capacity;
+        total.mapped_slot_vram_bytes += part.mapped_slot_vram_bytes;
     }
     res.status = 200;
     res.set_content(control_telemetry_json(total).dump(), "application/json");
@@ -1600,9 +1644,13 @@ void HttpServer::handle_control_qos_get(const httplib::Request& req, httplib::Re
         const auto part = targets[i]->control_qos();
         snap.active_vip_lanes += part.active_vip_lanes;
         snap.active_background_lanes += part.active_background_lanes;
+        snap.vip_prefill_lanes += part.vip_prefill_lanes;
+        snap.queued_vip_requests += part.queued_vip_requests;
         snap.vip_decode_rounds += part.vip_decode_rounds;
         snap.background_strided_rounds += part.background_strided_rounds;
         snap.background_prefill_deferred_rounds += part.background_prefill_deferred_rounds;
+        snap.vip_only_rounds += part.vip_only_rounds;
+        snap.background_only_rounds += part.background_only_rounds;
     }
     res.status = 200;
     res.set_content(control_qos_json(snap).dump(), "application/json");
@@ -1633,6 +1681,7 @@ void HttpServer::handle_control_qos_post(const httplib::Request& req, httplib::R
     next.background_decode_stride     = std::max<std::uint32_t>(1U, current.background_decode_stride);
     next.background_prefill_chunk_cap = current.background_prefill_chunk_cap;
     next.defer_background_prefill     = current.defer_background_prefill;
+    next.isolate_vip_batch            = current.isolate_vip_batch;
 
     bool has_explicit_non_null_threshold = false;
     if (body.contains("vip_priority_threshold")) {
@@ -1689,6 +1738,12 @@ void HttpServer::handle_control_qos_post(const httplib::Request& req, httplib::R
             if (!parse_control_positive_u32_field(val, "background_prefill_chunk_cap", cap, res)) {
                 return;
             }
+            if (cap < sinfer::runtime::control::kMinQosBackgroundPrefillChunkCap) {
+                write_error(res, ApiError{.status  = 400,
+                                          .message = "background_prefill_chunk_cap must be >= 64 when set",
+                                          .param   = "background_prefill_chunk_cap"});
+                return;
+            }
             next.background_prefill_chunk_cap = cap;
         }
     }
@@ -1703,6 +1758,19 @@ void HttpServer::handle_control_qos_post(const httplib::Request& req, httplib::R
             return;
         } else {
             next.defer_background_prefill = val.get<bool>();
+        }
+    }
+    if (body.contains("isolate_vip_batch")) {
+        const auto& val = body.at("isolate_vip_batch");
+        if (val.is_null()) {
+            next.isolate_vip_batch = true;
+        } else if (!val.is_boolean()) {
+            write_error(res, ApiError{.status  = 400,
+                                      .message = "isolate_vip_batch must be a boolean",
+                                      .param   = "isolate_vip_batch"});
+            return;
+        } else {
+            next.isolate_vip_batch = val.get<bool>();
         }
     }
 
@@ -1724,13 +1792,94 @@ void HttpServer::handle_control_qos_post(const httplib::Request& req, httplib::R
         } else {
             snap.active_vip_lanes += r.qos.active_vip_lanes;
             snap.active_background_lanes += r.qos.active_background_lanes;
+            snap.vip_prefill_lanes += r.qos.vip_prefill_lanes;
+            snap.queued_vip_requests += r.qos.queued_vip_requests;
             snap.vip_decode_rounds += r.qos.vip_decode_rounds;
             snap.background_strided_rounds += r.qos.background_strided_rounds;
             snap.background_prefill_deferred_rounds += r.qos.background_prefill_deferred_rounds;
+            snap.vip_only_rounds += r.qos.vip_only_rounds;
+            snap.background_only_rounds += r.qos.background_only_rounds;
         }
     }
     res.status = 200;
     res.set_content(control_qos_json(snap).dump(), "application/json");
+}
+
+void HttpServer::handle_control_prefix_cache_clear(const httplib::Request& req, httplib::Response& res) {
+    nlohmann::json body;
+    if (!parse_control_json_body(req, body, res)) { return; }
+
+    std::string tier_str = "all";
+    if (body.contains("tier") && !body.at("tier").is_null()) {
+        if (!body.at("tier").is_string()) {
+            write_error(res, ApiError{.status  = 400,
+                                      .message = "tier must be 'vram', 'host', 'disk', or 'all'",
+                                      .param   = "tier"});
+            return;
+        }
+        tier_str = body.at("tier").get<std::string>();
+    }
+    if (req.has_param("tier")) { tier_str = req.get_param_value("tier"); }
+    if (tier_str.empty()) { tier_str = "all"; }
+
+    sinfer::runtime::control::TierTarget tier = sinfer::runtime::control::TierTarget::All;
+    if (tier_str == "all") {
+        tier = sinfer::runtime::control::TierTarget::All;
+    } else if (tier_str == "vram") {
+        tier = sinfer::runtime::control::TierTarget::Vram;
+    } else if (tier_str == "host") {
+        tier = sinfer::runtime::control::TierTarget::Host;
+    } else if (tier_str == "disk") {
+        tier = sinfer::runtime::control::TierTarget::Disk;
+    } else {
+        write_error(res, ApiError{.status  = 400,
+                                  .message = "tier must be 'vram', 'host', 'disk', or 'all'",
+                                  .param   = "tier"});
+        return;
+    }
+
+    std::vector<GenerationService*> targets;
+    try {
+        targets = req.has_param("model") ? routed_management_services(req) : replicas_;
+    } catch (const std::exception& e) {
+        write_error(res, ApiError{.status = 400, .message = e.what(), .param = "model"});
+        return;
+    }
+    if (targets.empty() && service_ != nullptr && !req.has_param("model")) {
+        targets.push_back(service_);
+    }
+    if (targets.empty()) {
+        write_error(res, ApiError{.status = 503, .type = "internal_error", .message = "no model is loaded"});
+        return;
+    }
+
+    sinfer::runtime::control::PrefixCacheClearResult total;
+    total.tier = tier_str;
+    for (GenerationService* svc_ptr : targets) {
+        if (svc_ptr == nullptr) { continue; }
+        const auto part = svc_ptr->clear_control_prefix_cache(tier);
+        if (!part.ok) {
+            write_error(res, ApiError{.status  = part.http_status,
+                                      .type    = part.http_status >= 500 ? "internal_error"
+                                                                         : "invalid_request_error",
+                                      .message = part.error,
+                                      .code    = part.error_code});
+            return;
+        }
+        total.cleared_vram_pages += part.cleared_vram_pages;
+        total.cleared_vram_tokens += part.cleared_vram_tokens;
+        total.cleared_host_entries += part.cleared_host_entries;
+        total.cleared_disk_entries += part.cleared_disk_entries;
+    }
+    res.status = 200;
+    res.set_content(nlohmann::json{{"ok", true},
+                                   {"tier", total.tier},
+                                   {"cleared_vram_pages", total.cleared_vram_pages},
+                                   {"cleared_vram_tokens", total.cleared_vram_tokens},
+                                   {"cleared_host_entries", total.cleared_host_entries},
+                                   {"cleared_disk_entries", total.cleared_disk_entries}}
+                        .dump(),
+                    "application/json");
 }
 
 void HttpServer::handle_lane_freeze(const httplib::Request& req, httplib::Response& res) {
@@ -3380,7 +3529,15 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         });
 }
 
-bool HttpServer::bind() { return server_.bind_to_port(options_.host, options_.port); }
+bool HttpServer::bind() {
+    if (!server_.bind_to_port(options_.host, options_.port)) { return false; }
+    if (control_server_ != nullptr &&
+        !control_server_->bind_to_port("127.0.0.1", options_.control_port)) {
+        server_.stop();
+        return false;
+    }
+    return true;
+}
 
 std::vector<std::string> HttpServer::failed_models() const {
     std::vector<std::string> failed;
@@ -3555,12 +3712,20 @@ bool HttpServer::listen() {
         stats_stopping_ = false;
         stats_thread_   = std::thread([this] { run_stats_reporter(); });
     }
+    if (control_server_ != nullptr) {
+        control_thread_ = std::thread([this] { control_server_->listen_after_bind(); });
+    }
+    const auto stop_aux = [this] {
+        if (control_server_ != nullptr) { control_server_->stop(); }
+        if (control_thread_.joinable()) { control_thread_.join(); }
+        stop_stats_reporter();
+    };
     try {
         const bool result = server_.listen_after_bind();
-        stop_stats_reporter();
+        stop_aux();
         return result;
     } catch (...) {
-        stop_stats_reporter();
+        stop_aux();
         throw;
     }
 }
@@ -3571,6 +3736,7 @@ void HttpServer::stop() {
     // begun waiting for that handler to return.
     stopping_.store(true, std::memory_order_relaxed);
     server_.stop();
+    if (control_server_ != nullptr) { control_server_->stop(); }
 }
 
 } // namespace sinfer::serve

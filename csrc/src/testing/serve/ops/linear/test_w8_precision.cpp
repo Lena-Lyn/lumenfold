@@ -1,4 +1,5 @@
 #include "api/ops/linear.h"
+#include "api/ops/batch_invariant.h"
 #include "api/ops/linear_add.h"
 #include "api/ops/linear_pair.h"
 #include "api/ops/gdn_input_proj.h"
@@ -36,8 +37,46 @@ int verify_batch_invariance() {
     for (std::size_t i = 0; i < input.size(); ++i) { bits[i] = f32_to_bf16(input[i]); }
     dx.copy_from_host(bits.data(), dx.bytes);
     ops::detail::marlin_plane_set_enabled(true);
-    std::vector<std::uint16_t> reference;
     int failures = 0;
+    // In default mode, the decode band (t <= 64) must remain bitwise invariant while prefill
+    // widths (> 64) may switch K-split kernels within BF16 precision tolerances.
+    std::vector<std::uint16_t> decode_ref;
+    for (const int t : {64, 1, 4, 8, 16, 17, 32, 33}) {
+        Tensor x(dx.p, DType::BF16, {k, t}), y(dy.p, DType::BF16, {n, t});
+        ops::linear(x, weight, y, nullptr);
+        cuda_synchronize();
+        const auto actual = from_device<std::uint16_t>(y.data, y.numel());
+        if (decode_ref.empty()) { decode_ref = actual; }
+        else if (!std::equal(actual.begin(), actual.end(), decode_ref.begin())) {
+            std::cerr << "Generic W8 decode reduction changed at batch width " << t << '\n';
+            ++failures;
+        }
+    }
+    for (const int t : {65, 128, 129}) {
+        Tensor x(dx.p, DType::BF16, {k, t}), y(dy.p, DType::BF16, {n, t});
+        ops::linear(x, weight, y, nullptr);
+        cuda_synchronize();
+        const auto actual = from_device<std::uint16_t>(y.data, y.numel());
+        for (int col = 0; col < std::min(t, 64); ++col) {
+            for (int row = 0; row < n; ++row) {
+                const float ref_v = bf16_to_f32(decode_ref[static_cast<std::size_t>(col) * n + row]);
+                const float act_v = bf16_to_f32(actual[static_cast<std::size_t>(col) * n + row]);
+                if (std::abs(act_v - ref_v) > 2e-2F + 2e-2F * std::abs(ref_v)) {
+                    std::cerr << "Generic W8 prefill accuracy drift at width " << t << " (" << act_v
+                              << " vs " << ref_v << ")\n";
+                    ++failures;
+                    break;
+                }
+            }
+        }
+    }
+    // Under explicit batch-invariant mode, every width (1..129) must remain bitwise identical.
+    struct BatchInvariantGuard {
+        bool previous = ops::batch_invariant();
+        explicit BatchInvariantGuard(bool enabled) { ops::set_batch_invariant(enabled); }
+        ~BatchInvariantGuard() { ops::set_batch_invariant(previous); }
+    } invariant_guard(true);
+    std::vector<std::uint16_t> reference;
     for (const int t : {columns, 1, 4, 8, 16, 17, 32, 33, 64, 65, 128}) {
         Tensor x(dx.p, DType::BF16, {k, t}), y(dy.p, DType::BF16, {n, t});
         ops::linear(x, weight, y, nullptr);
@@ -45,7 +84,7 @@ int verify_batch_invariance() {
         const auto actual = from_device<std::uint16_t>(y.data, y.numel());
         if (reference.empty()) { reference = actual; }
         else if (!std::equal(actual.begin(), actual.end(), reference.begin())) {
-            std::cerr << "Generic W8 reduction changed at batch width " << t << '\n';
+            std::cerr << "Generic W8 batch-invariant reduction changed at batch width " << t << '\n';
             ++failures;
         }
     }

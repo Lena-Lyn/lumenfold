@@ -212,7 +212,7 @@ KvCapacityPolicy parse_kv_capacity(const char* text) {
 
 std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
-           " <model.sinfer> [--host H] [--port N] [--api-key KEY|--api-key-file PATH] "
+           " <model.lumenfold> [--host H] [--port N] [--control-port N] [--api-key KEY|--api-key-file PATH] "
            "[--served-model-name ID] [--max-model-len N|auto] [--rope-scaling JSON] [--kv-capacity N|auto] [--gpu-layers "
            "N|all] [--host-moe-layers N|auto|all] [--expert-slots N] [--host-expert-bank "
            "auto|w8|q4] [--cpu-moe-share F|auto] [--cpu-moe-prefill-share F] [--cpu-moe-min-tokens "
@@ -417,6 +417,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.host = require_value("--host");
         } else if (arg == "--port") {
             options.port = parse_nonnegative_int(require_value("--port"), "port");
+        } else if (arg == "--control-port") {
+            options.control_port = parse_nonnegative_int(require_value("--control-port"), "control-port");
         } else if (arg == "--api-key") {
             api_key = require_value("--api-key");
         } else if (arg == "--api-key-file") {
@@ -996,6 +998,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.port <= 0 || options.port > 65535) {
         throw std::invalid_argument("--port must be in [1,65535]");
+    }
+    if (options.control_port < 0 || options.control_port > 65535) {
+        throw std::invalid_argument("--control-port must be in [0,65535]");
+    }
+    if (options.control_port != 0 && options.control_port == options.port) {
+        throw std::invalid_argument("--control-port must differ from --port");
     }
     if (options.vision_fp8 && !options.enable_vision) {
         throw std::invalid_argument("--vision-fp8 needs --vision");

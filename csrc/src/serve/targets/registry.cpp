@@ -51,8 +51,9 @@ void validate_options(const EngineOptions& options) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
-    if (options.artifact_path.extension() != ".sinfer") {
-        throw std::invalid_argument("SInfer accepts only .sinfer artifacts");
+    const auto ext = options.artifact_path.extension();
+    if (ext != ".lumenfold" && ext != ".sinfer") {
+        throw std::invalid_argument("Lumenfold accepts .lumenfold (or legacy .sinfer) artifacts");
     }
     // max_context == 0 is the automatic request: the largest context the device's free memory
     // allows, resolved per target in construct_registered / construct_pipeline.

@@ -41,14 +41,14 @@ int main() {
     {
         const HttpPoolSizes sizes = http_pool_sizes(options_for(8, 16));
         assert(sizes.queued == 0 && "0 is cpp-httplib's unbounded; any bound reinstates the drop");
-        assert(sizes.workers == 25 && "a worker is a thread, so it stays derived");
+        assert(sizes.workers == 8 + 16 + 32 && "a worker per admissible request plus 32 control-reserve threads");
     }
 
     // A worker per connection would be the other way to never drop one, and it is the trap: this
     // must stay a handful of threads, not one per caller.
     {
         const HttpPoolSizes sizes = http_pool_sizes(options_for(1, 1));
-        assert(sizes.workers == 3);
+        assert(sizes.workers == 1 + 1 + 32);
         assert(sizes.queued == 0);
     }
 
@@ -58,7 +58,7 @@ int main() {
         options.extra_models.emplace_back();
         options.extra_models.back().max_num_seqs = 600;
         const HttpPoolSizes sizes = http_pool_sizes(options);
-        assert(sizes.workers == 8 + 16 + 600 + 16 + 1 && "an extra model adds its own capacity");
+        assert(sizes.workers == 8 + 16 + 600 + 16 + 32 && "an extra model adds its own capacity");
         assert(sizes.queued == 0);
     }
 
@@ -67,14 +67,14 @@ int main() {
     {
         ServeOptions options = options_for(8, 16);
         options.devices = {0, 1, 2};
-        assert(http_pool_sizes(options).workers == 8 + 16 + 1 && "a pipeline is one engine");
+        assert(http_pool_sizes(options).workers == 8 + 16 + 32 && "a pipeline is one engine");
         options.data_parallel = true;
         const HttpPoolSizes sizes = http_pool_sizes(options);
-        assert(sizes.workers == 3 * (8 + 16) + 1 && "each replica adds the primary's capacity");
+        assert(sizes.workers == 3 * (8 + 16) + 32 && "each replica adds the primary's capacity");
         assert(sizes.queued == 0);
         options.extra_models.emplace_back();
         options.extra_models.back().max_num_seqs = 4;
-        assert(http_pool_sizes(options).workers == 3 * (8 + 16) + 4 + 16 + 1);
+        assert(http_pool_sizes(options).workers == 3 * (8 + 16) + 4 + 16 + 32);
     }
 
     // `max_num_seqs == 0` on an extra model means "same as the primary" (serve_options.h), and the
@@ -83,7 +83,7 @@ int main() {
         ServeOptions options = options_for(8, 16);
         options.extra_models.emplace_back(); // max_num_seqs defaults to 0
         const HttpPoolSizes sizes = http_pool_sizes(options);
-        assert(sizes.workers == 8 + 16 + 8 + 16 + 1 && "0 inherits the primary's max_num_seqs");
+        assert(sizes.workers == 8 + 16 + 8 + 16 + 32 && "0 inherits the primary's max_num_seqs");
     }
 
     // The worker count restates `extra_model_options()`'s inheritance rule rather than calling it,
@@ -101,8 +101,8 @@ int main() {
                                             options.max_pending_requests +
                                             static_cast<std::size_t>(derived.max_concurrency) +
                                             derived.max_pending_requests;
-            assert(http_pool_sizes(options).workers == outstanding + 1 &&
-                   "a worker per admissible request, plus one, or the queue can outgrow the pool");
+            assert(http_pool_sizes(options).workers == outstanding + 32 &&
+                   "a worker per admissible request plus 32 control threads, or the queue can outgrow the pool");
         }
     }
 

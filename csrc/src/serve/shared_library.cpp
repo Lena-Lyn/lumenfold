@@ -1,4 +1,4 @@
-// The translation unit of libsinfer.so.
+// The translation unit of liblumenfold.so.
 //
 // Every serve product -- lumenfold-engine, lumenfold-cli, lumenfold-embed and
 // the _lumenfold_serve Python module -- is the same engine behind a different front

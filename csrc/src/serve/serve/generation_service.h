@@ -385,6 +385,10 @@ public:
     set_control_qos(const sinfer::runtime::control::QosConfig& config) {
         return sinfer::runtime::control::set_qos(*engine_, config);
     }
+    [[nodiscard]] sinfer::runtime::control::PrefixCacheClearResult
+    clear_control_prefix_cache(sinfer::runtime::control::TierTarget tier) {
+        return sinfer::runtime::control::clear_prefix_cache(*engine_, tier);
+    }
     /// Requests currently inside this service (admission-counted).
     [[nodiscard]] std::size_t active_requests() const override;
     [[nodiscard]] std::size_t resumable_requests() const override;
