@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Live end-to-end dogfooding harness for Lumenfold + Control Plane.
+"""Live end-to-end dogfooding & park/thaw latency harness for Lumenfold + Control Plane.
 
 Pure Python standard-library harness designed to measure real model quality,
 long-context throughput, strict structured outputs, and Bitter-Lesson control-plane
 mechanisms under live multi-tenant load on a running `lumenfold-engine` instance.
 
 Recommended server launch flags (on 5090-WSL):
-  lumenfold-engine <model_dir> --port 5094 \
-    --max-num-seqs 32 --max-model-len 1048576 --kv-capacity auto \
+  lumenfold-engine <model_dir> --port 5094 --control-port 5095 \
+    --max-num-seqs auto --max-model-len auto --kv-capacity auto \
+    --vision --offload-vision \
     --max-pending-requests 128 --pending-timeout-ms 120000 \
     --prefix-cache-host-gb 4 --prefix-cache-disk-gb 16 \
     --prefix-cache-disk-dir /tmp/lumenfold_dogfood_disk \
@@ -19,36 +20,25 @@ from __future__ import annotations
 import argparse
 import ast
 import concurrent.futures
-import http.client
 import json
-import math
-import os
 from pathlib import Path
 import re
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import traceback
 from typing import Any
-import urllib.parse
 
-
-def percentile(values: list[float], pct: float) -> float | None:
-    if not values:
-        return None
-    s = sorted(values)
-    if len(s) == 1:
-        return s[0]
-    rank = (pct / 100.0) * (len(s) - 1)
-    lo = int(math.floor(rank))
-    hi = int(math.ceil(rank))
-    if lo == hi:
-        return s[lo]
-    frac = rank - lo
-    return s[lo] * (1.0 - frac) + s[hi] * frac
+from _qa_common import (
+    QaHttpClient,
+    collect_provenance,
+    med,
+    percentile,
+    query_nvidia_smi,
+    validate_json_schema,
+)
 
 
 def summarize_timings(values: list[float]) -> dict[str, Any]:
@@ -65,491 +55,7 @@ def summarize_timings(values: list[float]) -> dict[str, Any]:
     }
 
 
-def validate_json_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
-    """Pure-stdlib JSON Schema validator supporting strict schemas."""
-    errors: list[str] = []
-
-    if "const" in schema and value != schema["const"]:
-        errors.append(f"{path}: expected const {schema['const']!r}, got {value!r}")
-        return errors
-
-    if "enum" in schema and value not in schema["enum"]:
-        errors.append(f"{path}: {value!r} not in enum {schema['enum']!r}")
-
-    if "anyOf" in schema and isinstance(schema["anyOf"], list):
-        branch_ok = False
-        branch_errs: list[list[str]] = []
-        for sub in schema["anyOf"]:
-            sub_err = validate_json_schema(value, sub, path)
-            if not sub_err:
-                branch_ok = True
-                break
-            branch_errs.append(sub_err)
-        if not branch_ok:
-            errors.append(f"{path}: matched none of anyOf branches ({branch_errs[0] if branch_errs else []})")
-            return errors
-
-    expected_type = schema.get("type")
-    if expected_type is not None:
-        allowed_types = expected_type if isinstance(expected_type, list) else [expected_type]
-        type_ok = False
-        for t in allowed_types:
-            if t == "null" and value is None:
-                type_ok = True
-            elif t == "boolean" and isinstance(value, bool):
-                type_ok = True
-            elif t == "integer" and isinstance(value, int) and not isinstance(value, bool):
-                type_ok = True
-            elif t == "number" and isinstance(value, (int, float)) and not isinstance(value, bool):
-                if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-                    type_ok = False
-                else:
-                    type_ok = True
-            elif t == "string" and isinstance(value, str):
-                type_ok = True
-            elif t == "array" and isinstance(value, list):
-                type_ok = True
-            elif t == "object" and isinstance(value, dict):
-                type_ok = True
-        if not type_ok:
-            errors.append(
-                f"{path}: expected type {expected_type!r}, got {type(value).__name__}"
-            )
-            return errors
-
-    if isinstance(value, dict):
-        props = schema.get("properties", {})
-        for req_key in schema.get("required", []):
-            if req_key not in value:
-                errors.append(f"{path}: missing required key {req_key!r}")
-        addl = schema.get("additionalProperties", True)
-        for k, v in value.items():
-            if k in props:
-                errors.extend(validate_json_schema(v, props[k], f"{path}.{k}"))
-            elif addl is False:
-                errors.append(f"{path}: unexpected additional property {k!r}")
-            elif isinstance(addl, dict):
-                errors.extend(validate_json_schema(v, addl, f"{path}.{k}"))
-        if "minProperties" in schema and len(value) < schema["minProperties"]:
-            errors.append(f"{path}: fewer than {schema['minProperties']} properties")
-        if "maxProperties" in schema and len(value) > schema["maxProperties"]:
-            errors.append(f"{path}: more than {schema['maxProperties']} properties")
-
-    elif isinstance(value, list):
-        if "minItems" in schema and len(value) < schema["minItems"]:
-            errors.append(f"{path}: len={len(value)} < minItems={schema['minItems']}")
-        if "maxItems" in schema and len(value) > schema["maxItems"]:
-            errors.append(f"{path}: len={len(value)} > maxItems={schema['maxItems']}")
-        if schema.get("uniqueItems"):
-            seen: list[str] = []
-            for item in value:
-                enc = json.dumps(item, sort_keys=True)
-                if enc in seen:
-                    errors.append(f"{path}: duplicate item in uniqueItems array")
-                    break
-                seen.append(enc)
-        item_schema = schema.get("items")
-        if isinstance(item_schema, dict):
-            for idx, item in enumerate(value):
-                errors.extend(validate_json_schema(item, item_schema, f"{path}[{idx}]"))
-
-    elif isinstance(value, str):
-        if "minLength" in schema and len(value) < schema["minLength"]:
-            errors.append(f"{path}: len={len(value)} < minLength={schema['minLength']}")
-        if "maxLength" in schema and len(value) > schema["maxLength"]:
-            errors.append(f"{path}: len={len(value)} > maxLength={schema['maxLength']}")
-        if "pattern" in schema and re.search(schema["pattern"], value) is None:
-            errors.append(f"{path}: string does not match pattern {schema['pattern']!r}")
-
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if "minimum" in schema and value < schema["minimum"]:
-            errors.append(f"{path}: {value} < minimum={schema['minimum']}")
-        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
-            errors.append(f"{path}: {value} <= exclusiveMinimum={schema['exclusiveMinimum']}")
-        if "maximum" in schema and value > schema["maximum"]:
-            errors.append(f"{path}: {value} > maximum={schema['maximum']}")
-        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
-            errors.append(f"{path}: {value} >= exclusiveMaximum={schema['exclusiveMaximum']}")
-
-    return errors
-
-
-class LumenfoldClient:
-    """Thread-safe pure-stdlib HTTP + SSE streaming client."""
-
-    def __init__(self, base_url: str, api_key: str = "", timeout_s: float = 300.0) -> None:
-        parsed = urllib.parse.urlparse(base_url.rstrip("/"))
-        if parsed.scheme not in ("http", "https"):
-            raise ValueError(f"Unsupported base URL scheme: {base_url}")
-        self.scheme = parsed.scheme
-        self.host = parsed.hostname or "127.0.0.1"
-        self.port = parsed.port or (443 if self.scheme == "https" else 80)
-        self.base_path = parsed.path.rstrip("/")
-        self.api_key = api_key
-        self.timeout_s = timeout_s
-
-    def _connect(self, timeout_s: float | None = None) -> http.client.HTTPConnection:
-        to = self.timeout_s if timeout_s is None else timeout_s
-        if self.scheme == "https":
-            return http.client.HTTPSConnection(self.host, self.port, timeout=to)
-        return http.client.HTTPConnection(self.host, self.port, timeout=to)
-
-    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        hdrs = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self.api_key:
-            hdrs["Authorization"] = f"Bearer {self.api_key}"
-        if extra:
-            hdrs.update(extra)
-        return hdrs
-
-    def _full_path(self, path: str) -> str:
-        return f"{self.base_path}{path}" if self.base_path else path
-
-    def request_json(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, Any] | None = None,
-        extra_headers: dict[str, str] | None = None,
-        timeout_s: float | None = None,
-    ) -> dict[str, Any]:
-        body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = self._headers(extra_headers)
-        if body_bytes is None:
-            headers.pop("Content-Type", None)
-        conn = self._connect(timeout_s)
-        t0 = time.perf_counter()
-        try:
-            conn.request(method, self._full_path(path), body=body_bytes, headers=headers)
-            resp = conn.getresponse()
-            raw_bytes = resp.read()
-            elapsed_s = time.perf_counter() - t0
-            raw_text = raw_bytes.decode("utf-8", errors="replace")
-            parsed: Any = None
-            try:
-                parsed = json.loads(raw_text) if raw_text else None
-            except json.JSONDecodeError:
-                parsed = None
-            return {
-                "status": resp.status,
-                "json": parsed,
-                "text": raw_text,
-                "elapsed_s": round(elapsed_s, 6),
-            }
-        except Exception as exc:
-            return {
-                "status": 0,
-                "json": None,
-                "text": str(exc),
-                "error": repr(exc),
-                "elapsed_s": round(time.perf_counter() - t0, 6),
-            }
-        finally:
-            conn.close()
-
-    def get_models(self) -> dict[str, Any]:
-        return self.request_json("GET", "/v1/models")
-
-    def tokenize(self, model: str, messages: list[dict[str, str]] | None = None, prompt: str | None = None) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": model}
-        if messages is not None:
-            body["messages"] = messages
-        elif prompt is not None:
-            body["prompt"] = prompt
-        return self.request_json("POST", "/tokenize", body)
-
-    def get_telemetry(self) -> dict[str, Any]:
-        r = self.request_json("GET", "/v1/control/telemetry")
-        if r["status"] != 200 or not isinstance(r["json"], dict):
-            raise RuntimeError(f"GET /v1/control/telemetry failed: {r}")
-        return r["json"]
-
-    def get_sessions(self) -> list[dict[str, Any]]:
-        r = self.request_json("GET", "/v1/control/sessions")
-        if r["status"] != 200 or not isinstance(r["json"], dict):
-            raise RuntimeError(f"GET /v1/control/sessions failed: {r}")
-        return list(r["json"].get("sessions", []))
-
-    def get_requests(self) -> list[dict[str, Any]]:
-        r = self.request_json("GET", "/v1/control/requests")
-        if r["status"] != 200 or not isinstance(r["json"], dict):
-            raise RuntimeError(f"GET /v1/control/requests failed: {r}")
-        return list(r["json"].get("requests", []))
-
-    def park_session(self, session_id: str, target: str, preempt: bool = False) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            f"/v1/control/sessions/{urllib.parse.quote(str(session_id), safe='')}/park",
-            {"target": target, "preempt": preempt},
-        )
-
-    def thaw_session(self, session_id: str, target: str) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            f"/v1/control/sessions/{urllib.parse.quote(str(session_id), safe='')}/thaw",
-            {"target": target},
-        )
-
-    def evict_session(self, session_id: str, tier: str | None = None, force: bool = False) -> dict[str, Any]:
-        qs: list[str] = []
-        if tier:
-            qs.append(f"tier={urllib.parse.quote(str(tier))}")
-        if force:
-            qs.append("force=true")
-        suffix = ("?" + "&".join(qs)) if qs else ""
-        return self.request_json(
-            "DELETE",
-            f"/v1/control/sessions/{urllib.parse.quote(str(session_id), safe='')}{suffix}",
-        )
-
-    def set_request_priority(self, request_id: int | str, priority: int) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            f"/v1/control/requests/{urllib.parse.quote(str(request_id), safe='')}/priority",
-            {"priority": int(priority)},
-        )
-
-    def cancel_request(self, request_id: int | str, park: str = "none") -> dict[str, Any]:
-        return self.request_json(
-            "DELETE",
-            f"/v1/control/requests/{urllib.parse.quote(str(request_id), safe='')}?park={urllib.parse.quote(str(park))}",
-        )
-
-    def chat_nonstream(
-        self,
-        model: str,
-        messages: list[dict[str, str]],
-        *,
-        priority: int | None = None,
-        session_id: str | None = None,
-        max_tokens: int = 256,
-        temperature: float = 0.0,
-        enable_thinking: bool = False,
-        ignore_eos: bool = False,
-        response_format: dict[str, Any] | None = None,
-        timeout_s: float | None = None,
-    ) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "enable_thinking": enable_thinking,
-            "stream": False,
-        }
-        if ignore_eos:
-            body["ignore_eos"] = True
-        if priority is not None:
-            body["priority"] = int(priority)
-        if session_id is not None:
-            body["session_id"] = session_id
-        if response_format is not None:
-            body["response_format"] = response_format
-        extra = {"X-Session-Id": session_id} if session_id else None
-        res = self.request_json("POST", "/v1/chat/completions", body, extra_headers=extra, timeout_s=timeout_s)
-        j = res.get("json") or {}
-        content = ""
-        finish_reason = None
-        if isinstance(j, dict) and j.get("choices"):
-            ch = j["choices"][0]
-            finish_reason = ch.get("finish_reason")
-            msg = ch.get("message") or {}
-            content = msg.get("content") or ""
-        return {
-            "ok": res["status"] == 200,
-            "status": res["status"],
-            "cancelled": res["status"] == 499 or finish_reason == "cancelled",
-            "content": content,
-            "finish_reason": finish_reason,
-            "usage": j.get("usage") if isinstance(j, dict) else None,
-            "raw_json": j,
-            "total_s": res["elapsed_s"],
-            "session_id": session_id,
-            "priority": priority,
-        }
-
-    def stream_chat(
-        self,
-        model: str,
-        messages: list[dict[str, str]],
-        *,
-        priority: int | None = None,
-        session_id: str | None = None,
-        max_tokens: int = 512,
-        temperature: float = 0.0,
-        enable_thinking: bool = False,
-        ignore_eos: bool = False,
-        response_format: dict[str, Any] | None = None,
-        timeout_s: float | None = None,
-    ) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "enable_thinking": enable_thinking,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        if ignore_eos:
-            body["ignore_eos"] = True
-        if priority is not None:
-            body["priority"] = int(priority)
-        if session_id is not None:
-            body["session_id"] = session_id
-        if response_format is not None:
-            body["response_format"] = response_format
-
-        extra = {"Accept": "text/event-stream"}
-        if session_id is not None:
-            extra["X-Session-Id"] = session_id
-        headers = self._headers(extra)
-        payload_bytes = json.dumps(body).encode("utf-8")
-
-        conn = self._connect(timeout_s)
-        t_start = time.perf_counter()
-        t_first_choice: float | None = None
-        t_first_token: float | None = None
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        finish_reason: str | None = None
-        usage: dict[str, Any] | None = None
-        http_status = 0
-        error_payload: Any = None
-        error_text = ""
-
-        try:
-            conn.request("POST", self._full_path("/v1/chat/completions"), body=payload_bytes, headers=headers)
-            resp = conn.getresponse()
-            http_status = resp.status
-            if http_status != 200:
-                raw = resp.read().decode("utf-8", errors="replace")
-                error_text = raw
-                try:
-                    error_payload = json.loads(raw) if raw else None
-                except json.JSONDecodeError:
-                    error_payload = None
-                t_end = time.perf_counter()
-                return {
-                    "ok": False,
-                    "status": http_status,
-                    "cancelled": http_status == 499,
-                    "error": error_payload or error_text,
-                    "content": "",
-                    "reasoning": "",
-                    "finish_reason": "cancelled" if http_status == 499 else None,
-                    "usage": error_payload.get("usage") if isinstance(error_payload, dict) else None,
-                    "ttft_s": None,
-                    "total_s": round(t_end - t_start, 6),
-                    "decode_tps": None,
-                    "prefill_tps": None,
-                    "overall_tps": None,
-                    "session_id": session_id,
-                    "priority": priority,
-                }
-
-            while True:
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                now = time.perf_counter()
-                if isinstance(chunk, dict):
-                    if isinstance(chunk.get("usage"), dict):
-                        usage = chunk["usage"]
-                    choices = chunk.get("choices") or []
-                    if choices:
-                        if t_first_choice is None:
-                            t_first_choice = now
-                        ch = choices[0]
-                        if ch.get("finish_reason") is not None:
-                            finish_reason = ch.get("finish_reason")
-                        delta = ch.get("delta") or {}
-                        c_piece = delta.get("content")
-                        r_piece = delta.get("reasoning_content")
-                        if c_piece:
-                            if t_first_token is None:
-                                t_first_token = now
-                            content_parts.append(c_piece)
-                        if r_piece:
-                            if t_first_token is None:
-                                t_first_token = now
-                            reasoning_parts.append(r_piece)
-
-            t_end = time.perf_counter()
-            total_s = max(t_end - t_start, 1e-9)
-            t_first = t_first_token if t_first_token is not None else t_first_choice
-            ttft_s = max((t_first - t_start), 0.0) if t_first is not None else None
-            pt = int(usage.get("prompt_tokens", 0)) if usage else 0
-            ct = int(usage.get("completion_tokens", 0)) if usage else 0
-            cached_tokens = None
-            if usage:
-                ptd = usage.get("prompt_tokens_details")
-                if isinstance(ptd, dict) and "cached_tokens" in ptd:
-                    cached_tokens = int(ptd["cached_tokens"])
-                elif "cached_tokens" in usage:
-                    cached_tokens = int(usage["cached_tokens"])
-
-            decode_dur = (t_end - t_first) if (t_first is not None and t_end > t_first) else None
-            if ct > 1 and decode_dur and decode_dur > 1e-6:
-                decode_tps = (ct - 1) / decode_dur
-            elif ct > 0:
-                decode_tps = ct / total_s
-            else:
-                decode_tps = 0.0
-            overall_tps = ct / total_s if ct > 0 else 0.0
-            prefill_tps = pt / ttft_s if (pt > 0 and ttft_s is not None and ttft_s > 0) else 0.0
-
-            return {
-                "ok": finish_reason != "cancelled",
-                "status": http_status,
-                "cancelled": finish_reason == "cancelled",
-                "content": "".join(content_parts),
-                "reasoning": "".join(reasoning_parts),
-                "finish_reason": finish_reason,
-                "usage": usage,
-                "prompt_tokens": pt,
-                "completion_tokens": ct,
-                "cached_tokens": cached_tokens,
-                "ttft_s": round(ttft_s, 6) if ttft_s is not None else None,
-                "first_choice_s": round(t_first_choice - t_start, 6) if t_first_choice else None,
-                "total_s": round(total_s, 6),
-                "decode_tps": round(decode_tps, 2),
-                "overall_tps": round(overall_tps, 2),
-                "prefill_tps": round(prefill_tps, 2),
-                "session_id": session_id,
-                "priority": priority,
-            }
-        except Exception as exc:
-            t_end = time.perf_counter()
-            return {
-                "ok": False,
-                "status": http_status,
-                "cancelled": False,
-                "error": repr(exc),
-                "content": "".join(content_parts),
-                "reasoning": "".join(reasoning_parts),
-                "finish_reason": finish_reason,
-                "usage": usage,
-                "ttft_s": round(t_first_token - t_start, 6) if t_first_token else None,
-                "total_s": round(t_end - t_start, 6),
-                "decode_tps": None,
-                "prefill_tps": None,
-                "overall_tps": None,
-                "session_id": session_id,
-                "priority": priority,
-            }
-        finally:
-            conn.close()
+LumenfoldClient = QaHttpClient
 
 
 def extract_python_code(raw_text: str) -> str:
@@ -1348,16 +854,18 @@ def _extract_ttft_list(results: list[dict[str, Any]]) -> list[float]:
 
 
 def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict[str, Any]:
-    """Scenario 2: Multi-tenant 24-employee heterogeneous pool + live Control Plane orchestration."""
+    """Scenario 2: Multi-tenant heterogeneous pool + live Control Plane orchestration."""
     all_sids = (
         [f"vip-{i}" for i in range(4)]
         + [f"coder-{i}" for i in range(8)]
         + [f"batch-{i}" for i in range(10)]
-        + ["analyst-0", "analyst-1", "cold-control"]
+        + ["analyst-0", "analyst-1", "cold-control", "coder0-cold-control"]
     )
     for sid in all_sids:
         client.evict_session(sid, force=True)
+    client.clear_prefix_cache_strict("all")
 
+    baseline_sessions_s2 = {s.get("session_id") for s in client.get_sessions()}
     tel_start = client.get_telemetry()
     max_num_seqs = max(int(tel_start.get("max_num_seqs") or 32), 1)
     kv_cap = int(tel_start.get("kv_capacity_tokens") or 0)
@@ -1410,7 +918,7 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
         max_overshoot=3000,
     )
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=96)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(320, max_num_seqs * 2 + 64))
     background_filler_futures: list[concurrent.futures.Future[dict[str, Any]]] = []
     bg_queued_futures: list[concurrent.futures.Future[dict[str, Any]]] = []
     batch_futures: dict[str, concurrent.futures.Future[dict[str, Any]]] = {}
@@ -1785,7 +1293,7 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
             enable_thinking=False,
         )
 
-        # Also test DDR5 -> VRAM thaw + Turn 2 on coder-0.
+        # Also test DDR5 -> VRAM thaw + Turn 2 on coder-0 vs identical-size cold control.
         coder0_thaw_res = client.thaw_session("coder-0", target="vram")
         coder0_turn1_prompt = (
             f"{shared_4k['text']}\n\n"
@@ -1804,9 +1312,24 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
             temperature=0.0,
             enable_thinking=False,
         )
+        coder0_cold_res = client.stream_chat(
+            model=model,
+            messages=[
+                {"role": "user", "content": "[CODER0-COLD-CONTROL]\n" + coder0_turn1_prompt},
+                {"role": "assistant", "content": coder_results["coder-0"].get("content", "")},
+                {"role": "user", "content": "Give the single top risk from your review in 1 sentence."},
+            ],
+            priority=50,
+            session_id="coder0-cold-control",
+            max_tokens=64,
+            temperature=0.0,
+            enable_thinking=False,
+        )
 
-        # 2.6 Clean up all remaining sessions & check final telemetry
+        # 2.6 Clean up all remaining sessions, clear prefix cache & verify strict zero drift
         evict_cleanup = {sid: client.evict_session(sid, force=True).get("status") for sid in all_sids}
+        time.sleep(0.15)
+        clear_final_res = client.clear_prefix_cache_strict("all")
         tel_final = client.get_telemetry()
         sessions_final = client.get_sessions()
 
@@ -1822,7 +1345,35 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
         )
         warm_ttft = warm_turn2_res.get("ttft_s")
         cold_ttft = cold_control_res.get("ttft_s")
-        ttft_speedup = (round(cold_ttft / warm_ttft, 2) if (warm_ttft and cold_ttft and warm_ttft > 0) else None)
+        thaw_d2h_ms = round(float(thaw_host_res.get("elapsed_s") or 0.0) * 1000.0, 2)
+        thaw_h2v_ms = round(float(thaw_vram_res.get("elapsed_s") or 0.0) * 1000.0, 2)
+        thaw_total_ms = round(thaw_d2h_ms + thaw_h2v_ms, 2)
+        warm_ttft_ms = round(float(warm_ttft) * 1000.0, 2) if warm_ttft is not None else None
+        cold_ttft_ms = round(float(cold_ttft) * 1000.0, 2) if cold_ttft is not None else None
+        pure_ttft_speedup = (
+            round(cold_ttft_ms / warm_ttft_ms, 2)
+            if (warm_ttft_ms and cold_ttft_ms and warm_ttft_ms > 0)
+            else None
+        )
+        e2e_from_host_ms = round(thaw_h2v_ms + warm_ttft_ms, 2) if warm_ttft_ms is not None else None
+        e2e_from_disk_ms = round(thaw_total_ms + warm_ttft_ms, 2) if warm_ttft_ms is not None else None
+        e2e_net_speedup_from_host = (
+            round(cold_ttft_ms / e2e_from_host_ms, 2)
+            if (e2e_from_host_ms and cold_ttft_ms and e2e_from_host_ms > 0)
+            else None
+        )
+        e2e_net_speedup_from_disk = (
+            round(cold_ttft_ms / e2e_from_disk_ms, 2)
+            if (e2e_from_disk_ms and cold_ttft_ms and e2e_from_disk_ms > 0)
+            else None
+        )
+
+        c0_thaw_ms = round(float(coder0_thaw_res.get("elapsed_s") or 0.0) * 1000.0, 2)
+        c0_warm_ms = round(float(coder0_turn2_res["ttft_s"]) * 1000.0, 2) if coder0_turn2_res.get("ttft_s") is not None else None
+        c0_cold_ms = round(float(coder0_cold_res["ttft_s"]) * 1000.0, 2) if coder0_cold_res.get("ttft_s") is not None else None
+        c0_e2e_ms = round(c0_thaw_ms + c0_warm_ms, 2) if c0_warm_ms is not None else None
+        c0_pure_speedup = round(c0_cold_ms / c0_warm_ms, 2) if (c0_cold_ms and c0_warm_ms and c0_warm_ms > 0) else None
+        c0_net_speedup = round(c0_cold_ms / c0_e2e_ms, 2) if (c0_cold_ms and c0_e2e_ms and c0_e2e_ms > 0) else None
 
         kv_reclaimed_analysts = (
             int(tel_analysts_resident.get("kv_used_tokens") or 0)
@@ -1832,6 +1383,7 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
             int(tel_before_park.get("kv_used_tokens") or 0)
             - int(tel_after_park.get("kv_used_tokens") or 0)
         )
+        kv_delta_final = int(tel_final.get("kv_used_tokens") or 0) - int(tel_start.get("kv_used_tokens") or 0)
 
         ref_batch_ttfts = bg_queued_ttfts or overflow_admitted_ttfts
         checks = {
@@ -1870,8 +1422,15 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
                 and (thaw_vram_res.get("json") or {}).get("state") == "retained_vram"
             ),
             "warm_turn2_ok": bool(warm_turn2_res.get("ok")),
-            "coder0_thaw_turn2_ok": bool(coder0_thaw_res.get("status") == 200 and coder0_turn2_res.get("ok")),
-            "final_clean_zero_sessions": len(sessions_final) == 0 and int(tel_final.get("active_lanes") or 0) == 0,
+            "coder0_thaw_turn2_ok": bool(coder0_thaw_res.get("status") == 200 and coder0_turn2_res.get("ok") and coder0_cold_res.get("ok")),
+            "final_clean_zero_sessions": (
+                len([s for s in sessions_final if s.get("session_id") not in baseline_sessions_s2]) == 0
+                and int(tel_final.get("active_lanes") or 0) == 0
+                and kv_delta_final == 0
+                and (int(tel_final.get("kv_used_tokens") or 0) == 0 if not baseline_sessions_s2 else True)
+                and int(tel_final.get("host_used_bytes") or 0) == int(tel_start.get("host_used_bytes") or 0)
+                and int(tel_final.get("disk_used_bytes") or 0) == int(tel_start.get("disk_used_bytes") or 0)
+            ),
         }
 
         return {
@@ -1983,15 +1542,17 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
             },
             "step_2_5_thaw_and_turn2_reuse": {
                 "thaw_disk_to_host": thaw_host_res,
-                "thaw_disk_to_host_ms": round(float(thaw_host_res.get("elapsed_s") or 0) * 1000.0, 2),
+                "thaw_disk_to_host_ms": thaw_d2h_ms,
                 "telemetry_after_thaw_host": tel_after_thaw_host,
                 "thaw_host_to_vram": thaw_vram_res,
-                "thaw_host_to_vram_ms": round(float(thaw_vram_res.get("elapsed_s") or 0) * 1000.0, 2),
+                "thaw_host_to_vram_ms": thaw_h2v_ms,
+                "thaw_total_ms": thaw_total_ms,
                 "telemetry_after_thaw_vram": tel_after_thaw_vram,
                 "batch8_warm_turn2": {
                     "prompt_tokens": warm_turn2_res.get("prompt_tokens"),
                     "cached_tokens": warm_turn2_res.get("cached_tokens"),
                     "ttft_s": warm_ttft,
+                    "ttft_ms": warm_ttft_ms,
                     "decode_tps": warm_turn2_res.get("decode_tps"),
                     "answer_preview": warm_turn2_res.get("content", "")[:300],
                 },
@@ -1999,11 +1560,23 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
                     "prompt_tokens": cold_control_res.get("prompt_tokens"),
                     "cached_tokens": cold_control_res.get("cached_tokens"),
                     "ttft_s": cold_ttft,
+                    "ttft_ms": cold_ttft_ms,
                     "decode_tps": cold_control_res.get("decode_tps"),
                     "answer_preview": cold_control_res.get("content", "")[:300],
                 },
-                "ttft_speedup_cold_over_warm": ttft_speedup,
+                "pure_ttft_speedup": pure_ttft_speedup,
+                "ttft_speedup_cold_over_warm": pure_ttft_speedup,
+                "e2e_from_host_ms": e2e_from_host_ms,
+                "e2e_net_speedup_from_host": e2e_net_speedup_from_host,
+                "e2e_from_disk_ms": e2e_from_disk_ms,
+                "e2e_net_speedup_from_disk": e2e_net_speedup_from_disk,
                 "coder0_thaw_status": coder0_thaw_res.get("status"),
+                "coder0_thaw_host_to_vram_ms": c0_thaw_ms,
+                "coder0_warm_ttft_ms": c0_warm_ms,
+                "coder0_cold_ttft_ms": c0_cold_ms,
+                "coder0_e2e_from_host_ms": c0_e2e_ms,
+                "coder0_pure_ttft_speedup": c0_pure_speedup,
+                "coder0_e2e_net_speedup_from_host": c0_net_speedup,
                 "coder0_turn2": {
                     "prompt_tokens": coder0_turn2_res.get("prompt_tokens"),
                     "cached_tokens": coder0_turn2_res.get("cached_tokens"),
@@ -2013,6 +1586,8 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
             },
             "step_2_6_final_cleanup": {
                 "evict_statuses": evict_cleanup,
+                "clear_prefix_cache": clear_final_res,
+                "kv_delta": kv_delta_final,
                 "telemetry_final": tel_final,
                 "sessions_final": sessions_final,
             },
@@ -2028,9 +1603,203 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
                 pass
 
 
+def run_scenario_park_thaw(
+    client: LumenfoldClient,
+    model: str,
+    repo_root: Path,
+    *,
+    repeat: int = 3,
+    target_tokens: int = 8400,
+) -> dict[str, Any]:
+    """3-round median measurement of park/thaw reporting pure TTFT speedup and E2E net speedup separately."""
+    files = collect_serve_files(repo_root)
+    rounds: list[dict[str, Any]] = []
+    nonce = int(time.time())
+
+    for rep in range(repeat):
+        tag = f"ptbench-{nonce}-r{rep}"
+        sids = [f"{tag}-cold", f"{tag}-host", f"{tag}-disk"]
+        for sid in sids:
+            client.evict_session(sid, force=True)
+        client.clear_prefix_cache_strict("all")
+
+        bundle = build_tokenized_bundle(
+            client,
+            model,
+            files,
+            target_tokens=target_tokens,
+            required_count=3,
+            header_tag=f"[PARK_THAW_BENCH_ROUND_{rep}_{nonce}]",
+            sample_question="List 3 invariants in <= 60 words.",
+            max_overshoot=1000,
+        )
+        turn1_msg = f"{bundle['text']}\n\nList 3 invariants in the code above concisely."
+        follow_q = "Which single invariant most directly prevents memory corruption? Answer in 1 sentence."
+
+        # 1) Cold control
+        cold_t1 = client.stream_chat(
+            model,
+            [{"role": "user", "content": f"[COLD-{rep}-{nonce}]\n" + turn1_msg}],
+            session_id=f"{tag}-cold",
+            max_tokens=64,
+            temperature=0.0,
+            enable_thinking=False,
+        )
+        cold_ttft_ms = round(float(cold_t1["ttft_s"]) * 1000.0, 2) if cold_t1.get("ttft_s") is not None else 0.0
+        client.evict_session(f"{tag}-cold", force=True)
+
+        # 2) Host tier: Turn 1 -> park(host) -> thaw(vram) -> Turn 2
+        h_t1 = client.stream_chat(
+            model,
+            [{"role": "user", "content": f"[HOST-{rep}-{nonce}]\n" + turn1_msg}],
+            session_id=f"{tag}-host",
+            max_tokens=64,
+            temperature=0.0,
+            enable_thinking=False,
+        )
+        h_park = client.park_session(f"{tag}-host", target="host", preempt=False)
+        h_thaw = client.thaw_session(f"{tag}-host", target="vram")
+        h_thaw_ms = round(float(h_thaw.get("elapsed_s") or 0.0) * 1000.0, 2)
+        h_t2 = client.stream_chat(
+            model,
+            [
+                {"role": "user", "content": f"[HOST-{rep}-{nonce}]\n" + turn1_msg},
+                {"role": "assistant", "content": h_t1.get("content", "")},
+                {"role": "user", "content": follow_q},
+            ],
+            session_id=f"{tag}-host",
+            max_tokens=64,
+            temperature=0.0,
+            enable_thinking=False,
+        )
+        h_warm_ttft_ms = round(float(h_t2["ttft_s"]) * 1000.0, 2) if h_t2.get("ttft_s") is not None else 0.0
+        h_e2e_ms = round(h_thaw_ms + h_warm_ttft_ms, 2)
+        client.evict_session(f"{tag}-host", force=True)
+
+        # 3) Disk tier: Turn 1 -> park(disk) -> thaw(host) -> thaw(vram) -> Turn 2
+        d_t1 = client.stream_chat(
+            model,
+            [{"role": "user", "content": f"[DISK-{rep}-{nonce}]\n" + turn1_msg}],
+            session_id=f"{tag}-disk",
+            max_tokens=64,
+            temperature=0.0,
+            enable_thinking=False,
+        )
+        d_park = client.park_session(f"{tag}-disk", target="disk", preempt=False)
+        d_thaw_host = client.thaw_session(f"{tag}-disk", target="host")
+        d_thaw_vram = client.thaw_session(f"{tag}-disk", target="vram")
+        d_d2h_ms = round(float(d_thaw_host.get("elapsed_s") or 0.0) * 1000.0, 2)
+        d_h2v_ms = round(float(d_thaw_vram.get("elapsed_s") or 0.0) * 1000.0, 2)
+        d_thaw_total_ms = round(d_d2h_ms + d_h2v_ms, 2)
+        d_t2 = client.stream_chat(
+            model,
+            [
+                {"role": "user", "content": f"[DISK-{rep}-{nonce}]\n" + turn1_msg},
+                {"role": "assistant", "content": d_t1.get("content", "")},
+                {"role": "user", "content": follow_q},
+            ],
+            session_id=f"{tag}-disk",
+            max_tokens=64,
+            temperature=0.0,
+            enable_thinking=False,
+        )
+        d_warm_ttft_ms = round(float(d_t2["ttft_s"]) * 1000.0, 2) if d_t2.get("ttft_s") is not None else 0.0
+        d_e2e_ms = round(d_thaw_total_ms + d_warm_ttft_ms, 2)
+        client.evict_session(f"{tag}-disk", force=True)
+        client.clear_prefix_cache_strict("all")
+
+        host_ok = bool(
+            cold_t1.get("ok")
+            and h_t1.get("ok")
+            and h_park.get("status") == 200
+            and h_thaw.get("status") == 200
+            and h_t2.get("ok")
+            and int(h_t2.get("cached_tokens") or 0) >= int(bundle["token_count"] * 0.8)
+            and h_warm_ttft_ms > 0
+        )
+        disk_ok = bool(
+            d_t1.get("ok")
+            and d_park.get("status") == 200
+            and d_thaw_host.get("status") == 200
+            and d_thaw_vram.get("status") == 200
+            and d_t2.get("ok")
+            and int(d_t2.get("cached_tokens") or 0) >= int(bundle["token_count"] * 0.8)
+            and d_warm_ttft_ms > 0
+        )
+        rounds.append(
+            {
+                "round": rep,
+                "prompt_tokens": cold_t1.get("prompt_tokens"),
+                "cold_ttft_ms": cold_ttft_ms,
+                "host_ok": host_ok,
+                "disk_ok": disk_ok,
+                "host": {
+                    "thaw_host_to_vram_ms": h_thaw_ms,
+                    "warm_ttft_ms": h_warm_ttft_ms,
+                    "e2e_net_ms": h_e2e_ms,
+                    "pure_ttft_speedup": round(cold_ttft_ms / h_warm_ttft_ms, 2) if h_warm_ttft_ms > 0 else None,
+                    "e2e_net_speedup": round(cold_ttft_ms / h_e2e_ms, 2) if h_e2e_ms > 0 else None,
+                    "cached_tokens": h_t2.get("cached_tokens"),
+                },
+                "disk": {
+                    "thaw_disk_to_host_ms": d_d2h_ms,
+                    "thaw_host_to_vram_ms": d_h2v_ms,
+                    "thaw_total_ms": d_thaw_total_ms,
+                    "warm_ttft_ms": d_warm_ttft_ms,
+                    "e2e_net_ms": d_e2e_ms,
+                    "pure_ttft_speedup": round(cold_ttft_ms / d_warm_ttft_ms, 2) if d_warm_ttft_ms > 0 else None,
+                    "e2e_net_speedup": round(cold_ttft_ms / d_e2e_ms, 2) if d_e2e_ms > 0 else None,
+                    "cached_tokens": d_t2.get("cached_tokens"),
+                },
+            }
+        )
+
+    med_cold = round(med([r["cold_ttft_ms"] for r in rounds]), 2)
+    med_h_thaw = round(med([r["host"]["thaw_host_to_vram_ms"] for r in rounds]), 2)
+    med_h_warm = round(med([r["host"]["warm_ttft_ms"] for r in rounds]), 2)
+    med_h_e2e = round(med([r["host"]["e2e_net_ms"] for r in rounds]), 2)
+    med_h_pure = round(med([r["host"]["pure_ttft_speedup"] for r in rounds if r["host"]["pure_ttft_speedup"]]), 2)
+    med_h_net = round(med([r["host"]["e2e_net_speedup"] for r in rounds if r["host"]["e2e_net_speedup"]]), 2)
+
+    med_d_d2h = round(med([r["disk"]["thaw_disk_to_host_ms"] for r in rounds]), 2)
+    med_d_h2v = round(med([r["disk"]["thaw_host_to_vram_ms"] for r in rounds]), 2)
+    med_d_thaw = round(med([r["disk"]["thaw_total_ms"] for r in rounds]), 2)
+    med_d_warm = round(med([r["disk"]["warm_ttft_ms"] for r in rounds]), 2)
+    med_d_e2e = round(med([r["disk"]["e2e_net_ms"] for r in rounds]), 2)
+    med_d_pure = round(med([r["disk"]["pure_ttft_speedup"] for r in rounds if r["disk"]["pure_ttft_speedup"]]), 2)
+    med_d_net = round(med([r["disk"]["e2e_net_speedup"] for r in rounds if r["disk"]["e2e_net_speedup"]]), 2)
+
+    ok = all(r["host_ok"] and r["disk_ok"] for r in rounds)
+    return {
+        "name": "park_thaw_3round_median",
+        "ok": ok,
+        "repeat": repeat,
+        "prompt_tokens_median": int(med([r["prompt_tokens"] for r in rounds if r.get("prompt_tokens")])),
+        "cold_ttft_ms_median": med_cold,
+        "host_tier_median": {
+            "thaw_host_to_vram_ms": med_h_thaw,
+            "warm_ttft_ms": med_h_warm,
+            "e2e_net_ms": med_h_e2e,
+            "pure_ttft_speedup": med_h_pure,
+            "e2e_net_speedup": med_h_net,
+        },
+        "disk_tier_median": {
+            "thaw_disk_to_host_ms": med_d_d2h,
+            "thaw_host_to_vram_ms": med_d_h2v,
+            "thaw_total_ms": med_d_thaw,
+            "warm_ttft_ms": med_d_warm,
+            "e2e_net_ms": med_d_e2e,
+            "pure_ttft_speedup": med_d_pure,
+            "e2e_net_speedup": med_d_net,
+        },
+        "rounds": rounds,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Lumenfold + Control Plane live dogfooding harness")
-    parser.add_argument("--base-url", default="http://127.0.0.1:5094", help="Lumenfold HTTP base URL")
+    parser.add_argument("--base-url", default="http://127.0.0.1:5094", help="Lumenfold inference base URL")
+    parser.add_argument("--control-base-url", default="", help="Optional dedicated control-plane URL (e.g. http://127.0.0.1:5095)")
     parser.add_argument("--api-key", default="", help="Optional Bearer API key")
     parser.add_argument("--model", default="", help="Model id (auto-detected from /v1/models if omitted)")
     parser.add_argument(
@@ -2038,19 +1807,24 @@ def main() -> int:
         default=str(Path(__file__).resolve().parent.parent),
         help="Path to lumenfold repo containing csrc/src/serve",
     )
+    parser.add_argument("--engine-bin", default="", help="Optional lumenfold-engine binary path for provenance")
+    parser.add_argument("--server-log", default="", help="Optional server log path for YaRN check")
     parser.add_argument("--output", default="/tmp/dogfood_report.json", help="Output JSON report path")
     parser.add_argument("--artifact-dir", default="/tmp/dogfood_artifacts", help="Directory for generated 1A script")
     parser.add_argument(
         "--scenario",
         default="all",
-        choices=["all", "1", "1a", "1b", "1c", "2"],
+        choices=["all", "1", "1a", "1b", "1c", "2", "park_thaw"],
         help="Scenario subset to execute",
     )
+    parser.add_argument("--repeat", type=int, default=3, help="Independent repeats for park_thaw (default: 3)")
     parser.add_argument("--request-timeout", type=float, default=300.0, help="HTTP socket timeout in seconds")
+    parser.add_argument("--allow-yarn", action="store_true", help="Do not fail if YaRN scaling is active")
     parser.add_argument(
         "--fail-on-check-failure",
-        action="store_true",
-        help="Exit non-zero if any scenario check fails",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Exit non-zero if any scenario check fails (default: True)",
     )
     args = parser.parse_args()
 
@@ -2060,7 +1834,12 @@ def main() -> int:
     output_path = Path(args.output).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    client = LumenfoldClient(args.base_url, api_key=args.api_key, timeout_s=args.request_timeout)
+    client = LumenfoldClient(
+        args.base_url,
+        control_base_url=args.control_base_url,
+        api_key=args.api_key,
+        timeout_s=args.request_timeout,
+    )
     models_res = client.get_models()
     if models_res["status"] != 200 or not isinstance(models_res.get("json"), dict):
         print(f"[ERROR] Cannot reach {args.base_url}/v1/models: {models_res}", file=sys.stderr)
@@ -2074,12 +1853,21 @@ def main() -> int:
             return 2
         model_id = str(data[0]["id"])
 
-    tel_initial = client.get_telemetry()
+    provenance = collect_provenance(
+        client,
+        model_id,
+        repo_root,
+        engine_bin=args.engine_bin,
+        server_log=args.server_log,
+    )
+    tel_initial = provenance.get("telemetry_initial") or client.get_telemetry()
     report: dict[str, Any] = {
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "base_url": args.base_url,
+        "base_url": client.base_url,
+        "control_base_url": client.control_base_url,
         "model": model_id,
         "repo_root": str(repo_root),
+        "provenance": provenance,
         "telemetry_initial": tel_initial,
         "scenarios": {},
     }
@@ -2094,11 +1882,13 @@ def main() -> int:
         runners.append(("1c", lambda: run_scenario_1c(client, model_id)))
     if want in ("all", "2"):
         runners.append(("2", lambda: run_scenario_2(client, model_id, repo_root)))
+    if want in ("all", "park_thaw"):
+        runners.append(("park_thaw", lambda: run_scenario_park_thaw(client, model_id, repo_root, repeat=args.repeat)))
 
     t_suite = time.perf_counter()
     fatal_error = False
     for key, fn in runners:
-        print(f"=== Running scenario {key} against {args.base_url} (model={model_id}) ===", flush=True)
+        print(f"=== Running scenario {key} against {client.base_url} (ctrl={client.control_base_url}, model={model_id}) ===", flush=True)
         t0 = time.perf_counter()
         try:
             res = fn()
@@ -2118,12 +1908,19 @@ def main() -> int:
 
     report["total_elapsed_s"] = round(time.perf_counter() - t_suite, 3)
     report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    report["all_scenarios_ok"] = (not fatal_error) and all(
-        bool(v.get("ok")) for v in report["scenarios"].values()
+    report["gpu_after"] = query_nvidia_smi()
+    report["telemetry_final"] = client.get_telemetry()
+    yarn_ok = True if args.allow_yarn else bool(provenance["actual_rope_scaling"]["yarn_off_verified"])
+    report["yarn_off_verified"] = yarn_ok
+    report["all_scenarios_ok"] = (
+        (not fatal_error)
+        and yarn_ok
+        and bool(report["scenarios"])
+        and all(bool(v.get("ok")) for v in report["scenarios"].values())
     )
 
     output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"\nReport written to: {output_path} (all_scenarios_ok={report['all_scenarios_ok']})")
+    print(f"\nReport written to: {output_path} (all_scenarios_ok={report['all_scenarios_ok']}, yarn_ok={yarn_ok})")
     for sk, sv in report["scenarios"].items():
         print(f"  [{sk}] ok={sv.get('ok')} elapsed={sv.get('elapsed_s')}s")
         if sk == "1a":
@@ -2149,7 +1946,19 @@ def main() -> int:
                 f"bg_med_ttft={(s21.get('bg_queued_ttft_summary_s') or {}).get('median')}s "
                 f"warm_turn2_ttft={(s25.get('batch8_warm_turn2') or {}).get('ttft_s')}s "
                 f"cold_ttft={(s25.get('cold_control') or {}).get('ttft_s')}s "
-                f"speedup={s25.get('ttft_speedup_cold_over_warm')}x"
+                f"pure_ttft_speedup={s25.get('pure_ttft_speedup')}x "
+                f"e2e_net_host={s25.get('e2e_net_speedup_from_host')}x "
+                f"e2e_net_disk={s25.get('e2e_net_speedup_from_disk')}x"
+            )
+        elif sk == "park_thaw":
+            hm = sv.get("host_tier_median") or {}
+            dm = sv.get("disk_tier_median") or {}
+            print(
+                f"       cold={sv.get('cold_ttft_ms_median')}ms | "
+                f"host(thaw={hm.get('thaw_host_to_vram_ms')}ms, warm={hm.get('warm_ttft_ms')}ms, "
+                f"pure={hm.get('pure_ttft_speedup')}x, net={hm.get('e2e_net_speedup')}x) | "
+                f"disk(thaw={dm.get('thaw_total_ms')}ms, warm={dm.get('warm_ttft_ms')}ms, "
+                f"pure={dm.get('pure_ttft_speedup')}x, net={dm.get('e2e_net_speedup')}x)"
             )
 
     if fatal_error:
