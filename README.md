@@ -15,7 +15,7 @@ The biggest bottleneck in local LLM serving is rarely raw GPU FLOPS — it is **
 
 **Lumenfold is built on two simple engineering principles:**
 
-1. **One Unified Zero-Floor Elastic Pool (No Hard-Coded Concurrency Cap, No Mode Split)**: Never slice VRAM statically per lane, never lock VRAM for idle concurrency slots, and never choose between concurrency and 1M context. Using slot-major and row-major CUDA VMM (`ElasticSlotPool`, `floor_slots=0`) across `LinearAttentionStatePool` + packed `NgramPleStatePool`, `qsa_tail_pool_`, `gdn_replay_pool_`, `round_prefix_pool_`, `workspace_prefix_pool_`, draft commit pools, and checkpoint stores — paired with lazy runtime `batch >= 2` CUDA Graph capture — **a single unified `--vision --offload-vision --max-num-seqs auto` server retains full native `1,048,576` (1M) pure-VRAM NVFP4 context (`1,368,064`-token shared KV pool, `YaRN=OFF`)** while scaling seamlessly without restart from 1-lane 1M up to `64+` concurrent lanes (peak aggregate throughput **`9,272.6 tok/s` at `C=32`**). Idle free VRAM differs by only **`8.0 MiB`** across `--max-num-seqs 1`, `32`, and `auto` (`128` virtual slots, `mapped_slot_vram_bytes = 0.0 MiB`).
+1. **One Unified Zero-Floor Elastic Pool (No Hard-Coded Concurrency Cap, No Mode Split)**: Never slice VRAM statically per lane, never lock VRAM for idle concurrency slots, and never choose between concurrency and 1M context. Using slot-major and row-major CUDA VMM (`ElasticSlotPool`, `floor_slots=0`) across `LinearAttentionStatePool` + packed `NgramPleStatePool`, `qsa_tail_pool_`, `gdn_replay_pool_`, `round_prefix_pool_`, `workspace_prefix_pool_`, draft commit pools, and checkpoint stores — paired with lazy runtime `batch >= 2` CUDA Graph capture — **a single unified `--vision --offload-vision --max-num-seqs auto` server retains full native `1,048,576` (1M) pure-VRAM NVFP4 context (`1,343,488`-token shared KV pool, `YaRN=OFF`)** while scaling seamlessly without restart from 1-lane 1M up to `64+` concurrent lanes (peak aggregate throughput **`9,884.4 tok/s` at `C=32`**). Idle free VRAM differs by only **`8.0 MiB`** across `--max-num-seqs 1`, `32`, and `auto` (`128` virtual slots, `mapped_slot_vram_bytes = 0.0 MiB`).
 2. **The Bitter Lesson — Mechanisms & Truth Inside, Strategy Outside**: Lumenfold contains **zero hidden self-orchestration heuristics** and **zero implicit eviction of named sessions**. Named `session_id` states in `retained_vram` are never silently evicted by LRU heuristics; when VRAM or slots are full, incoming requests wait in strict `(priority DESC, arrival_seq ASC)` order and `thaw` returns `409 Conflict`. The engine squeezes maximum SM120 throughput out of RTX 5090 and exposes exact physical telemetry plus deterministic control primitives (`park`/`thaw`/`DELETE`, `POST /v1/control/prefix-cache/clear`, and deterministic in-batch VIP QoS isolation `/v1/control/qos`) over HTTP on a physically isolated control port (`--control-port 5095`) — leaving **100% of orchestration policy to humans or Cloud SOTA orchestrators**.
 
 ![Lumenfold Architecture: Turning One RTX 5090 into a Controlled Elastic Inference OS](docs/assets/distributed-worker-pool.svg)
@@ -24,7 +24,7 @@ The biggest bottleneck in local LLM serving is rarely raw GPU FLOPS — it is **
 
 ---
 
-## Measured RTX 5090 Performance Profile (Single Commit `f2ef0c1`)
+## Measured RTX 5090 Performance Profile (Single Commit `b652922`)
 
 All figures below were measured live from **a single unified `--max-num-seqs auto --vision --offload-vision` process** on a **single NVIDIA GeForce RTX 5090** (`sm_120a`, WSL2 Ubuntu 24.04, CUDA `13.0+`, Ryzen 9 9950X, 96 GB DDR5, Samsung 9100 PRO 4 TB NVMe) running **`RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2`** (3-run medians, default `LUMENFOLD_QWEN4_DENSE_W4=1`, unique prompt nonces ensuring `cached_tokens = 0` on all uncached benchmarks):
 
@@ -34,58 +34,58 @@ All figures below were measured live from **a single unified `--max-num-seqs aut
 
 | Workload | Measured Speed | Key Metric | Notes |
 |---|---:|---:|---|
-| **Unspeculated `raw-k0` (`DENSE_W4=1` default)** | **`317.8 tok/s`** | `3.15 ms/tok` | Default dense trunk W4FP4 baseline |
-| **Prose (`prose`, DFlash2 dynamic window)** | **`397.0 tok/s`** | `TTFT 128.2 ms` (`rep=0.001`) | `SoloDraftPolicy` narrows verify window automatically |
-| **Dialogue (`conv`, DFlash2 dynamic window)** | **`482.4 tok/s`** | `TTFT 121.6 ms` (`rep=0.000`) | Dynamic multi-turn speculative decode |
-| **Structured / Code (`struct`, DFlash2)** | **`963.6 tok/s`** | `TTFT 1121.3 ms` (`rep=0.000`) | Zero-sync fused CUDA Graph lock-on |
-| **Strict `T=0.0` Unbounded JSON Schema (`grammar`)** | **`311.0 tok/s`** | **`schema=3/3` (`rep=0.000`)** | Precision-exact `hc-fused` norm; shortlist bit-identical to full-head |
-| **Vision End-to-End (`vision`)** | **Verified `PASS` (`3/3`)** | **`TTFT 1474.0 ms`**, `381.9 tok/s` describe | Always-on vision tower (`--vision --offload-vision`) |
+| **Unspeculated `raw-k0` (`DENSE_W4=1` default)** | **`314.2 tok/s`** | `3.18 ms/tok` | Default dense trunk W4FP4 baseline |
+| **Prose (`prose`, DFlash2 dynamic window)** | **`385.3 tok/s`** | `TTFT 24.8 ms` (`rep=0.000`) | `SoloDraftPolicy` narrows verify window automatically |
+| **Dialogue (`conv`, DFlash2 dynamic window)** | **`439.8 tok/s`** | `TTFT 25.9 ms` (`rep=0.017`) | Dynamic multi-turn speculative decode |
+| **Structured / Code (`struct`, DFlash2)** | **`961.3 tok/s`** | `TTFT 27.3 ms` (`rep=0.000`) | Zero-sync fused CUDA Graph lock-on |
+| **Strict `T=0.0` Unbounded JSON Schema (`grammar`)** | **`299.0 tok/s`** | **`schema=3/3` (`rep=0.000`)** | Precision-exact `hc-fused` norm; shortlist bit-identical to full-head |
+| **Vision End-to-End (`vision`)** | **Verified `PASS` (`3/3`)** | **`TTFT 358.6 ms`**, `379.0 tok/s` describe | Always-on vision tower (`--vision --offload-vision`) |
 
 ### 2. No-Restart Elastic Concurrency Scaling (Same `--max-num-seqs auto` Process, `struct`, `cache=0`)
 
-Idle free VRAM comparison across `--max-num-seqs 1` (`8,489 MiB` free), `32` (`8,487 MiB` free), and `auto` (`8,481 MiB` free): max delta **`8.0 MiB`** (`mapped_slot_vram_bytes = 0.0 MiB` at idle).
+Idle free VRAM comparison across `--max-num-seqs 1` (`8,501 MiB` free), `32` (`8,499 MiB` free), and `auto` (`8,493 MiB` free): max delta **`8.0 MiB`** (`mapped_slot_vram_bytes = 0.0 MiB` at idle).
 
 | Concurrency | Steady Overlap Decode | E2E Output (incl. prefill) | Execution Profile |
 |---|---:|---:|---|
-| **`C = 1`** | **`1,003.6 tok/s`** | **`789.8 tok/s`** | Pure-GPU unconstrained DFlash2 CUDA Graph + Elastic VMM (`8,437 MiB` free, `1003.5 tok/s`/lane) |
-| **`C = 4`** | **`2,322.7 tok/s`** | **`1,987.6 tok/s`** | Pure-GPU unconstrained DFlash2 CUDA Graph + Elastic VMM (`8,061 MiB` free, `576.1 tok/s`/lane) |
-| **`C = 8`** | **`4,245.9 tok/s`** | **`3,626.1 tok/s`** | Pure-GPU unconstrained DFlash2 CUDA Graph + Elastic VMM (`7,735 MiB` free, `525.0 tok/s`/lane) |
-| **`C = 16`** | **`6,709.7 tok/s`** | **`5,866.7 tok/s`** | Pure-GPU unconstrained DFlash2 CUDA Graph + Elastic VMM (`7,055 MiB` free, `415.5 tok/s`/lane) |
-| **`C = 32`** | **`9,272.6 tok/s`** | **`8,191.1 tok/s`** | Peak aggregate throughput on same `auto` process (`5,621 MiB` free, `286.9 tok/s`/lane) |
-| **`C = 64`** | **`3,296.1 tok/s`** | **`3,196.7 tok/s`** | Same `--max-num-seqs auto` process, zero restart (`3,293 MiB` free, `51.4 tok/s`/lane) |
+| **`C = 1`** | **`1,013.4 tok/s`** | **`1,006.7 tok/s`** | Pure-GPU unconstrained DFlash2 CUDA Graph + Elastic VMM (Elastic VMM) |
+| **`C = 4`** | **`2,315.7 tok/s`** | **`2,280.5 tok/s`** | Pure-GPU unconstrained DFlash2 CUDA Graph + Elastic VMM (Elastic VMM) |
+| **`C = 8`** | **`4,209.4 tok/s`** | **`4,148.1 tok/s`** | Pure-GPU unconstrained DFlash2 CUDA Graph + Elastic VMM (Elastic VMM) |
+| **`C = 16`** | **`7,045.5 tok/s`** | **`6,883.7 tok/s`** | Pure-GPU unconstrained DFlash2 CUDA Graph + Elastic VMM (Elastic VMM) |
+| **`C = 32`** | **`9,884.4 tok/s`** | **`9,407.1 tok/s`** | Peak aggregate throughput on same `auto` process (Elastic VMM) |
+| **`C = 64`** | **`3,285.9 tok/s`** | **`3,242.2 tok/s`** | Same `--max-num-seqs auto` process, zero restart (Elastic VMM) |
 
 ### 3. Native Pure-VRAM Long Context (Same Unified Process, `cache=0`, `YaRN=OFF`, Zero CPU Offload)
 
 | Context Depth | Cold Prefill Speed | Deep-Context Decode (`DeepTG`) | Free VRAM & Notes |
 |---|---:|---:|---|
-| **`16K`** | **`9,754 tok/s`** | **`362.4 tok/s`** | `YaRN=OFF`, pure VRAM resident (`7,000 MiB` free) |
-| **`131K`** | **`20,020 tok/s`** | **`322.5 tok/s`** | `YaRN=OFF`, pure VRAM resident (`6,434 MiB` free) |
-| **`500K`** | **`19,118 tok/s`** | **`291.2 tok/s`** | `YaRN=OFF`, pure VRAM resident (`4,424 MiB` free) |
-| **`1M (1,048,576)`** | **`14,858 tok/s`** | **`262.4 tok/s`** | Same unified `auto` + vision process (`YaRN=OFF`); **`1,194 MiB` free** (> `512 MiB` floor) |
+| **`16K`** | **`28,299 tok/s`** | **`323.8 tok/s`** | `YaRN=OFF`, pure VRAM resident (`5,458 MiB` free) |
+| **`131K`** | **`26,340 tok/s`** | **`335.8 tok/s`** | `YaRN=OFF`, pure VRAM resident (`5,430 MiB` free) |
+| **`500K`** | **`21,714 tok/s`** | **`268.2 tok/s`** | `YaRN=OFF`, pure VRAM resident (`4,058 MiB` free) |
+| **`1M (1,048,576)`** | **`15,730 tok/s`** | **`279.9 tok/s`** | Same unified `auto` + vision process (`YaRN=OFF`); **`1,274 MiB` free** (> `512 MiB` floor) |
 
 ### 4. Shared Prefix Cache & Tier Restore (`host=16 GiB, disk=16 GiB`)
-- **2-Hit Hot Prefix Reuse (`bench/benchmark.py --suite prefix`)**: cold TTFT **`745.8 ms`** → hot TTFT **`108.1 ms`** (**`6.91×` TTFT speedup**).
-- **Production 8-coder & 107K repo prefix reuse (`bench/dogfood_suite.py`)**: 8 concurrent coders sharing a 4K repo prefix achieved **`86.6%` cache hit** (Coders 1–7 reused `4,096 / 4,137` tokens; Coder 0 cold); 107K Turn 2/3 cached **`106,989` / `107,569` tokens** (TTFT `137.2 / 145.6 ms`).
+- **2-Hit Hot Prefix Reuse (`bench/benchmark.py --suite prefix`)**: cold TTFT **`577.1 ms`** → hot TTFT **`25.7 ms`** (**`22.49×` TTFT speedup**).
+- **Production 8-coder & 107K repo prefix reuse (`bench/dogfood_suite.py`)**: 8 concurrent coders sharing a 4K repo prefix achieved **`86.6%` cache hit** (Coders 1–7 reused `4,096 / 4,137` tokens; Coder 0 cold); 107K Turn 2/3 cached **`107,058` / `107,634` tokens** (TTFT `56.1 / 65.3 ms`).
 
 ---
 
 ## Real-World Dogfooding, In-Batch VIP QoS & 200-Cycle Chaos Soak
 
-Two reproducible harnesses exercise Lumenfold from the same commit (`f2ef0c1`) as a live multi-tenant production server on one RTX 5090:
+Two reproducible harnesses exercise Lumenfold from the same commit (`b652922`) as a live multi-tenant production server on one RTX 5090:
 
 ![Live Production Dogfooding: 24-Tenant Mixed Workload + Explicit Control Plane on One 5090](docs/assets/multi-tenant-dogfood.svg)
 
-### Part A — Single-User + 24-Tenant Live Control Plane ([`bench/dogfood_suite.py`](bench/dogfood_suite.py), `114.7 s`, 5/5 scenarios OK, 17/17 Scenario-2 checks passed, peak `75.4 °C`)
-1. **LSM-Tree Storage Engine Artifact (`11.46 s`, 1A)**: Prompted `Qwen4-35B-A3B-NVFP4` to write a complete Python LSM-Tree storage engine (MemTable, WAL crash recovery, SSTable compaction, range scan, and 500+ differential fuzz tests). Measured **TTFT `1276.7 ms`**, decode **`694.09 tok/s`**, generating **664 lines (`22.7 KB` / `6,021` tokens)** — executed cleanly live with `python3` (**`exit=0`, `syntax_ok=True`, `1.45 s`**).
-2. **107K Real C++ Codebase Comprehension (1B)**: Fed **5 core Lumenfold C++ source files (`106,829` tokens)** into one session: Turn 1 cold prefill **TTFT `5.715 s` (`18,694 tok/s`)**, decode **`604.9 tok/s`**; Turn 2 (`106,989` cached) **TTFT `137.2 ms`** at **`486.8 tok/s`**; Turn 3 (`107,569` cached) **TTFT `145.6 ms`** — **3/3 exact cross-file Q&A passed**.
-3. **5 Production JSON Schemas (1C)**: incident postmortem, SQL query AST, GPU benchmark matrix, invoice ledger, and Kubernetes canary rollout plan — **`5/5` passed in `7.51 s`** at **`489.0–623.9 tok/s`** with exact ledger arithmetic.
-4. **24 Heterogeneous Tenants + Live Control Plane**: 4 VIP engineers (`priority=100`), 8 coding agents sharing a 4K repo prefix (`priority=10`, **`86.6%` hit rate**), 10 background batch workers (`priority=-10`), and 2 heavy 48K-context analysts (`priority=50`): low-latency live priority boost (**`4.71 ms`**), exact **`499`** cancel, exact **`409`** conflict on un-preempted running park, `16/16` DDR5 park, **`167.8 ms`** preempt-park (`90.5 MiB`) to NVMe, **`15.3K tok/s`** dual-48K prefill followed by instant **`96,384`-token** `DELETE` reclaim, and verified **`138.26 ms`** NVMe thaw of `8,352` tokens (`133.1 MiB`: `57.64 ms` disk→RAM incl. xxHash64 + `14.71 ms` RAM→VRAM + `65.91 ms` TTFT vs `424.37 ms` cold — **`6.44×` TTFT / `3.07×` net speedup from disk, `5.26×` from host**) (isolated 3-round `park_thaw` median on 8,420 tokens: `70.5 ms` warm vs `1412.3 ms` cold = **`20.03×` TTFT** / `1159.9 ms` net = **`1.22×`**, host tier **`19.38×` TTFT / `1.30×` net**).
+### Part A — Single-User + 24-Tenant Live Control Plane ([`bench/dogfood_suite.py`](bench/dogfood_suite.py), `86.2 s`, 5/5 scenarios OK, 17/17 Scenario-2 checks passed, peak `75.4 °C`)
+1. **LSM-Tree Storage Engine Artifact (`10.29 s`, 1A)**: Prompted `Qwen4-35B-A3B-NVFP4` to write a complete Python LSM-Tree storage engine (MemTable, WAL crash recovery, SSTable compaction, range scan, and 500+ differential fuzz tests). Measured **TTFT `1296.0 ms`**, decode **`681.13 tok/s`**, generating **585 lines (`20.2 KB` / `5,398` tokens)** — executed cleanly live with `python3` (**`exit=0`, `syntax_ok=True`, `1.06 s`**).
+2. **107K Real C++ Codebase Comprehension (1B)**: Fed **5 core Lumenfold C++ source files (`106,931` tokens)** into one session: Turn 1 cold prefill **TTFT `4.132 s` (`25,881 tok/s`)**, decode **`568.4 tok/s`**; Turn 2 (`107,058` cached) **TTFT `56.1 ms`** at **`465.4 tok/s`**; Turn 3 (`107,634` cached) **TTFT `65.3 ms`** — **3/3 exact cross-file Q&A passed**.
+3. **5 Production JSON Schemas (1C)**: incident postmortem, SQL query AST, GPU benchmark matrix, invoice ledger, and Kubernetes canary rollout plan — **`5/5` passed in `2.04 s`** at **`491.1–673.0 tok/s`** with exact ledger arithmetic.
+4. **24 Heterogeneous Tenants + Live Control Plane**: 4 VIP engineers (`priority=100`), 8 coding agents sharing a 4K repo prefix (`priority=10`, **`86.6%` hit rate**), 10 background batch workers (`priority=-10`), and 2 heavy 48K-context analysts (`priority=50`): low-latency live priority boost (**`2.66 ms`**), exact **`499`** cancel, exact **`409`** conflict on un-preempted running park, `16/16` DDR5 park, **`63.6 ms`** preempt-park (`91.5 MiB`) to NVMe, **`16.7K tok/s`** dual-48K prefill followed by instant **`96,384`-token** `DELETE` reclaim, and verified **`96.15 ms`** NVMe thaw of `8,352` tokens (`133.1 MiB`: `56.57 ms` disk→RAM incl. xxHash64 + `8.33 ms` RAM→VRAM + `31.25 ms` TTFT vs `329.04 ms` cold — **`10.53×` TTFT / `3.42×` net speedup from disk, `8.31×` from host**) (isolated 3-round `park_thaw` median on 8,420 tokens: `20.1 ms` warm vs `315.6 ms` cold = **`15.55×` TTFT** / `93.8 ms` net = **`3.38×`**, host tier **`14.85×` TTFT / `9.36×` net**).
 
 ### Part B — Deterministic In-Batch VIP QoS + 200-Cycle Chaos Soak ([`bench/soak_suite.py`](bench/soak_suite.py))
-- **Full-lifecycle VIP SLA isolation (`POST /v1/control/qos`, `isolate_vip_batch: true`)**: Protects VIP requests across **decoding, prefilling, KV-stalled, and queued** states, splits pure-VIP rounds from pure-background rounds, enforces `>= 64`-token background prefill chunk caps (plus `defer_background_prefill` so background prefill chunks don't stall VIP ticks), orders multiple VIPs by `(priority DESC, arrival_seq ASC)`, and serves `/v1/control/*` on isolated `--control-port 5095` (**P99 `6.6 ms`**, `100.0%` 200 OK under 200 saturating inference connections).
-  - Under saturated background concurrency, VIP decode lifts from **`57.3 tok/s`** (OFF) to **`113.6 tok/s`** (`isolate_vip_batch` alone, `1.98×`), **`150.2 tok/s`** (`stride+cap`, `2.62×`), and **`306.4 tok/s`** (`isolate+defer+cap`, **`5.35×`**) with **`zero_starvation=True`**, and VIP prefill TTFT under heavy background prefill drops from **`105.0 ms`** to **`82.3 ms`**.
-- **Strict 200-cycle chaos soak (`10.59 s`)**: Calls `POST /v1/control/prefix-cache/clear` before baseline and after cleanup, continuously interleaves `park(host/disk)`, `preempt=true`, `thaw`, `DELETE`, live cancel/priority boosts, and named-session pressure checks; verifies strict **`kv_delta_tokens == 0`** (zero positive leak and zero negative drift), **`0` implicit named-session evictions**, **`0` drift violations**, and **`0` leftover sessions, `0` orphan NVMe files, and `0` `.tmp` partials**.
-- **CTest Verification (`f2ef0c1`)**: **`223` passed / `36` skipped / `9` failed** (total `268`; skipped breakdown: 36 hardware/optional-model fixture guards (multi-GPU, SM90, LoRA, Inkling/Qwen3.5/Gemma artifacts); non-engine failures (`engine_code_failures=0`): 8 tests requiring unshipped external parser/frontend fixtures; 1 WSL2 WDDM `cudaMallocAsync` 0-KiB OOM sticky-error quirk (`sinfer_sampled_logprob_oom_test`)). Verified core suites passing on this build include `sinfer_file_kv_store_test`, `sinfer_host_kv_tier_test`, `sinfer_bounded_expert_cache_test`, `sinfer_gqa_attention_test`, `sinfer_sigmoid_mul_test`, `sinfer_vision_attention_test`, `sinfer_control_plane_test`.
+- **Full-lifecycle VIP SLA isolation (`POST /v1/control/qos`, `isolate_vip_batch: true`)**: Protects VIP requests across **decoding, prefilling, KV-stalled, and queued** states, splits pure-VIP rounds from pure-background rounds, enforces `>= 64`-token background prefill chunk caps (plus `defer_background_prefill` so background prefill chunks don't stall VIP ticks), orders multiple VIPs by `(priority DESC, arrival_seq ASC)`, and serves `/v1/control/*` on isolated `--control-port 5095` (**P99 `8.7 ms`**, `100.0%` 200 OK under 200 saturating inference connections).
+  - Under saturated background concurrency, VIP decode lifts from **`60.8 tok/s`** (OFF) to **`124.9 tok/s`** (`isolate_vip_batch` alone, `2.05×`), **`158.5 tok/s`** (`stride+cap`, `2.61×`), and **`360.6 tok/s`** (`isolate+defer+cap`, **`5.93×`**) with **`zero_starvation=True`**, and VIP prefill TTFT under heavy background prefill drops from **`120.5 ms`** to **`79.8 ms`**.
+- **Strict 200-cycle chaos soak (`8.41 s`)**: Calls `POST /v1/control/prefix-cache/clear` before baseline and after cleanup, continuously interleaves `park(host/disk)`, `preempt=true`, `thaw`, `DELETE`, live cancel/priority boosts, and named-session pressure checks; verifies strict **`kv_delta_tokens == 0`** (zero positive leak and zero negative drift), **`0` implicit named-session evictions**, **`0` drift violations**, and **`0` leftover sessions, `0` orphan NVMe files, and `0` `.tmp` partials**.
+- **CTest Verification (`b652922`)**: **`223` passed / `36` skipped / `9` failed** (total `268`; skipped breakdown: 36 hardware/optional-model fixture guards (multi-GPU, SM90, LoRA, Inkling/Qwen3.5/Gemma artifacts); non-engine failures (`engine_code_failures=0`): 8 tests requiring unshipped external parser/frontend fixtures; 1 WSL2 WDDM `cudaMallocAsync` 0-KiB OOM sticky-error quirk (`sinfer_sampled_logprob_oom_test`)). Verified core suites passing on this build include `sinfer_control_plane_test`, `sinfer_file_kv_store_test`, `sinfer_host_kv_tier_test`, `sinfer_bounded_expert_cache_test`, `sinfer_gdn_input_proj_conv_record_test`, `sinfer_derived_plane_lifetime_test`, `sinfer_gqa_attention_test`, `sinfer_sigmoid_mul_test` (+1 more).
 
 ---
 
@@ -94,8 +94,8 @@ Two reproducible harnesses exercise Lumenfold from the same commit (`f2ef0c1`) a
 No hype, no hiding flaws. Here are the real physical constraints today:
 
 1. **Strict hardware & model scope**: Built specifically for **NVIDIA RTX 5090 (`sm_120a`) + CUDA 13.0+ + Linux / WSL2 + Qwen4 (`qwen4exp`)**. Older GPUs (`sm_80`/`sm_89`), CUDA 12.x (`ptxas` 12.8 caps `sm_120a` static SMEM at 48 KB), and native Windows builds are unsupported.
-2. **Windows `gaming` mode vs. pure-VRAM 1M capacity**: On shared Windows 11 + WSL2 desktops, switching the GPU to `gaming` mode lets Windows DWM and desktop apps claim 1–2+ GiB of VRAM. Because pure-VRAM `1,048,576` tokens leaves `1,194 MiB` free under dedicated `ai` mode, **pure-VRAM 1M requires `ai` mode**; in `gaming` mode, effective max KV capacity shrinks with remaining free VRAM and full 1M pure-VRAM will no longer fit.
-3. **DDR5 / NVMe are session-level cold `park`/`thaw` with a `~50+ MB` GDN state floor (not direct SSD attention)**: Active GPU kernels always compute directly over VRAM. DDR5 and NVMe persist paused sessions (`park`) and restore them back to VRAM (`thaw`) before resuming. Because Qwen4-35B-A3B has 30 GDN linear-recurrent layers, each serialized session carries a **`~50 MB` BF16 GDN + serialization alignment floor** (measured on NVMe: **`90.5 MiB`** at `1,191` tokens, **`133.1 MiB`** at `8,352` tokens). Since cold prefill reaches **`~20.0K tok/s`** (`~102 ms` compute for `2K` tokens), **short `<2K` idle sessions are better evicted (`DELETE`) and cold-recomputed; `park`/`thaw` delivers clear net wins from `≥8K` to `100K+`**.
+2. **Windows `gaming` mode vs. pure-VRAM 1M capacity**: On shared Windows 11 + WSL2 desktops, switching the GPU to `gaming` mode lets Windows DWM and desktop apps claim 1–2+ GiB of VRAM. Because pure-VRAM `1,048,576` tokens leaves `1,274 MiB` free under dedicated `ai` mode, **pure-VRAM 1M requires `ai` mode**; in `gaming` mode, effective max KV capacity shrinks with remaining free VRAM and full 1M pure-VRAM will no longer fit.
+3. **DDR5 / NVMe are session-level cold `park`/`thaw` with a `~50+ MB` GDN state floor (not direct SSD attention)**: Active GPU kernels always compute directly over VRAM. DDR5 and NVMe persist paused sessions (`park`) and restore them back to VRAM (`thaw`) before resuming. Because Qwen4-35B-A3B has 30 GDN linear-recurrent layers, each serialized session carries a **`~50 MB` BF16 GDN + serialization alignment floor** (measured on NVMe: **`91.5 MiB`** at `1,191` tokens, **`133.1 MiB`** at `8,352` tokens). Since cold prefill reaches **`~28.3K tok/s`** (`~72 ms` compute for `2K` tokens), **short `<2K` idle sessions are better evicted (`DELETE`) and cold-recomputed; `park`/`thaw` delivers clear net wins from `≥8K` to `100K+`**.
 4. **Accelerated chaos soak ≠ 72-hour wall-clock production uptime**: `bench/soak_suite.py` proves 200 cycles of high-density state-machine and NVMe hygiene, but does not replace multi-day real-time wall-clock uptime under irregular agent workloads.
 5. **WSL2 virtualization tax & host RAM sizing**: All numbers above were captured on WSL2 (WDDM adds small sync/submit overhead relative to bare-metal Linux). On 96 GB shared desktops, `--prefix-cache-host-gb` of **`8–16 GB`** keeps generous Windows host headroom.
 

@@ -1,6 +1,6 @@
 # Lumenfold Orchestration Control Plane
 
-Lumenfold exposes an OS-style orchestration control plane over HTTP (`/v1/control/*`, verified on commit `f2ef0c1`) paired with request-level `session_id` and `priority` controls on inference endpoints.
+Lumenfold exposes an OS-style orchestration control plane over HTTP (`/v1/control/*`, verified on commit `b652922`) paired with request-level `session_id` and `priority` controls on inference endpoints.
 
 ## Design Principle: Strict Separation of Mechanisms & Policy
 
@@ -35,7 +35,7 @@ stateDiagram-v2
 
 ## Authentication, Port Isolation & Security
 
-- **Dedicated Control Port (`--control-port 5095`)**: When configured (default `0` disabled), the engine spawns a physically isolated `httplib::Server` on `127.0.0.1:5095` with a dedicated 16-thread pool serving only `/v1/control/*` and `/health`. Read endpoints (`control_telemetry()`, `control_sessions()`, `control_requests()`, `control_qos()`) read lock-free/leaf-mutex cached snapshots (`queue_mutex_` + `control_snapshot_mutex_`) without pausing GPU execution (`execution_mutex_`), while synchronous control mutations (`park`, `thaw`, `DELETE`, `prefix-cache/clear`, `qos`) call `refresh_control_snapshots_locked()` before releasing `execution_mutex_` — ensuring strict read-after-write consistency and sub-10ms P99 latency (`P99 6.6 ms`) even under 200 concurrent saturating inference connections. The primary port also reserves `+32` dedicated threads for `/v1/control/*` and bypasses the generation admission semaphore.
+- **Dedicated Control Port (`--control-port 5095`)**: When configured (default `0` disabled), the engine spawns a physically isolated `httplib::Server` on `127.0.0.1:5095` with a dedicated 16-thread pool serving only `/v1/control/*` and `/health`. Read endpoints (`control_telemetry()`, `control_sessions()`, `control_requests()`, `control_qos()`) read lock-free/leaf-mutex cached snapshots (`queue_mutex_` + `control_snapshot_mutex_`) without pausing GPU execution (`execution_mutex_`), while synchronous control mutations (`park`, `thaw`, `DELETE`, `prefix-cache/clear`, `qos`) call `refresh_control_snapshots_locked()` before releasing `execution_mutex_` — ensuring strict read-after-write consistency and sub-10ms P99 latency (`P99 8.7 ms`) even under 200 concurrent saturating inference connections. The primary port also reserves `+32` dedicated threads for `/v1/control/*` and bypasses the generation admission semaphore.
 - **Station `loopbackOnly` Enforcement**: When deployed behind Station, `/v1/control` and `/v1/control/{path...}` strictly enforce **`loopbackOnly`** — any non-loopback LAN request receives **`403 Forbidden`** and is never forwarded with elevated upstream tokens. When `control_port` is configured in the engine YAML, Station routes `/v1/control/*` directly to `control_port`.
 - **API Key & Multi-Replica Routing**: When `--api-key` is configured, all `/v1/control/*` endpoints require `Authorization: Bearer <key>` or `x-api-key: <key>`. Multi-replica deployments accept `?model=<id>`.
 
@@ -77,11 +77,11 @@ curl -sS http://127.0.0.1:5095/v1/control/telemetry | jq .
 
 ```json
 {
-  "kv_capacity_tokens": 1368064,
+  "kv_capacity_tokens": 1343488,
   "kv_used_tokens": 0,
-  "kv_free_tokens": 1368064,
+  "kv_free_tokens": 1343488,
   "kv_page_size": 64,
-  "vram_free_bytes": 8892973056,
+  "vram_free_bytes": 8905555968,
   "vram_total_bytes": 34162343936,
   "host_enabled": true,
   "host_capacity_bytes": 17175674880,
@@ -149,7 +149,7 @@ Lists all active (`running`) and waiting (`queued`) requests ordered by `(priori
 
 ### `POST /v1/control/requests/{request_id}/priority`
 
-Dynamically updates the `int32` priority of a queued or running request without blocking decode execution (`~4.71 ms`).
+Dynamically updates the `int32` priority of a queued or running request without blocking decode execution (`~2.66 ms`).
 
 ```bash
 curl -sS -X POST http://127.0.0.1:5095/v1/control/requests/14/priority \

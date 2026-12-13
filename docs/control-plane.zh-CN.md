@@ -1,6 +1,6 @@
 # Lumenfold 编排控制面（Control Plane）API 参考
 
-Lumenfold 在 `/v1/control/*`（基于 commit `f2ef0c1` 实测）提供类似操作系统原语的低层控制面接口，并在推理接口上支持由调用方控制的 `session_id` 与 `priority` 参数。
+Lumenfold 在 `/v1/control/*`（基于 commit `b652922` 实测）提供类似操作系统原语的低层控制面接口，并在推理接口上支持由调用方控制的 `session_id` 与 `priority` 参数。
 
 ## 设计哲学：机制与策略严格分离（The Bitter Lesson）
 
@@ -35,7 +35,7 @@ stateDiagram-v2
 
 ## 鉴权、端口隔离与安全边界
 
-- **独立控制端口物理隔离（`--control-port 5095`）**：开启后引擎在 `127.0.0.1:5095` 启动独立轻量 `httplib::Server` + 独立 16 线程池，仅挂载 `/v1/control/*` 与 `/health`。所有只读控制面（`control_telemetry()`、`control_sessions()`、`control_requests()`、`control_qos()`）仅持有轻量 `queue_mutex_` + 叶子锁 `control_snapshot_mutex_` 读取快照，彻底不阻塞于 GPU 推理锁 `execution_mutex_`；同时 `park`、`thaw`、`DELETE`、`prefix-cache/clear`、`qos` 等同步写操作在释放 `execution_mutex_` 前均通过 `refresh_control_snapshots_locked()` 同步刷新快照，保证强一致“读后写可见”并在 200 并发压满推理端口时保持 **P99 `6.6 ms`**；主推理端口也额外保留 `+32` 控制面专用线程并绕过并发准入闸门。
+- **独立控制端口物理隔离（`--control-port 5095`）**：开启后引擎在 `127.0.0.1:5095` 启动独立轻量 `httplib::Server` + 独立 16 线程池，仅挂载 `/v1/control/*` 与 `/health`。所有只读控制面（`control_telemetry()`、`control_sessions()`、`control_requests()`、`control_qos()`）仅持有轻量 `queue_mutex_` + 叶子锁 `control_snapshot_mutex_` 读取快照，彻底不阻塞于 GPU 推理锁 `execution_mutex_`；同时 `park`、`thaw`、`DELETE`、`prefix-cache/clear`、`qos` 等同步写操作在释放 `execution_mutex_` 前均通过 `refresh_control_snapshots_locked()` 同步刷新快照，保证强一致“读后写可见”并在 200 并发压满推理端口时保持 **P99 `8.7 ms`**；主推理端口也额外保留 `+32` 控制面专用线程并绕过并发准入闸门。
 - **Station 侧强制 `loopbackOnly`**：经由 Station 代理暴露时，`/v1/control` 与 `/v1/control/{path...}` 严格套用 `loopbackOnly`——任何局域网非本机回环请求直接返回 **`403 Forbidden`**，绝不代注高权限 token 越权转发；YAML 配有 `control_port` 时直接转发到独立控制口。
 - **API Key 与多副本参数**：启用 `--api-key` 时所有 `/v1/control/*` 接口需携带 `Authorization: Bearer <key>` 或 `x-api-key: <key>`；支持 `?model=<id>` 指定模型副本。
 
@@ -77,11 +77,11 @@ curl -sS http://127.0.0.1:5095/v1/control/telemetry | jq .
 
 ```json
 {
-  "kv_capacity_tokens": 1368064,
+  "kv_capacity_tokens": 1343488,
   "kv_used_tokens": 0,
-  "kv_free_tokens": 1368064,
+  "kv_free_tokens": 1343488,
   "kv_page_size": 64,
-  "vram_free_bytes": 8892973056,
+  "vram_free_bytes": 8905555968,
   "vram_total_bytes": 34162343936,
   "host_enabled": true,
   "host_capacity_bytes": 17175674880,
@@ -118,7 +118,7 @@ curl -sS http://127.0.0.1:5095/v1/control/telemetry | jq .
 ## 请求队列与优先级控制
 
 - `GET /v1/control/requests`：按 `(priority DESC, request_id ASC)` 列出所有 `running` 与 `queued` 请求。
-- `POST /v1/control/requests/{request_id}/priority`：在线修改 `int32` 优先级（实测 `~4.71 ms`）。
+- `POST /v1/control/requests/{request_id}/priority`：在线修改 `int32` 优先级（实测 `~2.66 ms`）。
 - `DELETE /v1/control/requests/{request_id}[?park=host|disk|none]`：取消排队或运行中请求并立即归还显存页；非流式客户端收到精确 `499`，流式客户端收到 `finish_reason: "cancelled"` 与 `[DONE]`。
 
 ---

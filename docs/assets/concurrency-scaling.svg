@@ -6,7 +6,7 @@
   <rect x="0" y="0" width="960" height="580" rx="12" fill="#ffffff"/>
 
   <text x="480" y="30" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold RTX 5090 Measured Performance Profile (Single Unified Process)</text>
-  <text x="480" y="48" font-size="10.5" fill="#475569" text-anchor="middle">Single NVIDIA GeForce RTX 5090 · WSL2 · CUDA 13.0+ · commit f2ef0c1 · --max-num-seqs auto + Vision ON (3-run medians)</text>
+  <text x="480" y="48" font-size="10.5" fill="#475569" text-anchor="middle">Single NVIDIA GeForce RTX 5090 · WSL2 · CUDA 13.0+ · commit b652922 · --max-num-seqs auto + Vision ON (3-run medians)</text>
 
   <!-- Centered Legend -->
   <rect x="132" y="62" width="12" height="12" rx="2" fill="#2563eb"/>
@@ -19,77 +19,77 @@
   <rect x="24" y="92" width="444" height="262" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="40" y="116" font-size="12" font-weight="700" fill="#0f172a">1. Single-Stream Decode (Same auto Process · tok/s)</text>
   <text x="112" y="148" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">raw-k0</text>
-  <rect x="122" y="134" width="64.7" height="20" rx="4" fill="#64748b"/>
-  <text x="194.7" y="148" font-size="10" font-weight="700" fill="#0f172a">317.8 (3.15ms)</text>
+  <rect x="122" y="134" width="64.2" height="20" rx="4" fill="#64748b"/>
+  <text x="194.2" y="148" font-size="10" font-weight="700" fill="#0f172a">314.2 (3.18ms)</text>
   <text x="112" y="188" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">prose</text>
-  <rect x="122" y="174" width="80.9" height="20" rx="4" fill="#3b82f6"/>
-  <text x="210.9" y="188" font-size="10" font-weight="700" fill="#0f172a">397.0 (rep=0.001)</text>
+  <rect x="122" y="174" width="78.7" height="20" rx="4" fill="#3b82f6"/>
+  <text x="208.7" y="188" font-size="10" font-weight="700" fill="#0f172a">385.3 (rep=0.000)</text>
   <text x="112" y="228" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">conv</text>
-  <rect x="122" y="214" width="98.3" height="20" rx="4" fill="#2563eb"/>
-  <text x="228.3" y="228" font-size="10" font-weight="700" fill="#0f172a">482.4 (rep=0.000)</text>
+  <rect x="122" y="214" width="89.8" height="20" rx="4" fill="#2563eb"/>
+  <text x="219.8" y="228" font-size="10" font-weight="700" fill="#0f172a">439.8 (rep=0.017)</text>
   <text x="112" y="268" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">struct</text>
   <rect x="122" y="254" width="196.3" height="20" rx="4" fill="#1d4ed8"/>
-  <text x="326.3" y="268" font-size="10" font-weight="700" fill="#0f172a">963.6 (rep=0.000)</text>
+  <text x="326.3" y="268" font-size="10" font-weight="700" fill="#0f172a">961.3 (rep=0.000)</text>
   <text x="112" y="308" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">grammar (T=0)</text>
-  <rect x="122" y="294" width="63.4" height="20" rx="4" fill="#7c3aed"/>
-  <text x="193.4" y="308" font-size="10" font-weight="700" fill="#0f172a">311.0 (3/3)</text>
+  <rect x="122" y="294" width="61.1" height="20" rx="4" fill="#7c3aed"/>
+  <text x="191.1" y="308" font-size="10" font-weight="700" fill="#0f172a">299.0 (3/3)</text>
   <rect x="492" y="92" width="444" height="262" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="508" y="116" font-size="12" font-weight="700" fill="#0f172a">2. No-Restart Elastic Concurrency (Measured Steady vs E2E)</text>
   <text x="548" y="147" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">C = 1</text>
-  <rect x="558" y="132" width="27.1" height="10" rx="2.5" fill="#2563eb"/>
-  <text x="592.1" y="141" font-size="9.5" font-weight="700" fill="#1e3a8a">1,004</text>
-  <rect x="558" y="144" width="21.3" height="9" rx="2.5" fill="#93c5fd"/>
-  <text x="586.3" y="152" font-size="9" fill="#475569">790 E2E</text>
+  <rect x="558" y="132" width="25.6" height="10" rx="2.5" fill="#2563eb"/>
+  <text x="590.6" y="141" font-size="9.5" font-weight="700" fill="#1e3a8a">1,013</text>
+  <rect x="558" y="144" width="25.5" height="9" rx="2.5" fill="#93c5fd"/>
+  <text x="590.5" y="152" font-size="9" fill="#475569">1,007 E2E</text>
   <text x="548" y="182" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">C = 4</text>
-  <rect x="558" y="167" width="62.6" height="10" rx="2.5" fill="#2563eb"/>
-  <text x="627.6" y="176" font-size="9.5" font-weight="700" fill="#1e3a8a">2,323</text>
-  <rect x="558" y="179" width="53.6" height="9" rx="2.5" fill="#93c5fd"/>
-  <text x="618.6" y="187" font-size="9" fill="#475569">1,988 E2E</text>
+  <rect x="558" y="167" width="58.6" height="10" rx="2.5" fill="#2563eb"/>
+  <text x="623.6" y="176" font-size="9.5" font-weight="700" fill="#1e3a8a">2,316</text>
+  <rect x="558" y="179" width="57.7" height="9" rx="2.5" fill="#93c5fd"/>
+  <text x="622.7" y="187" font-size="9" fill="#475569">2,280 E2E</text>
   <text x="548" y="217" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">C = 8</text>
-  <rect x="558" y="202" width="114.5" height="10" rx="2.5" fill="#2563eb"/>
-  <text x="679.5" y="211" font-size="9.5" font-weight="700" fill="#1e3a8a">4,246</text>
-  <rect x="558" y="214" width="97.8" height="9" rx="2.5" fill="#93c5fd"/>
-  <text x="662.8" y="222" font-size="9" fill="#475569">3,626 E2E</text>
+  <rect x="558" y="202" width="106.5" height="10" rx="2.5" fill="#2563eb"/>
+  <text x="671.5" y="211" font-size="9.5" font-weight="700" fill="#1e3a8a">4,209</text>
+  <rect x="558" y="214" width="104.9" height="9" rx="2.5" fill="#93c5fd"/>
+  <text x="669.9" y="222" font-size="9" fill="#475569">4,148 E2E</text>
   <text x="548" y="252" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">C = 16</text>
-  <rect x="558" y="237" width="180.9" height="10" rx="2.5" fill="#2563eb"/>
-  <text x="745.9" y="246" font-size="9.5" font-weight="700" fill="#1e3a8a">6,710</text>
-  <rect x="558" y="249" width="158.2" height="9" rx="2.5" fill="#93c5fd"/>
-  <text x="723.2" y="257" font-size="9" fill="#475569">5,867 E2E</text>
+  <rect x="558" y="237" width="178.2" height="10" rx="2.5" fill="#2563eb"/>
+  <text x="743.2" y="246" font-size="9.5" font-weight="700" fill="#1e3a8a">7,046</text>
+  <rect x="558" y="249" width="174.1" height="9" rx="2.5" fill="#93c5fd"/>
+  <text x="739.1" y="257" font-size="9" fill="#475569">6,884 E2E</text>
   <text x="548" y="287" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">C = 32</text>
   <rect x="558" y="272" width="250.0" height="10" rx="2.5" fill="#2563eb"/>
-  <text x="815.0" y="281" font-size="9.5" font-weight="700" fill="#1e3a8a">9,273</text>
-  <rect x="558" y="284" width="220.8" height="9" rx="2.5" fill="#93c5fd"/>
-  <text x="785.8" y="292" font-size="9" fill="#475569">8,191 E2E</text>
+  <text x="815.0" y="281" font-size="9.5" font-weight="700" fill="#1e3a8a">9,884</text>
+  <rect x="558" y="284" width="237.9" height="9" rx="2.5" fill="#93c5fd"/>
+  <text x="802.9" y="292" font-size="9" fill="#475569">9,407 E2E</text>
   <text x="548" y="322" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="end">C = 64</text>
-  <rect x="558" y="307" width="88.9" height="10" rx="2.5" fill="#2563eb"/>
-  <text x="653.9" y="316" font-size="9.5" font-weight="700" fill="#1e3a8a">3,296</text>
-  <rect x="558" y="319" width="86.2" height="9" rx="2.5" fill="#93c5fd"/>
-  <text x="651.2" y="327" font-size="9" fill="#475569">3,197 E2E</text>
+  <rect x="558" y="307" width="83.1" height="10" rx="2.5" fill="#2563eb"/>
+  <text x="648.1" y="316" font-size="9.5" font-weight="700" fill="#1e3a8a">3,286</text>
+  <rect x="558" y="319" width="82.0" height="9" rx="2.5" fill="#93c5fd"/>
+  <text x="647.0" y="327" font-size="9" fill="#475569">3,242 E2E</text>
   <rect x="24" y="374" width="912" height="170" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="40" y="398" font-size="12" font-weight="700" fill="#0f172a">3. Native Pure-VRAM Long Context (Same Process · cache=0 · YaRN=OFF)</text>
   <text x="920" y="398" font-size="10" fill="#64748b" text-anchor="end">Cold Prefill (tok/s) · Green callouts show live DeepTG &amp; remaining free VRAM</text>
-  <rect x="114" y="478.1" width="52" height="37.9" rx="4" fill="#16a34a"/>
-  <text x="140" y="472.1" font-size="10.5" font-weight="700" fill="#14532d" text-anchor="middle">9.8K</text>
+  <rect x="114" y="438.2" width="52" height="77.8" rx="4" fill="#16a34a"/>
+  <text x="140" y="432.2" font-size="10.5" font-weight="700" fill="#14532d" text-anchor="middle">28.3K</text>
   <text x="140" y="532" font-size="11" font-weight="700" fill="#1e293b" text-anchor="middle">16K</text>
   <rect x="174" y="480" width="94" height="24" rx="12" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
-  <text x="221" y="496" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">DeepTG 362.4</text>
-  <rect x="332" y="438.2" width="52" height="77.8" rx="4" fill="#16a34a"/>
-  <text x="358" y="432.2" font-size="10.5" font-weight="700" fill="#14532d" text-anchor="middle">20.0K</text>
+  <text x="221" y="496" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">DeepTG 323.8</text>
+  <rect x="332" y="443.6" width="52" height="72.4" rx="4" fill="#16a34a"/>
+  <text x="358" y="437.6" font-size="10.5" font-weight="700" fill="#14532d" text-anchor="middle">26.3K</text>
   <text x="358" y="532" font-size="11" font-weight="700" fill="#1e293b" text-anchor="middle">131K</text>
   <rect x="392" y="480" width="94" height="24" rx="12" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
-  <text x="439" y="496" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">DeepTG 322.5</text>
-  <rect x="550" y="441.7" width="52" height="74.3" rx="4" fill="#16a34a"/>
-  <text x="576" y="435.7" font-size="10.5" font-weight="700" fill="#14532d" text-anchor="middle">19.1K</text>
+  <text x="439" y="496" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">DeepTG 335.8</text>
+  <rect x="550" y="456.3" width="52" height="59.7" rx="4" fill="#16a34a"/>
+  <text x="576" y="450.3" font-size="10.5" font-weight="700" fill="#14532d" text-anchor="middle">21.7K</text>
   <text x="576" y="532" font-size="11" font-weight="700" fill="#1e293b" text-anchor="middle">500K</text>
   <rect x="610" y="480" width="94" height="24" rx="12" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
-  <text x="657" y="496" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">DeepTG 291.2</text>
-  <rect x="768" y="458.3" width="52" height="57.7" rx="4" fill="#16a34a"/>
-  <text x="794" y="452.3" font-size="10.5" font-weight="700" fill="#14532d" text-anchor="middle">14.9K</text>
+  <text x="657" y="496" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">DeepTG 268.2</text>
+  <rect x="768" y="472.8" width="52" height="43.2" rx="4" fill="#16a34a"/>
+  <text x="794" y="466.8" font-size="10.5" font-weight="700" fill="#14532d" text-anchor="middle">15.7K</text>
   <text x="794" y="532" font-size="11" font-weight="700" fill="#1e293b" text-anchor="middle">1M (1,048K)</text>
   <rect x="828" y="472" width="98" height="34" rx="10" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
-  <text x="877" y="487" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">DeepTG 262.4</text>
-  <text x="877" y="500" font-size="8.5" font-weight="600" fill="#15803d" text-anchor="middle">1,194 MiB free</text>
+  <text x="877" y="487" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">DeepTG 279.9</text>
+  <text x="877" y="500" font-size="8.5" font-weight="600" fill="#15803d" text-anchor="middle">1,274 MiB free</text>
   <line x1="48" y1="516" x2="912" y2="516" stroke="#cbd5e1" stroke-width="1"/>
 
-  <text x="480" y="562" font-size="10" fill="#475569" text-anchor="middle">Single-commit invariants: idle VRAM delta seqs=1/32/auto = 8.0 MiB (&lt;32 MiB); NVFP4 390 KiB/page (10 layers); 1M leaves 1,194 MiB free.</text>
+  <text x="480" y="562" font-size="10" fill="#475569" text-anchor="middle">Single-commit invariants: idle VRAM delta seqs=1/32/auto = 8.0 MiB (&lt;32 MiB); NVFP4 390 KiB/page (10 layers); 1M leaves 1,274 MiB free.</text>
 </svg>
