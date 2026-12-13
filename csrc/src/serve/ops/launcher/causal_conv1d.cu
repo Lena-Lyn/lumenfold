@@ -38,14 +38,14 @@ int prefill_output_grid_for(std::int32_t C, std::int32_t T, int block) {
 // directly; the serving history and activations retain their usual layout.
 __global__ void native_taps_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
     const __nv_bfloat16* state_in, __nv_bfloat16* state_out, __nv_bfloat16* out,
-    int channels, int width, const std::int32_t* valid, const std::int32_t* initial,
-    const std::int32_t* snapshots) {
+    int channels, int width, std::int64_t slot_stride, const std::int32_t* valid,
+    const std::int32_t* initial, const std::int32_t* snapshots) {
     pdl::wait_for_dependencies();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < channels) {
     const int batch = blockIdx.y;
     const int count = valid ? max(0, min(width, valid[batch])) : width;
-    const std::int64_t stride = 3LL * channels;
+    const std::int64_t stride = slot_stride > 0 ? slot_stride : 3LL * channels;
     const std::int64_t start = initial ? initial[batch] * stride : 0;
     float s0 = __bfloat162float(state_in[start + c]);
     float s1 = __bfloat162float(state_in[start + channels + c]);
@@ -84,12 +84,14 @@ __global__ void native_taps_kernel(const __nv_bfloat16* x, const __nv_bfloat16* 
 void native_taps_launch(const Tensor& x, const Tensor& weight, const Tensor& state_in,
     Tensor& state_out, Tensor& out, cudaStream_t stream, const std::int32_t* valid = nullptr,
     const std::int32_t* initial = nullptr, const std::int32_t* snapshots = nullptr) {
+    const std::int64_t slot_stride =
+        state_in.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
     const dim3 grid(static_cast<unsigned>((x.ne[0] + 255) / 256), static_cast<unsigned>(x.ne[2]));
     CUDA_CHECK(pdl::launch_dependent(
         {grid, dim3(256), 0, stream}, native_taps_kernel,
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
         static_cast<const __nv_bfloat16*>(state_in.data), static_cast<__nv_bfloat16*>(state_out.data),
-        static_cast<__nv_bfloat16*>(out.data), x.ne[0], x.ne[1], valid, initial, snapshots));
+        static_cast<__nv_bfloat16*>(out.data), x.ne[0], x.ne[1], slot_stride, valid, initial, snapshots));
 }
 
 template <class Output>
@@ -178,13 +180,14 @@ template <bool NativeTaps>
 __global__ void causal_conv1d_split_sequence_pdl_kernel(
     const __nv_bfloat16* x, const __nv_bfloat16* weight, const __nv_bfloat16* state_in,
     __nv_bfloat16* state_out, CausalConvSplitOutput out, int channels, int width,
-    const std::int32_t* valid, const std::int32_t* initial, const std::int32_t* snapshots) {
+    std::int64_t slot_stride, const std::int32_t* valid, const std::int32_t* initial,
+    const std::int32_t* snapshots) {
     pdl::wait_for_dependencies();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < channels) {
     const int batch           = blockIdx.y;
     const int count           = valid ? max(0, min(width, valid[batch])) : width;
-    const std::int64_t stride = 3LL * channels;
+    const std::int64_t stride = slot_stride > 0 ? slot_stride : 3LL * channels;
     const std::int64_t start  = initial ? initial[batch] * stride : 0;
     float s0                  = __bfloat162float(state_in[start + c]);
     float s1                  = __bfloat162float(state_in[start + channels + c]);
@@ -738,13 +741,16 @@ void causal_conv1d_split_launch(const Tensor& x, const Tensor& weight, const Ten
             {dim3(static_cast<unsigned>(grid_for(C, 256, "split state"))), dim3(256), 0, stream},
             causal_conv1d_prefill_state_pdl_kernel, in, si, so, C, T, count));
     } else {
+        const std::int64_t slot_stride =
+            state_in.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
         const int block = T == 1 || !weight.is_contiguous() ? 256 : 32;
         const dim3 grid(static_cast<unsigned>(grid_for(C, block, "split sequence")),
                         static_cast<unsigned>(x.ne[2]));
         const auto launch = [&]<bool Native>() {
             CUDA_CHECK(pdl::launch_dependent(
                 {grid, dim3(block), 0, stream}, causal_conv1d_split_sequence_pdl_kernel<Native>, in,
-                w, si, so, out, C, T, count, static_cast<const std::int32_t*>(initial.data),
+                w, si, so, out, C, T, slot_stride, count,
+                static_cast<const std::int32_t*>(initial.data),
                 static_cast<const std::int32_t*>(snapshots.data)));
         };
         if (weight.is_contiguous()) { launch.template operator()<false>(); }
@@ -925,7 +931,7 @@ void causal_conv1d_snapshot_launch(const Tensor& x, const Tensor& weight, Tensor
     const std::int32_t T = x.ne[1];
     const std::int32_t B = x.ne[2];
     const std::int64_t slot_stride =
-        static_cast<std::int64_t>(conv_states.ne[0]) * static_cast<std::int64_t>(conv_states.ne[1]);
+        conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
 
     if (B == 1 && valid_columns.data == nullptr && T == 1) {
         constexpr int kBlock = 256;

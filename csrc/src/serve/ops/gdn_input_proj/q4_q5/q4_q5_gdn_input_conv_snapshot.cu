@@ -58,6 +58,7 @@ GdnConvEpilogue<Publish> make_epilogue(const Tensor& conv_weight, const Tensor& 
         static_cast<std::int32_t>(query.ne[1]),
         0,
         publish,
+        conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
     };
 }
 
@@ -355,7 +356,9 @@ void q4_q5_gdn_input_conv_snapshot_launch(const Tensor& x, const Weight& qk_weig
             query, key, value, z,
             SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                    static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                   kChannels},
+                                   kChannels,
+                                   conv_states.nb[2] /
+                                       static_cast<std::int64_t>(sizeof(__nv_bfloat16))},
             stream);
     } else {
         launch_conv<PdlOrder::Q5ThenQ4>(
@@ -363,7 +366,9 @@ void q4_q5_gdn_input_conv_snapshot_launch(const Tensor& x, const Weight& qk_weig
             query, key, value, z,
             SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                    static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                   kChannels},
+                                   kChannels,
+                                   conv_states.nb[2] /
+                                       static_cast<std::int64_t>(sizeof(__nv_bfloat16))},
             stream);
     }
 }

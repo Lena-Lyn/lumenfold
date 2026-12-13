@@ -421,6 +421,78 @@ int sibling_slot_pool_cases(sinfer::DeviceContext& device) {
     return failures;
 }
 
+int zero_floor_and_prefix_pool_cases(sinfer::DeviceContext& device) {
+    int failures = 0;
+    {
+        bool rejected = false;
+        try {
+            sinfer::ElasticSlotPool bad({
+                .device           = device.device,
+                .fence_stream     = device.stream,
+                .slot_count       = 2,
+                .slot_bytes       = 2 * kMiB,
+                .floor_slots      = 0,
+                .zero_floor       = true,
+                .overcommit       = false,
+                .headroom_bytes   = 2 * kMiB,
+                .free_bytes_probe = &fake_free,
+            });
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += expect(rejected, "zero_floor without overcommit must throw");
+    }
+
+    g_fake_free = 16 * kMiB;
+    sinfer::ElasticSlotPool zero_pool({
+        .device           = device.device,
+        .fence_stream     = device.stream,
+        .slot_count       = 4,
+        .slot_bytes       = 2 * kMiB,
+        .floor_slots      = 0,
+        .zero_floor       = true,
+        .overcommit       = true,
+        .headroom_bytes   = 2 * kMiB,
+        .free_bytes_probe = &fake_free,
+    });
+    failures += expect(zero_pool.reservation_bytes() == 0, "zero_floor reservation must be zero");
+    failures += expect(zero_pool.mapped_bytes() == 0, "zero_floor pool starts unmapped");
+    failures += expect(zero_pool.try_acquire(0), "zero_floor slot 0 acquires on demand");
+    failures += expect(zero_pool.try_acquire(2), "zero_floor non-contiguous slot 2 acquires");
+    failures += expect(zero_pool.mapped_bytes() == 4 * kMiB, "two slot granules mapped");
+    zero_pool.release(2);
+    zero_pool.release(0);
+    zero_pool.flush_releases();
+    failures += expect(zero_pool.mapped_bytes() == 0, "zero_floor pool releases back to zero");
+
+    sinfer::ElasticPrefixPool prefix({
+        .device           = device.device,
+        .fence_stream     = device.stream,
+        .bytes            = 8 * kMiB,
+        .granule_bytes    = 2 * kMiB,
+        .headroom_bytes   = 2 * kMiB,
+        .free_bytes_probe = &fake_free,
+    });
+    failures += expect(prefix.mapped_bytes() == 0, "prefix pool starts unmapped");
+    const std::vector<sinfer::ElasticPrefixRange> initial_ranges = {
+        {0, 4 * kMiB},
+        {4 * kMiB, 2 * kMiB},
+    };
+    failures += expect(prefix.try_ensure_ranges(initial_ranges), "prefix multi-range map succeeds");
+    failures += expect(prefix.mapped_bytes() == 6 * kMiB, "three prefix granules mapped");
+    const std::vector<sinfer::ElasticPrefixRange> narrow_ranges = {
+        {0, 2 * kMiB},
+    };
+    prefix.shrink_to_ranges(narrow_ranges);
+    prefix.flush_releases();
+    failures += expect(prefix.mapped_bytes() == 2 * kMiB, "shrink_to_ranges unmaps excess");
+    const std::uint32_t g3 = 3;
+    failures += expect(prefix.try_ensure_granules({&g3, 1}), "try_ensure_granules maps g3");
+    failures += expect(prefix.mapped_bytes() == 4 * kMiB, "granule g3 + g0 mapped");
+    prefix.release_all();
+    prefix.flush_releases();
+    failures += expect(prefix.mapped_bytes() == 0, "release_all drops prefix pool to zero");
+    return failures;
+}
+
 int foreign_device_release_cases() {
     int failures = 0;
     for (const int owner : {0, 1}) {
@@ -468,6 +540,7 @@ int main() {
         failures += overcommit_cases(device);
         failures += pool_overcommit_cases(device);
         failures += sibling_slot_pool_cases(device);
+        failures += zero_floor_and_prefix_pool_cases(device);
         if (count >= 2) { failures += foreign_device_release_cases(); }
         if (failures == 0) { std::cout << "OK elastic kv region\n"; }
         return failures == 0 ? 0 : 1;

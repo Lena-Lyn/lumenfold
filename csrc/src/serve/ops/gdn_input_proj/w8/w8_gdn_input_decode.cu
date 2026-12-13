@@ -54,7 +54,9 @@ make_conv_epilogue(const Tensor& conv_weight, Tensor& conv_states, const Tensor&
         1,
         0,
         SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
-                               static_cast<const std::int32_t*>(snapshot_base_slot.data), channels},
+                               static_cast<const std::int32_t*>(snapshot_base_slot.data), channels,
+                               conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))},
+        conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
     };
 }
 

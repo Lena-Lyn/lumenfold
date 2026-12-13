@@ -238,8 +238,28 @@ void Program<Variant>::evict_archived_prefixes() noexcept {
 }
 
 template <>
+bool Program<Variant>::has_evictable_retained_lane(std::uint32_t lane) const noexcept {
+    return impl_->has_evictable_retained_lane(lane);
+}
+
+template <>
+bool Program<Variant>::is_protected_named_lane(std::uint32_t lane) const noexcept {
+    return impl_->is_protected_named_lane(lane);
+}
+
+template <>
+std::string Program<Variant>::lane_session_id(std::uint32_t lane) const {
+    return impl_->lane_session_id(lane);
+}
+
+template <>
 void Program<Variant>::evict_retained_lane(std::uint32_t lane) noexcept {
     impl_->evict_retained_lane(lane);
+}
+
+template <>
+void Program<Variant>::release_anonymous_completed_lane(std::uint32_t lane) noexcept {
+    impl_->release_anonymous_completed_lane(lane);
 }
 
 template <>
@@ -629,6 +649,11 @@ template <>
 ControlProgramResult Program<Variant>::control_evict_session(const std::string& session_id,
                                                              ControlTierTarget tier) {
     return impl_->control_evict_session(session_id, tier);
+}
+
+template <>
+ControlPrefixClearResult Program<Variant>::control_clear_prefix_cache(ControlTierTarget tier) {
+    return impl_->control_clear_prefix_cache(tier);
 }
 
 template <>

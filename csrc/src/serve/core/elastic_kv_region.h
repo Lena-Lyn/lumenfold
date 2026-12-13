@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace sinfer {
@@ -43,11 +44,13 @@ struct ElasticKvRegionSpec {
     /// reserve_granules + 1 when reserve_granules > 0, else 0). Bounded by the region's granule
     /// limit and device headroom, and dropped immediately under device pressure or release_reserve.
     std::uint32_t warm_granules    = 0;
-    /// Pages that may be physically mapped at once (0 = all). Its bytes are committed to the
-    /// process-wide elastic budget at construction: a later engine on the same device sees
-    /// this region's unmapped remainder as spoken for, so co-resident pools that could not
-    /// all fill at once are refused at startup, as arena pools are, not mid-round.
+    /// Pages that may be physically mapped at once (0 = all unless `zero_floor` is true).
+    /// Its bytes are committed to the process-wide elastic budget at construction: a later engine
+    /// on the same device sees this region's unmapped remainder as spoken for, so co-resident
+    /// pools that could not all fill at once are refused at startup, as arena pools are, not mid-round.
     std::uint32_t cap_pages        = 0;
+    /// True allows `cap_pages == 0` to represent a literal 0 MiB physical guarantee (demand-only).
+    bool zero_floor                = false;
     /// Overcommit: `cap_pages` is a guaranteed floor rather than a ceiling. Entitlements past
     /// it are admitted through `try_entitle`, a device-wide gate over every region's
     /// outstanding (entitled or guaranteed, not yet mapped) bytes against the memory actually
@@ -164,6 +167,7 @@ struct ElasticSlotPoolSpec {
     std::uint32_t slot_count          = 0;
     std::size_t slot_bytes            = 0;
     std::uint32_t floor_slots         = 0;
+    bool zero_floor                   = false;
     bool overcommit                   = false;
     std::size_t headroom_bytes        = 0;
     std::size_t (*free_bytes_probe)() = nullptr;
@@ -201,6 +205,57 @@ private:
     std::vector<std::uint8_t> acquired_;
     std::uint32_t acquired_count_ = 0;
     std::size_t peak_bytes_       = 0;
+};
+
+struct ElasticPrefixPoolSpec {
+    int device                        = 0;
+    cudaStream_t fence_stream         = nullptr;
+    std::size_t bytes                 = 0;
+    std::size_t granule_bytes         = std::size_t{2} << 20;
+    std::size_t headroom_bytes        = 0;
+    std::size_t (*free_bytes_probe)() = nullptr;
+    const void* engine_scope          = nullptr;
+};
+
+struct ElasticPrefixRange {
+    std::size_t byte_offset = 0;
+    std::size_t byte_len    = 0;
+};
+
+/// Granule-mapped zero-floor overcommit VMM pool for contiguous tensors whose active prefix grows
+/// with batch width or active lanes while keeping fixed virtual addresses for CUDA Graphs.
+class ElasticPrefixPool {
+public:
+    explicit ElasticPrefixPool(const ElasticPrefixPoolSpec& spec);
+
+    [[nodiscard]] void* base() const noexcept;
+    [[nodiscard]] std::size_t bytes() const noexcept;
+    [[nodiscard]] std::size_t granule_bytes() const noexcept { return granule_bytes_; }
+    [[nodiscard]] std::uint32_t granule_count() const noexcept { return granules_; }
+    [[nodiscard]] std::size_t mapped_bytes() const noexcept;
+    [[nodiscard]] std::size_t peak_bytes() const noexcept;
+    [[nodiscard]] bool can_ensure_range(std::size_t byte_offset,
+                                        std::size_t byte_len) const noexcept;
+    [[nodiscard]] bool try_ensure_range(std::size_t byte_offset, std::size_t byte_len);
+    [[nodiscard]] bool can_ensure_granules(std::span<const std::uint32_t> granules) const noexcept;
+    [[nodiscard]] bool try_ensure_granules(std::span<const std::uint32_t> granules);
+    void release_granules(std::span<const std::uint32_t> granules) noexcept;
+    [[nodiscard]] bool try_ensure_ranges(std::span<const ElasticPrefixRange> ranges);
+    void shrink_to_ranges(std::span<const ElasticPrefixRange> keep_ranges) noexcept;
+    void release_range_above(std::size_t byte_offset, std::size_t span_bytes,
+                             std::size_t keep_bytes) noexcept;
+    void release_range(std::size_t byte_offset, std::size_t byte_len) noexcept;
+    void release_all() noexcept;
+    void flush_releases();
+
+private:
+    std::size_t total_bytes_   = 0;
+    std::size_t granule_bytes_ = 0;
+    std::uint32_t granules_    = 0;
+    std::unique_ptr<ElasticKvRegion> region_;
+    std::vector<std::uint8_t> active_;
+    std::uint32_t active_count_ = 0;
+    std::size_t peak_bytes_     = 0;
 };
 
 } // namespace sinfer

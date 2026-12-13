@@ -395,6 +395,25 @@ void Variant::gdn_input_projection_record(const Tensor& hidden, const GdnProject
                                           WorkspaceArena& workspace, cudaStream_t stream) {
     if (family::gdn_lora_input_bound(weights)) {
         Tensor flat = hidden.view({hidden.ne[0], hidden.ne[1] * hidden.ne[2]});
+        if (!conv_record.is_contiguous()) {
+            auto scope       = workspace.scope();
+            Tensor projected = workspace.alloc(DType::BF16,
+                                               {conv_record.ne[0], hidden.ne[1], hidden.ne[2]});
+            Tensor qkv       = projected.view({conv_record.ne[0], flat.ne[1]});
+            gdn_input_projection(flat, weights, qkv, output_gate, family::TextPhase::Prefill,
+                                 workspace, stream);
+            const std::size_t row_bytes = static_cast<std::size_t>(conv_record.ne[0]) *
+                                          static_cast<std::size_t>(hidden.ne[1]) *
+                                          sizeof(std::uint16_t);
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                conv_record.data, static_cast<std::size_t>(conv_record.nb[2]), projected.data,
+                row_bytes, row_bytes, static_cast<std::size_t>(hidden.ne[2]),
+                cudaMemcpyDeviceToDevice, stream));
+            ops::detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states,
+                                                          valid_columns, initial_slots, query, key,
+                                                          value, stream);
+            return;
+        }
         Tensor qkv = conv_record.view({conv_record.ne[0], flat.ne[1]});
         gdn_input_projection(flat, weights, qkv, output_gate, family::TextPhase::Prefill, workspace, stream);
         ops::detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states,
@@ -404,6 +423,25 @@ void Variant::gdn_input_projection_record(const Tensor& hidden, const GdnProject
 
     if (weights.native_storage) {
         Tensor flat = hidden.view({hidden.ne[0], hidden.ne[1] * hidden.ne[2]});
+        if (!conv_record.is_contiguous()) {
+            auto scope       = workspace.scope();
+            Tensor projected = workspace.alloc(DType::BF16,
+                                               {conv_record.ne[0], hidden.ne[1], hidden.ne[2]});
+            Tensor qkv       = projected.view({conv_record.ne[0], flat.ne[1]});
+            gdn_input_projection(flat, weights, qkv, output_gate, family::TextPhase::Prefill,
+                                 workspace, stream);
+            const std::size_t row_bytes = static_cast<std::size_t>(conv_record.ne[0]) *
+                                          static_cast<std::size_t>(hidden.ne[1]) *
+                                          sizeof(std::uint16_t);
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                conv_record.data, static_cast<std::size_t>(conv_record.nb[2]), projected.data,
+                row_bytes, row_bytes, static_cast<std::size_t>(hidden.ne[2]),
+                cudaMemcpyDeviceToDevice, stream));
+            ops::detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states,
+                                                          valid_columns, initial_slots, query, key,
+                                                          value, stream);
+            return;
+        }
         Tensor qkv = conv_record.view({conv_record.ne[0], flat.ne[1]});
         gdn_input_projection(flat, weights, qkv, output_gate, family::TextPhase::Prefill, workspace, stream);
         ops::detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states,
@@ -684,6 +722,9 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(const 
     });
     }();
     WorkspaceLayoutBuilder layout;
+    if (batch_size > 1) {
+        (void)layout.alloc(DType::BF16, {geometry.convolution_dim(), batch_size * last});
+    }
     (void)layout.alloc_bytes(gdn_input_projection_workspace_capacity_bytes(
         geometry, profile, phase, batch_size * first, batch_size * last));
     return std::max(original, layout.peak_bytes(1));

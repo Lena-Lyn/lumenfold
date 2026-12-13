@@ -186,7 +186,9 @@ public:
                 select(s);
                 // A host tier keeps its archives through a lane eviction; here they disagree.
                 stages_[s]->program->evict_archived_prefixes();
-                stages_[s]->program->evict_retained_lane(lane);
+                if (!stages_[s]->program->is_protected_named_lane(lane)) {
+                    stages_[s]->program->evict_retained_lane(lane);
+                }
                 out.stages.push_back(stages_[s]->program->plan_request_for_lane(lane, prompt, base.stages[s]));
             }
         }
@@ -346,6 +348,15 @@ public:
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept {
         return stages_.front()->program->has_retained_lane(lane);
     }
+    [[nodiscard]] bool has_evictable_retained_lane(std::uint32_t lane) const noexcept {
+        return stages_.front()->program->has_evictable_retained_lane(lane);
+    }
+    [[nodiscard]] bool is_protected_named_lane(std::uint32_t lane) const noexcept {
+        return stages_.front()->program->is_protected_named_lane(lane);
+    }
+    [[nodiscard]] std::string lane_session_id(std::uint32_t lane) const {
+        return stages_.front()->program->lane_session_id(lane);
+    }
     [[nodiscard]] std::span<const TokenId> retained_prefix_tokens(std::uint32_t lane) const noexcept {
         return stages_.front()->program->retained_prefix_tokens(lane);
     }
@@ -356,6 +367,12 @@ public:
         for (std::size_t s = 0; s < stages_.size(); ++s) {
             select(s);
             stages_[s]->program->evict_retained_lane(lane);
+        }
+    }
+    void release_anonymous_completed_lane(std::uint32_t lane) noexcept {
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            stages_[s]->program->release_anonymous_completed_lane(lane);
         }
     }
     void drop_shared_prefixes() noexcept {
@@ -605,6 +622,7 @@ public:
             out.host_used_bytes += part.host_used_bytes;
             out.disk_capacity_bytes += part.disk_capacity_bytes;
             out.disk_used_bytes += part.disk_used_bytes;
+            out.mapped_slot_vram_bytes += part.mapped_slot_vram_bytes;
         }
         return out;
     }
@@ -664,6 +682,24 @@ public:
         }
         return primary;
     }
+    [[nodiscard]] sinfer::family::ControlPrefixClearResult
+    control_clear_prefix_cache(sinfer::family::ControlTierTarget tier) {
+        sinfer::family::ControlPrefixClearResult total{};
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            auto r = stages_[s]->program->control_clear_prefix_cache(tier);
+            if (!r.ok) { return r; }
+            if (s == 0) {
+                total = r;
+            } else {
+                total.cleared_vram_pages += r.cleared_vram_pages;
+                total.cleared_vram_tokens += r.cleared_vram_tokens;
+                total.cleared_host_entries += r.cleared_host_entries;
+                total.cleared_disk_entries += r.cleared_disk_entries;
+            }
+        }
+        return total;
+    }
     [[nodiscard]] sinfer::family::ControlProgramResult control_park_session(
         const std::string& session_id, sinfer::family::ControlTierTarget target) {
         sinfer::family::ControlProgramResult primary{};
@@ -680,6 +716,24 @@ public:
             }
         }
         return primary;
+    }
+    [[nodiscard]] sinfer::family::ControlPrefixClearResult
+    control_clear_prefix_cache(sinfer::family::ControlTierTarget tier) {
+        sinfer::family::ControlPrefixClearResult total{};
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            auto r = stages_[s]->program->control_clear_prefix_cache(tier);
+            if (!r.ok) { return r; }
+            if (s == 0) {
+                total = r;
+            } else {
+                total.cleared_vram_pages += r.cleared_vram_pages;
+                total.cleared_vram_tokens += r.cleared_vram_tokens;
+                total.cleared_host_entries += r.cleared_host_entries;
+                total.cleared_disk_entries += r.cleared_disk_entries;
+            }
+        }
+        return total;
     }
     [[nodiscard]] sinfer::family::ControlProgramResult control_thaw_session(
         const std::string& session_id, sinfer::family::ControlTierTarget target) {
@@ -706,6 +760,24 @@ public:
         }
         return primary;
     }
+    [[nodiscard]] sinfer::family::ControlPrefixClearResult
+    control_clear_prefix_cache(sinfer::family::ControlTierTarget tier) {
+        sinfer::family::ControlPrefixClearResult total{};
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            auto r = stages_[s]->program->control_clear_prefix_cache(tier);
+            if (!r.ok) { return r; }
+            if (s == 0) {
+                total = r;
+            } else {
+                total.cleared_vram_pages += r.cleared_vram_pages;
+                total.cleared_vram_tokens += r.cleared_vram_tokens;
+                total.cleared_host_entries += r.cleared_host_entries;
+                total.cleared_disk_entries += r.cleared_disk_entries;
+            }
+        }
+        return total;
+    }
     [[nodiscard]] sinfer::family::ControlProgramResult control_evict_session(
         const std::string& session_id, sinfer::family::ControlTierTarget tier) {
         sinfer::family::ControlProgramResult primary{};
@@ -722,6 +794,24 @@ public:
             }
         }
         return primary;
+    }
+    [[nodiscard]] sinfer::family::ControlPrefixClearResult
+    control_clear_prefix_cache(sinfer::family::ControlTierTarget tier) {
+        sinfer::family::ControlPrefixClearResult total{};
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            auto r = stages_[s]->program->control_clear_prefix_cache(tier);
+            if (!r.ok) { return r; }
+            if (s == 0) {
+                total = r;
+            } else {
+                total.cleared_vram_pages += r.cleared_vram_pages;
+                total.cleared_vram_tokens += r.cleared_vram_tokens;
+                total.cleared_host_entries += r.cleared_host_entries;
+                total.cleared_disk_entries += r.cleared_disk_entries;
+            }
+        }
+        return total;
     }
 
     // ---- Steady-state pipeline (step C3): groups are independent rounds that flow through the

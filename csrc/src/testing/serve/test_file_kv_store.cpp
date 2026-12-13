@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -385,11 +386,140 @@ void concurrent_soak_and_recovery() {
     std::cout << "file KV store concurrent soak + recovery + zero-drift erase: OK\n";
 }
 
+std::string hex_key_str(const kvtier::Key& key) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(32, '0');
+    for (int i = 0; i < 16; ++i) {
+        const std::uint8_t byte                  = key.bytes[static_cast<std::size_t>(i)];
+        out[static_cast<std::size_t>(i * 2)]     = kHex[byte >> 4];
+        out[static_cast<std::size_t>(i * 2 + 1)] = kHex[byte & 0x0f];
+    }
+    return out;
+}
+
+void write_u32_le(std::uint8_t* dst, std::uint32_t value) noexcept {
+    for (int i = 0; i < 4; ++i) { dst[i] = static_cast<std::uint8_t>(value >> (8 * i)); }
+}
+
+void write_u64_le(std::uint8_t* dst, std::uint64_t value) noexcept {
+    for (int i = 0; i < 8; ++i) { dst[i] = static_cast<std::uint8_t>(value >> (8 * i)); }
+}
+
+void legacy_v1_preserves_direct_io() {
+    const auto root = std::filesystem::temp_directory_path() / "lumenfold-file-kv-store-v1-test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root / "obj");
+
+    const kvtier::ObjectRef v1_ref = object(kvtier::Kind::Boundary, 0x51, 777);
+    std::vector<std::uint8_t> v1_payload(v1_ref.bytes);
+    for (std::size_t i = 0; i < v1_payload.size(); ++i) {
+        v1_payload[i] = static_cast<std::uint8_t>((i * 7 + 13) & 0xffU);
+    }
+
+    std::uint8_t hdr_v1[24]{};
+    hdr_v1[0] = 'S';
+    hdr_v1[1] = 'G';
+    hdr_v1[2] = 'K';
+    hdr_v1[3] = '1';
+    hdr_v1[4] = static_cast<std::uint8_t>(v1_ref.kind);
+    write_u32_le(hdr_v1 + 8, v1_ref.first_token);
+    write_u32_le(hdr_v1 + 12, v1_ref.tokens);
+    write_u64_le(hdr_v1 + 16, v1_ref.bytes);
+
+    {
+        std::ofstream os(root / "obj" / hex_key_str(v1_ref.key), std::ios::binary | std::ios::trunc);
+        assert(os.good());
+        os.write(reinterpret_cast<const char*>(hdr_v1), sizeof(hdr_v1));
+        os.write(reinterpret_cast<const char*>(v1_payload.data()),
+                 static_cast<std::streamsize>(v1_payload.size()));
+        assert(os.good());
+    }
+
+    auto store        = std::make_unique<FileKvStore>(root.string());
+    const bool before = store->direct_io();
+    auto table        = sinfer::family::detail::file_store_c_table(store.get());
+    {
+        CBackend backend(&table);
+        std::vector<std::uint8_t> v1_out(v1_ref.bytes, 0);
+        const kvtier::Span out_span{v1_out.data(), v1_out.size()};
+        assert(wait_poll(backend, backend.get(std::span(&v1_ref, 1), std::span(&out_span, 1))) ==
+               SINFER_KVTIER_DONE);
+        assert(v1_out == v1_payload);
+        // Reading a legacy unaligned SGK1 file must fall back only for that single object,
+        // preserving O_DIRECT support for subsequent V2 traffic.
+        assert(store->direct_io() == before);
+
+        const kvtier::ObjectRef v2_ref = object(kvtier::Kind::Chunk, 0x52, 8192);
+        std::vector<std::uint8_t> v2_in(v2_ref.bytes, 0x3C);
+        std::vector<std::uint8_t> v2_out(v2_ref.bytes, 0);
+        const kvtier::Span in_span{v2_in.data(), v2_in.size()};
+        const kvtier::Span get_span{v2_out.data(), v2_out.size()};
+        assert(wait_poll(backend, backend.put(std::span(&v2_ref, 1), std::span(&in_span, 1))) ==
+               SINFER_KVTIER_DONE);
+        assert(wait_poll(backend, backend.get(std::span(&v2_ref, 1), std::span(&get_span, 1))) ==
+               SINFER_KVTIER_DONE);
+        assert(v2_out == v2_in);
+        assert(store->direct_io() == before);
+    }
+
+    std::filesystem::remove_all(root);
+    std::cout << "file KV store legacy SGK1 preserves direct IO: OK\n";
+}
+
+void host_pool_wait_for_lease_room() {
+    using sinfer::family::detail::HostKvPool;
+    auto pool = HostKvPool::create_unpinned(4096, 1);
+    const auto owner = pool->add_owner();
+    const kvtier::ObjectRef ref1 = object(kvtier::Kind::Chunk, 0x61, 4096);
+    const kvtier::ObjectRef ref2 = object(kvtier::Kind::Chunk, 0x62, 4096);
+
+    auto p1 = pool->acquire(ref1, owner);
+    assert(p1.has_value());
+    pool->mark_ready(std::span(&p1->object, 1));
+    const auto entry1 = pool->add_entry(owner, {p1->object}, /*pinned=*/false);
+    auto lease1       = pool->lease(entry1, owner);
+    assert(static_cast<bool>(lease1));
+    assert(pool->active_leases() == 1);
+
+    // Pool is full while lease1 is held. Waiting with an expired/short deadline must fail boundedly.
+    assert(!pool->acquire(ref2, owner).has_value());
+    {
+        const auto cur_free   = pool->free_bytes();
+        const auto cur_leases = pool->active_leases();
+        pool->wait_for_room_change(std::chrono::steady_clock::now() + std::chrono::milliseconds(5),
+                                   cur_free, cur_leases);
+        assert(pool->active_leases() == 1);
+        assert(!pool->acquire(ref2, owner).has_value());
+    }
+
+    // Release lease1 asynchronously from another thread: wait_for_room_change wakes and acquire succeeds.
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        lease1.reset();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::optional<HostKvPool::Placement> p2;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto cur_free   = pool->free_bytes();
+        const auto cur_leases = pool->active_leases();
+        p2 = pool->acquire(ref2, owner);
+        if (p2) { break; }
+        pool->wait_for_room_change(deadline, cur_free, cur_leases);
+    }
+    releaser.join();
+    assert(p2.has_value());
+    pool->release_objects(std::span(&*p2, 1));
+    assert(pool->active_leases() == 0);
+    std::cout << "host pool active lease room wait: OK\n";
+}
+
 } // namespace
 
 int main() {
     roundtrip();
     checksum_and_lru_budget();
     concurrent_soak_and_recovery();
+    legacy_v1_preserves_direct_io();
+    host_pool_wait_for_lease_room();
     return 0;
 }

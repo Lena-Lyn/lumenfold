@@ -79,8 +79,9 @@ struct Planned {
 // The plan of the serving command that refused: 40,960-token context, 4,096-token prompt chunks,
 // FP8 KV, an adapter slot of rank 16 when `adapters`, MTP 2 verifying at any width when `mtp`.
 Planned plan(DeviceContext& device, const family::TextGeometry& g, std::uint32_t lanes,
-             bool adapters, bool mtp, int stage_last = 0) {
+             bool adapters, bool mtp, int stage_last = 0, bool elastic_kv = false) {
     EngineOptions options;
+    options.elastic_kv      = elastic_kv;
     options.max_context     = 40960;
     options.kv_capacity     = KvCapacityPolicy::explicit_capacity(300000);
     options.prefill_chunk   = 4096;
@@ -164,6 +165,19 @@ int main() {
         assert(!invariant.base_rounds);
         assert(invariant.graph_allowance == one_flavor);
     }
+
+    // Under --elastic-kv, static graph allowance is NOT deducted from device_reservation_bytes
+    // even at kMaximumBatchColumns (128 virtual slots).
+    const Planned e32_base  = plan(device, g, 32, false, false, 0, true);
+    const Planned e128_base = plan(device, g, 128, false, false, 0, true);
+    const Planned e128_arm  = plan(device, g, 128, true, false, 0, true);
+    const Planned e128_mtp  = plan(device, g, 128, true, true, 0, true);
+    assert(e128_base.graph_allowance == 12 * kMiB * 2);
+    assert(e128_arm.graph_allowance == 2 * 12 * kMiB * 2);
+    assert(e128_arm.reservation == e128_base.reservation);
+    assert(e128_base.reservation >= e32_base.reservation);
+    assert(e128_base.reservation - e32_base.reservation < 32 * kMiB);
+    assert(e128_mtp.reservation - e128_base.reservation < e128_mtp.graph_allowance);
     std::cout << "ok\n";
     return 0;
 }

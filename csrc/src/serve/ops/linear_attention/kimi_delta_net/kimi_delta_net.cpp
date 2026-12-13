@@ -65,6 +65,26 @@ void require_batched(const Tensor& tensor, DType dtype, std::int32_t rows, std::
             (std::string(name) + " has the wrong shape").c_str());
 }
 
+void require_batched_strided(const Tensor& tensor, DType dtype, std::int32_t rows,
+                              std::int32_t heads, std::int32_t width, std::int32_t batch,
+                              int outer_dim, std::size_t align, const char* name) {
+    const Tensor expected =
+        outer_dim == 2 ? Tensor(nullptr, dtype, {rows, width, batch})
+                       : Tensor(nullptr, dtype, {rows, heads, width, batch});
+    require(tensor.dtype == dtype && tensor.data != nullptr,
+            (std::string(name) + " must be non-null of the declared dtype").c_str());
+    for (int d = 0; d < 4; ++d) {
+        require(tensor.ne[d] == expected.ne[d], (std::string(name) + " has the wrong shape").c_str());
+        if (d < outer_dim && tensor.ne[d] != 1) {
+            require(tensor.nb[d] == expected.nb[d],
+                    (std::string(name) + " must be contiguous within each row").c_str());
+        }
+    }
+    require(tensor.nb[outer_dim] >= expected.nb[outer_dim] &&
+                (static_cast<std::size_t>(tensor.nb[outer_dim]) % align) == 0,
+            (std::string(name) + " row stride is invalid").c_str());
+}
+
 void require_slots(const Tensor& tensor, std::int32_t batch, const char* name) {
     require(tensor.dtype == DType::I32 && tensor.data != nullptr && tensor.is_contiguous() &&
                 tensor.ne[0] == batch && tensor.ne[1] == 1,
@@ -160,24 +180,38 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
                        "the state pool must be BF16 [128, 128, value heads, slots] with packed inner slots");
     require_slots(initial_state_slots, batch, "initial_state_slots");
     if (valid_columns.data != nullptr) { require_slots(valid_columns, batch, "valid_columns"); }
-    require_batched(key_record, DType::BF16, kStateDim, qk_heads, width, batch, "key record");
-    require_batched(value_record, DType::BF16, kStateDim, v_heads, width, batch, "value record");
-    require_batched(gate_record, DType::FP32, kStateDim, v_heads, width, batch, "gate record");
-    require(beta_record.dtype == DType::FP32 && beta_record.data != nullptr &&
-                beta_record.is_contiguous() && beta_record.ne[0] == v_heads &&
-                beta_record.ne[1] == width && beta_record.ne[2] == batch &&
-                beta_record.ne[3] == 1,
-            "the beta record must be contiguous FP32 [value heads, W, B]");
+    require_batched_strided(key_record, DType::BF16, kStateDim, qk_heads, width, batch, 3, 8,
+                            "key record");
+    require_batched_strided(value_record, DType::BF16, kStateDim, v_heads, width, batch, 3,
+                            sizeof(std::uint16_t), "value record");
+    require_batched_strided(gate_record, DType::FP32, kStateDim, v_heads, width, batch, 3, 16,
+                            "gate record");
+    require_batched_strided(beta_record, DType::FP32, v_heads, 1, width, batch, 2, sizeof(float),
+                            "beta record");
     const float expected_scale = 1.0F / std::sqrt(static_cast<float>(kStateDim));
     require(std::isfinite(scale) && std::abs(scale - expected_scale) <= 1.0e-6F,
             "scale must be 1/sqrt(128)");
 
     std::vector<Range> ranges;
-    for (const Tensor* tensor : {&q, &k, &v, &g, &beta, &valid_columns, &initial_state_slots,
-                                 &key_record, &value_record, &gate_record, &beta_record, &out}) {
+    for (const Tensor* tensor :
+         {&q, &k, &v, &g, &beta, &valid_columns, &initial_state_slots, &out}) {
         if (tensor->data != nullptr) { ranges.push_back(range_of(*tensor)); }
     }
     ranges.push_back(state_pool_range_of(states));
+    const auto check_row_disjoint = [&](const Tensor& t, int outer_dim) {
+        for (std::int32_t r = 0; r < batch; ++r) { ranges.push_back(range_of(t.slice(outer_dim, r, 1))); }
+    };
+    if (batch > 1 && (!key_record.is_contiguous() || !value_record.is_contiguous() ||
+                      !gate_record.is_contiguous() || !beta_record.is_contiguous())) {
+        check_row_disjoint(key_record, 3);
+        check_row_disjoint(value_record, 3);
+        check_row_disjoint(gate_record, 3);
+        check_row_disjoint(beta_record, 2);
+    } else {
+        for (const Tensor* tensor : {&key_record, &value_record, &gate_record, &beta_record}) {
+            ranges.push_back(range_of(*tensor));
+        }
+    }
     for (std::size_t lhs = 0; lhs < ranges.size(); ++lhs) {
         for (std::size_t rhs = lhs + 1; rhs < ranges.size(); ++rhs) {
             require(!(ranges[lhs].begin < ranges[rhs].end && ranges[rhs].begin < ranges[lhs].end),

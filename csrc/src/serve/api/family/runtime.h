@@ -89,6 +89,18 @@ struct ControlHostDiskTelemetry {
 
     std::uint32_t max_num_seqs = 0;
     std::uint64_t max_model_len = 0;
+    std::uint64_t mapped_slot_vram_bytes = 0;
+};
+
+struct ControlPrefixClearResult {
+    int http_status = 200;
+    bool ok = true;
+    std::string error;
+    std::string error_code;
+    std::uint64_t cleared_vram_pages = 0;
+    std::uint64_t cleared_vram_tokens = 0;
+    std::uint64_t cleared_host_entries = 0;
+    std::uint64_t cleared_disk_entries = 0;
 };
 
 struct ControlProgramSession {
@@ -279,8 +291,12 @@ public:
                                std::span<const std::uint8_t> cancelled);
     void abort_lane(std::uint32_t lane) noexcept;
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool has_evictable_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool is_protected_named_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::string lane_session_id(std::uint32_t lane) const;
     [[nodiscard]] std::span<const TokenId> retained_prefix_tokens(std::uint32_t lane) const noexcept;
     void evict_retained_lane(std::uint32_t lane) noexcept;
+    void release_anonymous_completed_lane(std::uint32_t lane) noexcept;
     /// The KV pool needs this retained lane's pages: keep its conversation in the host prefix
     /// tier when there is one (--prefix-cache-host-gb), else evict it as above.
     void spill_retained_lane(std::uint32_t lane) noexcept;
@@ -417,6 +433,7 @@ public:
                                                             ControlTierTarget target);
     [[nodiscard]] ControlProgramResult control_evict_session(const std::string& session_id,
                                                              ControlTierTarget tier);
+    [[nodiscard]] ControlPrefixClearResult control_clear_prefix_cache(ControlTierTarget tier);
 
 
 private:

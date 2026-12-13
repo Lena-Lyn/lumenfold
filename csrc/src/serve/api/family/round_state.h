@@ -24,6 +24,7 @@ struct RoundStateSpec {
     std::uint32_t draft_window   = 0;
     bool enable_mtp              = false;
     bool enable_dflash           = false;
+    bool elastic_round_prefix    = false;
     /// The target's logits planes (ordinary, verify, finalize, step): BF16, or FP32 for a target that keeps
     /// them FP32 after its softcap (family/impl/runtime/visit_round.h logits_dtype). Draft-head logits stay BF16.
     DType logits_dtype           = DType::BF16;
@@ -226,7 +227,10 @@ struct OrdinaryDecodeState {
 
     OrdinaryDecodeState() = default;
     OrdinaryDecodeState(DeviceSpan backing, const OrdinaryDecodeStateLayout& layout,
-                        std::uint32_t batch_capacity);
+                        std::uint32_t batch_capacity)
+        : OrdinaryDecodeState(backing, backing, layout, batch_capacity) {}
+    OrdinaryDecodeState(DeviceSpan backing, DeviceSpan prefix_backing,
+                        const OrdinaryDecodeStateLayout& layout, std::uint32_t batch_capacity);
 };
 
 // The two planning calls expose one deliberate exact-target extension seam after scalar logits.
@@ -234,7 +238,12 @@ struct OrdinaryDecodeState {
 // address without making that activation part of the family round contract.
 [[nodiscard]] RoundStateLayout begin_round_state_layout(LayoutBuilder& builder,
                                                         const RoundStateSpec& spec);
+[[nodiscard]] RoundStateLayout begin_round_state_layout(LayoutBuilder& builder,
+                                                        LayoutBuilder* prefix_builder,
+                                                        const RoundStateSpec& spec);
 void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layout);
+void complete_round_state_layout(LayoutBuilder& builder, LayoutBuilder* prefix_builder,
+                                 RoundStateLayout& layout);
 
 struct MtpPrefillState {
     Tensor position;
@@ -293,7 +302,11 @@ struct MtpDecodeState {
 
     MtpDecodeState() = default;
     MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& layout,
-                   std::uint32_t batch_capacity, std::uint32_t draft_window);
+                   std::uint32_t batch_capacity, std::uint32_t draft_window)
+        : MtpDecodeState(backing, backing, layout, batch_capacity, draft_window) {}
+    MtpDecodeState(DeviceSpan backing, DeviceSpan prefix_backing,
+                   const MtpDecodeStateLayout& layout, std::uint32_t batch_capacity,
+                   std::uint32_t draft_window);
 };
 
 struct DFlashDecodeState {
@@ -328,7 +341,11 @@ struct DFlashDecodeState {
     void set_width(std::uint32_t width);
     DFlashDecodeState() = default;
     DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
-                      std::uint32_t batch_capacity, std::uint32_t draft_window);
+                      std::uint32_t batch_capacity, std::uint32_t draft_window)
+        : DFlashDecodeState(backing, backing, layout, batch_capacity, draft_window) {}
+    DFlashDecodeState(DeviceSpan backing, DeviceSpan prefix_backing,
+                      const DFlashDecodeStateLayout& layout, std::uint32_t batch_capacity,
+                      std::uint32_t draft_window);
 };
 
 struct RoundState {
@@ -371,7 +388,9 @@ struct RoundState {
     std::optional<DFlashDecodeState> dflash_decode;
 
     RoundState() = default;
-    RoundState(DeviceSpan backing, const RoundStateLayout& layout);
+    RoundState(DeviceSpan backing, const RoundStateLayout& layout)
+        : RoundState(backing, backing, layout) {}
+    RoundState(DeviceSpan backing, DeviceSpan prefix_backing, const RoundStateLayout& layout);
 };
 
 } // namespace sinfer::family

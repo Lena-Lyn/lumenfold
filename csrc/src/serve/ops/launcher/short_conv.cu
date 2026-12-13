@@ -104,12 +104,11 @@ short_conv_rows_kernel(const __nv_bfloat16* __restrict__ bcx,
                        const __nv_bfloat16* __restrict__ states,
                        const int* __restrict__ initial_slots, const int* __restrict__ valid,
                        __nv_bfloat16* __restrict__ out, int channels, int columns, int rows,
-                       int width) {
+                       int width, long long slot_stride) {
     const long long per_row = static_cast<long long>(channels) * columns;
     const long long total   = per_row * rows;
     const int history       = width - 1;
     const long long parts   = 3LL * channels;
-    const long long slot_stride = static_cast<long long>(channels) * history;
     for (long long index = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x;
          index < total; index += static_cast<long long>(gridDim.x) * blockDim.x) {
         const int row        = static_cast<int>(index / per_row);
@@ -158,10 +157,10 @@ short_conv_rows_snapshot_kernel(const __nv_bfloat16* __restrict__ bcx,
                                 __nv_bfloat16* __restrict__ states,
                                 const int* __restrict__ initial_slots,
                                 const int* __restrict__ base_slots, const int* __restrict__ valid,
-                                int channels, int columns, int rows, int width) {
-    const int history           = width - 1;
-    const long long parts       = 3LL * channels;
-    const long long slot_stride = static_cast<long long>(channels) * history;
+                                int channels, int columns, int rows, int width,
+                                long long slot_stride) {
+    const int history     = width - 1;
+    const long long parts = 3LL * channels;
     const long long total       = static_cast<long long>(channels) * rows;
     for (long long index = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x;
          index < total; index += static_cast<long long>(gridDim.x) * blockDim.x) {
@@ -234,6 +233,8 @@ void short_conv_snapshot_launch(const Tensor& bcx, const Tensor& taps, Tensor& c
     const int* valid =
         valid_columns.data == nullptr ? nullptr : static_cast<const int*>(valid_columns.data);
 
+    const long long slot_stride =
+        conv_states.nb[2] / static_cast<long long>(sizeof(__nv_bfloat16));
     const long long elements = static_cast<long long>(channels) * columns * rows;
     const unsigned blocks    = static_cast<unsigned>((elements + kThreads - 1) / kThreads);
     short_conv_rows_kernel<<<blocks == 0 ? 1U : blocks, kThreads, 0, stream>>>(
@@ -241,7 +242,7 @@ void short_conv_snapshot_launch(const Tensor& bcx, const Tensor& taps, Tensor& c
         static_cast<const __nv_bfloat16*>(taps.data),
         static_cast<const __nv_bfloat16*>(conv_states.data),
         static_cast<const int*>(initial_state_slots.data), valid,
-        static_cast<__nv_bfloat16*>(out.data), channels, columns, rows, width);
+        static_cast<__nv_bfloat16*>(out.data), channels, columns, rows, width, slot_stride);
     CUDA_CHECK(cudaGetLastError());
 
     // Strictly after the compute pass, which reads windows this one may overwrite. Same stream,
@@ -253,7 +254,8 @@ void short_conv_snapshot_launch(const Tensor& bcx, const Tensor& taps, Tensor& c
         static_cast<const __nv_bfloat16*>(bcx.data),
         static_cast<__nv_bfloat16*>(conv_states.data),
         static_cast<const int*>(initial_state_slots.data),
-        static_cast<const int*>(snapshot_base_slots.data), valid, channels, columns, rows, width);
+        static_cast<const int*>(snapshot_base_slots.data), valid, channels, columns, rows, width,
+        slot_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 

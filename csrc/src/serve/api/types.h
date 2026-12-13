@@ -68,7 +68,13 @@ enum class KvCapacityMode : std::uint8_t {
     Automatic,
 };
 
-inline constexpr std::size_t kDefaultKvCapacityHeadroomBytes = 1024ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kDefaultKvCapacityHeadroomBytes        = 1024ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kDefaultElasticKvHeadroomBytes = 512ULL * 1024ULL * 1024ULL;
+
+[[nodiscard]] constexpr std::size_t
+default_elastic_kv_headroom_bytes(std::uint32_t reserve_granules = 1U) noexcept {
+    return reserve_granules <= 1U ? kDefaultElasticKvHeadroomBytes : kDefaultKvCapacityHeadroomBytes;
+}
 
 struct KvCapacityPolicy {
     KvCapacityMode mode                  = KvCapacityMode::Explicit;
@@ -316,6 +322,7 @@ struct EngineOptions {
     // Requires offloaded experts and a device slot cache.
     float cpu_moe_prefill_share        = -1.0F;
     std::uint32_t max_concurrency      = 1;
+    bool max_concurrency_auto          = false;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 1024;

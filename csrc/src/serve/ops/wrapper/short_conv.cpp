@@ -74,9 +74,13 @@ void short_conv_snapshot(const Tensor& bcx, const Tensor& taps, Tensor& conv_sta
         throw std::invalid_argument("short_conv_snapshot: tap width " + std::to_string(width) +
                                     " is outside [2,4]");
     }
+    const std::int64_t min_slot_bytes =
+        static_cast<std::int64_t>(channels) * static_cast<std::int64_t>(width - 1) * 2;
     if (conv_states.dtype != DType::BF16 || conv_states.data == nullptr ||
         conv_states.ne[0] != channels || conv_states.ne[1] != width - 1 ||
-        conv_states.ne[2] <= 0 || !conv_states.is_contiguous()) {
+        conv_states.ne[2] <= 0 || conv_states.nb[0] != 2 ||
+        conv_states.nb[1] != static_cast<std::int64_t>(channels) * 2 ||
+        conv_states.nb[2] < min_slot_bytes || (conv_states.nb[2] % 2) != 0) {
         throw std::invalid_argument(
             "short_conv_snapshot: conv_states must be BF16 [channels, K-1, slots]");
     }

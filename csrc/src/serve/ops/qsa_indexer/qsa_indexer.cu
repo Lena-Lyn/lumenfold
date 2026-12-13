@@ -142,10 +142,11 @@ __device__ __forceinline__ __nv_bfloat16* page_tail_slot_ptr(
 }
 
 __device__ __forceinline__ __nv_bfloat16* ring_tail_slot_ptr(
-    __nv_bfloat16* tail_plane, std::int32_t tail_stride, std::int32_t slot, std::int32_t position) {
+    __nv_bfloat16* tail_plane, std::int32_t tail_stride, std::int64_t tail_slot_stride,
+    std::int32_t slot, std::int32_t position) {
     const int ring = position & (kQsaIndexerTailRingTokens - 1);
-    return tail_plane +
-           (static_cast<std::int64_t>(slot) * kQsaIndexerTailRingTokens + ring) * tail_stride;
+    return tail_plane + static_cast<std::int64_t>(slot) * tail_slot_stride +
+           static_cast<std::int64_t>(ring) * tail_stride;
 }
 
 // Writes trailing raw BF16 keys + MRoPE coordinates into the `idx_tail` circular buffer
@@ -158,8 +159,8 @@ __global__ void qsa_append_tail_kernel(const __nv_bfloat16* __restrict__ keys,
                                        const std::int32_t* __restrict__ block_tables,
                                        std::int32_t table_stride, std::uint8_t* __restrict__ plane,
                                        __nv_bfloat16* __restrict__ tail_plane,
-                                       std::int32_t tail_stride, int tokens,
-                                       const std::int32_t* rope_positions,
+                                       std::int32_t tail_stride, std::int64_t tail_slot_stride,
+                                       int tokens, const std::int32_t* rope_positions,
                                        std::int64_t rope_axis_stride, int rope_axes) {
     const int warp  = static_cast<int>(threadIdx.x) / kWarp;
     const int lane  = static_cast<int>(threadIdx.x) % kWarp;
@@ -193,7 +194,8 @@ __global__ void qsa_append_tail_kernel(const __nv_bfloat16* __restrict__ keys,
         hdr = int4{rx, ry, rz, position + 1};
     }
     if (write_ring) {
-        __nv_bfloat16* dst = ring_tail_slot_ptr(tail_plane, tail_stride, table_rows[row], position);
+        __nv_bfloat16* dst = ring_tail_slot_ptr(tail_plane, tail_stride, tail_slot_stride,
+                                                table_rows[row], position);
         *reinterpret_cast<uint2*>(dst + d0) = k2;
         if (lane == 0) { *reinterpret_cast<int4*>(dst + kHeadDim) = hdr; }
     }
@@ -219,8 +221,8 @@ __global__ void qsa_append_fold_kernel(const __nv_bfloat16* __restrict__ keys,
                                        const __nv_bfloat16* __restrict__ key_norm,
                                        std::uint8_t* __restrict__ plane,
                                        const __nv_bfloat16* __restrict__ tail_plane,
-                                       std::int32_t tail_stride, int tokens,
-                                       const std::int32_t* rope_positions,
+                                       std::int32_t tail_stride, std::int64_t tail_slot_stride,
+                                       int tokens, const std::int32_t* rope_positions,
                                        std::int64_t rope_axis_stride, int rope_axes,
                                        int rotary_dim, float theta, float eps,
                                        int height_pairs, int width_pairs, RopeYarn yarn,
@@ -263,8 +265,9 @@ __global__ void qsa_append_fold_kernel(const __nv_bfloat16* __restrict__ keys,
             const __nv_bfloat16* slot_ptr = page_tail_slot_ptr(plane, block_table, cell_pos);
             int4 meta{};
             if (tail_plane != nullptr) {
-                const __nv_bfloat16* ring_ptr = ring_tail_slot_ptr(
-                    const_cast<__nv_bfloat16*>(tail_plane), tail_stride, seq_slot, cell_pos);
+                const __nv_bfloat16* ring_ptr =
+                    ring_tail_slot_ptr(const_cast<__nv_bfloat16*>(tail_plane), tail_stride,
+                                       tail_slot_stride, seq_slot, cell_pos);
                 meta = *reinterpret_cast<const int4*>(ring_ptr + kHeadDim);
                 if (meta.w == cell_pos + 1) { slot_ptr = ring_ptr; }
             }
@@ -1960,15 +1963,28 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
                 cache.indexer_pages.ne[1] == kPagedKVPageSize,
             "indexer pages must hold FP8 pooled keys at kQsaIndexerStorageHeadDim");
     require(cache.block_tables.data != nullptr, "the cache view has no block tables");
-    __nv_bfloat16* tail_ptr     = nullptr;
-    std::int32_t tail_stride    = 0;
+    __nv_bfloat16* tail_ptr        = nullptr;
+    std::int32_t tail_stride       = 0;
+    std::int64_t tail_slot_stride  = 0;
     if (cache.indexer_tail.data != nullptr) {
-        require(cache.indexer_tail.dtype == DType::BF16 && cache.indexer_tail.is_contiguous() &&
+        const std::int64_t expected_slot_bytes =
+            static_cast<std::int64_t>(cache.indexer_tail.ne[0]) *
+            static_cast<std::int64_t>(kQsaIndexerTailRingTokens) *
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        require(cache.indexer_tail.dtype == DType::BF16 &&
                     cache.indexer_tail.ne[0] >= kTailRowElems &&
-                    cache.indexer_tail.ne[1] == kQsaIndexerTailRingTokens,
-                "indexer_tail must be contiguous BF16 [>=head_dim+8, kQsaIndexerTailRingTokens, slots]");
-        tail_ptr    = static_cast<__nv_bfloat16*>(cache.indexer_tail.data);
-        tail_stride = cache.indexer_tail.ne[0];
+                    cache.indexer_tail.ne[1] == kQsaIndexerTailRingTokens &&
+                    cache.indexer_tail.ne[2] > 0 &&
+                    cache.indexer_tail.nb[0] == static_cast<std::int64_t>(sizeof(__nv_bfloat16)) &&
+                    cache.indexer_tail.nb[1] ==
+                        static_cast<std::int64_t>(cache.indexer_tail.ne[0]) *
+                            static_cast<std::int64_t>(sizeof(__nv_bfloat16)) &&
+                    cache.indexer_tail.nb[2] >= expected_slot_bytes &&
+                    (cache.indexer_tail.nb[2] % static_cast<std::int64_t>(sizeof(__nv_bfloat16))) == 0,
+                "indexer_tail must be slot-major BF16 [>=head_dim+8, kQsaIndexerTailRingTokens, slots]");
+        tail_ptr         = static_cast<__nv_bfloat16*>(cache.indexer_tail.data);
+        tail_stride      = cache.indexer_tail.ne[0];
+        tail_slot_stride = cache.indexer_tail.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
     }
     const int tokens = static_cast<int>(keys.ne[1]);
     if (tokens == 0) { return; }
@@ -2003,7 +2019,8 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
         static_cast<const std::int32_t*>(table_rows.data), columns_per_row, valid_ptr,
         static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
         static_cast<const __nv_bfloat16*>(key_norm.data),
-        static_cast<std::uint8_t*>(cache.indexer_pages.data), tail_ptr, tail_stride, tokens,
+        static_cast<std::uint8_t*>(cache.indexer_pages.data), tail_ptr, tail_stride,
+        tail_slot_stride, tokens,
         static_cast<const std::int32_t*>(rope.data), rope_axis_stride, rope.ne[1],
         geometry.rotary_dim, geometry.rope_theta, geometry.rms_eps, geometry.mrope_height,
         geometry.mrope_width, geometry.yarn != nullptr ? *geometry.yarn : RopeYarn{},
@@ -2013,7 +2030,8 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
         static_cast<const std::int32_t*>(positions.data),
         static_cast<const std::int32_t*>(table_rows.data), columns_per_row, valid_ptr,
         static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-        static_cast<std::uint8_t*>(cache.indexer_pages.data), tail_ptr, tail_stride, tokens,
+        static_cast<std::uint8_t*>(cache.indexer_pages.data), tail_ptr, tail_stride,
+        tail_slot_stride, tokens,
         static_cast<const std::int32_t*>(rope.data), rope_axis_stride, rope.ne[1]);
 }
 

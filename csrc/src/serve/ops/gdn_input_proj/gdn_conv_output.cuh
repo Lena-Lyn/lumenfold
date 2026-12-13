@@ -69,6 +69,7 @@ make_gdn_conv_output(const Tensor& conv_weight, const Tensor& conv_states,
             Tokens,
             0,
             publish,
+            conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         },
         static_cast<__nv_bfloat16*>(z.data),
     };

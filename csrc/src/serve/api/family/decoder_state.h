@@ -12,6 +12,10 @@
 #include <memory>
 #include <vector>
 
+namespace sinfer {
+class ElasticSlotPool;
+}
+
 namespace sinfer::family {
 
 inline constexpr std::int32_t kKvQuantGroup = 64;
@@ -72,9 +76,11 @@ struct DecoderStateSpec {
     std::vector<std::int32_t> layer_windows;
     KvWindowClassSize window_class;
     LinearAttentionStatePoolSpec linear_attention;
-    /// Elastic active linear/PLE state slots: when non-zero and `elastic_kv` is true, active state
-    /// slots live in a slot-major `ElasticKvRegion` with this guaranteed physical slot floor.
+    /// Elastic active linear/PLE state slots: when `elastic_kv` is true, active state slots live
+    /// in a slot-major `ElasticKvRegion` with `linear_state_floor_slots` guaranteed (or 0 when
+    /// `linear_state_zero_floor` is true).
     std::uint32_t linear_state_floor_slots = 0;
+    bool linear_state_zero_floor           = false;
     // Per-slot state of a layer prologue (n-gram memory); absent for targets without one.
     std::optional<NgramPleStatePoolSpec> ple;
 };
@@ -90,6 +96,7 @@ struct PagedKVCacheLayout {
     std::int32_t quant_group  = 0;
     std::int32_t indexer_head_dim = 0;
     std::int32_t qsa_tail_head_dim = 0;
+    std::size_t qsa_tail_slot_stride_bytes = 0;
     std::vector<TensorRegion> indexer_tails;
     // Storage dtype per full-attention layer. A quantized cache may keep some
     // layers at the model dtype (--kv-cache-dtype-skip-layers), so the pool is
@@ -131,6 +138,7 @@ class PagedKVCache {
 public:
     PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout,
                  const PagedKVElasticOptions* elastic = nullptr);
+    ~PagedKVCache();
 
     PagedKVCache(const PagedKVCache&)            = delete;
     PagedKVCache& operator=(const PagedKVCache&) = delete;
@@ -156,6 +164,14 @@ public:
         return indexer_tails_.empty() ? 0 : indexer_tails_[0].ne[2];
     }
     [[nodiscard]] Tensor indexer_tail_slot(std::uint32_t layer, std::int32_t slot) const;
+    [[nodiscard]] bool has_elastic_qsa_tail() const noexcept { return qsa_tail_pool_ != nullptr; }
+    [[nodiscard]] bool has_qsa_tail_slot(std::uint32_t slot) const noexcept;
+    [[nodiscard]] bool can_acquire_qsa_tail_slot(std::uint32_t slot) const noexcept;
+    [[nodiscard]] bool try_acquire_qsa_tail_slot(std::uint32_t slot);
+    void release_qsa_tail_slot(std::uint32_t slot) noexcept;
+    void flush_qsa_tail_releases();
+    [[nodiscard]] std::size_t qsa_tail_mapped_bytes() const noexcept;
+    [[nodiscard]] std::size_t qsa_tail_peak_bytes() const noexcept;
 
     /// Does this layer keep its planes in the window class (only the pages its window reads)?
     [[nodiscard]] bool layer_windowed(std::uint32_t layer) const noexcept {
@@ -178,6 +194,7 @@ private:
     std::int32_t quant_group_  = 0;
     std::int32_t indexer_head_dim_ = 0;
     std::vector<Tensor> indexer_tails_;
+    std::unique_ptr<sinfer::ElasticSlotPool> qsa_tail_pool_;
     std::vector<DType> layer_dtypes_;
     std::vector<std::int32_t> layer_kv_heads_;
     std::vector<std::int32_t> layer_head_dim_;
@@ -206,9 +223,11 @@ struct DecoderStateLayout {
     std::size_t state_slot_bytes    = 0;
     std::uint32_t state_slots       = 0;
     std::uint32_t state_floor_slots = 0;
+    bool state_zero_floor           = false;
     bool state_overcommit           = false;
 
     [[nodiscard]] std::uint32_t state_reserved_slots() const noexcept {
+        if (state_zero_floor) { return 0U; }
         return state_floor_slots != 0 ? std::min(state_floor_slots, state_slots) : state_slots;
     }
 
@@ -231,9 +250,11 @@ struct DecoderCheckpointLayout {
     std::uint32_t lanes = 0;
     std::uint32_t capacity = 0;
     std::uint32_t floor_capacity = 0;
+    bool zero_floor = false;
     bool overcommit = false;
 
     [[nodiscard]] std::uint32_t reserved_capacity() const noexcept {
+        if (zero_floor) { return 0U; }
         return floor_capacity != 0 ? std::min(floor_capacity, capacity) : capacity;
     }
 

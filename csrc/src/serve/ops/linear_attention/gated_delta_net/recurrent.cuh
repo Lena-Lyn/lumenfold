@@ -548,6 +548,10 @@ struct RecordAccess {
     std::int64_t pending_key_slot_stride   = 0;
     std::int64_t pending_value_slot_stride = 0;
     std::int64_t pending_gate_slot_stride  = 0;
+    std::int64_t key_record_row_stride     = 0;
+    std::int64_t value_record_row_stride   = 0;
+    std::int64_t gate_record_row_stride    = 0;
+    std::int64_t beta_record_row_stride    = 0;
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
         return make_coordinates(static_cast<std::int32_t>(blockIdx.y), 0,
@@ -665,7 +669,11 @@ struct RecordAccess {
         if (coord.state_tile == 0 && coord.warp == 0 &&
             static_cast<int>(coord.value_head) % heads.group_size() == 0) {
             __nv_bfloat16* destination =
-                key_record + (column(coord, token) * heads.H_qk + coord.qk_head) * kStateDim;
+                key_record_row_stride > 0
+                    ? key_record + static_cast<std::int64_t>(coord.batch) * key_record_row_stride +
+                          (static_cast<std::int64_t>(token) * heads.H_qk + coord.qk_head) *
+                              kStateDim
+                    : key_record + (column(coord, token) * heads.H_qk + coord.qk_head) * kStateDim;
             store_vec(destination + coord.dqk_base, raw.bits);
         }
     }
@@ -674,7 +682,13 @@ struct RecordAccess {
                                                 std::int32_t token, const RawValueLane& raw) const {
         if (coord.lane < kDvPerWarp) {
             __nv_bfloat16* destination =
-                value_record + (column(coord, token) * heads.H_v + coord.value_head) * kStateDim;
+                value_record_row_stride > 0
+                    ? value_record +
+                          static_cast<std::int64_t>(coord.batch) * value_record_row_stride +
+                          (static_cast<std::int64_t>(token) * heads.H_v + coord.value_head) *
+                              kStateDim
+                    : value_record +
+                          (column(coord, token) * heads.H_v + coord.value_head) * kStateDim;
             destination[coord.dv_base + coord.lane] = raw.bits;
         }
     }
@@ -682,14 +696,29 @@ struct RecordAccess {
     __device__ __forceinline__ void store_gate(const RecurrentCoordinates& coord,
                                                std::int32_t token, const GateOf<Gate>& raw) const {
         if (coord.state_tile != 0 || coord.warp != 0) { return; }
-        const std::int64_t offset = column(coord, token) * heads.H_v + coord.value_head;
         if constexpr (Gate == ForgetGate::Diagonal) {
+            const std::int64_t gate_off =
+                gate_record_row_stride > 0
+                    ? static_cast<std::int64_t>(coord.batch) * gate_record_row_stride +
+                          (static_cast<std::int64_t>(token) * heads.H_v + coord.value_head) *
+                              kStateDim
+                    : (column(coord, token) * heads.H_v + coord.value_head) * kStateDim;
+            const std::int64_t beta_off =
+                beta_record_row_stride > 0
+                    ? static_cast<std::int64_t>(coord.batch) * beta_record_row_stride +
+                          static_cast<std::int64_t>(token) * heads.H_v + coord.value_head
+                    : column(coord, token) * heads.H_v + coord.value_head;
             // One warp per (head, token) writes the gate: every lane its own four channels, the
             // same ones it read, and lane 0 the head's beta.
-            store_qk_lane(raw.channel, gate_record + offset * kStateDim, coord.dqk_base);
-            if (coord.lane == 0) { beta_record[offset] = raw.beta; }
+            store_qk_lane(raw.channel, gate_record + gate_off, coord.dqk_base);
+            if (coord.lane == 0) { beta_record[beta_off] = raw.beta; }
         } else {
-            if (coord.lane == 0) { gate_record[offset] = raw.bits; }
+            const std::int64_t gate_off =
+                gate_record_row_stride > 0
+                    ? static_cast<std::int64_t>(coord.batch) * gate_record_row_stride +
+                          static_cast<std::int64_t>(token) * heads.H_v + coord.value_head
+                    : column(coord, token) * heads.H_v + coord.value_head;
+            if (coord.lane == 0) { gate_record[gate_off] = raw.bits; }
         }
     }
 };
@@ -719,12 +748,16 @@ struct FoldAccess {
     /// its convolution history was published when the round was resolved.
     bool records_by_slot               = false;
     bool publish_conv                  = true;
-    std::int64_t key_layer_stride      = 0;
-    std::int64_t value_layer_stride    = 0;
-    std::int64_t gate_layer_stride     = 0;
-    std::int64_t key_slot_stride       = 0;
-    std::int64_t value_slot_stride     = 0;
-    std::int64_t gate_slot_stride      = 0;
+    std::int64_t key_layer_stride         = 0;
+    std::int64_t value_layer_stride       = 0;
+    std::int64_t gate_layer_stride        = 0;
+    std::int64_t key_slot_stride          = 0;
+    std::int64_t value_slot_stride        = 0;
+    std::int64_t gate_slot_stride         = 0;
+    std::int64_t beta_layer_stride        = 0;
+    std::int64_t beta_slot_stride         = 0;
+    std::int64_t conv_record_layer_stride = 0;
+    std::int64_t conv_record_slot_stride  = 0;
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
         const std::int32_t batch       = static_cast<std::int32_t>(blockIdx.y);
@@ -792,18 +825,32 @@ struct FoldAccess {
 
     __device__ __forceinline__ GateOf<Gate> load_gate(const RecurrentCoordinates& coord,
                                                       std::int32_t token) const {
-        const std::int64_t offset =
-            gate_layer_stride != 0
-                ? static_cast<std::int64_t>(coord.layer) * gate_layer_stride +
-                      static_cast<std::int64_t>(outer_slot(coord)) * gate_slot_stride +
-                      static_cast<std::int64_t>(token) * value_heads + coord.value_head
-                : (record_outer(coord) * width + token) * value_heads + coord.value_head;
         if constexpr (Gate == ForgetGate::Diagonal) {
+            const std::int64_t gate_off =
+                gate_layer_stride != 0
+                    ? static_cast<std::int64_t>(coord.layer) * gate_layer_stride +
+                          static_cast<std::int64_t>(outer_slot(coord)) * gate_slot_stride +
+                          (static_cast<std::int64_t>(token) * value_heads + coord.value_head) *
+                              kStateDim
+                    : ((record_outer(coord) * width + token) * value_heads + coord.value_head) *
+                          kStateDim;
+            const std::int64_t beta_off =
+                beta_layer_stride != 0
+                    ? static_cast<std::int64_t>(coord.layer) * beta_layer_stride +
+                          static_cast<std::int64_t>(outer_slot(coord)) * beta_slot_stride +
+                          static_cast<std::int64_t>(token) * value_heads + coord.value_head
+                    : (record_outer(coord) * width + token) * value_heads + coord.value_head;
             RawDiagonalGate out_gate;
-            load_qk_lane(out_gate.channel, gate_record + offset * kStateDim, coord.dqk_base);
-            out_gate.beta = beta_record[offset];
+            load_qk_lane(out_gate.channel, gate_record + gate_off, coord.dqk_base);
+            out_gate.beta = beta_record[beta_off];
             return out_gate;
         } else {
+            const std::int64_t offset =
+                gate_layer_stride != 0
+                    ? static_cast<std::int64_t>(coord.layer) * gate_layer_stride +
+                          static_cast<std::int64_t>(outer_slot(coord)) * gate_slot_stride +
+                          static_cast<std::int64_t>(token) * value_heads + coord.value_head
+                    : (record_outer(coord) * width + token) * value_heads + coord.value_head;
             return load_record_gate(gate_record, offset);
         }
     }
@@ -835,7 +882,12 @@ struct FoldAccess {
                 conv_slot_stride +
             channel;
         const __nv_bfloat16* record =
-            conv_record + record_outer(coord) * width * conv_channels + channel;
+            conv_record_layer_stride != 0
+                ? conv_record +
+                      static_cast<std::int64_t>(coord.layer) * conv_record_layer_stride +
+                      static_cast<std::int64_t>(outer_slot(coord)) * conv_record_slot_stride +
+                      channel
+                : conv_record + record_outer(coord) * width * conv_channels + channel;
 
         __nv_bfloat16 h0;
         __nv_bfloat16 h1;
@@ -1014,8 +1066,13 @@ static __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
         }
         if (coord.state_tile == 0 && coord.warp == 0 && coord.lane == 0) {
             const std::int64_t source =
-                (records.record_outer(coord) * records.width + token) * records.value_heads +
-                coord.value_head;
+                records.gate_layer_stride != 0
+                    ? static_cast<std::int64_t>(coord.layer) * records.gate_layer_stride +
+                          static_cast<std::int64_t>(records.outer_slot(coord)) *
+                              records.gate_slot_stride +
+                          static_cast<std::int64_t>(token) * records.value_heads + coord.value_head
+                    : (records.record_outer(coord) * records.width + token) * records.value_heads +
+                          coord.value_head;
             access.pending_gate[dst_g_base + t * records.value_heads + coord.value_head] =
                 records.gate_record[source];
         }

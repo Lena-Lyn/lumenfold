@@ -167,13 +167,25 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     }
     const auto pool_layout = plan_paged_kv_pool(builder, pool_spec);
     std::vector<TensorRegion> indexer_tails;
+    std::size_t qsa_tail_slot_stride_bytes = 0;
     if (qsa_tail_head_dim > 0) {
         const std::int32_t row_elems = ops::qsa_indexer_tail_row_bf16_elems(qsa_tail_head_dim);
         indexer_tails.reserve(owned.last - owned.first);
-        for (std::uint32_t layer = owned.first; layer < owned.last; ++layer) {
-            indexer_tails.push_back(builder.add_tensor(
-                DType::BF16, {row_elems, ops::kQsaIndexerTailRingTokens, table_rows}, 256,
-                "QSA indexer tail"));
+        if (elastic) {
+            LayoutBuilder tail_slot_builder;
+            for (std::uint32_t layer = owned.first; layer < owned.last; ++layer) {
+                indexer_tails.push_back(tail_slot_builder.add_tensor(
+                    DType::BF16, {row_elems, ops::kQsaIndexerTailRingTokens, 1}, 256,
+                    "QSA indexer tail slot"));
+            }
+            qsa_tail_slot_stride_bytes =
+                tail_slot_builder.finish(kElasticKvGranuleBytes, "elastic QSA indexer tail slot");
+        } else {
+            for (std::uint32_t layer = owned.first; layer < owned.last; ++layer) {
+                indexer_tails.push_back(builder.add_tensor(
+                    DType::BF16, {row_elems, ops::kQsaIndexerTailRingTokens, table_rows}, 256,
+                    "QSA indexer tail"));
+            }
         }
     }
     return PagedKVCacheLayout{
@@ -185,9 +197,10 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         .head_dim    = head_dim,
         .dtype        = dtype,
         .quant_group  = quant_group,
-        .indexer_head_dim  = indexer_head_dim,
-        .qsa_tail_head_dim = qsa_tail_head_dim,
-        .indexer_tails     = std::move(indexer_tails),
+        .indexer_head_dim          = indexer_head_dim,
+        .qsa_tail_head_dim         = qsa_tail_head_dim,
+        .qsa_tail_slot_stride_bytes = qsa_tail_slot_stride_bytes,
+        .indexer_tails             = std::move(indexer_tails),
         .layer_dtypes = {layer_dtypes.begin() + owned.first, layer_dtypes.begin() + owned.last},
         .layer_kv_heads = second_geometry ? std::vector<std::int32_t>{
                                               layer_kv_heads.begin() + owned.first,
@@ -243,6 +256,7 @@ public:
                 .device = options.device, .fence_stream = options.fence_stream,
                 .bytes = plan.slot_bytes * plan.capacity, .page_count = plan.capacity,
                 .granule_pages = 1, .reserve_granules = 0, .cap_pages = floor_cap,
+                .zero_floor = plan.zero_floor && floor_cap == 0,
                 .overcommit = plan.overcommit && floor_cap < plan.capacity,
                 .headroom_bytes = options.state_headroom_bytes != 0 ? options.state_headroom_bytes
                                                                     : options.headroom_bytes,
@@ -266,6 +280,7 @@ public:
                             .slot_count       = plan.state_slots,
                             .slot_bytes       = plan.state_slot_bytes,
                             .floor_slots      = plan.state_reserved_slots(),
+                            .zero_floor       = plan.state_zero_floor,
                             .overcommit       = plan.state_overcommit,
                             .headroom_bytes   = options.state_headroom_bytes != 0
                                                     ? options.state_headroom_bytes
@@ -294,20 +309,26 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
                                    0, 0, {}, spec.indexer_dtype);
     }
     const bool elastic_state =
-        spec.elastic_kv && spec.linear_state_floor_slots > 0 &&
-        spec.linear_attention.layers > 0 && spec.linear_attention.has_recurrent() &&
-        spec.linear_attention.slot_count > static_cast<std::int32_t>(spec.linear_state_floor_slots);
+        spec.elastic_kv && spec.linear_attention.layers > 0 &&
+        spec.linear_attention.slot_count > 0 &&
+        (spec.linear_state_zero_floor ||
+         (spec.linear_state_floor_slots > 0 &&
+          spec.linear_attention.slot_count >
+              static_cast<std::int32_t>(spec.linear_state_floor_slots)));
     if (elastic_state) {
-        LayoutBuilder recurrent_slot_builder;
-        layout.linear_attention = plan_slot_major_recurrent_state_pool(
-            builder, recurrent_slot_builder, spec.linear_attention);
+        LayoutBuilder slot_builder;
+        layout.linear_attention = plan_slot_major_state_pool(slot_builder, spec.linear_attention);
         const std::size_t slot_bytes =
-            recurrent_slot_builder.finish(kElasticKvGranuleBytes, "elastic recurrent state slot");
+            slot_builder.finish(kElasticKvGranuleBytes, "elastic linear state slot");
         layout.state_slot_bytes                   = slot_bytes;
         layout.state_slots                        = static_cast<std::uint32_t>(spec.linear_attention.slot_count);
+        layout.state_zero_floor                   = spec.linear_state_zero_floor && spec.linear_state_floor_slots == 0;
         layout.state_floor_slots                  = std::min(spec.linear_state_floor_slots, layout.state_slots);
         layout.state_overcommit                   = layout.state_floor_slots < layout.state_slots;
-        layout.linear_attention.recurrent_slot_stride_bytes = slot_bytes;
+        layout.linear_attention.conv_slot_stride_bytes = slot_bytes;
+        if (spec.linear_attention.has_recurrent()) {
+            layout.linear_attention.recurrent_slot_stride_bytes = slot_bytes;
+        }
     } else {
         layout.linear_attention = plan_linear_attention_state_pool(builder, spec.linear_attention);
     }
@@ -324,9 +345,72 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout,
       layer_dtypes_(layout.layer_dtypes), layer_kv_heads_(layout.layer_kv_heads),
       layer_head_dim_(layout.layer_head_dim), layer_windows_(layout.layer_windows) {
     indexer_tails_.reserve(layout.indexer_tails.size());
-    for (const TensorRegion& region : layout.indexer_tails) {
-        indexer_tails_.push_back(region.bind(backing));
+    if (layout.qsa_tail_slot_stride_bytes != 0) {
+        if (elastic == nullptr) {
+            throw std::invalid_argument(
+                "Elastic QSA indexer tail requires PagedKVElasticOptions");
+        }
+        qsa_tail_pool_ = std::make_unique<ElasticSlotPool>(ElasticSlotPoolSpec{
+            .device           = elastic->device,
+            .fence_stream     = elastic->fence_stream,
+            .slot_count       = static_cast<std::uint32_t>(layout.pool.spec.table_rows),
+            .slot_bytes       = layout.qsa_tail_slot_stride_bytes,
+            .floor_slots      = 0U,
+            .zero_floor       = true,
+            .overcommit       = true,
+            .headroom_bytes   = elastic->state_headroom_bytes != 0 ? elastic->state_headroom_bytes
+                                                                   : elastic->headroom_bytes,
+            .free_bytes_probe = elastic->free_bytes_probe,
+            .engine_scope     = elastic->engine_scope,
+        });
+        const DeviceSpan tail_backing{static_cast<std::byte*>(qsa_tail_pool_->base()),
+                                      qsa_tail_pool_->bytes()};
+        const std::int32_t slots = layout.pool.spec.table_rows;
+        for (const TensorRegion& region : layout.indexer_tails) {
+            Tensor bound = region.bind(tail_backing);
+            bound.ne[2]  = slots;
+            bound.nb[2]  = static_cast<std::int64_t>(layout.qsa_tail_slot_stride_bytes);
+            bound.nb[3]  = bound.nb[2] * static_cast<std::int64_t>(slots);
+            indexer_tails_.push_back(bound);
+        }
+    } else {
+        for (const TensorRegion& region : layout.indexer_tails) {
+            indexer_tails_.push_back(region.bind(backing));
+        }
     }
+}
+
+PagedKVCache::~PagedKVCache() = default;
+
+bool PagedKVCache::has_qsa_tail_slot(std::uint32_t slot) const noexcept {
+    if (!qsa_tail_pool_ || slot >= qsa_tail_pool_->slot_count()) { return true; }
+    return qsa_tail_pool_->has_slot(slot);
+}
+
+bool PagedKVCache::can_acquire_qsa_tail_slot(std::uint32_t slot) const noexcept {
+    if (!qsa_tail_pool_ || slot >= qsa_tail_pool_->slot_count()) { return true; }
+    return qsa_tail_pool_->can_acquire(slot);
+}
+
+bool PagedKVCache::try_acquire_qsa_tail_slot(std::uint32_t slot) {
+    if (!qsa_tail_pool_ || slot >= qsa_tail_pool_->slot_count()) { return true; }
+    return qsa_tail_pool_->try_acquire(slot);
+}
+
+void PagedKVCache::release_qsa_tail_slot(std::uint32_t slot) noexcept {
+    if (qsa_tail_pool_ && slot < qsa_tail_pool_->slot_count()) { qsa_tail_pool_->release(slot); }
+}
+
+void PagedKVCache::flush_qsa_tail_releases() {
+    if (qsa_tail_pool_) { qsa_tail_pool_->flush_releases(); }
+}
+
+std::size_t PagedKVCache::qsa_tail_mapped_bytes() const noexcept {
+    return qsa_tail_pool_ ? qsa_tail_pool_->mapped_bytes() : 0;
+}
+
+std::size_t PagedKVCache::qsa_tail_peak_bytes() const noexcept {
+    return qsa_tail_pool_ ? qsa_tail_pool_->peak_bytes() : 0;
 }
 
 PagedKVCacheView::PagedKVCacheView(const PagedKVCache& cache, Tensor block_table,
@@ -433,11 +517,13 @@ DecoderState::DecoderState(DeviceSpan backing, const DecoderStateLayout& layout,
             throw std::invalid_argument("Elastic decoder state requires PagedKVElasticOptions");
         }
         state_slots_ = std::make_unique<DecoderStateSlotStore>(layout, *elastic);
-        const DeviceSpan recurrent_backing{
+        const DeviceSpan slot_backing{
             static_cast<std::byte*>(state_slots_->pool.base()),
             state_slots_->pool.bytes()};
+        const DeviceSpan conv_backing =
+            layout.linear_attention.conv_slot_stride_bytes != 0 ? slot_backing : backing;
         linear_attention =
-            LinearAttentionStatePool(backing, recurrent_backing, layout.linear_attention);
+            LinearAttentionStatePool(conv_backing, slot_backing, layout.linear_attention);
     } else {
         linear_attention = LinearAttentionStatePool(backing, layout.linear_attention);
     }
@@ -592,34 +678,46 @@ void DecoderState::flush_checkpoint_releases() {
     }
 }
 
-bool DecoderState::has_elastic_state() const noexcept { return state_slots_ != nullptr; }
+bool DecoderState::has_elastic_state() const noexcept {
+    return state_slots_ != nullptr || text_kv.has_elastic_qsa_tail();
+}
 
 bool DecoderState::has_lane_state(std::uint32_t slot) const noexcept {
-    if (!state_slots_) { return true; }
-    return state_slots_->pool.has_slot(slot);
+    if (state_slots_ && !state_slots_->pool.has_slot(slot)) { return false; }
+    if (text_kv.has_elastic_qsa_tail() && !text_kv.has_qsa_tail_slot(slot)) { return false; }
+    return true;
 }
 
 bool DecoderState::can_acquire_lane_state(std::uint32_t slot) const noexcept {
-    if (!state_slots_) { return true; }
-    return state_slots_->pool.can_acquire(slot);
+    if (state_slots_ && !state_slots_->pool.can_acquire(slot)) { return false; }
+    if (text_kv.has_elastic_qsa_tail() && !text_kv.can_acquire_qsa_tail_slot(slot)) {
+        return false;
+    }
+    return true;
 }
 
 bool DecoderState::try_acquire_lane_state(std::uint32_t slot) {
-    if (!state_slots_) { return true; }
-    return state_slots_->pool.try_acquire(slot);
+    const bool had_state = state_slots_ ? state_slots_->pool.has_slot(slot) : true;
+    if (state_slots_ && !state_slots_->pool.try_acquire(slot)) { return false; }
+    if (text_kv.has_elastic_qsa_tail() && !text_kv.try_acquire_qsa_tail_slot(slot)) {
+        if (state_slots_ && !had_state) { state_slots_->pool.release(slot); }
+        return false;
+    }
+    return true;
 }
 
 void DecoderState::release_lane_state(std::uint32_t slot) noexcept {
-    if (!state_slots_) { return; }
-    state_slots_->pool.release(slot);
+    if (state_slots_) { state_slots_->pool.release(slot); }
+    text_kv.release_qsa_tail_slot(slot);
 }
 
 std::size_t DecoderState::state_mapped_bytes() const noexcept {
-    return state_slots_ ? state_slots_->pool.mapped_bytes() : 0;
+    return (state_slots_ ? state_slots_->pool.mapped_bytes() : 0) +
+           text_kv.qsa_tail_mapped_bytes();
 }
 
 std::size_t DecoderState::state_peak_bytes() const noexcept {
-    return state_slots_ ? state_slots_->pool.peak_bytes() : 0;
+    return (state_slots_ ? state_slots_->pool.peak_bytes() : 0) + text_kv.qsa_tail_peak_bytes();
 }
 
 std::size_t DecoderState::state_reservation_bytes() const noexcept {
@@ -628,6 +726,7 @@ std::size_t DecoderState::state_reservation_bytes() const noexcept {
 
 void DecoderState::flush_state_releases() {
     if (state_slots_) { state_slots_->pool.flush_releases(); }
+    text_kv.flush_qsa_tail_releases();
 }
 
 void DecoderState::zero_active_state_slots(cudaStream_t stream) {
@@ -640,15 +739,24 @@ void DecoderState::zero_active_state_slots(cudaStream_t stream) {
         }
         return;
     }
-    for (Tensor& tensor : linear_attention.conv) {
-        CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), stream));
+    if (state_slots_->layout.linear_attention.conv_slot_stride_bytes == 0) {
+        for (Tensor& tensor : linear_attention.conv) {
+            CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), stream));
+        }
     }
     for (std::uint32_t slot = 0; slot < state_slots_->pool.slot_count(); ++slot) {
         if (!state_slots_->pool.has_slot(slot)) { continue; }
         for (std::uint32_t layer = 0; layer < linear_attention.layer_count(); ++layer) {
-            const Tensor rec =
-                linear_attention.recurrent_slot(layer, static_cast<std::int32_t>(slot));
-            CUDA_CHECK(cudaMemsetAsync(rec.data, 0, rec.bytes(), stream));
+            if (state_slots_->layout.linear_attention.conv_slot_stride_bytes != 0) {
+                const Tensor conv_s =
+                    linear_attention.conv_slot(layer, static_cast<std::int32_t>(slot));
+                CUDA_CHECK(cudaMemsetAsync(conv_s.data, 0, conv_s.bytes(), stream));
+            }
+            if (linear_attention.spec.has_recurrent()) {
+                const Tensor rec =
+                    linear_attention.recurrent_slot(layer, static_cast<std::int32_t>(slot));
+                CUDA_CHECK(cudaMemsetAsync(rec.data, 0, rec.bytes(), stream));
+            }
         }
     }
 }
@@ -689,9 +797,12 @@ void DecoderState::reset_state_slot(std::int32_t slot, cudaStream_t stream) {
     if (qsa_layers > 0) {
         const std::int32_t live_rows = text_kv.qsa_tail_slots();
         if (slot >= 0 && slot < live_rows) {
-            for (std::uint32_t layer = 0; layer < qsa_layers; ++layer) {
-                const Tensor t = text_kv.indexer_tail_slot(layer, slot);
-                CUDA_CHECK(cudaMemsetAsync(t.data, 0, t.bytes(), stream));
+            if (!text_kv.has_elastic_qsa_tail() ||
+                text_kv.has_qsa_tail_slot(static_cast<std::uint32_t>(slot))) {
+                for (std::uint32_t layer = 0; layer < qsa_layers; ++layer) {
+                    const Tensor t = text_kv.indexer_tail_slot(layer, slot);
+                    CUDA_CHECK(cudaMemsetAsync(t.data, 0, t.bytes(), stream));
+                }
             }
         } else if (slot > live_rows) {
             const auto lane = static_cast<std::uint32_t>(slot - (live_rows + 1));

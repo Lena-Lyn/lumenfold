@@ -59,7 +59,8 @@ struct ServeOptions {
         std::optional<int> device;
         std::vector<int> devices; ///< devices=A:B:C; empty inherits the primary placement
         std::uint32_t kv_tokens    = 0; ///< required: extras size their KV explicitly
-        std::uint32_t max_num_seqs = 0; ///< 0 = inherit the primary's
+        std::uint32_t max_num_seqs = 0; ///< 0 = inherit the primary's (unless max_num_seqs_auto)
+        bool max_num_seqs_auto     = false;
         std::uint32_t max_context  = 0; ///< 0 = inherit the primary's
         SpeculativeOptions speculative; ///< off unless spec=/draft-tokens= given
         /// This model's own adapters (lora=name:path keys, repeatable). Names
@@ -94,6 +95,7 @@ struct ServeOptions {
     std::uint32_t cpu_moe_min_tokens       = 0;    // --cpu-moe-min-tokens N (0 = target default)
     float cpu_moe_prefill_share            = -1.0F; // --cpu-moe-prefill-share F (default 0.5 with the split; 0 = off)
     std::uint32_t max_concurrency          = 1;
+    bool max_concurrency_auto              = false;
     std::uint32_t max_pending_requests     = 16;
     double rate_limit_rps                  = 0; // 0 disables the process-wide token bucket
     std::uint32_t rate_limit_burst         = 1;

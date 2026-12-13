@@ -202,6 +202,8 @@ class EngineControlProxy {
 public:
     virtual ~EngineControlProxy() = default;
     virtual runtime::control::TelemetrySnapshot control_telemetry() = 0;
+    virtual runtime::control::PrefixCacheClearResult
+    control_clear_prefix_cache(runtime::control::TierTarget) = 0;
     virtual std::vector<runtime::control::SessionSnapshot> control_sessions() = 0;
     virtual std::vector<runtime::control::RequestSnapshot> control_requests() = 0;
     virtual runtime::control::PriorityUpdateResult control_set_request_priority(std::uint64_t, std::int32_t) = 0;
@@ -223,7 +225,8 @@ public:
     using Executor = runtime::ExecutorVariantFor<targets::ActiveTarget>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(with_memory_limit(normalized_device(std::move(engine_options)))),
+        : options(with_memory_limit(normalized_device(
+              targets::resolve_effective_concurrency_options(std::move(engine_options))))),
           device(options.device) {
         if (!options.borrowed_weights.empty() && !options.devices.empty()) {
             throw std::invalid_argument("borrowed weights currently require a single device");
@@ -299,9 +302,15 @@ public:
         }
         auto constructed = options.devices.size() > 1 ? targets::construct_pipeline_target(options)
                                                       : targets::construct_target(options, device);
-        active            = std::move(constructed.active);
-        load              = std::move(constructed.load);
-        sampling_defaults = constructed.sampling_defaults;
+        active              = std::move(constructed.active);
+        load                = std::move(constructed.load);
+        sampling_defaults   = constructed.sampling_defaults;
+        yarn_enabled        = constructed.yarn_enabled;
+        rope_scaling_factor = constructed.rope_scaling_factor;
+        if (constructed.resolved_max_concurrency != 0) {
+            options.max_concurrency = constructed.resolved_max_concurrency;
+        }
+        options.max_concurrency_auto = options.max_concurrency_auto || constructed.max_num_seqs_auto;
         // An automatic context (max_context == 0) is resolved by the target against the device's
         // free memory; every consumer below — the executors, admission, the prompt ceiling —
         // must see the resolved value, not the request.
@@ -358,7 +367,9 @@ public:
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
     Executor executor;
-    bool memory_asleep = false;
+    bool yarn_enabled          = false;
+    double rope_scaling_factor = 1.0;
+    bool memory_asleep         = false;
 
     template <class Fn>
     auto with_exec(Fn&& fn) {
@@ -376,7 +387,17 @@ public:
     }
 
     runtime::control::TelemetrySnapshot control_telemetry() override {
-        return with_exec([&](auto& exec) { return exec.control_telemetry(options.max_context); });
+        auto snap =
+            with_exec([&](auto& exec) { return exec.control_telemetry(options.max_context); });
+        snap.yarn_enabled          = yarn_enabled;
+        snap.rope_scaling_factor   = rope_scaling_factor;
+        snap.max_num_seqs_auto     = options.max_concurrency_auto;
+        snap.virtual_slot_capacity = options.max_concurrency;
+        return snap;
+    }
+    runtime::control::PrefixCacheClearResult
+    control_clear_prefix_cache(runtime::control::TierTarget tier) override {
+        return with_exec([&](auto& exec) { return exec.control_clear_prefix_cache(tier); });
     }
     std::vector<runtime::control::SessionSnapshot> control_sessions() override {
         return with_exec([&](auto& exec) { return exec.control_sessions(); });
@@ -1126,6 +1147,10 @@ namespace runtime::control {
 
 TelemetrySnapshot get_telemetry(const Engine& engine) {
     return require_engine_control_proxy(engine)->control_telemetry();
+}
+
+PrefixCacheClearResult clear_prefix_cache(const Engine& engine, TierTarget tier) {
+    return require_engine_control_proxy(engine)->control_clear_prefix_cache(tier);
 }
 
 std::vector<SessionSnapshot> list_sessions(const Engine& engine) {

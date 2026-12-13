@@ -24,7 +24,9 @@ void nvfp4_gdn_snapshot_decode_launch(const Tensor& x, const Weight& weight,
             conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
             SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                    static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                   kGdnChannels}));
+                                   kGdnChannels,
+                                   conv_states.nb[2] /
+                                       static_cast<std::int64_t>(sizeof(__nv_bfloat16))}));
     CUDA_CHECK(cudaGetLastError());
 }
 

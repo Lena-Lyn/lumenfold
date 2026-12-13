@@ -231,5 +231,51 @@ int main() {
     failures += expect_throw([&] { (void)state.all_layers_view(); }, "invalid layer stride");
     state.conv[1] = saved;
 
+    // Row-major VMM layout: non-pending replay planes live per record_slot in row_backing with
+    // zero floor reservation, preserving per-layer and per-slot strides across with_width/layer.
+    {
+        sinfer::LayoutBuilder arena_builder;
+        sinfer::LayoutBuilder row_builder;
+        sinfer::LayoutBuilder pending_builder;
+        auto rm_spec          = spec;
+        rm_spec.pending_slots = 4;
+        const auto rm_layout = sinfer::plan_row_major_gdn_replay_records(
+            arena_builder, row_builder, &pending_builder, rm_spec,
+            0U, 256, true, 0U, 256, true);
+        failures += expect(rm_layout.row_is_slot_major(), "row-major layout must be slot-major");
+        failures += expect_size(rm_layout.row_reservation_bytes(), 0,
+                                "zero-floor row-major reservation");
+        failures += expect_size(rm_layout.pending_reservation_bytes(), 0,
+                                "zero-floor pending reservation");
+        const std::size_t arena_bytes = arena_builder.finish(256);
+        const std::size_t row_bytes =
+            rm_layout.row_slot_stride_bytes * static_cast<std::size_t>(rm_spec.record_capacity);
+        const std::size_t pend_bytes =
+            rm_layout.pending_slot_stride_bytes * static_cast<std::size_t>(rm_spec.pending_slots);
+        auto rm_arena = make_backing(arena_bytes);
+        auto rm_rows  = make_backing(row_bytes);
+        auto rm_pend  = make_backing(pend_bytes);
+        const sinfer::GdnReplayRecords rm_records(
+            {rm_arena.get(), arena_bytes}, {rm_rows.get(), row_bytes},
+            {rm_pend.get(), pend_bytes}, rm_layout);
+        const auto compact = rm_records.with_width(2);
+        const auto l1      = compact.layer(1, 3);
+        failures += expect_shape(l1.conv, 256, 2, 3, 1, "row-major compact layer 1 shape");
+        failures += expect(!l1.conv.is_contiguous(),
+                           "row-major compact multi-row view must keep strided nb[2]");
+        failures += expect_size(static_cast<std::size_t>(l1.conv.nb[2]),
+                                rm_layout.row_slot_stride_bytes,
+                                "row-major conv slot stride matches row_slot_stride_bytes");
+        failures += expect_size(static_cast<std::size_t>(l1.key.nb[3]),
+                                rm_layout.row_slot_stride_bytes,
+                                "row-major key slot stride matches row_slot_stride_bytes");
+        failures += expect_size(static_cast<std::size_t>(l1.beta.nb[1]),
+                                rm_layout.row_slot_stride_bytes,
+                                "row-major beta slot stride matches row_slot_stride_bytes");
+        const auto l1_single = compact.layer(1, 1);
+        failures += expect(l1_single.conv.is_contiguous() && l1_single.key.is_contiguous(),
+                           "row-major single-row view stays contiguous");
+    }
+
     return failures == 0 ? 0 : fail("GDN replay record storage test failed");
 }

@@ -17,7 +17,8 @@ __global__ void gdn_projected_conv_kernel(
     const __nv_bfloat16* __restrict__ state_read, const std::int32_t* __restrict__ valid_columns,
     const std::int32_t* __restrict__ initial_state_slots, __nv_bfloat16* __restrict__ query,
     __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, std::int32_t width,
-    Publish publish, std::int32_t runtime_channels = 0, std::int32_t runtime_query_rows = 0,
+    Publish publish, std::int64_t conv_slot_stride = 0,
+    std::int32_t runtime_channels = 0, std::int32_t runtime_query_rows = 0,
     std::int32_t runtime_key_rows = 0, std::int32_t runtime_value_rows = 0,
     std::int32_t weight_channel_stride = 1, std::int32_t weight_tap_stride = 0) {
     static_assert(Channels == QueryRows + KeyRows + ValueRows);
@@ -32,7 +33,8 @@ __global__ void gdn_projected_conv_kernel(
 
     std::int32_t valid                 = valid_columns == nullptr ? width : valid_columns[batch];
     valid                              = valid < 0 ? 0 : (valid > width ? width : valid);
-    const std::int64_t slot_stride = static_cast<std::int64_t>(channels) * 3;
+    const std::int64_t slot_stride =
+        conv_slot_stride > 0 ? conv_slot_stride : static_cast<std::int64_t>(channels) * 3;
     const std::int64_t initial_base =
         static_cast<std::int64_t>(initial_state_slots[batch]) * slot_stride;
     float s0       = __bfloat162float(state_read[initial_base + row]);
@@ -85,6 +87,8 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& st
     constexpr int kDefaultThreads = 256;
     const std::int32_t width      = projected.ne[1];
     const std::int32_t batch      = projected.ne[2];
+    const std::int64_t conv_slot_stride =
+        state_read.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
     if constexpr (Channels == 10240) {
         if (width == 4 && batch == 1) {
             constexpr int kT4Threads = 64;
@@ -98,7 +102,7 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& st
                         : static_cast<const std::int32_t*>(valid_columns.data),
                     static_cast<const std::int32_t*>(initial_state_slots.data),
                     static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-                    static_cast<__nv_bfloat16*>(value.data), width, publish);
+                    static_cast<__nv_bfloat16*>(value.data), width, publish, conv_slot_stride);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -114,7 +118,7 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& st
                                           : static_cast<const std::int32_t*>(valid_columns.data),
             static_cast<const std::int32_t*>(initial_state_slots.data),
             static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-            static_cast<__nv_bfloat16*>(value.data), width, publish);
+            static_cast<__nv_bfloat16*>(value.data), width, publish, conv_slot_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -164,6 +168,7 @@ void dispatch(const Tensor& projected, const Tensor& conv_weight, const Tensor& 
         static_cast<const std::int32_t*>(initial_state_slots.data),
         static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
         static_cast<__nv_bfloat16*>(value.data), projected.ne[1], publish,
+        state_read.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         channels, query.ne[0], key.ne[0], value.ne[0], conv_weight.nb[0] / 2, conv_weight.nb[1] / 2);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -179,7 +184,9 @@ void gdn_projected_conv_snapshot_launch(const Tensor& projected, const Tensor& c
              value,
              SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                     static_cast<const std::int32_t*>(snapshot_base_slots.data),
-                                    projected.ne[0]},
+                                    projected.ne[0],
+                                    conv_states.nb[2] /
+                                        static_cast<std::int64_t>(sizeof(__nv_bfloat16))},
              stream);
 }
 

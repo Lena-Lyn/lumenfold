@@ -691,18 +691,43 @@ bool ProgramImplCore::wait_for_host_room(std::chrono::steady_clock::time_point d
     const auto total_pins = [&]() noexcept {
         return tier.copies.size() + (tier.disk_store ? tier.disk_puts.size() : std::size_t{0});
     };
-    const std::size_t init_pins = total_pins();
-    if (init_pins == 0) { return false; }
+    const std::size_t init_pins   = total_pins();
+    const std::size_t init_leases = tier.pool->active_leases();
+    const std::size_t init_free   = tier.pool->free_bytes();
     poll_host_copies();
     try { drain_host_losses(); } catch (...) {}
-    if (total_pins() < init_pins) { return true; }
-    while (std::chrono::steady_clock::now() < deadline && total_pins() > 0) {
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    if (total_pins() < init_pins || tier.pool->active_leases() < init_leases ||
+        tier.pool->free_bytes() > init_free) {
+        return true;
+    }
+    auto backoff = std::chrono::microseconds(200);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const std::size_t cur_pins   = total_pins();
+        const std::size_t cur_leases = tier.pool->active_leases();
+        const std::size_t cur_free   = tier.pool->free_bytes();
+        if (cur_pins == 0 && cur_leases == 0 && !tier.pool->has_inflight_writes()) {
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) { break; }
+        const auto step_deadline = std::min(deadline, now + backoff);
+        if (cur_pins > 0) {
+            std::this_thread::sleep_until(step_deadline);
+        } else {
+            tier.pool->wait_for_room_change(step_deadline, cur_free, cur_leases);
+        }
         poll_host_copies();
         try { drain_host_losses(); } catch (...) {}
-        if (total_pins() < init_pins) { return true; }
+        if (total_pins() < init_pins || tier.pool->active_leases() < init_leases ||
+            tier.pool->free_bytes() > init_free) {
+            return true;
+        }
+        backoff = std::min(backoff * 2, std::chrono::microseconds(2000));
     }
-    return false;
+    poll_host_copies();
+    try { drain_host_losses(); } catch (...) {}
+    return total_pins() < init_pins || tier.pool->active_leases() < init_leases ||
+           tier.pool->free_bytes() > init_free;
 }
 
 bool ProgramImplCore::has_host_snapshot(const ArchivedSequence& image) noexcept {
@@ -1742,13 +1767,10 @@ bool ProgramImplCore::restore_active_host_spill(std::uint32_t lane) {
     }
 
     const std::uint32_t state_slot = LinearStateSlots::current_state_slot(lane, max_concurrency);
-    if (!decoder->can_acquire_lane_state(state_slot)) {
+    if (!can_acquire_slot_resources(lane)) {
         reclaim_graph_memory_under_pressure();
-        try {
-            decoder->flush_state_releases();
-            decoder->flush_checkpoint_releases();
-        } catch (...) {}
-        if (!decoder->can_acquire_lane_state(state_slot)) {
+        try { flush_lane_slot_releases(); } catch (...) {}
+        if (!can_acquire_slot_resources(lane)) {
             ++kv_growth_refusals;
             return false;
         }
@@ -1876,6 +1898,7 @@ bool ProgramImplCore::restore_active_host_spill(std::uint32_t lane) {
 }
 
 void ProgramImplCore::spill_retained_lane(std::uint32_t lane) noexcept {
+    if (is_protected_named_lane(lane)) { return; }
     if (!has_retained_lane(lane)) {
         if (lane < max_concurrency && requests[lane].lifecycle == Lifecycle::Active &&
             host_tier_state && host_tier_state->pool) {
@@ -2117,6 +2140,14 @@ family::ControlHostDiskTelemetry ProgramImplCore::control_telemetry() noexcept {
     }
     out.max_num_seqs  = max_concurrency;
     out.max_model_len = capacity;
+    out.mapped_slot_vram_bytes =
+        decoder->state_mapped_bytes() + decoder->checkpoint_mapped_bytes() +
+        (gdn_pending_pool_ ? gdn_pending_pool_->mapped_bytes() : 0ULL) +
+        (gdn_replay_pool_ ? gdn_replay_pool_->mapped_bytes() : 0ULL) +
+        (dflash_slot_pool_ ? dflash_slot_pool_->mapped_bytes() : 0ULL) +
+        (sampling_pool_ ? sampling_pool_->mapped_bytes() : 0ULL) +
+        (slot_prefix_pool_ ? slot_prefix_pool_->mapped_bytes() : 0ULL) +
+        (round_prefix_pool_ ? round_prefix_pool_->mapped_bytes() : 0ULL);
     return out;
 }
 
@@ -2592,6 +2623,13 @@ bool ProgramImplCore::control_can_thaw_vram(const std::string& session_id) noexc
         }
     }
     if (!free_lane) { return false; }
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (!sequences[lane].kv && !sequences[lane].retained &&
+            requests[lane].lifecycle == Lifecycle::Empty) {
+            if (!can_acquire_slot_resources(lane)) { return false; }
+            break;
+        }
+    }
     const std::uint32_t frontier = reusable_append_frontier(image->state);
     if (frontier == 0) { return false; }
     const std::uint32_t need_text = host_tier_detail::pages_for(frontier);
@@ -2681,6 +2719,11 @@ family::ControlProgramResult ProgramImplCore::control_thaw_session(
         return {409, false,
                 "no free lane available in VRAM; park or evict an existing session first",
                 "no_free_lane", {}};
+    }
+    try { flush_lane_slot_releases(); } catch (...) {}
+    if (!can_acquire_slot_resources(*target_lane)) {
+        return {409, false, "insufficient VRAM headroom for slot state thaw",
+                "kv_capacity_exhausted", {}};
     }
     const std::uint32_t frontier = reusable_append_frontier(image->state);
     if (frontier == 0) {
@@ -2904,6 +2947,193 @@ family::ControlProgramResult ProgramImplCore::control_evict_session(
             break;
         }
     }
+    return res;
+}
+
+family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
+    family::ControlTierTarget tier_scope) {
+    const host_tier_detail::ScopedCudaDeviceNoThrow dev_scope(device.device);
+    poll_host_copies();
+    try { drain_host_losses(); } catch (...) {}
+
+    const bool clear_vram = (tier_scope == family::ControlTierTarget::Vram ||
+                             tier_scope == family::ControlTierTarget::All);
+    const bool clear_host = (tier_scope == family::ControlTierTarget::Host ||
+                             tier_scope == family::ControlTierTarget::All);
+    const bool clear_disk = (tier_scope == family::ControlTierTarget::Disk ||
+                             tier_scope == family::ControlTierTarget::All);
+
+    family::ControlPrefixClearResult res;
+    if (!clear_vram && !clear_host && !clear_disk) {
+        return {400, false, "tier must be 'vram', 'host', 'disk', or 'all'", "invalid_target",
+                0, 0, 0, 0};
+    }
+
+    if (clear_vram) {
+        const auto occ_before = decoder->text_kv.pool().occupancy().pages_in_use;
+        // Release any anonymous retained lanes (never named session_id lanes).
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (has_evictable_retained_lane(lane)) { evict_retained_lane(lane); }
+        }
+        const auto is_unborrowed = [](const SharedPrefix& entry) noexcept {
+            const bool copy_idle = entry.async_copy_pins.load(std::memory_order_acquire) == 0;
+            const bool text_idle = !entry.pages || entry.pages.use_count() <= 1;
+            const bool back_idle = !entry.backend_pages || entry.backend_pages.use_count() <= 1;
+            return copy_idle && text_idle && back_idle;
+        };
+        bool erased_any = false;
+        for (;;) {
+            bool erased_pass = false;
+            for (auto it = shared_prefixes.begin(); it != shared_prefixes.end();) {
+                if (it->second && is_unborrowed(*it->second)) {
+                    it          = shared_prefixes.erase(it);
+                    erased_pass = true;
+                    erased_any  = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (!erased_pass) { break; }
+        }
+        if (shared_prefixes.empty()) { shared_prefix_storage.reset(); }
+        if (erased_any) { ++shared_prefix_revision; }
+        shared_prefix_seen[0].clear();
+        shared_prefix_seen[1].clear();
+        try { flush_lane_slot_releases(); } catch (...) {}
+        kv_settle();
+        const auto occ_after = decoder->text_kv.pool().occupancy().pages_in_use;
+        res.cleared_vram_pages =
+            occ_before > occ_after ? static_cast<std::uint64_t>(occ_before - occ_after) : 0ULL;
+        res.cleared_vram_tokens =
+            res.cleared_vram_pages * static_cast<std::uint64_t>(kPagedKVPageSize);
+    }
+
+    std::unordered_set<const ArchivedSequence*> protected_archives;
+    for (const auto& [unused_sid, rec] : control_sessions_map) {
+        if (auto img = rec.pinned_archive ? rec.pinned_archive : rec.weak_archive.lock()) {
+            protected_archives.insert(img.get());
+        }
+    }
+
+    std::vector<kvtier::ObjectRef> candidate_disk_objs;
+    if (clear_disk && host_tier_state && host_tier_state->disk_store) {
+        (void)archived_prefixes.erase_if([&](const ArchivedSequence& val) {
+            if (!val.state.session_id.empty() || protected_archives.contains(&val) || !val.tier) {
+                return false;
+            }
+            candidate_disk_objs.insert(candidate_disk_objs.end(), val.tier->disk_objects.begin(),
+                                       val.tier->disk_objects.end());
+            return false;
+        });
+    }
+
+    if (clear_host) {
+        if (!host_tier_state) {
+            res.cleared_host_entries = static_cast<std::uint64_t>(archived_prefixes.erase_if(
+                [&](const ArchivedSequence& val) {
+                    return val.state.session_id.empty() && !protected_archives.contains(&val);
+                }));
+        } else {
+            auto& tier = *host_tier_state;
+            for (const auto& c : tier.copies) {
+                const auto c_img = c.archived.lock();
+                if (c.done != nullptr && c_img && c_img->state.session_id.empty() &&
+                    !protected_archives.contains(c_img.get())) {
+                    if (cudaEventSynchronize(c.done) != cudaSuccess) { (void)cudaGetLastError(); }
+                }
+            }
+            poll_host_copies();
+            std::uint64_t erased = 0;
+            (void)archived_prefixes.erase_if([&](const ArchivedSequence& val) {
+                if (!val.state.session_id.empty() || protected_archives.contains(&val)) {
+                    return false;
+                }
+                if (val.tier) {
+                    if (val.tier->resident_in_ram && tier.pool) {
+                        const auto old_entry      = val.tier->entry;
+                        val.tier->resident_in_ram = false;
+                        val.tier->entry           = 0;
+                        val.tier->chunk_objects.clear();
+                        val.tier->boundary   = 0;
+                        val.tier->checkpoint = 0;
+                        if (old_entry != 0) { tier.pool->drop_entry(old_entry); }
+                    }
+                    ++erased;
+                    return clear_disk || !has_host_snapshot(val);
+                }
+                ++erased;
+                return true;
+            });
+            if (tier.pool) { drain_host_losses(); }
+            res.cleared_host_entries = erased;
+        }
+    }
+
+    if (clear_disk && host_tier_state && host_tier_state->disk_store &&
+        !candidate_disk_objs.empty()) {
+        auto& tier = *host_tier_state;
+        for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
+            while (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            it = tier.disk_puts.erase(it);
+        }
+        std::vector<kvtier::Key> protected_keys;
+        auto collect_from = [&](const ArchivedSequence& other) {
+            if (!other.tier) { return; }
+            for (const auto& obj : other.tier->disk_objects) {
+                protected_keys.push_back(obj.key);
+            }
+        };
+        (void)archived_prefixes.erase_if([&](const ArchivedSequence& val) {
+            if (!val.state.session_id.empty() || protected_archives.contains(&val)) {
+                collect_from(val);
+            }
+            return false;
+        });
+        for (const auto& entry : control_sessions_map) {
+            const auto& rec = entry.second;
+            if (auto o = rec.pinned_archive ? rec.pinned_archive : rec.weak_archive.lock()) {
+                collect_from(*o);
+            }
+        }
+        for (const auto& copy : tier.copies) {
+            if (const auto o = copy.archived.lock();
+                o && (!o->state.session_id.empty() || protected_archives.contains(o.get()))) {
+                collect_from(*o);
+            }
+        }
+        for (const auto& dp : tier.disk_puts) {
+            protected_keys.insert(protected_keys.end(), dp.keys.begin(), dp.keys.end());
+        }
+        const auto sorted_protected =
+            host_tier_detail::disk_keys_less_sorted(std::move(protected_keys));
+        const auto key_less = [](const kvtier::Key& a, const kvtier::Key& b) {
+            return std::memcmp(a.bytes.data(), b.bytes.data(), a.bytes.size()) < 0;
+        };
+        std::vector<kvtier::Key> to_erase;
+        for (const auto& obj : candidate_disk_objs) {
+            if (!std::binary_search(sorted_protected.begin(), sorted_protected.end(), obj.key,
+                                    key_less)) {
+                to_erase.push_back(obj.key);
+            }
+        }
+        if (!to_erase.empty()) {
+            const auto sorted_erased =
+                host_tier_detail::disk_keys_less_sorted(std::move(to_erase));
+            tier.disk_store->erase(sorted_erased);
+            res.cleared_disk_entries = static_cast<std::uint64_t>(sorted_erased.size());
+            std::lock_guard lock(tier.disk_mutex);
+            tier.disk_evicted.erase(
+                std::remove_if(tier.disk_evicted.begin(), tier.disk_evicted.end(),
+                               [&](const kvtier::Key& k) {
+                                   return std::binary_search(sorted_erased.begin(),
+                                                             sorted_erased.end(), k, key_less);
+                               }),
+                tier.disk_evicted.end());
+        }
+    }
+
     return res;
 }
 

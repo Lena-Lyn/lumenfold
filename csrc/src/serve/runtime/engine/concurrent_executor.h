@@ -147,7 +147,13 @@ public:
         if (!idle_kv_release_enabled()) { return false; }
         std::optional<std::uint32_t> oldest;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] == nullptr && instance_.program->has_retained_lane(lane) &&
+            bool evictable = false;
+            if constexpr (requires { instance_.program->has_evictable_retained_lane(lane); }) {
+                evictable = instance_.program->has_evictable_retained_lane(lane);
+            } else {
+                evictable = instance_.program->has_retained_lane(lane);
+            }
+            if (slots_[lane] == nullptr && evictable &&
                 (!oldest || lane_released_at_[lane] < lane_released_at_[*oldest])) {
                 oldest = lane;
             }
@@ -277,7 +283,13 @@ public:
         // active. Archived state must be invalidated independently of idle lanes.
         instance_.program->evict_archived_prefixes();
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] == nullptr && instance_.program->has_retained_lane(lane)) {
+            bool evictable = false;
+            if constexpr (requires { instance_.program->has_evictable_retained_lane(lane); }) {
+                evictable = instance_.program->has_evictable_retained_lane(lane);
+            } else {
+                evictable = instance_.program->has_retained_lane(lane);
+            }
+            if (slots_[lane] == nullptr && evictable) {
                 instance_.program->evict_retained_lane(lane);
                 invalidate_lane_plans(lane);
             }
@@ -364,8 +376,9 @@ public:
             out.disk_entries        = prog.disk_entries;
             out.disk_spills         = prog.disk_spills;
             out.disk_restores       = prog.disk_restores;
-            out.max_num_seqs        = prog.max_num_seqs;
-            out.max_model_len       = logical_max_context != 0 ? logical_max_context : prog.max_model_len;
+            out.max_num_seqs           = prog.max_num_seqs;
+            out.max_model_len          = logical_max_context != 0 ? logical_max_context : prog.max_model_len;
+            out.mapped_slot_vram_bytes = prog.mapped_slot_vram_bytes;
         } else {
             out.max_num_seqs  = max_concurrency_;
             out.max_model_len = logical_max_context;
@@ -655,6 +668,66 @@ public:
         return out;
     }
 
+    [[nodiscard]] control::PrefixCacheClearResult
+    control_clear_prefix_cache(control::TierTarget tier) {
+        if (tier != control::TierTarget::Vram && tier != control::TierTarget::Host &&
+            tier != control::TierTarget::Disk && tier != control::TierTarget::All) {
+            return {400, false, "tier must be 'vram', 'host', 'disk', or 'all'",
+                    "invalid_target", "all", 0, 0, 0, 0};
+        }
+        auto paused = pause_execution_promptly();
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (asleep_ || stopping_ || failed_) {
+                return {503, false, "inference engine is unavailable or asleep",
+                        "engine_unavailable", "all", 0, 0, 0, 0};
+            }
+        }
+        control::PrefixCacheClearResult out;
+        switch (tier) {
+        case control::TierTarget::Vram: out.tier = "vram"; break;
+        case control::TierTarget::Host: out.tier = "host"; break;
+        case control::TierTarget::Disk: out.tier = "disk"; break;
+        case control::TierTarget::All:
+        default: out.tier = "all"; break;
+        }
+        if constexpr (requires {
+                          instance_.program->control_clear_prefix_cache(
+                              to_family_tier_target(tier));
+                      }) {
+            const auto prog_res =
+                instance_.program->control_clear_prefix_cache(to_family_tier_target(tier));
+            out.http_status          = prog_res.http_status;
+            out.ok                   = prog_res.ok;
+            out.error                = prog_res.error;
+            out.error_code           = prog_res.error_code;
+            out.cleared_vram_pages   = prog_res.cleared_vram_pages;
+            out.cleared_vram_tokens  = prog_res.cleared_vram_tokens;
+            out.cleared_host_entries = prog_res.cleared_host_entries;
+            out.cleared_disk_entries = prog_res.cleared_disk_entries;
+        } else {
+            if (tier == control::TierTarget::Vram || tier == control::TierTarget::All) {
+                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                    if (slots_[lane] == nullptr &&
+                        instance_.program->has_evictable_retained_lane(lane)) {
+                        instance_.program->evict_retained_lane(lane);
+                    }
+                }
+                if constexpr (requires(typename Package::Program& p) { p.drop_shared_prefixes(); }) {
+                    instance_.program->drop_shared_prefixes();
+                }
+                instance_.program->kv_settle();
+            }
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            invalidate_lane_plans(lane);
+        }
+        note_pages_released();
+        publish_runtime_stats();
+        queue_cv_.notify_all();
+        return out;
+    }
+
     [[nodiscard]] control::SessionActionResult
     control_evict_session(const std::string& session_id, control::TierTarget tier, bool force) {
         if (session_id.empty()) {
@@ -713,6 +786,66 @@ public:
         out.error       = prog_res.error;
         out.error_code  = prog_res.error_code;
         if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
+        return out;
+    }
+
+    [[nodiscard]] control::PrefixCacheClearResult
+    control_clear_prefix_cache(control::TierTarget tier) {
+        if (tier != control::TierTarget::Vram && tier != control::TierTarget::Host &&
+            tier != control::TierTarget::Disk && tier != control::TierTarget::All) {
+            return {400, false, "tier must be 'vram', 'host', 'disk', or 'all'",
+                    "invalid_target", "all", 0, 0, 0, 0};
+        }
+        auto paused = pause_execution_promptly();
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (asleep_ || stopping_ || failed_) {
+                return {503, false, "inference engine is unavailable or asleep",
+                        "engine_unavailable", "all", 0, 0, 0, 0};
+            }
+        }
+        control::PrefixCacheClearResult out;
+        switch (tier) {
+        case control::TierTarget::Vram: out.tier = "vram"; break;
+        case control::TierTarget::Host: out.tier = "host"; break;
+        case control::TierTarget::Disk: out.tier = "disk"; break;
+        case control::TierTarget::All:
+        default: out.tier = "all"; break;
+        }
+        if constexpr (requires {
+                          instance_.program->control_clear_prefix_cache(
+                              to_family_tier_target(tier));
+                      }) {
+            const auto prog_res =
+                instance_.program->control_clear_prefix_cache(to_family_tier_target(tier));
+            out.http_status          = prog_res.http_status;
+            out.ok                   = prog_res.ok;
+            out.error                = prog_res.error;
+            out.error_code           = prog_res.error_code;
+            out.cleared_vram_pages   = prog_res.cleared_vram_pages;
+            out.cleared_vram_tokens  = prog_res.cleared_vram_tokens;
+            out.cleared_host_entries = prog_res.cleared_host_entries;
+            out.cleared_disk_entries = prog_res.cleared_disk_entries;
+        } else {
+            if (tier == control::TierTarget::Vram || tier == control::TierTarget::All) {
+                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                    if (slots_[lane] == nullptr &&
+                        instance_.program->has_evictable_retained_lane(lane)) {
+                        instance_.program->evict_retained_lane(lane);
+                    }
+                }
+                if constexpr (requires(typename Package::Program& p) { p.drop_shared_prefixes(); }) {
+                    instance_.program->drop_shared_prefixes();
+                }
+                instance_.program->kv_settle();
+            }
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            invalidate_lane_plans(lane);
+        }
+        note_pages_released();
+        publish_runtime_stats();
+        queue_cv_.notify_all();
         return out;
     }
 
@@ -1732,7 +1865,15 @@ private:
     }
 
     void remove_completed_slot(std::uint32_t lane) {
+        const bool release_anonymous =
+            slots_[lane] != nullptr && slots_[lane]->session_id.empty() &&
+            !slots_[lane]->pending_terminal_park.active;
         slots_[lane].reset();
+        if (release_anonymous) {
+            if constexpr (requires { instance_.program->release_anonymous_completed_lane(lane); }) {
+                instance_.program->release_anonymous_completed_lane(lane);
+            }
+        }
         lane_released_at_[lane] = ++lane_release_clock_;
         invalidate_lane_plans(lane);
         note_pages_released();
@@ -1782,7 +1923,13 @@ private:
     bool release_idle_kv(bool& prefixes_dropped) {
         std::optional<std::uint32_t> oldest;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] == nullptr && instance_.program->has_retained_lane(lane) &&
+            bool evictable = false;
+            if constexpr (requires { instance_.program->has_evictable_retained_lane(lane); }) {
+                evictable = instance_.program->has_evictable_retained_lane(lane);
+            } else {
+                evictable = instance_.program->has_retained_lane(lane);
+            }
+            if (slots_[lane] == nullptr && evictable &&
                 (!oldest || lane_released_at_[lane] < lane_released_at_[*oldest])) {
                 oldest = lane;
             }
@@ -2842,10 +2989,20 @@ private:
             if (restores(lane) != restores(selected->lane)) { return !restores(lane); }
             return cheaper_lane_to_take(lane, selected->lane);
         };
+        const auto lane_held_by_other_named_session = [&](std::uint32_t lane) {
+            if (!instance_.program->has_retained_lane(lane)) { return false; }
+            if constexpr (requires { instance_.program->lane_session_id(lane); }) {
+                const std::string lane_sid = instance_.program->lane_session_id(lane);
+                return !lane_sid.empty() && lane_sid != request->session_id;
+            }
+            return false;
+        };
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             // A running lane keeps its pages. A frozen lane keeps this slot: its
-            // file snapshot is restored onto it, not onto some other lane.
-            if (slots_[lane] != nullptr) { continue; }
+            // file snapshot is restored onto it, not onto some other lane. A named
+            // persistent session in retained_vram keeps its lane unless this request
+            // continues that same session_id.
+            if (slots_[lane] != nullptr || lane_held_by_other_named_session(lane)) { continue; }
             ensure_lane_plan(request, lane);
             const Plan& plan          = *request->lane_plans[lane];
             if (!instance_.request_memory.can_activate_lane(lane, plan.summary().transient_bytes,
@@ -2859,7 +3016,7 @@ private:
         if (selected) { return selected; }
 
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] != nullptr) { continue; }
+            if (slots_[lane] != nullptr || lane_held_by_other_named_session(lane)) { continue; }
             ensure_lane_plan(request, lane);
             const Plan& plan          = *request->lane_plans[lane];
             if (!instance_.request_memory.can_activate_lane(lane, plan.summary().transient_bytes,
@@ -2923,8 +3080,15 @@ private:
                  !instance_.program->can_admit_lane(lane, *request->lane_plans[lane]);
                  ++order) {
                 const std::uint32_t retained_lane = eviction_order[order];
-                if (retained_lane != lane && slots_[retained_lane] == nullptr &&
-                    instance_.program->has_retained_lane(retained_lane)) {
+                bool evictable = false;
+                if constexpr (requires {
+                                  instance_.program->has_evictable_retained_lane(retained_lane);
+                              }) {
+                    evictable = instance_.program->has_evictable_retained_lane(retained_lane);
+                } else {
+                    evictable = instance_.program->has_retained_lane(retained_lane);
+                }
+                if (retained_lane != lane && slots_[retained_lane] == nullptr && evictable) {
                     take_back_retained_lane(retained_lane);
                     invalidate_lane_plans(retained_lane);
                     evicted = true;
@@ -4252,7 +4416,13 @@ private:
     void relieve_device_memory() noexcept {
         try {
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                if (slots_[lane] == nullptr && instance_.program->has_retained_lane(lane)) {
+                bool evictable = false;
+                if constexpr (requires { instance_.program->has_evictable_retained_lane(lane); }) {
+                    evictable = instance_.program->has_evictable_retained_lane(lane);
+                } else {
+                    evictable = instance_.program->has_retained_lane(lane);
+                }
+                if (slots_[lane] == nullptr && evictable) {
                     instance_.program->evict_retained_lane(lane);
                     invalidate_lane_plans(lane);
                 }
@@ -4862,7 +5032,15 @@ private:
                 // prefix cache first. Retained lanes are the one thing an idle lane holds.
                 if (instance_.program->kv_service_pressure()) {
                     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                        if (slots_[lane] == nullptr && instance_.program->has_retained_lane(lane)) {
+                        bool evictable = false;
+                        if constexpr (requires {
+                                          instance_.program->has_evictable_retained_lane(lane);
+                                      }) {
+                            evictable = instance_.program->has_evictable_retained_lane(lane);
+                        } else {
+                            evictable = instance_.program->has_retained_lane(lane);
+                        }
+                        if (slots_[lane] == nullptr && evictable) {
                             take_back_retained_lane(lane);
                             invalidate_lane_plans(lane);
                             note_pages_released();

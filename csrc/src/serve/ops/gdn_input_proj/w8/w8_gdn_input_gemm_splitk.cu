@@ -318,6 +318,7 @@ void launch_active_cols_conv(const Tensor& x, const Weight& weight, const Tensor
             ActiveCols,
             0,
             publish,
+            conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         },
         static_cast<__nv_bfloat16*>(z.data),
     };
@@ -356,7 +357,8 @@ void launch_active_cols_conv_snapshot(const Tensor& x, const Weight& weight,
                             KRows, VRows, ZRows>(
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
         SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
-                               static_cast<const std::int32_t*>(snapshot_base_slot.data), QkvRows},
+                               static_cast<const std::int32_t*>(snapshot_base_slot.data), QkvRows,
+                               conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))},
         stream);
 }
 

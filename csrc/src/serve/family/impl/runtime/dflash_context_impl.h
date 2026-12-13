@@ -5,15 +5,17 @@
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS {
 
 DFlashPersistentState::DFlashPersistentState(DeviceSpan backing,
+                                             DeviceSpan local_backing,
+                                             DeviceSpan prefix_backing,
                                              const DFlashPersistentLayout& layout,
                                              family::DecoderState& decoder_state)
-    : local(backing, layout.local),
+    : local(local_backing, layout.local),
       decoder(decoder_state),
       prefill_features(layout.prefill_features.bind(backing)),
       prefill_positions(layout.prefill_positions.bind(backing)),
-      pending_features(layout.pending_features.bind(backing)) {
+      pending_features(layout.pending_features.bind(prefix_backing)) {
     if (layout.full) { full.emplace(backing, *layout.full); }
-    if (layout.dspark_f_rnn) { dspark_f_rnn = layout.dspark_f_rnn->bind(backing); }
+    if (layout.dspark_f_rnn) { dspark_f_rnn = layout.dspark_f_rnn->bind(prefix_backing); }
     if (local.layer_count() != layout.geometry.local_layers ||
         local.capacity() != layout.geometry.local_capacity ||
         local.num_kv_heads() != layout.geometry.kv_heads ||

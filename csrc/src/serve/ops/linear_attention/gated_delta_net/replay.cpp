@@ -163,32 +163,91 @@ std::vector<MemoryRange> validate_replay_record(const Tensor& q, const Tensor& k
     if (valid_columns.data != nullptr) {
         require_tensor(valid_columns, DType::I32, {rows}, 4, kOp, "valid columns");
     }
-    require_tensor(key_record, DType::BF16, {kStateDim, qk_heads, width, rows}, 8, kOp,
-                   "key record");
-    require_tensor(value_record, DType::BF16, {kStateDim, value_heads, width, rows}, 2, kOp,
-                   "value record");
-    require_tensor(gate_record, DType::FP32, {2, value_heads, width, rows}, 8, kOp, "gate record");
+    require_state_tensor(key_record, DType::BF16, {kStateDim, qk_heads, width, rows}, 3, 8, kOp,
+                         "key record");
+    require_state_tensor(value_record, DType::BF16, {kStateDim, value_heads, width, rows}, 3, 2,
+                         kOp, "value record");
+    require_state_tensor(gate_record, DType::FP32, {2, value_heads, width, rows}, 3, 8, kOp,
+                         "gate record");
     require_tensor(out, DType::BF16, {kStateDim, value_heads, width, rows}, 2, kOp, "out");
     require_scale(scale, kOp);
 
-    const std::array<const Tensor*, 11> tensors{&q,
-                                                &k,
-                                                &v,
-                                                &g,
-                                                &beta,
-                                                &valid_columns,
-                                                &initial_slots,
-                                                &key_record,
-                                                &value_record,
-                                                &gate_record,
-                                                &out};
+    const std::array<const Tensor*, 8> tensors{&q,
+                                               &k,
+                                               &v,
+                                               &g,
+                                               &beta,
+                                               &valid_columns,
+                                               &initial_slots,
+                                               &out};
     std::vector<MemoryRange> ranges;
-    ranges.reserve(tensors.size() + 1);
+    ranges.reserve(tensors.size() + 4);
     for (const Tensor* tensor : tensors) {
         if (tensor->data != nullptr) { ranges.push_back(tensor_range(*tensor, kOp)); }
     }
     ranges.push_back(state_pool_range(states, 3, kOp));
     require_pairwise_disjoint(ranges, "gated_delta_net_replay_record: tensors must not overlap");
+
+    const std::array<const Tensor*, 3> record_planes{&key_record, &value_record, &gate_record};
+    const bool row_strided = rows > 1 && (!key_record.is_contiguous() ||
+                                          !value_record.is_contiguous() ||
+                                          !gate_record.is_contiguous());
+    if (!row_strided) {
+        for (const Tensor* rec : record_planes) { ranges.push_back(tensor_range(*rec, kOp)); }
+        require_pairwise_disjoint(ranges,
+                                  "gated_delta_net_replay_record: tensors must not overlap");
+    } else {
+        const bool same_row_stride =
+            key_record.nb[3] == value_record.nb[3] && key_record.nb[3] == gate_record.nb[3];
+        if (same_row_stride) {
+            std::vector<MemoryRange> row0;
+            row0.reserve(3);
+            std::uintptr_t min_begin = std::numeric_limits<std::uintptr_t>::max();
+            std::uintptr_t max_end   = 0;
+            for (const Tensor* rec : record_planes) {
+                const MemoryRange r = tensor_range(rec->slice(3, 0, 1), kOp);
+                min_begin           = std::min(min_begin, r.begin);
+                max_end             = std::max(max_end, r.end);
+                row0.push_back(r);
+            }
+            require_pairwise_disjoint(row0,
+                                      "gated_delta_net_replay_record: tensors must not overlap");
+            const auto stride = static_cast<std::size_t>(key_record.nb[3]);
+            if (max_end - min_begin <= stride) {
+                ranges.reserve(ranges.size() + static_cast<std::size_t>(rows));
+                const std::size_t non_rec_count = ranges.size();
+                for (std::int32_t r = 0; r < rows; ++r) {
+                    const MemoryRange block{min_begin + static_cast<std::size_t>(r) * stride,
+                                            max_end + static_cast<std::size_t>(r) * stride};
+                    for (std::size_t i = 0; i < non_rec_count; ++i) {
+                        if (overlaps(block, ranges[i])) {
+                            throw std::invalid_argument(
+                                "gated_delta_net_replay_record: tensors must not overlap");
+                        }
+                    }
+                    ranges.push_back(block);
+                }
+                return ranges;
+            }
+        }
+        const std::size_t non_rec_count = ranges.size();
+        for (std::int32_t r = 0; r < rows; ++r) {
+            for (const Tensor* rec : record_planes) {
+                const MemoryRange mr = tensor_range(rec->slice(3, r, 1), kOp);
+                for (std::size_t i = 0; i < non_rec_count; ++i) {
+                    if (overlaps(mr, ranges[i])) {
+                        throw std::invalid_argument(
+                            "gated_delta_net_replay_record: tensors must not overlap");
+                    }
+                }
+                ranges.push_back(mr);
+            }
+        }
+        std::vector<MemoryRange> only_rec(ranges.begin() + static_cast<std::ptrdiff_t>(non_rec_count),
+                                          ranges.end());
+        require_pairwise_disjoint(only_rec,
+                                  "gated_delta_net_replay_record: tensors must not overlap");
+    }
     return ranges;
 }
 
@@ -306,6 +365,68 @@ void validate_fold_records(const GdnReplayRecords& records) {
     if (spec.layers > std::numeric_limits<std::int32_t>::max() / spec.record_capacity) {
         throw std::overflow_error(std::string(kOp) + ": record outer extent overflows");
     }
+    if (records.row_is_slot_major()) {
+        require_state_tensor(records.conv, DType::BF16,
+                             {spec.conv_channels, spec.width, spec.record_capacity}, 2, 256, kOp,
+                             "conv records");
+        require_state_tensor(records.key, DType::BF16,
+                             {kStateDim, spec.qk_heads, spec.width, spec.record_capacity}, 3, 256,
+                             kOp, "key records");
+        require_state_tensor(records.value, DType::BF16,
+                             {kStateDim, spec.value_heads, spec.width, spec.record_capacity}, 3,
+                             256, kOp, "value records");
+        require_state_tensor(records.gate, DType::FP32,
+                             {spec.gate_rows(), spec.value_heads, spec.width, spec.record_capacity},
+                             3, 256, kOp, "gate records");
+        if (spec.diagonal_gate) {
+            require_state_tensor(records.beta, DType::FP32,
+                                 {spec.value_heads, spec.width, spec.record_capacity}, 2, 256, kOp,
+                                 "beta records");
+        } else if (records.beta.data != nullptr) {
+            throw std::invalid_argument(std::string(kOp) + ": a scalar gate carries no beta plane");
+        }
+        const auto check_row_layer = [&](const Tensor& t, int outer_dim, std::size_t layer_stride,
+                                         std::size_t elem_align) {
+            if (layer_stride == 0 || (layer_stride % elem_align) != 0) {
+                throw std::invalid_argument(std::string(kOp) + ": invalid record layer stride");
+            }
+            const std::size_t one_layer = t.slice(outer_dim, 0, 1).bytes();
+            if (layer_stride < one_layer) {
+                throw std::invalid_argument(std::string(kOp) + ": record layer stride too small");
+            }
+            if (spec.layers > 1 &&
+                static_cast<std::size_t>(spec.layers - 1) * layer_stride + one_layer >
+                    static_cast<std::size_t>(t.nb[outer_dim])) {
+                throw std::invalid_argument(std::string(kOp) +
+                                            ": record layers exceed row stride");
+            }
+        };
+        check_row_layer(records.conv, 2, records.conv_layer_stride_bytes, sizeof(std::uint16_t));
+        check_row_layer(records.key, 3, records.key_layer_stride_bytes, sizeof(std::uint16_t));
+        check_row_layer(records.value, 3, records.value_layer_stride_bytes, sizeof(std::uint16_t));
+        check_row_layer(records.gate, 3, records.gate_layer_stride_bytes,
+                        spec.diagonal_gate ? sizeof(float) : 8U);
+        if (spec.diagonal_gate) {
+            check_row_layer(records.beta, 2, records.beta_layer_stride_bytes, sizeof(float));
+        }
+        const auto row0_plane = [&](const Tensor& t, int outer_dim, std::size_t layer_stride) {
+            const std::size_t span =
+                static_cast<std::size_t>(spec.layers - 1) * layer_stride +
+                t.slice(outer_dim, 0, 1).bytes();
+            return make_range(t.data, span, kOp);
+        };
+        std::vector<MemoryRange> row0_ranges{
+            row0_plane(records.conv, 2, records.conv_layer_stride_bytes),
+            row0_plane(records.key, 3, records.key_layer_stride_bytes),
+            row0_plane(records.value, 3, records.value_layer_stride_bytes),
+            row0_plane(records.gate, 3, records.gate_layer_stride_bytes),
+        };
+        if (spec.diagonal_gate) {
+            row0_ranges.push_back(row0_plane(records.beta, 2, records.beta_layer_stride_bytes));
+        }
+        require_pairwise_disjoint(row0_ranges, "gdn_replay_fold: record planes overlap");
+        return;
+    }
     const std::int32_t outer = spec.layers * spec.record_capacity;
     require_tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256, kOp,
                    "conv records");
@@ -398,13 +519,42 @@ void validate_fold_states(const GdnReplayRecords& records,
 
 void require_records_disjoint_from_states(const GdnReplayRecords& records,
                                           LinearAttentionStateAllLayersView states) {
-    std::vector<MemoryRange> record_ranges{
-        tensor_range(records.conv, "gdn_replay_fold conv records"),
-        tensor_range(records.key, "gdn_replay_fold key records"),
-        tensor_range(records.value, "gdn_replay_fold value records"),
-        tensor_range(records.gate, "gdn_replay_fold gate records")};
-    if (records.spec.diagonal_gate) {
-        record_ranges.push_back(tensor_range(records.beta, "gdn_replay_fold beta records"));
+    std::vector<MemoryRange> record_ranges;
+    if (records.row_is_slot_major()) {
+        const auto add_plane_rows = [&](const Tensor& t, int outer_dim, std::size_t layer_stride,
+                                        const char* label) {
+            const std::size_t span =
+                static_cast<std::size_t>(records.spec.layers - 1) * layer_stride +
+                t.slice(outer_dim, 0, 1).bytes();
+            const auto base   = reinterpret_cast<std::uintptr_t>(t.data);
+            const auto stride = static_cast<std::size_t>(t.nb[outer_dim]);
+            for (std::int32_t r = 0; r < records.spec.record_capacity; ++r) {
+                record_ranges.push_back(make_range(
+                    reinterpret_cast<const void*>(base + static_cast<std::size_t>(r) * stride), span,
+                    label));
+            }
+        };
+        record_ranges.reserve(static_cast<std::size_t>(records.spec.record_capacity) * 5U);
+        add_plane_rows(records.conv, 2, records.conv_layer_stride_bytes,
+                       "gdn_replay_fold conv records");
+        add_plane_rows(records.key, 3, records.key_layer_stride_bytes,
+                       "gdn_replay_fold key records");
+        add_plane_rows(records.value, 3, records.value_layer_stride_bytes,
+                       "gdn_replay_fold value records");
+        add_plane_rows(records.gate, 3, records.gate_layer_stride_bytes,
+                       "gdn_replay_fold gate records");
+        if (records.spec.diagonal_gate) {
+            add_plane_rows(records.beta, 2, records.beta_layer_stride_bytes,
+                           "gdn_replay_fold beta records");
+        }
+    } else {
+        record_ranges = {tensor_range(records.conv, "gdn_replay_fold conv records"),
+                         tensor_range(records.key, "gdn_replay_fold key records"),
+                         tensor_range(records.value, "gdn_replay_fold value records"),
+                         tensor_range(records.gate, "gdn_replay_fold gate records")};
+        if (records.spec.diagonal_gate) {
+            record_ranges.push_back(tensor_range(records.beta, "gdn_replay_fold beta records"));
+        }
     }
     for (const MemoryRange record : record_ranges) {
         for (std::int32_t layer = 0; layer < records.spec.layers; ++layer) {

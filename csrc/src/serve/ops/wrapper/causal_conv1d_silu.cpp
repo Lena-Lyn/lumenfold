@@ -132,6 +132,16 @@ void require_metadata_accessible(const Tensor& metadata, const char* label) {
     }
 }
 
+void require_slot_state_accessible(const Tensor& conv_states, std::int32_t channels) {
+    const std::int64_t min_slot_bytes = static_cast<std::int64_t>(channels) * 3 * 2;
+    if (conv_states.data == nullptr || conv_states.nb[0] != 2 ||
+        conv_states.nb[1] != static_cast<std::int64_t>(channels) * 2 ||
+        conv_states.nb[2] < min_slot_bytes || (conv_states.nb[2] % 2) != 0) {
+        throw std::invalid_argument(
+            "causal_conv1d: conv_states slot stride must be BF16-aligned and cover [C,3]");
+    }
+}
+
 void require_split_outputs(const Tensor& x, const Tensor& query, const Tensor& key, const Tensor& value) {
     std::int64_t channels = 0;
     for (const auto* out : {&query, &key, &value}) {
@@ -181,7 +191,8 @@ void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Te
     require_snapshot_x_shape(x);
     require_weight_shape(weight, x.ne[0]);
     require_snapshot_state_shape(states, x.ne[0], x.ne[1], x.ne[2]);
-    require_non_empty_accessible(x, weight, states, x);
+    require_non_empty_accessible(x, weight, x, x);
+    require_slot_state_accessible(states, x.ne[0]);
     require_split_outputs(x, query, key, value);
     for (const auto* selector : {&initial_slots, &snapshot_slots, &valid_columns}) {
         if (selector == &valid_columns && !selector->data) { continue; }
@@ -305,7 +316,8 @@ void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, Tensor& 
     require_out_shape(x, out);
     if (n == 0) { return; }
 
-    require_non_empty_accessible(x, weight, conv_states, out);
+    require_non_empty_accessible(x, weight, x, out);
+    require_slot_state_accessible(conv_states, x.ne[0]);
     if (masked) { require_metadata_accessible(valid_columns, "valid_columns"); }
     require_metadata_accessible(initial_state_slots, "initial_state_slots");
     require_metadata_accessible(snapshot_base_slots, "snapshot_base_slots");

@@ -62,13 +62,20 @@ std::size_t snapshot_capacity(Fp8GdnConvPlan maximum_plan, std::int32_t material
     return layout.peak_bytes(1);
 }
 
-std::size_t record_capacity(Fp8GdnConvPlan plan, std::int32_t aggregate_columns) {
-    if (plan.schedule != Fp8GdnConvScheduleId::MaterializedA8) { return 0; }
-    // The cuBLASLt route stages its fp32 product here exactly as the snapshot path does; the
-    // record path used to omit it, which only stayed hidden while every caller ran below the
-    // route's threshold (#85).
-    return fp8_a8_workspace_capacity_bytes(aggregate_columns, Fp8GdnInputGeometry::kInputRows,
-                                           fp8_cublaslt_route(aggregate_columns) ? 10240 : 0);
+std::size_t record_capacity(Fp8GdnConvPlan plan, std::int32_t batch_size,
+                            std::int32_t aggregate_columns) {
+    WorkspaceLayoutBuilder layout;
+    if (batch_size > 1) { (void)allocate_projected(layout, aggregate_columns); }
+    if (plan.schedule == Fp8GdnConvScheduleId::MaterializedA8) {
+        // The cuBLASLt route stages its fp32 product here exactly as the snapshot path does; the
+        // record path used to omit it, which only stayed hidden while every caller ran below the
+        // route's threshold (#85).
+        const std::size_t a8_bytes = fp8_a8_workspace_capacity_bytes(
+            aggregate_columns, Fp8GdnInputGeometry::kInputRows,
+            fp8_cublaslt_route(aggregate_columns) ? 10240 : 0);
+        if (a8_bytes != 0) { (void)layout.alloc_bytes(a8_bytes); }
+    }
+    return layout.peak_bytes(1);
 }
 
 void launch_projection(const Tensor& x, const Weight& weight, Tensor& projected, Tensor& z,
@@ -153,7 +160,7 @@ std::size_t fp8_gdn_record_workspace_capacity_bytes(LinearPolicy policy, std::in
     }
     (void)fp8_gdn_record_resolve_plan(policy, min_width, batch_size);
     const Fp8GdnConvPlan maximum = fp8_gdn_record_resolve_plan(policy, max_width, batch_size);
-    return record_capacity(maximum, batch_size * max_width);
+    return record_capacity(maximum, batch_size, batch_size * max_width);
 }
 
 namespace {
@@ -200,8 +207,23 @@ void launch_record_plan(const Tensor& x, const Weight& weight, const Tensor& con
     const std::int32_t aggregate_columns = width * batch;
     auto scope                           = workspace.scope();
     Tensor x_flat(x.data, DType::BF16, {Fp8GdnInputGeometry::kInputRows, aggregate_columns});
-    Tensor record_flat(conv_record.data, DType::BF16, {kChannels, aggregate_columns});
     Tensor z_flat(z.data, DType::BF16, {kZRows, aggregate_columns});
+    if (!conv_record.is_contiguous()) {
+        Fp8GdnProjectedWorkspace scratch = allocate_projected(workspace, aggregate_columns);
+        launch_projection(x_flat, weight, scratch.projected, z_flat, plan.schedule, workspace,
+                          stream);
+        const std::size_t row_bytes = static_cast<std::size_t>(kChannels) *
+                                      static_cast<std::size_t>(width) * sizeof(std::uint16_t);
+        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
+                                     scratch.projected.data, row_bytes, row_bytes,
+                                     static_cast<std::size_t>(batch), cudaMemcpyDeviceToDevice,
+                                     stream));
+        Tensor projected(scratch.projected.data, DType::BF16, {kChannels, width, batch});
+        gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
+                                         initial_slot, query, key, value, stream);
+        return;
+    }
+    Tensor record_flat(conv_record.data, DType::BF16, {kChannels, aggregate_columns});
     launch_projection(x_flat, weight, record_flat, z_flat, plan.schedule, workspace, stream);
     gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
                                      initial_slot, query, key, value, stream);

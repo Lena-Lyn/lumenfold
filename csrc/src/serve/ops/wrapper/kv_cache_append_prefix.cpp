@@ -100,6 +100,29 @@ void validate_paged_cache(const PagedKVBatchLayerView& cache, std::int32_t kv_he
     require_contiguous_nonnull(cache.block_tables, "cache block tables");
 }
 
+void require_slot_major_vector_aligned(const Tensor& tensor, int outer_dim, const char* name) {
+    if (tensor.data == nullptr) {
+        throw std::invalid_argument("kv_cache_append_prefix: " + std::string(name) +
+                                    " must be non-null");
+    }
+    if ((reinterpret_cast<std::uintptr_t>(tensor.data) & 15u) != 0u) {
+        throw std::invalid_argument("kv_cache_append_prefix: " + std::string(name) +
+                                    " must be 16-byte aligned");
+    }
+    std::int64_t expected = static_cast<std::int64_t>(dtype_size(tensor.dtype));
+    for (int d = 0; d < outer_dim; ++d) {
+        if (tensor.ne[d] <= 0 || (tensor.ne[d] != 1 && tensor.nb[d] != expected)) {
+            throw std::invalid_argument("kv_cache_append_prefix: " + std::string(name) +
+                                        " must be contiguous within each lane");
+        }
+        expected *= tensor.ne[d];
+    }
+    if (tensor.nb[outer_dim] < expected || (tensor.nb[outer_dim] % 16) != 0) {
+        throw std::invalid_argument("kv_cache_append_prefix: " + std::string(name) +
+                                    " slot stride is invalid");
+    }
+}
+
 void validate_cyclic_cache(const CyclicKVCacheLayerView& cache, std::int32_t kv_heads,
                            KVCacheAppendPrefixExecutionEnvelope envelope) {
     if (cache.num_kv_heads != kv_heads || cache.head_dim != kHeadDim ||
@@ -118,8 +141,11 @@ void validate_cyclic_cache(const CyclicKVCacheLayerView& cache, std::int32_t kv_
         cache.lane_capacity <= 0 || cache.k.ne[3] != cache.lane_capacity) {
         throw std::invalid_argument("kv_cache_append_prefix: invalid cyclic cache tensors");
     }
-    require_vector_aligned(cache.k, "cache k");
-    require_vector_aligned(cache.v, "cache v");
+    require_slot_major_vector_aligned(cache.k, 3, "cache k");
+    require_slot_major_vector_aligned(cache.v, 3, "cache v");
+    if (cache.k.nb[3] != cache.v.nb[3]) {
+        throw std::invalid_argument("kv_cache_append_prefix: cache k/v must share one slot stride");
+    }
 }
 
 } // namespace

@@ -17,6 +17,8 @@
 #include "api/kv_tier.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -50,6 +52,12 @@ public:
     [[nodiscard]] std::size_t block_bytes() const noexcept { return block_bytes_; }
     [[nodiscard]] std::size_t capacity_bytes() const;
     [[nodiscard]] std::size_t used_bytes() const;
+    [[nodiscard]] std::size_t free_bytes() const;
+    [[nodiscard]] std::size_t active_leases() const;
+    [[nodiscard]] bool has_inflight_writes() const;
+    void wait_for_room_change(std::chrono::steady_clock::time_point step_deadline,
+                              std::size_t observed_free_bytes,
+                              std::size_t observed_active_leases) const;
     [[nodiscard]] std::size_t entries() const;
     [[nodiscard]] std::size_t objects() const;
     /// Entries dropped for room (any owner) and objects found already stored, over the pool's life.
@@ -166,6 +174,7 @@ private:
 
     const std::size_t block_bytes_;
     mutable std::mutex mutex_;
+    mutable std::condition_variable room_cv_;
     std::vector<Arena> arenas_;
     std::vector<std::size_t> arena_first_; ///< global block id of each arena's first block
     std::vector<std::uint32_t> free_blocks_;
@@ -179,6 +188,7 @@ private:
     EntryId next_entry_  = 1;
     OwnerId next_owner_  = 1;
     std::uint64_t clock_ = 0;
+    std::size_t active_leases_ = 0;
     std::uint64_t evictions_ = 0, shared_objects_ = 0;
     std::atomic<kvtier::Ticket> next_ticket_{1};
     kvtier::Listener listener_;

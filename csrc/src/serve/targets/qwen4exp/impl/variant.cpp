@@ -1047,6 +1047,23 @@ void Variant::gdn_input_projection_record(const Tensor& hidden,
     // convolution state: a rejected draft replays the scan from the record, so the recurrent
     // state is never rolled back, only re-derived. The projection is the layer's own; the
     // convolution tail is the family's, the same one the fused profiles compose with.
+    if (!conv_record.is_contiguous()) {
+        auto scope = workspace.scope();
+        Tensor projected =
+            workspace.alloc(DType::BF16, {conv_record.ne[0], hidden.ne[1], hidden.ne[2]});
+        gdn_input_projection(hidden, weights, projected, output_gate, phase, workspace, stream);
+        const std::size_t row_bytes = static_cast<std::size_t>(conv_record.ne[0]) *
+                                      static_cast<std::size_t>(hidden.ne[1]) *
+                                      sizeof(std::uint16_t);
+        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
+                                     projected.data, row_bytes, row_bytes,
+                                     static_cast<std::size_t>(hidden.ne[2]),
+                                     cudaMemcpyDeviceToDevice, stream));
+        ops::detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states,
+                                                      valid_columns, initial_slots, query, key,
+                                                      value, stream);
+        return;
+    }
     gdn_input_projection(hidden, weights, conv_record, output_gate, phase, workspace, stream);
     ops::detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states,
                                                   valid_columns, initial_slots, query, key, value,
@@ -1235,6 +1252,7 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(
     const family::TextGeometry& g, WeightsProfile profile, family::TextPhase phase,
     std::int32_t batch, std::int32_t first, std::int32_t last) {
     std::size_t peak =
+        (batch > 1 ? plane_bytes(g.convolution_dim(), batch * last, DType::BF16) : 0) +
         gdn_input_projection_workspace_capacity_bytes(g, profile, phase, batch * first, batch * last);
     const std::int32_t rec_first = std::max<std::int32_t>(2, first);
     const std::int32_t rec_last  = std::min<std::int32_t>(16, last);

@@ -1,6 +1,7 @@
 // Opt-in: LUMENFOLD_BURST_CACHE_TEST_ARTIFACT. REWRITE additionally checks
 // recurrent snapshot memory and queued conversations; FP8 selects FP8 KV.
 // BACKGROUND adds repeated context to cross attention and prefill boundaries.
+#include "runtime/engine/control_plane.h"
 #include "serve/generation_service.h"
 
 #include <algorithm>
@@ -30,9 +31,19 @@ int main() {
     GenerationService cold(options);
     const auto cached_sequence_bytes = cached.memory_summary().sequence.capacity_bytes;
     const auto cold_sequence_bytes = cold.memory_summary().sequence.capacity_bytes;
-    const auto run = [](GenerationService& service, const GenerationRequest& request) {
+    const auto run = [&](GenerationService& service, const GenerationRequest& request) {
+        std::optional<runtime::control::ScopedSubmitControl> scoped_session;
+        if (&service == &cached) {
+            scoped_session.emplace(runtime::control::SubmitControlOptions{
+                .priority = 0, .session_id = "burst-prefix-test"});
+        }
         auto prepared = service.prepare(request);
         return service.run(prepared, nullptr);
+    };
+    const auto reset_cached = [&]() {
+        (void)cached.evict_session("burst-prefix-test", runtime::control::TierTarget::All,
+                                   /*force=*/true);
+        cached.shrink_kv();
     };
     GenerationRequest initial;
     initial.messages = {{.role = sinfer::ChatRole::User, .content = {
@@ -61,7 +72,7 @@ int main() {
     initial.stop_strings = {seed.token_texts[0] + seed.token_texts[1] + seed.token_texts[2]};
 
     for (int scenario = 0; scenario < 6; ++scenario) {
-        cached.shrink_kv();
+        reset_cached();
         assert(cached.memory_summary().sequence.capacity_bytes == cached_sequence_bytes);
         // Also cover an ordinary completed frontier, without a truncated burst.
         auto first_turn = initial;
@@ -140,7 +151,7 @@ int main() {
             prompt.stop_strings = {texts[0] + texts[1] + texts[2]};
             prompt.max_tokens = 16;
         }
-        cached.shrink_kv();
+        reset_cached();
         std::vector<std::unique_ptr<PreparedRequest>> pending;
         for (int i = 0; i < 32; ++i) {
             pending.push_back(std::make_unique<PreparedRequest>(cached.prepare(prompts[i % 2])));
@@ -150,7 +161,7 @@ int main() {
             assert(result.finish_reason == sinfer::FinishReason::StopString);
             assert(result.completion_token_ids == references[i % 2].completion_token_ids);
         }
-        cached.shrink_kv();
+        reset_cached();
         assert(cached.memory_summary().sequence.capacity_bytes == cached_sequence_bytes);
     }
     std::cout << "Early-stop prefix reuse, scores and sleep/wake passed\n";

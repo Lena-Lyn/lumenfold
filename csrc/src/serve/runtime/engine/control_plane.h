@@ -76,6 +76,24 @@ struct TelemetrySnapshot {
     std::uint32_t active_lanes = 0;
     std::uint32_t queued_requests = 0;
     std::uint64_t max_model_len = 0;
+
+    bool yarn_enabled = false;
+    double rope_scaling_factor = 1.0;
+    bool max_num_seqs_auto = false;
+    std::uint32_t virtual_slot_capacity = 0;
+    std::uint64_t mapped_slot_vram_bytes = 0;
+};
+
+struct PrefixCacheClearResult {
+    int http_status = 200;
+    bool ok = true;
+    std::string error;
+    std::string error_code;
+    std::string tier = "all";
+    std::uint64_t cleared_vram_pages = 0;
+    std::uint64_t cleared_vram_tokens = 0;
+    std::uint64_t cleared_host_entries = 0;
+    std::uint64_t cleared_disk_entries = 0;
 };
 
 struct SessionSnapshot {
@@ -239,6 +257,8 @@ struct PriorityArrivalKey {
 }
 
 [[nodiscard]] TelemetrySnapshot get_telemetry(const Engine& engine);
+[[nodiscard]] PrefixCacheClearResult clear_prefix_cache(
+    const Engine& engine, TierTarget tier = TierTarget::All);
 [[nodiscard]] std::vector<SessionSnapshot> list_sessions(const Engine& engine);
 [[nodiscard]] std::vector<RequestSnapshot> list_requests(const Engine& engine);
 [[nodiscard]] PriorityUpdateResult set_request_priority(const Engine& engine,

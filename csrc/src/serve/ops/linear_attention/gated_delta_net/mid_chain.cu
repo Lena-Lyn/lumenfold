@@ -199,7 +199,7 @@ void launch_inplace_fixed(const Tensor& qkv, const Tensor& conv_weight,
         heads,
         width,
         1,
-        channels * 3,
+        conv_state_in.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         static_cast<std::int64_t>(kStateDim) * kStateDim * value_heads,
         scale,
         rms_eps,
@@ -371,6 +371,12 @@ void launch_record_fixed(const Tensor& qkv, const Tensor& conv_weight, const Ten
         pending.present() ? pending.value.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
                           : 0,
         pending.present() ? pending.gate.nb[3] / static_cast<std::int64_t>(sizeof(uint2)) : 0,
+        key_record.ne[3] > 1 ? key_record.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+                             : 0,
+        value_record.ne[3] > 1
+            ? value_record.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0,
+        gate_record.ne[3] > 1 ? gate_record.nb[3] / static_cast<std::int64_t>(sizeof(uint2)) : 0,
     };
 
     const dim3 cluster_block(kMidWarpSize, kMidClusterWarps, 1);
