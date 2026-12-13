@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Basalt-parity, adversarial prefix-cache & quality-gate benchmark suite for Lumenfold.
+"""Frozen-workload, adversarial prefix-cache & quality-gate benchmark suite for Lumenfold.
 
-Strictly enforces the Anti-Cheat & Fairness Isolation Protocol:
-  1. Uses Basalt's OWN frozen benchmark token fixtures verbatim from
-     bench/fixtures/basalt/{conv.ids,prose.ids,struct.ids,prefill.ids} and exact
-     parameters from Basalt's src/program/bench_main.cpp:513-544.
+Enforces the Anti-Cheat & Fairness Isolation Protocol:
+  1. Uses frozen workload token fixtures from
+     bench/fixtures/workloads/{conv.ids,prose.ids,struct.ids,prefill.ids}.
   2. Cold prefill inserts 4 random nonce tokens in [1000, 150000] after prefill.ids[0]
-     (matching bench_main.cpp:1185-1186) and asserts cached_tokens == 0.
+     and asserts cached_tokens == 0.
   3. Reports honest wall-clock TTFT, E2E throughput, and strict all-lanes overlap decode.
   4. Runs an adversarial 3-case parallel prefix-cache suite:
        - Case A: 8-way simultaneous arrival stampede sharing an ~8K system prompt
        - Case B: 8-way x 4-turn multi-turn conversation with <think> stripped by client
        - Case C: 16 distinct ~16K sessions rotating in 8-lane waves (DDR5 host_tier spill/restore)
   5. Quality gate records greedy (T=0.0) token_ids, mean logprob / NLL, coherence, and
-     kConvGrammar JSON schema validity for BEFORE vs AFTER diffing.
+     conv_grammar JSON schema validity for BEFORE vs AFTER diffing.
 
 Zero external dependencies (Python 3.10+ stdlib only).
 """
@@ -37,73 +36,18 @@ from pathlib import Path
 from typing import Any
 
 
-FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "basalt"
-
-# Exact Basalt v0.7.2 RTX 5090 published numbers (native Linux)
-# Note: Lumenfold runs on RTX 5090 inside WSL2 (virtualized WDDM/GPU-PV overhead vs native Linux).
-BASALT_REF = {
-    "platform_comparison": "Lumenfold (RTX 5090 WSL2) vs Basalt v0.7.2 (RTX 5090 Native Linux)",
-    "raw_k0_tps": {"value": 313.0, "ms": 3.19, "config": "Basalt --spec 0 --kv int8 --ple-io ram"},
-    "dflash_conv_tps": {"value": 540.0, "config": "Basalt --kv nvfp4 + DFlash2 (conv.ids, T=0.6, max=1200)"},
-    "dflash_prose_tps": {"value": 403.0, "config": "Basalt --kv nvfp4 + DFlash2 (prose.ids, T=0.6, max=1200)"},
-    "dflash_struct_tps": {"value": 1177.0, "config": "Basalt --kv nvfp4 + DFlash2 (struct.ids, T=0.0, max=8192)"},
-    "prefill_16k_tps": {"value": 32715.0, "config": "Basalt --kv int8 --ple-io ram (16K prefill)"},
-    "prefill_32k_tps": {"value": 31173.0, "config": "Basalt --kv int8 --ple-io ram (32K prefill)"},
-    "prefill_128k_tps": {"value": 31600.0, "config": "Basalt --kv nvfp4 (128K cold prefill)"},
-    "prefill_500k_tps": {"value": 24900.0, "config": "Basalt --kv nvfp4 (500K cold prefill)"},
-    "prefill_1m_tps": {"value": 19400.0, "config": "Basalt --kv nvfp4 (1M cold prefill)"},
-    "decode_128k_tps": {"value": 422.0, "config": "Basalt --kv nvfp4 (128K deep decode)"},
-    "decode_500k_tps": {"value": 377.0, "config": "Basalt --kv nvfp4 (500K deep decode)"},
-    "decode_1m_tps": {"value": 291.0, "config": "Basalt --kv nvfp4 (1M deep decode)"},
-    "conc_4_tps": {"value": 2207.0, "config": "Basalt --kv nvfp4 C=4 concurrent struct (4096 tok)"},
-    "conc_8_tps": {"value": 3386.0, "config": "Basalt --kv int8 C=8 concurrent struct (4096 tok)"},
-    "conc_16_tps": {"value": 4315.0, "config": "Basalt --kv nvfp4 C=16 concurrent struct (4096 tok)"},
-    "conc_32_tps": {"value": 5291.0, "config": "Basalt --kv nvfp4 C=32 concurrent struct (4096 tok)"},
-    "vram_kv_tokens": 1048576,
-    "prefix_hit_target_pct": 95.0,
-}
-
-# Exact kConvGrammar JSON schema from Basalt src/program/bench_main.cpp:514-524
-BASALT_CONV_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "topic": {"type": "string"},
-        "summary": {"type": "string"},
-        "comparison": {
-            "type": "array",
-            "minItems": 4,
-            "items": {
-                "type": "object",
-                "properties": {
-                    "dimension": {"type": "string"},
-                    "btree_behavior": {"type": "string"},
-                    "lsm_tree_behavior": {"type": "string"},
-                    "winner": {"type": "string", "enum": ["btree", "lsm_tree", "depends"]},
-                },
-                "required": ["dimension", "btree_behavior", "lsm_tree_behavior", "winner"],
-                "additionalProperties": False,
-            },
-        },
-        "btree_worked_example": {"type": "string"},
-        "lsm_tree_worked_example": {"type": "string"},
-    },
-    "required": [
-        "topic",
-        "summary",
-        "comparison",
-        "btree_worked_example",
-        "lsm_tree_worked_example",
-    ],
-    "additionalProperties": False,
-}
-
-# Exact kDecode table from Basalt src/program/bench_main.cpp:528-533
-BASALT_DECODE_FIXTURES = (
-    {"name": "conv", "file": "conv.ids", "max_tokens": 1200, "temperature": 0.6, "grammar": False, "ref_tps": 540.0},
-    {"name": "struct", "file": "struct.ids", "max_tokens": 8192, "temperature": 0.0, "grammar": False, "ref_tps": 1177.0},
-    {"name": "prose", "file": "prose.ids", "max_tokens": 1200, "temperature": 0.6, "grammar": False, "ref_tps": 403.0},
-    {"name": "grammar", "file": "conv.ids", "max_tokens": 2048, "temperature": 0.0, "grammar": True, "ref_tps": None},
+from _qa_common import (
+    CONV_GRAMMAR_SCHEMA,
+    WORKLOAD_DECODE_FIXTURES,
+    WORKLOAD_FIXTURE_DIR,
+    build_prefill_tokens,
+    load_decode_fixture,
+    load_id_lines,
+    validate_conv_grammar_json,
 )
+
+FIXTURE_DIR = WORKLOAD_FIXTURE_DIR
+PREFIX_HIT_TARGET_PCT = 95.0
 
 
 def _med(vals: list[float]) -> float:
@@ -126,70 +70,7 @@ def repetition_ratio(text: str, n: int = 6) -> float:
     return round(1.0 - (len(set(grams)) / len(grams)), 4)
 
 
-def load_id_lines(path: Path) -> list[list[int]]:
-    lines: list[list[int]] = []
-    with open(path, "r", encoding="utf-8") as f:
-        for raw in f:
-            s = raw.strip()
-            if not s:
-                continue
-            lines.append([int(x.strip()) for x in s.split(",") if x.strip()])
-    return lines
-
-
-def load_decode_fixture(filename: str) -> list[int]:
-    lines = load_id_lines(FIXTURE_DIR / filename)
-    out: list[int] = []
-    for line in lines:
-        out.extend(line)
-    if not out:
-        raise RuntimeError(f"Empty fixture: {FIXTURE_DIR / filename}")
-    return out
-
-
-def build_basalt_prefill_tokens(depth: int, rng: random.Random) -> list[int]:
-    """Build exact cold prefill token IDs matching Basalt bench_main.cpp:1176-1190."""
-    parts = load_id_lines(FIXTURE_DIR / "prefill.ids")
-    if len(parts) != 3:
-        raise RuntimeError(f"prefill.ids must have 3 lines, found {len(parts)}")
-    pre, body, post = parts
-    k_prefill_base = 16384
-    n_body = max(1, round(len(body) * depth / k_prefill_base))
-    ids = list(pre)
-    for _ in range(4):
-        ids.append(rng.randint(1000, 150000))
-    for k in range(n_body):
-        ids.append(body[k % len(body)])
-    ids.extend(post)
-    return ids
-
-
-def validate_conv_grammar_json(text: str) -> bool:
-    try:
-        obj = json.loads(text)
-    except Exception:
-        return False
-    if not isinstance(obj, dict):
-        return False
-    req = {"topic", "summary", "comparison", "btree_worked_example", "lsm_tree_worked_example"}
-    if set(obj.keys()) != req:
-        return False
-    for str_k in ("topic", "summary", "btree_worked_example", "lsm_tree_worked_example"):
-        if not isinstance(obj[str_k], str) or not obj[str_k]:
-            return False
-    comp = obj.get("comparison")
-    if not isinstance(comp, list) or len(comp) < 4:
-        return False
-    row_req = {"dimension", "btree_behavior", "lsm_tree_behavior", "winner"}
-    for row in comp:
-        if not isinstance(row, dict) or set(row.keys()) != row_req:
-            return False
-        for sk in ("dimension", "btree_behavior", "lsm_tree_behavior"):
-            if not isinstance(row[sk], str) or not row[sk]:
-                return False
-        if row.get("winner") not in ("btree", "lsm_tree", "depends"):
-            return False
-    return True
+# Fixture loaders and JSON schema validation imported from _qa_common.
 
 
 def make_python_codebase(target_tokens: int, seed_tag: str) -> tuple[str, str, int]:
@@ -672,37 +553,30 @@ def run_raw_k0(cli_bin: str, model_path: str, repeat: int, max_new: int, ld_libr
 
     med_tps = _med([r["dec_tps"] for r in runs])
     med_ms = 1000.0 / med_tps if med_tps > 0 else 0.0
-    ref = BASALT_REF["raw_k0_tps"]
-    print(
-        f"Summary raw-k0 | median={med_tps:.2f} tok/s ({med_ms:.2f} ms/tok) "
-        f"| {ref['config']}={ref['value']:.1f} tok/s ({ref['ms']:.2f} ms/tok) "
-        f"| delta={med_tps - ref['value']:+.2f} tok/s"
-    )
+    print(f"Summary raw-k0 | median={med_tps:.2f} tok/s ({med_ms:.2f} ms/tok)")
     return {
         "median_dec_tps": round(med_tps, 2),
         "median_ms_per_tok": round(med_ms, 3),
         "kv_capacity": kv_cap_reported,
-        "basalt_ref_tps": ref["value"],
-        "basalt_ref_config": ref["config"],
         "runs": runs,
     }
 
 
 def run_single(tokens_url: str, model: str, repeat: int, seed: int, request_log: str | None = None, label: str = "dflash2") -> dict[str, Any]:
-    """Basalt frozen single-stream fixtures (conv, struct, prose, grammar) verbatim."""
-    print(f"\n=== [Suite: single ({label})] Basalt Frozen Fixtures (conv/struct/prose/grammar via /v1/chat/completions/tokens, repeat={repeat}) ===")
+    """Frozen workload single-stream fixtures (conv, struct, prose, grammar)."""
+    print(f"\n=== [Suite: single ({label})] Frozen Workload Fixtures (conv/struct/prose/grammar via /v1/chat/completions/tokens, repeat={repeat}) ===")
     results: dict[str, Any] = {"label": label}
     rf_grammar = {
         "type": "json_schema",
         "json_schema": {
             "name": "conv_grammar",
             "strict": True,
-            "schema": BASALT_CONV_SCHEMA,
+            "schema": CONV_GRAMMAR_SCHEMA,
         },
     }
     placeholder_msg = [{"role": "user", "content": "x"}]
 
-    for fx in BASALT_DECODE_FIXTURES:
+    for fx in WORKLOAD_DECODE_FIXTURES:
         name = fx["name"]
         ids = load_decode_fixture(fx["file"])
         start_line = request_log_line_count(request_log)
@@ -736,7 +610,6 @@ def run_single(tokens_url: str, model: str, repeat: int, seed: int, request_log:
         tgs = [r["dec_tps"] for r in runs if r["dec_tps"] is not None]
         med_tg = _med(tgs) if tgs else 0.0
         max_cached = max(r["cached"] for r in runs)
-        ref_str = f" (Basalt={fx['ref_tps']:.0f})" if fx["ref_tps"] else ""
         spec_str = (
             f" | acc={spec_slice['acceptance_pct']:.1f}% ({spec_slice['tok_per_round']:.2f} tok/rnd)"
             if spec_slice and spec_slice["rounds"] > 0
@@ -746,7 +619,7 @@ def run_single(tokens_url: str, model: str, repeat: int, seed: int, request_log:
         print(
             f"  {name:10s} | pt={runs[0]['pt']:3d} cache={max_cached:3d} ct={int(_med([r['ct'] for r in runs])):4d} | "
             f"TTFT={_fmt_range([r['ttft_ms'] for r in runs])}ms | "
-            f"TG={_fmt_range(tgs)} tok/s{ref_str}{spec_str}{extra}"
+            f"TG={_fmt_range(tgs)} tok/s{spec_str}{extra}"
         )
         results[name] = {
             "fixture": fx["file"],
@@ -756,7 +629,6 @@ def run_single(tokens_url: str, model: str, repeat: int, seed: int, request_log:
             "max_cached": max_cached,
             "median_dec_tps": round(med_tg, 1),
             "median_ttft_ms": round(_med([r["ttft_ms"] for r in runs]), 1),
-            "basalt_ref_tps": fx["ref_tps"],
             "schema_valid": f"{valid_cnt}/{repeat}" if fx["grammar"] else None,
             "speculative": spec_slice,
             "sample_preview": runs[0]["ans_text"][:200],
@@ -774,19 +646,18 @@ def run_longctx(
     depths: list[int],
     seed: int,
 ) -> dict[str, Any]:
-    """Basalt frozen prefill.ids cold prefill + deep decode (32 & 256 tokens)."""
+    """Frozen prefill.ids cold prefill + deep decode (32 & 256 tokens)."""
     info = fetch_model_info(base_url, model)
     kv = fetch_telemetry(base_url)
     max_len = info.get("max_model_len")
     kv_cap = kv.get("kv_capacity_tokens")
     print(
-        f"\n=== [Suite: longctx] Basalt Frozen prefill.ids Cold Prefill + Deep Decode "
-        f"(max_model_len={max_len}, kv_capacity_tokens={kv_cap}, Basalt KV ref={BASALT_REF['vram_kv_tokens']}) ==="
+        f"\n=== [Suite: longctx] Frozen prefill.ids Cold Prefill + Deep Decode "
+        f"(max_model_len={max_len}, kv_capacity_tokens={kv_cap}) ==="
     )
     results: dict[str, Any] = {
         "max_model_len": max_len,
         "kv_capacity_tokens": kv_cap,
-        "basalt_kv_capacity_ref": BASALT_REF["vram_kv_tokens"],
     }
     rng = random.Random(seed)
     placeholder_msg = [{"role": "user", "content": "x"}]
@@ -794,7 +665,7 @@ def run_longctx(
     for depth in depths:
         label = f"PP_{depth//1000}K" if depth < 1000000 else "PP_1M"
         eff_depth = depth
-        probe_ids = build_basalt_prefill_tokens(eff_depth, rng)
+        probe_ids = build_prefill_tokens(eff_depth, rng)
         need = len(probe_ids) + 256
         if max_len is not None and need > max_len:
             if depth >= 950000 and max_len < 950000:
@@ -808,7 +679,7 @@ def run_longctx(
         runs_32 = []
         runs_256 = []
         for rep in range(rep_n):
-            ids_32 = build_basalt_prefill_tokens(eff_depth, rng)
+            ids_32 = build_prefill_tokens(eff_depth, rng)
             r32 = stream_call(
                 tokens_url,
                 model,
@@ -823,7 +694,7 @@ def run_longctx(
                 raise RuntimeError(f"Cold prefill {label} leaked cache={r32['cached']} != 0")
             runs_32.append(r32)
 
-            ids_256 = build_basalt_prefill_tokens(eff_depth, rng)
+            ids_256 = build_prefill_tokens(eff_depth, rng)
             r256 = stream_call(
                 tokens_url,
                 model,
@@ -865,15 +736,15 @@ def run_concurrent(
     widths: list[int],
     use_grammar: bool = False,
 ) -> dict[str, Any]:
-    """Basalt concurrent structured benchmark (struct.ids verbatim across C=4,8,16,32)."""
-    mode_tag = "conv+kConvGrammar" if use_grammar else "struct.ids"
+    """Concurrent structured workload (struct.ids across C=1,4,8,16,32,64)."""
+    mode_tag = "conv+conv_grammar" if use_grammar else "struct.ids"
     print(
-        f"\n=== [Suite: concurrent] Basalt Concurrent Structured ({mode_tag}, C={widths}, "
+        f"\n=== [Suite: concurrent] Concurrent Structured Workload ({mode_tag}, C={widths}, "
         f"max_tokens={max_tokens}, T=0.0, repeat={repeat}) ==="
     )
     ids = load_decode_fixture("conv.ids" if use_grammar else "struct.ids")
     rf = (
-        {"type": "json_schema", "json_schema": {"name": "conv_grammar", "strict": True, "schema": BASALT_CONV_SCHEMA}}
+        {"type": "json_schema", "json_schema": {"name": "conv_grammar", "strict": True, "schema": CONV_GRAMMAR_SCHEMA}}
         if use_grammar
         else None
     )
@@ -931,22 +802,16 @@ def run_concurrent(
             )
         e2e_vals = [r["e2e_out_tps"] for r in run_records]
         steady_vals = [r["steady_tps"] for r in run_records if r["steady_tps"] is not None]
-        ref_key = f"conc_{c}_tps"
-        ref_obj = BASALT_REF.get(ref_key)
-        ref_val = ref_obj["value"] if isinstance(ref_obj, dict) else None
-        ref_str = f" ({ref_obj['config']}={ref_val:.0f})" if ref_val else ""
         print(
             f"  {tag:6s} | pt={int(_med([r['tot_pt'] for r in run_records])):6d} cache={max(r['cached'] for r in run_records):4d} "
             f"ct={int(_med([r['tot_ct'] for r in run_records])):6d} | TTFT(avg/max)={_med([r['avg_ttft_ms'] for r in run_records]):6.1f}/"
             f"{_med([r['max_ttft_ms'] for r in run_records]):6.1f}ms | E2E_TG={_fmt_range(e2e_vals)} | "
-            f"Steady_TG={_fmt_range(steady_vals)} tok/s{ref_str} | valid={run_records[0]['valid']}"
+            f"Steady_TG={_fmt_range(steady_vals)} tok/s | valid={run_records[0]['valid']}"
         )
         results[tag] = {
             "lanes": c,
             "median_e2e_out_tps": round(_med(e2e_vals), 1),
             "median_steady_tps": round(_med(steady_vals), 1) if steady_vals else None,
-            "basalt_ref_tps": ref_val,
-            "basalt_ref_config": ref_obj["config"] if isinstance(ref_obj, dict) else None,
             "runs": run_records,
         }
     return results
@@ -961,10 +826,10 @@ def run_prefix_stress(
     lanes: int = 8,
     turns: int = 4,
 ) -> dict[str, Any]:
-    """Adversarial 3-Case Parallel Prefix-Cache Stress Suite (#59 Rule 4)."""
+    """Adversarial 3-Case Parallel Prefix-Cache Stress Suite."""
     print(
         f"\n=== [Suite: prefix] Adversarial 3-Case Parallel Prefix-Cache Stress "
-        f"(target >{BASALT_REF['prefix_hit_target_pct']:.0f}% hit rate) ==="
+        f"(target >{PREFIX_HIT_TARGET_PCT:.0f}% hit rate) ==="
     )
 
     # --- Case A + Case B: 8-way arrival stampede + 4-turn <think>-stripped ---
@@ -1129,11 +994,11 @@ def run_prefix_stress(
 
 
 def run_quality_gate(tokens_url: str, model: str, seed: int, request_log: str | None = None) -> dict[str, Any]:
-    """Deterministic greedy (T=0.0) token_ids + mean NLL + schema + T=0.6 spot-check across Basalt fixtures."""
+    """Deterministic greedy (T=0.0) token_ids + mean NLL + schema + T=0.6 spot-check across workload fixtures."""
     print("\n=== [Suite: quality] Deterministic Quality Gate (T=0.0 token_ids, NLL, grammar) + T=0.6 Spot-Check ===")
     rf_grammar = {
         "type": "json_schema",
-        "json_schema": {"name": "conv_grammar", "strict": True, "schema": BASALT_CONV_SCHEMA},
+        "json_schema": {"name": "conv_grammar", "strict": True, "schema": CONV_GRAMMAR_SCHEMA},
     }
     cases = [
         ("conv_greedy", "conv.ids", 0.0, 128, None),
@@ -1247,7 +1112,7 @@ def _normalize_urls(url_arg: str) -> tuple[str, str, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Lumenfold Basalt-Parity & Adversarial Prefix-Cache Suite")
+    parser = argparse.ArgumentParser(description="Lumenfold Frozen-Workload & Adversarial Prefix-Cache Suite")
     parser.add_argument(
         "--suite",
         choices=("all", "raw-k0", "single", "longctx", "concurrent", "prefix", "quality"),
@@ -1257,16 +1122,16 @@ def main() -> None:
     parser.add_argument("--url", default="http://127.0.0.1:5094", help="Server base URL")
     parser.add_argument("--model", default="Qwen4-35B-A3B-NVFP4", help="Served model name")
     parser.add_argument("--repeat", type=int, default=3, help="Repeats for short/medium suites (default: 3)")
-    parser.add_argument("--long-repeat", type=int, default=1, help="Repeats for >=500K contexts (default: 1)")
+    parser.add_argument("--long-repeat", type=int, default=3, help="Repeats for >=500K contexts (default: 3)")
     parser.add_argument("--seed", type=int, default=42, help="Base PRNG seed (default: 42)")
     parser.add_argument("--cli-bin", default=None, help="Path to lumenfold-cli for raw-k0 suite")
-    parser.add_argument("--model-path", default=None, help="Path to .sinfer artifact for raw-k0 suite")
+    parser.add_argument("--model-path", default=None, help="Path to .lumenfold (or legacy .sinfer) artifact for raw-k0 suite")
     parser.add_argument("--ld-library-path", default=None, help="Extra LD_LIBRARY_PATH for lumenfold-cli")
     parser.add_argument("--prefix-tokens", type=int, default=8192, help="Shared prefix size for Case A+B (default: 8192)")
-    parser.add_argument("--concurrent-widths", default="4,8,16,32", help="Concurrency widths (default: 4,8,16,32)")
+    parser.add_argument("--concurrent-widths", default="1,4,8,16,32,64", help="Concurrency widths (default: 1,4,8,16,32,64)")
     parser.add_argument("--concurrent-max-tokens", type=int, default=4096, help="Output tokens per lane in concurrent struct suite")
-    parser.add_argument("--concurrent-grammar", action="store_true", help="Also run concurrent kConvGrammar suite")
-    parser.add_argument("--longctx-depths", default="16384,131072,500000,1000000", help="Prefill depths in tokens")
+    parser.add_argument("--concurrent-grammar", action="store_true", help="Also run concurrent conv_grammar suite")
+    parser.add_argument("--longctx-depths", default="16384,131072,500000,1048576", help="Prefill depths in tokens")
     parser.add_argument("--json-out", default=None, help="Save JSON results to file")
     parser.add_argument("--request-log", default=None, help="Optional --request-log-jsonl path to extract DFlash2 acceptance stats")
     parser.add_argument("--label", default="dflash2", help="Run label for single suite (e.g. dflash2 or k0-server)")
@@ -1278,13 +1143,12 @@ def main() -> None:
         return
 
     base_url, chat_url, tokens_url = _normalize_urls(args.url)
-    nonce = f"bp-{int(time.time())}"
+    nonce = f"lf-{int(time.time())}"
     summary: dict[str, Any] = {
         "nonce": nonce,
         "suite": args.suite,
         "url": base_url,
         "model": args.model,
-        "basalt_ref": BASALT_REF,
     }
 
     if args.suite in ("raw-k0", "all") and args.cli_bin and args.model_path:
