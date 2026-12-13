@@ -500,13 +500,16 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
                 CUDA_CHECK(cudaEventCreateWithFlags(&built->taps_ready, cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventCreateWithFlags(&built->accept_done, cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventCreateWithFlags(&built->commit_done, cudaEventDisableTiming));
-                if (const_cast<PagedKVPool&>(state.text_cache.pool()).elastic_region() != nullptr) {
+                if (ElasticKvRegion* kv_region =
+                        const_cast<PagedKVPool&>(state.text_cache.pool()).elastic_region();
+                    kv_region != nullptr) {
                     built->prefix_pool = std::make_unique<ElasticPrefixPool>(ElasticPrefixPoolSpec{
                         .device         = dev_id,
                         .fence_stream   = state.execution.device.stream,
                         .bytes          = max_bytes,
                         .granule_bytes  = kElasticKvGranuleBytes,
                         .headroom_bytes = 0,
+                        .engine_scope   = kv_region->engine_scope(),
                     });
                     built->arena = std::make_unique<DeviceArena>(
                         DeviceSpan{built->prefix_pool->base(), built->prefix_pool->bytes()});
@@ -525,6 +528,16 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
             const std::lock_guard<std::mutex> pool_lock(dev->pool_mu);
             if (!dev->prefix_pool->try_ensure_range(0, need)) {
                 dev->prefix_pool->flush_releases();
+                if (ElasticKvRegion* kv_region =
+                        const_cast<PagedKVPool&>(state.text_cache.pool()).elastic_region();
+                    kv_region != nullptr) {
+                    kv_region->flush_reserve_release();
+                }
+                if (ElasticKvRegion* w_region =
+                        const_cast<PagedKVPool&>(state.text_cache.pool()).window_elastic_region();
+                    w_region != nullptr) {
+                    w_region->flush_reserve_release();
+                }
                 if (!dev->prefix_pool->try_ensure_range(0, need)) { throw std::bad_alloc(); }
             }
         }

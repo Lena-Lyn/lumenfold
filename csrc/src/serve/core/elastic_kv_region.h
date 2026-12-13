@@ -95,6 +95,8 @@ public:
     [[nodiscard]] std::uint32_t granule_pages() const noexcept;
     /// Physical bytes one granule costs across every plane.
     [[nodiscard]] std::size_t granule_bytes() const noexcept;
+    /// Optional sibling-engine scope token used to skip same-engine non-overcommit pools.
+    [[nodiscard]] const void* engine_scope() const noexcept;
 
     /// The page is now in use: its granule is mapped before this returns.
     void acquire_page(std::int32_t page);

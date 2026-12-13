@@ -535,6 +535,7 @@ std::size_t ElasticKvRegion::bytes() const noexcept { return impl_->spec.bytes; 
 std::uint32_t ElasticKvRegion::granule_count() const noexcept { return impl_->granules; }
 std::uint32_t ElasticKvRegion::granule_pages() const noexcept { return impl_->spec.granule_pages; }
 std::size_t ElasticKvRegion::granule_bytes() const noexcept { return impl_->granule_bytes; }
+const void* ElasticKvRegion::engine_scope() const noexcept { return impl_->spec.engine_scope; }
 
 void ElasticKvRegion::acquire_page(std::int32_t page) {
     Impl& impl = *impl_;
