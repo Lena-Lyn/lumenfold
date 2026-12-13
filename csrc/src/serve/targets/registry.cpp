@@ -497,34 +497,6 @@ ConstructedTarget construct_registered(const EngineOptions& raw_options, DeviceC
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
     const EngineOptions options = with_effective_kv_headroom(raw_options);
-    // Native 1M under `--max-model-len auto` (`options.max_context == 0`): never auto-enable YaRN
-    // on pipeline stages; only stretch when explicitly requested via `--rope-scaling` or
-    // explicit `--max-model-len > native`.
-    if (options.max_context != 0 && options.rope_scaling.factor == 0.0F) {
-        const std::string_view key(Target::target_key);
-        if (key == "qwen3_5_moe" || key == "qwen4exp") {
-            const auto declared = Target::declared_geometry(reader);
-            const auto native = static_cast<std::uint32_t>(std::max<std::int64_t>(declared.max_context, 0));
-            const std::uint32_t requested =
-                std::min(options.max_context, ops::kGqaAttentionMaximumVisibleKeys);
-            if (native > 0 && requested > native) {
-                EngineOptions stretched                 = options;
-                stretched.rope_scaling.original_context = native;
-                double factor = static_cast<double>(requested) / static_cast<double>(native);
-                while (std::floor(static_cast<double>(native) * factor) <
-                       static_cast<double>(requested)) {
-                    factor = std::nextafter(factor, 1.0e9);
-                }
-                stretched.rope_scaling.factor = static_cast<float>(factor);
-                std::fprintf(stderr,
-                             "engine: explicit --max-model-len %u > native %u enables "
-                             "YaRN factor %.4f\n",
-                             requested, native, static_cast<double>(stretched.rope_scaling.factor));
-                return construct_pipeline<Target, Loaded, Instance>(
-                    stretched, reader, load_start, target_key, layers);
-            }
-        }
-    }
     struct ContextBinding {
         ops::EngineOpsContext* previous;
         explicit ContextBinding(ops::EngineOpsContext* context)

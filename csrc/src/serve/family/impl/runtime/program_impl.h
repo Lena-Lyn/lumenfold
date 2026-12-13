@@ -1038,7 +1038,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     if (plan.persistent.replay_records) {
         const auto& rl = *plan.persistent.replay_records;
         DeviceSpan row_backing = backing;
-        if (rl.row_is_slot_major() && rl.spec.record_capacity > 0) {
+        if (rl.row_slot_stride_bytes != 0 && rl.spec.record_capacity > 0) {
             gdn_replay_pool_ = std::make_unique<ElasticSlotPool>(ElasticSlotPoolSpec{
                 .device           = device.device,
                 .fence_stream     = device.stream,
@@ -4505,10 +4505,10 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             copy_tail(sequence, prefill_hidden.slice(
                                     1, static_cast<std::int32_t>(result.processed_tokens) - 1, 1));
         } else {
-            if (!ensure_round_prefix_ranges(static_cast<std::uint32_t>(lanes.size()), 0, 0, 0, 0, 0)) {
-            throw std::bad_alloc();
-        }
-        mark_workspace_usage(workspace_plan.ordinary_round);
+            if (!ensure_round_prefix_ranges(1U, 0, 0, 0, 0, 0)) {
+                throw std::bad_alloc();
+            }
+            mark_workspace_usage(workspace_plan.ordinary_round);
             if (!sequence.tail_hidden_valid) {
                 throw std::logic_error("zero-suffix reuse has no target tail hidden");
             }
@@ -6611,12 +6611,6 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         dflash_measurement_started = Clock::now();
         dflash_measurement_mixed = !prefill_lanes.empty();
         bool any_constrained       = false;
-        const std::uint32_t rows_u32 = static_cast<std::uint32_t>(lanes.size());
-        if (!ensure_replay_rows(rows_u32) ||
-            !ensure_round_prefix_ranges(0, rows_u32, 0, 0, narrow ? 0U : rows_u32,
-                                        narrow ? 0U : width)) {
-            throw std::bad_alloc();
-        }
         speculative_constraints->reset();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = sequences[lanes[row]];

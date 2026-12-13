@@ -1,3 +1,4 @@
+#include "core/device.h"
 #include "core/limits.h"
 #include "ops/linear/fp8/fp8_cublaslt.h"
 #include "ops/gdn_input_proj/fp8/fp8_gdn_conv_plan.h"

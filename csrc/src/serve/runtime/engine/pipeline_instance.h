@@ -717,24 +717,6 @@ public:
         }
         return primary;
     }
-    [[nodiscard]] sinfer::family::ControlPrefixClearResult
-    control_clear_prefix_cache(sinfer::family::ControlTierTarget tier) {
-        sinfer::family::ControlPrefixClearResult total{};
-        for (std::size_t s = 0; s < stages_.size(); ++s) {
-            select(s);
-            auto r = stages_[s]->program->control_clear_prefix_cache(tier);
-            if (!r.ok) { return r; }
-            if (s == 0) {
-                total = r;
-            } else {
-                total.cleared_vram_pages += r.cleared_vram_pages;
-                total.cleared_vram_tokens += r.cleared_vram_tokens;
-                total.cleared_host_entries += r.cleared_host_entries;
-                total.cleared_disk_entries += r.cleared_disk_entries;
-            }
-        }
-        return total;
-    }
     [[nodiscard]] sinfer::family::ControlProgramResult control_thaw_session(
         const std::string& session_id, sinfer::family::ControlTierTarget target) {
         if (target == sinfer::family::ControlTierTarget::Vram && stages_.size() > 1) {
@@ -760,24 +742,6 @@ public:
         }
         return primary;
     }
-    [[nodiscard]] sinfer::family::ControlPrefixClearResult
-    control_clear_prefix_cache(sinfer::family::ControlTierTarget tier) {
-        sinfer::family::ControlPrefixClearResult total{};
-        for (std::size_t s = 0; s < stages_.size(); ++s) {
-            select(s);
-            auto r = stages_[s]->program->control_clear_prefix_cache(tier);
-            if (!r.ok) { return r; }
-            if (s == 0) {
-                total = r;
-            } else {
-                total.cleared_vram_pages += r.cleared_vram_pages;
-                total.cleared_vram_tokens += r.cleared_vram_tokens;
-                total.cleared_host_entries += r.cleared_host_entries;
-                total.cleared_disk_entries += r.cleared_disk_entries;
-            }
-        }
-        return total;
-    }
     [[nodiscard]] sinfer::family::ControlProgramResult control_evict_session(
         const std::string& session_id, sinfer::family::ControlTierTarget tier) {
         sinfer::family::ControlProgramResult primary{};
@@ -794,24 +758,6 @@ public:
             }
         }
         return primary;
-    }
-    [[nodiscard]] sinfer::family::ControlPrefixClearResult
-    control_clear_prefix_cache(sinfer::family::ControlTierTarget tier) {
-        sinfer::family::ControlPrefixClearResult total{};
-        for (std::size_t s = 0; s < stages_.size(); ++s) {
-            select(s);
-            auto r = stages_[s]->program->control_clear_prefix_cache(tier);
-            if (!r.ok) { return r; }
-            if (s == 0) {
-                total = r;
-            } else {
-                total.cleared_vram_pages += r.cleared_vram_pages;
-                total.cleared_vram_tokens += r.cleared_vram_tokens;
-                total.cleared_host_entries += r.cleared_host_entries;
-                total.cleared_disk_entries += r.cleared_disk_entries;
-            }
-        }
-        return total;
     }
 
     // ---- Steady-state pipeline (step C3): groups are independent rounds that flow through the

@@ -608,7 +608,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                     dflash_slot_builder, plan.geometry.dflash.local_layers,
                     plan.geometry.dflash.local_capacity, plan.geometry.dflash.kv_heads,
                     plan.geometry.dflash.head_dim, static_cast<std::int32_t>(plan.max_concurrency),
-                    draft_kv_dtype, kElasticKvGranuleBytes);
+                    kElasticKvGranuleBytes, draft_kv_dtype);
                 dflash.local_zero_floor = true;
             } else {
                 dflash.local = plan_cyclic_kv_cache(
