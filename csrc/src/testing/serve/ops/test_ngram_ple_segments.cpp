@@ -109,7 +109,7 @@ int exercise(int width) {
 // A speculative round commits only the columns it accepted. The pool's snapshot of the last
 // accepted column must leave a slot exactly where an ordinary forward over just those columns
 // leaves it, and the round's outputs for them must match that forward's.
-int exercise_commit(int width) {
+int exercise_commit(int width, bool slot_major = false) {
     constexpr int batch = 3, slots = 4, hidden = 32, streams = 2, channels = hidden * streams;
     constexpr int kernel = 4, dilation = 3, history = (kernel - 1) * dilation;
     const int tokens = batch * width;
@@ -150,15 +150,39 @@ int exercise_commit(int width) {
                                      .channels = channels, .slot_count = slots, .eos_token = 0,
                                      .snapshot_width = width};
     LayoutBuilder builder;
-    const NgramPleStatePoolLayout layout = plan_ngram_ple_state_pool(builder, spec);
-    NgramPleStatePool pool(arena.alloc_bytes(builder.finish(256)), layout);
+    NgramPleStatePoolLayout layout;
+    std::size_t backing_bytes = 0;
+    if (slot_major) {
+        (void)builder.add(4096, 256, "simulated slot prefix state");
+        layout = plan_slot_major_ngram_ple_state_pool(builder, spec);
+        (void)builder.add(2048, 256, "simulated slot trailing slack");
+        layout.slot_stride_bytes = builder.finish(4096, "simulated elastic slot");
+        backing_bytes            = layout.slot_stride_bytes * slots;
+    } else {
+        layout        = plan_ngram_ple_state_pool(builder, spec);
+        backing_bytes = builder.finish(256);
+    }
+    NgramPleStatePool pool(arena.alloc_bytes(backing_bytes), layout);
     ops::NgramPleState reference{arena.alloc(DType::I32, {2, slots}),
                                  patterned({history, channels, slots}, 7)};
     const std::vector<int> previous{7, 9, 11, 13, 17, 19, 23, 29};
-    CUDA_CHECK(cudaMemcpy(pool.history.data, previous.data(), pool.history.bytes(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(reference.history.data, previous.data(), reference.history.bytes(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(pool.conv_state.data, reference.conv_state.data, reference.conv_state.bytes(),
-                          cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(reference.history.data, previous.data(), reference.history.bytes(),
+                          cudaMemcpyHostToDevice));
+    if (slot_major) {
+        for (int s = 0; s < slots; ++s) {
+            const Tensor h_dst = pool.history_slot(s);
+            CUDA_CHECK(cudaMemcpy(h_dst.data, previous.data() + s * 2, h_dst.bytes(),
+                                  cudaMemcpyHostToDevice));
+            const Tensor c_dst = pool.conv_slot(s);
+            const Tensor c_src = reference.conv_state.slice(2, s, 1);
+            CUDA_CHECK(cudaMemcpy(c_dst.data, c_src.data, c_dst.bytes(), cudaMemcpyDeviceToDevice));
+        }
+    } else {
+        CUDA_CHECK(cudaMemcpy(pool.history.data, previous.data(), pool.history.bytes(),
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(pool.conv_state.data, reference.conv_state.data,
+                              reference.conv_state.bytes(), cudaMemcpyDeviceToDevice));
+    }
 
     const std::vector<int> lane_slot_values{2, 0, 3};
     auto slot_storage = to_device(lane_slot_values);
@@ -212,12 +236,33 @@ int exercise_commit(int width) {
                                            want.begin() + std::int64_t(begin + accepted) * channels));
         }
         CUDA_CHECK(cudaDeviceSynchronize());
-        failures += verify_exact("PLE committed token histories",
-                                  from_device<int>(pool.history.data, pool.history.numel()),
-                                  from_device<int>(reference.history.data, reference.history.numel()));
-        failures += verify_exact("PLE committed convolution histories",
-                                  from_device<std::uint16_t>(pool.conv_state.data, pool.conv_state.numel()),
-                                  from_device<std::uint16_t>(reference.conv_state.data, reference.conv_state.numel()));
+        if (slot_major) {
+            const auto ref_history = from_device<int>(reference.history.data, reference.history.numel());
+            const auto ref_conv =
+                from_device<std::uint16_t>(reference.conv_state.data, reference.conv_state.numel());
+            const int conv_slot_elems = history * channels;
+            for (int s = 0; s < slots; ++s) {
+                const Tensor h_slot = pool.history_slot(s);
+                const Tensor c_slot = pool.conv_slot(s);
+                failures += verify_exact(
+                    "PLE slot-major committed token histories",
+                    from_device<int>(h_slot.data, h_slot.numel()),
+                    std::vector<int>(ref_history.begin() + s * 2,
+                                     ref_history.begin() + (s + 1) * 2));
+                failures += verify_exact(
+                    "PLE slot-major committed convolution histories",
+                    from_device<std::uint16_t>(c_slot.data, c_slot.numel()),
+                    std::vector<std::uint16_t>(ref_conv.begin() + s * conv_slot_elems,
+                                               ref_conv.begin() + (s + 1) * conv_slot_elems));
+            }
+        } else {
+            failures += verify_exact("PLE committed token histories",
+                                     from_device<int>(pool.history.data, pool.history.numel()),
+                                     from_device<int>(reference.history.data, reference.history.numel()));
+            failures += verify_exact("PLE committed convolution histories",
+                                     from_device<std::uint16_t>(pool.conv_state.data, pool.conv_state.numel()),
+                                     from_device<std::uint16_t>(reference.conv_state.data, reference.conv_state.numel()));
+        }
     }
     return failures;
 }
@@ -227,6 +272,9 @@ int main() {
     if (cuda_unavailable()) { return 77; }
     int failures = 0;
     for (const int width : {1, 4, 8}) { failures += exercise(width); }
-    for (const int width : {1, 4, 8}) { failures += exercise_commit(width); }
+    for (const int width : {1, 4, 8}) {
+        failures += exercise_commit(width, false);
+        failures += exercise_commit(width, true);
+    }
     return failures != 0;
 }

@@ -33,10 +33,19 @@ struct NgramPleStatePoolLayout {
     LayoutRegion conv;
     LayoutRegion history_snapshots;
     LayoutRegion conv_snapshots;
+    /// Non-zero when each slot occupies one fixed-stride slice of a unified per-slot VMM region
+    /// (shared with linear-attention state); 0 keeps the flat pool-major arena layout.
+    std::size_t slot_stride_bytes = 0;
+
+    [[nodiscard]] bool is_slot_major() const noexcept { return slot_stride_bytes != 0; }
 };
 
 [[nodiscard]] NgramPleStatePoolLayout plan_ngram_ple_state_pool(LayoutBuilder& builder,
                                                                 const NgramPleStatePoolSpec& spec);
+/// Plan one slot's PLE state inside a unified per-slot builder. Caller sets `slot_stride_bytes`
+/// on the returned layout after finishing `slot_builder` at VMM granule alignment.
+[[nodiscard]] NgramPleStatePoolLayout
+plan_slot_major_ngram_ple_state_pool(LayoutBuilder& slot_builder, const NgramPleStatePoolSpec& spec);
 
 struct NgramPleStatePool {
     Tensor history;    ///< I32 [history_tokens, slots]

@@ -886,6 +886,7 @@ public:
     const WorkspacePlan workspace_plan;
 
     DeviceArena persistent;
+    std::unique_ptr<ElasticPrefixPool> workspace_prefix_pool_;
     DeviceArena workspace_storage;
     WorkspaceArena work;
     std::unique_ptr<family::DecoderState> decoder;
@@ -1159,13 +1160,29 @@ float* host_token_logprob = nullptr;
     family::DFlashDecodeEgress* dflash_host_egress   = nullptr;
 
     std::size_t workspace_logical_peak_bytes = 0;
+    std::size_t workspace_mapped_high_water_ = 0;
     std::uint64_t graph_topology_use_seq_    = 0;
+    std::uint32_t eager_decode_graph_batch_limit_ = 1U;
+    struct LazyGraphWarmKey {
+        const DecodeGraphFamily* family = nullptr;
+        std::uint32_t batch_size        = 0;
+        bool operator==(const LazyGraphWarmKey&) const noexcept = default;
+    };
+    std::vector<LazyGraphWarmKey> lazy_warmed_batches_;
 
 private:
     [[nodiscard]] std::size_t device_raw_free_bytes() const noexcept;
     void evict_cold_decode_graphs(const DecodeGraphTopology* preserve,
                                   std::size_t target_avail_bytes) noexcept;
     void reclaim_graph_memory_under_pressure() noexcept;
+    [[nodiscard]] bool lazy_batch_warmed(const DecodeGraphFamily& family,
+                                         std::uint32_t batch_size) const noexcept;
+    void mark_lazy_batch_warmed(const DecodeGraphFamily& family, std::uint32_t batch_size);
+    template <class CaptureFn>
+    [[nodiscard]] DecodeGraphExecutable*
+    prepare_decode_graph_for_round(DecodeGraphFamily& family, DecodeGraphProfile& profile,
+                                   const char* label, bool can_lazy_capture,
+                                   CaptureFn&& capture_fn);
     [[nodiscard]] DecodeGraphExecutable* install_decode_graph(DecodeGraphFamily& family,
                                                               DecodeGraphProfile& profile,
                                                               const char* label);
@@ -1229,7 +1246,8 @@ private:
                                        std::span<const std::uint32_t> starts,
                                        std::span<const std::uint32_t> counts);
     void validate_licensed_tokens(std::span<const TokenId> tokens) const;
-    void mark_workspace_usage(std::size_t phase_bytes) noexcept;
+    void ensure_workspace_bytes(std::size_t bytes);
+    void mark_workspace_usage(std::size_t phase_bytes);
     [[nodiscard]] runtime::RoundHandle
     launch_ordinary_round(std::span<const std::uint32_t> lanes,
                           std::span<const runtime::RoundBudget> budgets);

@@ -308,31 +308,42 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
                                    spec.elastic_kv, spec.mtp_physical_page_cap, spec.elastic_kv_overcommit,
                                    0, 0, {}, spec.indexer_dtype);
     }
+    const bool has_linear =
+        spec.linear_attention.layers > 0 && spec.linear_attention.slot_count > 0;
+    const std::int32_t target_slots =
+        has_linear ? spec.linear_attention.slot_count : (spec.ple ? spec.ple->slot_count : 0);
     const bool elastic_state =
-        spec.elastic_kv && spec.linear_attention.layers > 0 &&
-        spec.linear_attention.slot_count > 0 &&
+        spec.elastic_kv && (has_linear || (spec.ple && spec.ple->slot_count > 0)) &&
+        target_slots > 0 &&
         (spec.linear_state_zero_floor ||
          (spec.linear_state_floor_slots > 0 &&
-          spec.linear_attention.slot_count >
-              static_cast<std::int32_t>(spec.linear_state_floor_slots)));
+          target_slots > static_cast<std::int32_t>(spec.linear_state_floor_slots)));
     if (elastic_state) {
         LayoutBuilder slot_builder;
         layout.linear_attention = plan_slot_major_state_pool(slot_builder, spec.linear_attention);
+        const bool pack_ple     = spec.ple && (!has_linear || spec.ple->slot_count == target_slots);
+        if (pack_ple) {
+            layout.ple = plan_slot_major_ngram_ple_state_pool(slot_builder, *spec.ple);
+        }
         const std::size_t slot_bytes =
             slot_builder.finish(kElasticKvGranuleBytes, "elastic linear state slot");
         layout.state_slot_bytes                   = slot_bytes;
-        layout.state_slots                        = static_cast<std::uint32_t>(spec.linear_attention.slot_count);
+        layout.state_slots                        = static_cast<std::uint32_t>(target_slots);
         layout.state_zero_floor                   = spec.linear_state_zero_floor && spec.linear_state_floor_slots == 0;
         layout.state_floor_slots                  = std::min(spec.linear_state_floor_slots, layout.state_slots);
         layout.state_overcommit                   = layout.state_floor_slots < layout.state_slots;
-        layout.linear_attention.conv_slot_stride_bytes = slot_bytes;
-        if (spec.linear_attention.has_recurrent()) {
-            layout.linear_attention.recurrent_slot_stride_bytes = slot_bytes;
+        if (has_linear) {
+            layout.linear_attention.conv_slot_stride_bytes = slot_bytes;
+            if (spec.linear_attention.has_recurrent()) {
+                layout.linear_attention.recurrent_slot_stride_bytes = slot_bytes;
+            }
         }
+        if (pack_ple) { layout.ple->slot_stride_bytes = slot_bytes; }
+        if (spec.ple && !pack_ple) { layout.ple = plan_ngram_ple_state_pool(builder, *spec.ple); }
     } else {
         layout.linear_attention = plan_linear_attention_state_pool(builder, spec.linear_attention);
+        if (spec.ple) { layout.ple = plan_ngram_ple_state_pool(builder, *spec.ple); }
     }
-    if (spec.ple) { layout.ple = plan_ngram_ple_state_pool(builder, *spec.ple); }
     return layout;
 }
 
@@ -527,7 +538,14 @@ DecoderState::DecoderState(DeviceSpan backing, const DecoderStateLayout& layout,
     } else {
         linear_attention = LinearAttentionStatePool(backing, layout.linear_attention);
     }
-    if (layout.ple) { ple = NgramPleStatePool(backing, *layout.ple); }
+    if (layout.ple) {
+        const DeviceSpan ple_backing =
+            layout.ple->is_slot_major() && state_slots_
+                ? DeviceSpan{static_cast<std::byte*>(state_slots_->pool.base()),
+                             state_slots_->pool.bytes()}
+                : backing;
+        ple = NgramPleStatePool(ple_backing, *layout.ple);
+    }
     if (layout.mtp_kv) {
         if (elastic != nullptr && layout.mtp_kv->pool.spec.elastic) {
             PagedKVElasticOptions mtp_elastic = *elastic;
@@ -757,6 +775,9 @@ void DecoderState::zero_active_state_slots(cudaStream_t stream) {
                     linear_attention.recurrent_slot(layer, static_cast<std::int32_t>(slot));
                 CUDA_CHECK(cudaMemsetAsync(rec.data, 0, rec.bytes(), stream));
             }
+        }
+        if (!ple.empty() && state_slots_->layout.ple && state_slots_->layout.ple->is_slot_major()) {
+            ple.reset_slot(static_cast<std::int32_t>(slot), stream);
         }
     }
 }

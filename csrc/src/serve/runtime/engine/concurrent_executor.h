@@ -3987,9 +3987,11 @@ private:
                 : static_cast<std::uint32_t>(ready));
         const BatchedGeneratedRound round =
             instance_.program->decode_batch(lanes, membership.budget_span());
-        process_decode_round(membership, round, qos_cfg, qos_dec);
+        // Commit round/QoS telemetry before complete_success wakes HTTP clients (anonymous slot
+        // VMM unmap runs inside process_decode_round -> remove_completed_slot).
         ++cumulative_stats_.decode_rounds;
         record_qos_decode_round(qos_dec, membership.size);
+        process_decode_round(membership, round, qos_cfg, qos_dec);
     }
 
     // Mixed-token round (PATCHES.md #30): one forward advances the staged
@@ -4085,13 +4087,14 @@ private:
             }
             last_mixed_tokens_per_lane_ = static_cast<double>(licensed) / static_cast<double>(lanes.size());
         }
-        process_decode_round(membership, mixed.round, qos_cfg, qos_dec);
+        // Commit round/QoS telemetry before complete_success wakes HTTP clients.
         if (!membership.empty()) {
             ++cumulative_stats_.decode_rounds;
             record_qos_decode_round(qos_dec, membership.size);
         } else if (qos_dec.background_only_round) {
             record_qos_bg_prefill_only_round(qos_dec);
         }
+        process_decode_round(membership, mixed.round, qos_cfg, qos_dec);
         // Resolve each staged prompt against its own result. resolve_prefill_step can retire a
         // lane and edit prefill_lanes_, so the lanes were captured before the round ran.
         for (std::size_t i = 0; i < mixed.prefill_count && i < staged_count; ++i) {

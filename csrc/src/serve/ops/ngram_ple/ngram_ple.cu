@@ -57,17 +57,18 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
 // The k-th predecessor of column t: inside the segment it is a column of this call, before
 // the segment start it comes from the slot history (oldest first), and -1 marks "none".
 __device__ __forceinline__ int predecessor(const int* ids, const int* history, int t, int k,
-                                           int begin, int slot, int history_len, int slots) {
+                                           int begin, int slot, int history_len,
+                                           std::int64_t history_slot_stride) {
     const int source = t - k;
     if (source >= begin) { return ids[source]; }
     const int back = begin - source; // 1 = the column just before the segment
     if (back > history_len) { return -1; }
-    return history[slot * history_len + (history_len - back)];
+    return history[static_cast<std::int64_t>(slot) * history_slot_stride + (history_len - back)];
 }
 
 __global__ void rows_kernel(const int* __restrict__ ids, const int* __restrict__ segment_begin,
                             const int* __restrict__ slots, const int* __restrict__ history,
-                            NgramPleHash hash, int history_len, int slot_count,
+                            NgramPleHash hash, int history_len, std::int64_t history_slot_stride,
                             int* __restrict__ rows) {
     const int t = static_cast<int>(blockIdx.x);
     const int h = static_cast<int>(threadIdx.x);
@@ -78,7 +79,9 @@ __global__ void rows_kernel(const int* __restrict__ ids, const int* __restrict__
     ctx[0]   = ids[t];
     bool cut = false;
     for (int k = 1; k < hash.ngram; ++k) {
-        const int token = cut ? -1 : predecessor(ids, history, t, k, begin, slot, history_len, slot_count);
+        const int token = cut ? -1
+                              : predecessor(ids, history, t, k, begin, slot, history_len,
+                                            history_slot_stride);
         cut             = cut || token < 0 || token == hash.eos_token;
         ctx[k]          = cut ? hash.eos_token : token;
     }
@@ -102,8 +105,9 @@ __global__ void history_update_kernel(const int* __restrict__ ids,
                                       const int* __restrict__ segment_begin,
                                       const int* __restrict__ slots,
                                       const int* __restrict__ segment_last, int history_len,
-                                      int slot_count, int* __restrict__ history,
-                                      int snapshot_width, int* __restrict__ snapshots) {
+                                      std::int64_t history_slot_stride, int* __restrict__ history,
+                                      int snapshot_width, std::int64_t snapshot_slot_stride,
+                                      int* __restrict__ snapshots) {
     const int t = static_cast<int>(blockIdx.x);
     if (threadIdx.x != 0) { return; }
     const int begin = segment_begin[t];
@@ -122,12 +126,17 @@ __global__ void history_update_kernel(const int* __restrict__ ids,
             fresh[j] = ids[source];
         } else {
             const int older = begin - source; // 1 = the column just before the segment
-            fresh[j]        = older > history_len ? -1 : history[slot * history_len + (history_len - older)];
+            fresh[j] =
+                older > history_len
+                    ? -1
+                    : history[static_cast<std::int64_t>(slot) * history_slot_stride +
+                              (history_len - older)];
         }
     }
-    int* destination = kSnapshot ? snapshots + (static_cast<std::int64_t>(slot) * snapshot_width +
-                                                 (t - begin)) * history_len
-                                 : history + slot * history_len;
+    int* destination =
+        kSnapshot ? snapshots + static_cast<std::int64_t>(slot) * snapshot_slot_stride +
+                        static_cast<std::int64_t>(t - begin) * history_len
+                  : history + static_cast<std::int64_t>(slot) * history_slot_stride;
     for (int j = 0; j < history_len; ++j) { destination[j] = fresh[j]; }
 }
 
@@ -277,7 +286,7 @@ __global__ void gate_kernel(const __nv_bfloat16* __restrict__ residual,
 __device__ __forceinline__ float conv_input(const __nv_bfloat16* normalized,
                                             const __nv_bfloat16* conv_state, int width, int c,
                                             int t, int back, int begin, int slot, int history,
-                                            int slots) {
+                                            std::int64_t conv_slot_stride) {
     const int source = t - back;
     if (source >= begin) {
         return __bfloat162float(normalized[static_cast<std::int64_t>(source) * width + c]);
@@ -286,7 +295,8 @@ __device__ __forceinline__ float conv_input(const __nv_bfloat16* normalized,
     if (older > history) { return 0.0F; }
     const int column = history - older;
     return __bfloat162float(
-        conv_state[(static_cast<std::int64_t>(slot) * width + c) * history + column]);
+        conv_state[static_cast<std::int64_t>(slot) * conv_slot_stride +
+                   static_cast<std::int64_t>(c) * history + column]);
 }
 
 // residual += gv + silu(sum_k w[c,k] * input(t - (kernel-1-k)*dilation)).
@@ -295,7 +305,8 @@ __global__ void ple_conv_kernel(const __nv_bfloat16* __restrict__ gated,
                             const __nv_bfloat16* __restrict__ weight,
                             const __nv_bfloat16* __restrict__ conv_state,
                             const int* __restrict__ segment_begin, const int* __restrict__ slots,
-                            int width, int kernel, int dilation, int history, int slot_count,
+                            int width, int kernel, int dilation, int history,
+                            std::int64_t conv_slot_stride,
                             __nv_bfloat16* __restrict__ residual) {
     const int t = static_cast<int>(blockIdx.y);
     const int c = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
@@ -307,7 +318,7 @@ __global__ void ple_conv_kernel(const __nv_bfloat16* __restrict__ gated,
         const int back = (kernel - 1 - k) * dilation;
         const float w  = __bfloat162float(weight[static_cast<std::int64_t>(k) * width + c]);
         acc = fmaf(w, conv_input(normalized, conv_state, width, c, t, back, begin, slot, history,
-                                 slot_count),
+                                 conv_slot_stride),
                    acc);
     }
     const std::int64_t i = static_cast<std::int64_t>(t) * width + c;
@@ -324,9 +335,9 @@ __global__ void ple_conv_state_update_kernel(const __nv_bfloat16* __restrict__ n
                                          const int* __restrict__ segment_begin,
                                          const int* __restrict__ slots,
                                          const int* __restrict__ segment_last, int width,
-                                         int history, int slot_count,
+                                         int history, std::int64_t conv_slot_stride,
                                          __nv_bfloat16* __restrict__ conv_state,
-                                         int snapshot_width,
+                                         int snapshot_width, std::int64_t snapshot_slot_stride,
                                          __nv_bfloat16* __restrict__ snapshots) {
     const int t = static_cast<int>(blockIdx.y);
     const int c = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
@@ -342,12 +353,13 @@ __global__ void ple_conv_state_update_kernel(const __nv_bfloat16* __restrict__ n
     for (int j = 0; j < history; ++j) {
         // entry j (oldest first) is history-j columns before the next column
         fresh[j] = conv_input(normalized, conv_state, width, c, t + 1, history - j, begin, slot,
-                              history, slot_count);
+                              history, conv_slot_stride);
     }
     __nv_bfloat16* destination =
-        kSnapshot ? snapshots + ((static_cast<std::int64_t>(slot) * snapshot_width + (t - begin)) *
-                                     width + c) * history
-                  : conv_state + (static_cast<std::int64_t>(slot) * width + c) * history;
+        kSnapshot ? snapshots + static_cast<std::int64_t>(slot) * snapshot_slot_stride +
+                        (static_cast<std::int64_t>(t - begin) * width + c) * history
+                  : conv_state + static_cast<std::int64_t>(slot) * conv_slot_stride +
+                        static_cast<std::int64_t>(c) * history;
     for (int j = 0; j < history; ++j) { destination[j] = __float2bfloat16_rn(fresh[j]); }
 }
 
@@ -449,6 +461,22 @@ std::size_t ngram_ple_workspace_capacity_bytes(std::int32_t streams, std::int32_
 
 namespace {
 
+bool is_slot_strided_contiguous(const Tensor& tensor, DType dtype,
+                                std::initializer_list<std::int32_t> shape, int slot_dim) {
+    const Tensor expected(nullptr, dtype, shape);
+    if (tensor.data == nullptr || tensor.dtype != dtype) { return false; }
+    const auto elem_size = static_cast<std::int64_t>(dtype_size(dtype));
+    if (tensor.nb[0] != elem_size) { return false; }
+    for (int dim = 0; dim < 4; ++dim) {
+        if (tensor.ne[dim] != expected.ne[dim]) { return false; }
+        if (dim < slot_dim && tensor.ne[dim] != 1 && tensor.nb[dim] != expected.nb[dim]) {
+            return false;
+        }
+    }
+    return tensor.nb[slot_dim] >= expected.nb[slot_dim] &&
+           (elem_size <= 0 || (tensor.nb[slot_dim] % elem_size) == 0);
+}
+
 void validate_ple_lookup(const NgramPleColumns& columns, const NgramPleHash& hash,
                          const NgramPleTable& table, const NgramPleState& state,
                          std::int32_t tokens, bool& snapshots, std::int32_t& snapshot_width) {
@@ -482,16 +510,16 @@ void validate_ple_lookup(const NgramPleColumns& columns, const NgramPleHash& has
     require_vector(columns.slots, DType::I32, tokens, "slots");
     require_vector(columns.segment_last, DType::I32, tokens, "segment_last");
     const std::int32_t slot_count = state.history.ne[1];
-    if (state.history.dtype != DType::I32 || state.history.ne[0] != hash.ngram - 1 ||
-        slot_count <= 0 || !state.history.is_contiguous() || state.history.data == nullptr) {
+    if (slot_count <= 0 ||
+        !is_slot_strided_contiguous(state.history, DType::I32, {hash.ngram - 1, slot_count}, 1)) {
         throw std::invalid_argument("ngram_ple: history must be I32 [ngram-1, slots]");
     }
     snapshots      = state.history_snapshots.data != nullptr;
     snapshot_width = snapshots ? state.history_snapshots.ne[1] : 0;
     if (snapshots &&
-        (state.history_snapshots.dtype != DType::I32 ||
-         state.history_snapshots.ne[0] != hash.ngram - 1 || snapshot_width <= 0 ||
-         state.history_snapshots.ne[2] != slot_count || !state.history_snapshots.is_contiguous())) {
+        (snapshot_width <= 0 ||
+         !is_slot_strided_contiguous(state.history_snapshots, DType::I32,
+                                     {hash.ngram - 1, snapshot_width, slot_count}, 2))) {
         throw std::invalid_argument("ngram_ple: history_snapshots must be I32 [ngram-1, columns, slots]");
     }
 }
@@ -500,7 +528,10 @@ void launch_ple_hash_and_gather(const NgramPleColumns& columns, const NgramPleHa
                                 const NgramPleTable& table, NgramPleState& state,
                                 std::int32_t tokens, bool snapshots, std::int32_t snapshot_width,
                                 Tensor& rows, Tensor& embedding, cudaStream_t stream) {
-    const std::int32_t slot_count = state.history.ne[1];
+    const std::int64_t i32_bytes = static_cast<std::int64_t>(dtype_size(DType::I32));
+    const std::int64_t history_slot_stride = state.history.nb[1] / i32_bytes;
+    const std::int64_t snapshot_slot_stride =
+        snapshots ? state.history_snapshots.nb[2] / i32_bytes : 0;
     const auto* ids               = static_cast<const int*>(columns.ids.data);
     const auto* begin             = static_cast<const int*>(columns.segment_begin.data);
     const auto* slots             = static_cast<const int*>(columns.slots.data);
@@ -508,17 +539,18 @@ void launch_ple_hash_and_gather(const NgramPleColumns& columns, const NgramPleHa
     auto* history_ptr             = static_cast<int*>(state.history.data);
 
     rows_kernel<<<static_cast<unsigned>(tokens), 32, 0, stream>>>(
-        ids, begin, slots, history_ptr, hash, hash.ngram - 1, slot_count,
+        ids, begin, slots, history_ptr, hash, hash.ngram - 1, history_slot_stride,
         static_cast<int*>(rows.data));
     CUDA_CHECK(cudaGetLastError());
     if (snapshots) {
         history_update_kernel<true><<<static_cast<unsigned>(tokens), 32, 0, stream>>>(
-            ids, begin, slots, last, hash.ngram - 1, slot_count, history_ptr, snapshot_width,
+            ids, begin, slots, last, hash.ngram - 1, history_slot_stride, history_ptr,
+            snapshot_width, snapshot_slot_stride,
             static_cast<int*>(state.history_snapshots.data));
         CUDA_CHECK(cudaGetLastError());
     }
     history_update_kernel<false><<<static_cast<unsigned>(tokens), 32, 0, stream>>>(
-        ids, begin, slots, last, hash.ngram - 1, slot_count, history_ptr, 0, nullptr);
+        ids, begin, slots, last, hash.ngram - 1, history_slot_stride, history_ptr, 0, 0, nullptr);
     CUDA_CHECK(cudaGetLastError());
     const auto* row_ids = static_cast<const int*>(rows.data);
     auto* embedded      = static_cast<__nv_bfloat16*>(embedding.data);
@@ -570,9 +602,8 @@ void ngram_ple_forward_impl(Tensor& residual, const NgramPleColumns& columns,
         throw std::invalid_argument("ngram_ple: convolution must be BF16 [streams*hidden, kernel]");
     }
     const std::int32_t slot_count = state.history.ne[1];
-    if (state.conv_state.dtype != DType::BF16 || state.conv_state.ne[0] != history ||
-        state.conv_state.ne[1] != width || state.conv_state.ne[2] != slot_count ||
-        !state.conv_state.is_contiguous() || state.conv_state.data == nullptr) {
+    if (!is_slot_strided_contiguous(state.conv_state, DType::BF16, {history, width, slot_count},
+                                    2)) {
         throw std::invalid_argument(
             "ngram_ple: conv_state must be BF16 [history, streams*hidden, slots]");
     }
@@ -580,9 +611,8 @@ void ngram_ple_forward_impl(Tensor& residual, const NgramPleColumns& columns,
         throw std::invalid_argument("ngram_ple: snapshots come as a history and conv pair");
     }
     if (snapshots &&
-        (state.conv_snapshots.dtype != DType::BF16 || state.conv_snapshots.ne[0] != history ||
-         state.conv_snapshots.ne[1] != width || state.conv_snapshots.ne[2] != snapshot_width ||
-         state.conv_snapshots.ne[3] != slot_count || !state.conv_snapshots.is_contiguous())) {
+        !is_slot_strided_contiguous(state.conv_snapshots, DType::BF16,
+                                    {history, width, snapshot_width, slot_count}, 3)) {
         throw std::invalid_argument(
             "ngram_ple: snapshots must be I32 [ngram-1, columns, slots] and BF16 "
             "[history, streams*hidden, columns, slots]");
@@ -623,24 +653,28 @@ void ngram_ple_forward_impl(Tensor& residual, const NgramPleColumns& columns,
         static_cast<const float*>(weights.norm_conv.data), hidden, streams, eps,
         static_cast<__nv_bfloat16*>(gated.data), static_cast<__nv_bfloat16*>(normalized.data));
     CUDA_CHECK(cudaGetLastError());
+    const std::int64_t bf16_bytes = static_cast<std::int64_t>(dtype_size(DType::BF16));
+    const std::int64_t conv_slot_stride = state.conv_state.nb[2] / bf16_bytes;
+    const std::int64_t conv_snapshot_slot_stride =
+        snapshots ? state.conv_snapshots.nb[3] / bf16_bytes : 0;
     const dim3 conv_grid(grid_for(width), static_cast<unsigned>(tokens));
     ple_conv_kernel<<<conv_grid, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(gated.data),
         static_cast<const __nv_bfloat16*>(normalized.data),
         static_cast<const __nv_bfloat16*>(weights.convolution.data), conv_state, begin, slots,
-        width, conv_kernel, conv_dilation, history, slot_count,
+        width, conv_kernel, conv_dilation, history, conv_slot_stride,
         static_cast<__nv_bfloat16*>(residual.data));
     CUDA_CHECK(cudaGetLastError());
     if (snapshots) {
         ple_conv_state_update_kernel<true><<<conv_grid, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(normalized.data), begin, slots, last, width, history,
-            slot_count, conv_state, snapshot_width,
+            conv_slot_stride, conv_state, snapshot_width, conv_snapshot_slot_stride,
             static_cast<__nv_bfloat16*>(state.conv_snapshots.data));
         CUDA_CHECK(cudaGetLastError());
     }
     ple_conv_state_update_kernel<false><<<conv_grid, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(normalized.data), begin, slots, last, width, history,
-        slot_count, conv_state, 0, nullptr);
+        conv_slot_stride, conv_state, 0, 0, nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 

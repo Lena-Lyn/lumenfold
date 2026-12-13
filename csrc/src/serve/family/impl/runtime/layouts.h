@@ -86,14 +86,26 @@ struct PersistentLayout {
 };
 
 struct WorkspacePlan {
-    std::size_t text_prefill   = 0;
-    std::size_t ordinary_round = 0;
-    std::size_t mtp_prefill    = 0;
-    std::size_t mtp_round      = 0;
-    std::size_t dflash_context = 0;
-    std::size_t dflash_round   = 0;
-    std::size_t vision_encode  = 0;
-    std::size_t capacity       = 0;
+    std::size_t text_prefill      = 0;
+    std::size_t text_prefill_b1   = 0;
+    std::size_t ordinary_round    = 0;
+    std::size_t ordinary_round_b1 = 0;
+    std::size_t mtp_prefill       = 0;
+    std::size_t mtp_prefill_b1    = 0;
+    std::size_t mtp_round         = 0;
+    std::size_t mtp_round_b1      = 0;
+    std::size_t dflash_context    = 0;
+    std::size_t dflash_round      = 0;
+    std::size_t dflash_round_b1   = 0;
+    std::size_t vision_encode     = 0;
+    std::size_t capacity          = 0;
+
+    /// Single-lane workspace footprint reserved under `--elastic-kv` so widening virtual
+    /// concurrency to 128 does not shrink startup KV capacity for idle/low-concurrency runs.
+    [[nodiscard]] std::size_t elastic_reservation() const noexcept {
+        return std::max({text_prefill_b1, ordinary_round_b1, mtp_prefill_b1, mtp_round_b1,
+                         dflash_context, dflash_round_b1});
+    }
 };
 
 struct SequencePlanningInputs {

@@ -252,12 +252,16 @@ void dflash_append_context(PrefillContext& state, const Tensor& features, const 
 void capture_dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size,
                                  std::uint32_t k, DFlashEnvelopes envelopes,
                                  ops::GqaExecutionEnvelope target_envelope,
-                                 DecodeGraphDefinition& definition);
+                                 DecodeGraphDefinition& definition,
+                                 bool runtime_lazy = false);
 void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                          DFlashEnvelopes envelopes, ops::GqaExecutionEnvelope target_envelope,
                          DecodeGraphExecutable* executable);
 void invalidate_dflash_graphs_for_base_exec(const void* base_exec);
 void evict_dflash_graphs_under_pressure(int dev_id, std::size_t target_headroom_bytes);
+[[nodiscard]] std::size_t dflash_commit_mapped_bytes(const void* dflash_key) noexcept;
+void release_dflash_commit_elastic_pool(const void* dflash_key) noexcept;
+void flush_dflash_commit_elastic_pool(const void* dflash_key) noexcept;
 /// DSpark on a pipeline (dspark_round.h): on the drafter stage, the round's context append and
 /// proposal ahead of the first stage's launch; with k > 0 the verify ids [width * batch] and, at
 /// kDSparkDraftImportStride, their positions land in the pinned `draft_export` (complete after a stream synchronize).

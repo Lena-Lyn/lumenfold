@@ -1195,13 +1195,17 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                         static_cast<std::int32_t>(plan.max_concurrency)));
 
     WorkspacePlan out;
-    WorkspaceLayoutBuilder text_prefill;
-    text_common_root(text_prefill, chunk);
-    target_body(text_prefill, 1, chunk, family::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
-                1, chunk, text_envelope);
-    scratch(text_prefill, ops::sampling_workspace_capacity_bytes(plan.geometry.token_domain, 1,
-                                                                 mixed_sample_rows));
-    out.text_prefill = finish(text_prefill);
+    const auto build_text_prefill = [&](std::int32_t sample_rows) {
+        WorkspaceLayoutBuilder text_prefill;
+        text_common_root(text_prefill, chunk);
+        target_body(text_prefill, 1, chunk, family::TextPhase::Prefill, GdnWorkspacePath::Prefill,
+                    1, 1, chunk, text_envelope);
+        scratch(text_prefill,
+                ops::sampling_workspace_capacity_bytes(plan.geometry.token_domain, 1, sample_rows));
+        return finish(text_prefill);
+    };
+    out.text_prefill_b1 = build_text_prefill(1);
+    out.text_prefill    = build_text_prefill(mixed_sample_rows);
 
     for (std::int32_t batch = 1; batch <= batch_capacity; ++batch) {
         WorkspaceLayoutBuilder ordinary;
@@ -1210,33 +1214,41 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     batch, 1, 1, text_envelope);
         scratch(ordinary,
                 ops::sampling_workspace_capacity_bytes(plan.geometry.token_domain, batch, batch));
-        out.ordinary_round = std::max(out.ordinary_round, finish(ordinary));
+        const std::size_t ordinary_bytes = finish(ordinary);
+        if (batch == 1) { out.ordinary_round_b1 = ordinary_bytes; }
+        out.ordinary_round = std::max(out.ordinary_round, ordinary_bytes);
     }
 
     if (plan.features.mtp()) {
-        WorkspaceLayoutBuilder mtp_prefill;
-        text_common_root(mtp_prefill, chunk);
-        target_body(mtp_prefill, 1, chunk, family::TextPhase::Prefill, GdnWorkspacePath::Prefill,
-                    1, 1, chunk, text_envelope);
-        if constexpr (mtp_block_is_trunk_layer<Variant>()) {
-            // finish_prefill retains the wide residual for MTP and a collapsed LM-head view.
-            collapse_scratch(mtp_prefill, chunk);
-        }
-        matrix(mtp_prefill, DType::I32, 1, chunk);
-        if (plan.features.vision) {
-            matrix(mtp_prefill, DType::BF16, plan.geometry.hidden, chunk);
-            (void)workspace_recipe::visual_scatter_indices(mtp_prefill, chunk);
-        }
-        mtp_prefill_chunk(mtp_prefill, 1, chunk, plan.features.vision);
-        for (std::int32_t i = 1; i < drafts; ++i) {
-            matrix(mtp_prefill, DType::BF16,
-                   mtp_block_is_trunk_layer<Variant>() ? plan.geometry.residual : plan.geometry.hidden, 1);
-            mtp_full_call(mtp_prefill, 1, text_envelope, true);
-        }
-        // The same mixed-round sampler as text_prefill's, over this chunk's live state.
-        scratch(mtp_prefill, ops::sampling_workspace_capacity_bytes(plan.geometry.token_domain, 1,
-                                                                    mixed_sample_rows));
-        out.mtp_prefill = finish(mtp_prefill);
+        const auto build_mtp_prefill = [&](std::int32_t sample_rows) {
+            WorkspaceLayoutBuilder mtp_prefill;
+            text_common_root(mtp_prefill, chunk);
+            target_body(mtp_prefill, 1, chunk, family::TextPhase::Prefill,
+                        GdnWorkspacePath::Prefill, 1, 1, chunk, text_envelope);
+            if constexpr (mtp_block_is_trunk_layer<Variant>()) {
+                // finish_prefill retains the wide residual for MTP and a collapsed LM-head view.
+                collapse_scratch(mtp_prefill, chunk);
+            }
+            matrix(mtp_prefill, DType::I32, 1, chunk);
+            if (plan.features.vision) {
+                matrix(mtp_prefill, DType::BF16, plan.geometry.hidden, chunk);
+                (void)workspace_recipe::visual_scatter_indices(mtp_prefill, chunk);
+            }
+            mtp_prefill_chunk(mtp_prefill, 1, chunk, plan.features.vision);
+            for (std::int32_t i = 1; i < drafts; ++i) {
+                matrix(mtp_prefill, DType::BF16,
+                       mtp_block_is_trunk_layer<Variant>() ? plan.geometry.residual
+                                                           : plan.geometry.hidden,
+                       1);
+                mtp_full_call(mtp_prefill, 1, text_envelope, true);
+            }
+            // The same mixed-round sampler as text_prefill's, over this chunk's live state.
+            scratch(mtp_prefill, ops::sampling_workspace_capacity_bytes(plan.geometry.token_domain,
+                                                                        1, sample_rows));
+            return finish(mtp_prefill);
+        };
+        out.mtp_prefill_b1 = build_mtp_prefill(1);
+        out.mtp_prefill    = build_mtp_prefill(mixed_sample_rows);
 
         WorkspaceLayoutBuilder mtp_batch;
         mtp_full_call(mtp_batch, verify, text_envelope, false);
@@ -1248,8 +1260,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         proposal_scratch(mtp_proposal, 1);
         const std::size_t accept = ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
             plan.geometry.token_domain, drafts, drafts, 1, 1);
-        out.mtp_round = std::max({accept, finish(mtp_batch), finish(mtp_ar), finish(mtp_proposal)});
-        out.ordinary_round = std::max(out.ordinary_round, finish(mtp_align));
+        const std::size_t mtp_align_bytes = finish(mtp_align);
+        out.mtp_round_b1 =
+            std::max({accept, finish(mtp_batch), finish(mtp_ar), finish(mtp_proposal)});
+        out.mtp_round         = out.mtp_round_b1;
+        out.ordinary_round_b1 = std::max(out.ordinary_round_b1, mtp_align_bytes);
+        out.ordinary_round    = std::max(out.ordinary_round, mtp_align_bytes);
 
         for (std::int32_t batch = 1; batch <= batch_capacity; ++batch) {
             const std::int32_t aggregate = batch * verify;
@@ -1292,8 +1308,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             const std::size_t batch_accept =
                 ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
                     plan.geometry.token_domain, drafts, drafts, batch, batch);
-            out.mtp_round = std::max({out.mtp_round, finish(target), finish(alignment), finish(ar),
-                                      finish(proposal), batch_accept});
+            const std::size_t batch_mtp_bytes =
+                std::max({finish(target), finish(alignment), finish(ar), finish(proposal),
+                          batch_accept});
+            if (batch == 1) { out.mtp_round_b1 = std::max(out.mtp_round_b1, batch_mtp_bytes); }
+            out.mtp_round = std::max(out.mtp_round, batch_mtp_bytes);
         }
     }
 
@@ -1390,9 +1409,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                             family::dspark_drafter<Variant>(plan.geometry)); // split routes: DSpark targets only
                     const std::size_t proposal =
                         window == 0 ? 0 : dflash_proposal_capacity(round_width, batch);
-                    out.dflash_round =
-                        std::max({out.dflash_round, finish(target), accept,
+                    const std::size_t batch_dflash_bytes =
+                        std::max({finish(target), accept,
                                   dflash_context_capacity(verify * batch, true), proposal});
+                    if (batch == 1) {
+                        out.dflash_round_b1 = std::max(out.dflash_round_b1, batch_dflash_bytes);
+                    }
+                    out.dflash_round = std::max(out.dflash_round, batch_dflash_bytes);
                 }
             }
         }
@@ -1711,11 +1734,13 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 
     const std::size_t static_graph_reservation =
         impl->elastic_kv ? 0ULL : impl->graph_allowance_bytes;
+    const std::size_t workspace_reservation =
+        impl->elastic_kv ? impl->workspace.elastic_reservation() : impl->workspace.capacity;
     impl->device_reservation_bytes = checked_add(
         checked_add(
             checked_add(checked_add(impl->persistent.bytes, impl->persistent.elastic_plane_bytes,
                                     "sequence memory plan"),
-                        impl->workspace.capacity, "sequence memory plan"),
+                        workspace_reservation, "sequence memory plan"),
             impl->request_transient_capacity_bytes, "request transient reservation"),
         checked_add(static_graph_reservation, impl->persistent.checkpoints.reservation_bytes(),
                     "conversation snapshot allowance"), "sequence graph allowance");

@@ -2147,7 +2147,9 @@ family::ControlHostDiskTelemetry ProgramImplCore::control_telemetry() noexcept {
         (dflash_slot_pool_ ? dflash_slot_pool_->mapped_bytes() : 0ULL) +
         (sampling_pool_ ? sampling_pool_->mapped_bytes() : 0ULL) +
         (slot_prefix_pool_ ? slot_prefix_pool_->mapped_bytes() : 0ULL) +
-        (round_prefix_pool_ ? round_prefix_pool_->mapped_bytes() : 0ULL);
+        (round_prefix_pool_ ? round_prefix_pool_->mapped_bytes() : 0ULL) +
+        (workspace_prefix_pool_ ? workspace_prefix_pool_->mapped_bytes() : 0ULL) +
+        (dflash ? schedule::dflash_commit_mapped_bytes(&*dflash) : 0ULL);
     return out;
 }
 
@@ -2999,6 +3001,7 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
         if (erased_any) { ++shared_prefix_revision; }
         shared_prefix_seen[0].clear();
         shared_prefix_seen[1].clear();
+        release_transient_elastic_pools_if_idle();
         try { flush_lane_slot_releases(); } catch (...) {}
         kv_settle();
         const auto occ_after = decoder->text_kv.pool().occupancy().pages_in_use;

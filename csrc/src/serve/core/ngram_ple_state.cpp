@@ -4,6 +4,8 @@
 
 #include <cuda.h>
 
+#include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -19,45 +21,103 @@ void validate_slot(const NgramPleStatePool& pool, std::int32_t slot, const char*
     }
 }
 
-} // namespace
-
-NgramPleStatePoolLayout plan_ngram_ple_state_pool(LayoutBuilder& builder,
-                                                  const NgramPleStatePoolSpec& spec) {
+void validate_spec(const NgramPleStatePoolSpec& spec) {
     if (spec.history_tokens <= 0 || spec.conv_history <= 0 || spec.channels <= 0 ||
         spec.slot_count <= 0 || spec.snapshot_width < 0) {
         throw std::invalid_argument("NgramPleStatePool spec must be positive");
     }
-    const Tensor history_shape(nullptr, DType::I32, {spec.history_tokens, spec.slot_count});
+}
+
+NgramPleStatePoolLayout plan_pool_impl(LayoutBuilder& builder, const NgramPleStatePoolSpec& spec,
+                                       std::int32_t layout_slots, const char* label_prefix) {
+    validate_spec(spec);
+    const Tensor history_shape(nullptr, DType::I32, {spec.history_tokens, layout_slots});
     const Tensor conv_shape(nullptr, DType::BF16,
-                            {spec.conv_history, spec.channels, spec.slot_count});
+                            {spec.conv_history, spec.channels, layout_slots});
     NgramPleStatePoolLayout layout;
     layout.spec    = spec;
-    layout.history = builder.add(history_shape.bytes(), kArenaAlign, "PLE token history");
-    layout.conv    = builder.add(conv_shape.bytes(), kArenaAlign, "PLE conv history");
+    layout.history = builder.add(history_shape.bytes(), kArenaAlign,
+                                 std::string(label_prefix) + " token history");
+    layout.conv    = builder.add(conv_shape.bytes(), kArenaAlign,
+                                 std::string(label_prefix) + " conv history");
     if (spec.snapshot_width > 0) {
         const auto columns = static_cast<std::size_t>(spec.snapshot_width);
-        layout.history_snapshots = builder.add(history_shape.bytes() * columns, kArenaAlign,
-                                               "PLE token history per speculative column");
-        layout.conv_snapshots    = builder.add(conv_shape.bytes() * columns, kArenaAlign,
-                                               "PLE conv history per speculative column");
+        layout.history_snapshots = builder.add(
+            history_shape.bytes() * columns, kArenaAlign,
+            std::string(label_prefix) + " token history per speculative column");
+        layout.conv_snapshots = builder.add(
+            conv_shape.bytes() * columns, kArenaAlign,
+            std::string(label_prefix) + " conv history per speculative column");
     }
     return layout;
 }
 
+} // namespace
+
+NgramPleStatePoolLayout plan_ngram_ple_state_pool(LayoutBuilder& builder,
+                                                  const NgramPleStatePoolSpec& spec) {
+    return plan_pool_impl(builder, spec, spec.slot_count, "PLE");
+}
+
+NgramPleStatePoolLayout plan_slot_major_ngram_ple_state_pool(LayoutBuilder& slot_builder,
+                                                             const NgramPleStatePoolSpec& spec) {
+    return plan_pool_impl(slot_builder, spec, 1, "PLE slot");
+}
+
 NgramPleStatePool::NgramPleStatePool(DeviceSpan backing, const NgramPleStatePoolLayout& layout)
-    : history(layout.history.bind(backing).data, DType::I32,
-              std::initializer_list<std::int32_t>{layout.spec.history_tokens,
-                                                  layout.spec.slot_count}),
-      conv_state(layout.conv.bind(backing).data, DType::BF16,
-                 std::initializer_list<std::int32_t>{layout.spec.conv_history,
-                                                     layout.spec.channels, layout.spec.slot_count}),
-      spec(layout.spec) {
+    : spec(layout.spec) {
+    validate_spec(spec);
+    const bool slot_major = layout.is_slot_major();
+    if (slot_major) {
+        const Tensor one_history(nullptr, DType::I32, {spec.history_tokens, 1});
+        const Tensor one_conv(nullptr, DType::BF16, {spec.conv_history, spec.channels, 1});
+        std::size_t slot_end = std::max(layout.history.offset + one_history.bytes(),
+                                        layout.conv.offset + one_conv.bytes());
+        if (spec.snapshot_width > 0) {
+            const Tensor one_hsnap(nullptr, DType::I32,
+                                   {spec.history_tokens, spec.snapshot_width, 1});
+            const Tensor one_csnap(nullptr, DType::BF16,
+                                   {spec.conv_history, spec.channels, spec.snapshot_width, 1});
+            slot_end = std::max(slot_end, layout.history_snapshots.offset + one_hsnap.bytes());
+            slot_end = std::max(slot_end, layout.conv_snapshots.offset + one_csnap.bytes());
+        }
+        if (layout.slot_stride_bytes < slot_end || (layout.slot_stride_bytes % kArenaAlign) != 0 ||
+            layout.slot_stride_bytes >
+                static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) /
+                    static_cast<std::size_t>(spec.slot_count)) {
+            throw std::logic_error("NgramPleStatePool slot_stride_bytes is invalid");
+        }
+        const std::size_t required_backing =
+            static_cast<std::size_t>(spec.slot_count - 1) * layout.slot_stride_bytes + slot_end;
+        if (backing.bytes < required_backing) {
+            throw std::out_of_range("NgramPleStatePool slot-major backing is too small");
+        }
+    }
+
+    history = Tensor(layout.history.bind(backing).data, DType::I32,
+                     {spec.history_tokens, spec.slot_count});
+    conv_state = Tensor(layout.conv.bind(backing).data, DType::BF16,
+                        {spec.conv_history, spec.channels, spec.slot_count});
     if (spec.snapshot_width > 0) {
         history_snapshots = Tensor(layout.history_snapshots.bind(backing).data, DType::I32,
                                    {spec.history_tokens, spec.snapshot_width, spec.slot_count});
         conv_snapshots    = Tensor(layout.conv_snapshots.bind(backing).data, DType::BF16,
                                    {spec.conv_history, spec.channels, spec.snapshot_width,
                                     spec.slot_count});
+    }
+    if (slot_major) {
+        const auto slot_stride  = static_cast<std::int64_t>(layout.slot_stride_bytes);
+        const auto total_stride = slot_stride * spec.slot_count;
+        history.nb[1]           = slot_stride;
+        history.nb[2]           = total_stride;
+        history.nb[3]           = total_stride;
+        conv_state.nb[2]        = slot_stride;
+        conv_state.nb[3]        = total_stride;
+        if (spec.snapshot_width > 0) {
+            history_snapshots.nb[2] = slot_stride;
+            history_snapshots.nb[3] = total_stride;
+            conv_snapshots.nb[3]    = slot_stride;
+        }
     }
 }
 
@@ -103,17 +163,20 @@ void NgramPleStatePool::commit_snapshot(std::int32_t slot, std::int32_t column,
     if (slot < 0 || slot >= spec.slot_count || column < 0 || column >= spec.snapshot_width) {
         throw std::out_of_range("NgramPleStatePool commit_snapshot: slot or column out of range");
     }
-    const std::int64_t entry = static_cast<std::int64_t>(slot) * spec.snapshot_width + column;
     const Tensor history_dst = history_slot(slot);
     const Tensor conv_dst    = conv_slot(slot);
-    CUDA_CHECK(cudaMemcpyAsync(history_dst.data,
-                               static_cast<const std::int32_t*>(history_snapshots.data) +
-                                   entry * spec.history_tokens,
-                               history_dst.bytes(), cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(conv_dst.data,
-                               static_cast<const std::uint8_t*>(conv_snapshots.data) +
-                                   entry * static_cast<std::int64_t>(conv_dst.bytes()),
-                               conv_dst.bytes(), cudaMemcpyDeviceToDevice, stream));
+    const auto* history_ptr =
+        static_cast<const std::uint8_t*>(history_snapshots.data) +
+        static_cast<std::int64_t>(slot) * history_snapshots.nb[2] +
+        static_cast<std::int64_t>(column) * history_snapshots.nb[1];
+    CUDA_CHECK(cudaMemcpyAsync(history_dst.data, history_ptr, history_dst.bytes(),
+                               cudaMemcpyDeviceToDevice, stream));
+    const auto* conv_ptr =
+        static_cast<const std::uint8_t*>(conv_snapshots.data) +
+        static_cast<std::int64_t>(slot) * conv_snapshots.nb[3] +
+        static_cast<std::int64_t>(column) * conv_snapshots.nb[2];
+    CUDA_CHECK(cudaMemcpyAsync(conv_dst.data, conv_ptr, conv_dst.bytes(),
+                               cudaMemcpyDeviceToDevice, stream));
 }
 
 void NgramPleStatePool::reset_slot(std::int32_t slot, cudaStream_t stream) {
