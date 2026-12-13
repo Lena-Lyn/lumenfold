@@ -24,8 +24,9 @@ UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
    Qwen4 hybrid-attention MoE models):
      - SM120 Tensor-Core NVFP4 FlashAttention-2 kernel (8:1 GQA sharing,
        sparse QSA gather, vision support, packed NVFP4 prefill).
-     - Group-32 FP8 E4M3FN QSA indexer (reducing full-attention KV page size
-       from 614,400 B to 491,520 B to fit 1M context in 32 GB VRAM).
+     - Pooled FP8 E4M3FN QSA indexer (48 B/tok across 10 full-attention layers,
+       reducing 64-token KV page size from 614,400 B to 399,360 B / 390 KiB
+       to fit native 1M context in 32 GB VRAM).
      - CUDA VMM elastic auxiliary state plane isolation (60 MiB granules)
        and on-demand hybrid-state KV admission for local-only DFlash2.
      - DDR5 HostTier ActiveSpill and cross-request shared/host prefix caching

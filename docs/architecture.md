@@ -4,50 +4,71 @@
 
 ![Lumenfold Architecture: Turning One RTX 5090 into a Controlled Elastic Inference OS](assets/distributed-worker-pool.svg)
 
-A consumer workstation equipped with an RTX 5090 32 GB, 96 GB DDR5, and a 4 TB NVMe drive usually wastes most of its silicon under conventional local serving: either it handles a single chat window while DDR5 and NVMe sit idle, or it slices 32 GB of VRAM into static per-lane context slots so opening high concurrency cuts every session's context ceiling to a fraction of its native length.
+A consumer workstation equipped with an RTX 5090 32 GB, 96 GB DDR5, and a 4 TB NVMe drive usually wastes most of its silicon under conventional local serving: either it handles a single chat window while DDR5 and NVMe sit idle, or it slices 32 GB of VRAM into static per-lane context slots or pre-locks idle concurrency scratch so opening high concurrency cuts every session's context ceiling to a fraction of its native length.
 
-**Lumenfold approaches single-GPU inference like an operating system** — unifying VRAM, pinned DDR5, xxHash64-verified NVMe, and SM120 compute into **one unified elastic resource pool controlled by an explicit, deterministic HTTP Control Plane** driven by humans or external Cloud SOTA orchestrators.
+**Lumenfold approaches single-GPU inference like an operating system** — unifying VRAM, pinned DDR5, xxHash64-verified NVMe, and SM120 compute into **one zero-floor elastic resource pool controlled by an explicit, deterministic HTTP Control Plane** driven by humans or external Cloud SOTA orchestrators.
 
 ---
 
-## 1. Two Core Principles: Unified Elastic Pool & The Bitter Lesson
+## 1. Two Core Principles: Zero-Floor Elastic Pool & The Bitter Lesson
 
-### 1.1 One Unified Elastic Pool (32 Lanes + Vision Always ON + True Native 1M Pure VRAM)
-- Lumenfold **never** slices VRAM into static per-lane context partitions, and **never** forces you to choose between a "single-stream 1M mode" and a "32-lane short-context mode".
-- By backing `LinearAttentionStatePool` (BF16 GDN recurrent state), `gdn_replay` scratch, and `{token_counts, logit_bias}` with slot-major on-demand CUDA VMM (`ElasticSlotPool`, `floor=2`), overcommitting `DecoderCheckpointStore` (`floor=1`), chunking speculative sort (`kSpeculativeSortWindowRows=8`, shrinking `dflash_round` `1,032 -> 356.9 MiB`), slicing NVFP4 MoE prefill (`kSparseMoeTrtllmPrefillSliceMax=1024`, shrinking `text_prefill` `704.7 -> 401.7 MiB`), and storing draft KV in `FP8 E4M3FN`, idle concurrency slots consume **zero physical VRAM**, reclaiming **`+1,543 MiB`** at `seqs=32` (`startup_done free`: `5,558 -> 7,101 MiB`).
-- Under a **single unified server configuration** (`--vision --offload-vision --max-num-seqs 32 --kv-cache-dtype nvfp4 --elastic-kv --kv-admission ondemand`):
-  - Both logical `max_model_len` and physical KV reach native **`1,048,576` (1M, zero YaRN)**, with a **`1,196,032`-token** shared elastic KV pool (`seqs=1`: `1,048,576`, `seqs=16`: `1,245,184`);
-  - Executing a live **`1,048,064`-token pure-VRAM request** on that unified 32-lane + vision server runs with `cuda_graph=True`, zero spill, **`15,250 tok/s`** cold prefill, **`219.0 tok/s`** decode, and still leaves **`910 MiB` free VRAM**.
-- When sudden heavy workloads arrive (such as two concurrent 48K-token codebase analyses), an external orchestrator can immediately `park` idle or low-priority sessions to DDR5 or NVMe, or `DELETE` short sessions to reclaim 64-token physical pages instantaneously.
+### 1.1 One Zero-Floor Elastic Pool (`--max-num-seqs auto` + Vision Always ON + True Native 1M Pure VRAM)
+- Lumenfold **never** slices VRAM into static per-lane context partitions, **never** locks physical VRAM for idle concurrency slots, and **never** forces a restart or `text` mode split between "single-stream 1M" and "high-concurrency batching".
+- **Zero-Floor CUDA VMM Across All Per-Lane & Per-Row State (`floor_slots = 0`)**:
+  - `ElasticKvRegion` and `ElasticSlotPool` support explicit `zero_floor` semantics (`floor_slots = 0, overcommit = true`), ensuring `--elastic-kv` takes the VMM path even at `S = 1`.
+  - In `DecoderState` (`decoder_state.cpp`), `state_slots_` packs `LinearAttentionStatePool` (GDN recurrent + `conv` state) and slot-major `NgramPleStatePool` into one shared `ElasticSlotPool` slot (`floor = 0`), absorbing 2 MiB granule slack across both pools without extra idle reservation; `qsa_tail_pool_` and `DecoderCheckpointStore` likewise use `floor = 0` VMM.
+  - Per-round / per-batch dynamic buffers — `gdn_replay_pool_`, `round_prefix_pool_` (`RoundState` logits/hidden/bitmasks), `workspace_prefix_pool_` (`workspace_storage`), and `DFlashCommitDevice` (`ensure_draft_dist_buffers`, `ensure_dflash_shortlist`, `ensure_dflash_commit_device`, sharing `.engine_scope = kv_region->engine_scope()` so `outstanding_on()` never double-counts `text_kv` under `--vision`) — dynamically map 2 MiB prefix granules up to the active width `B`. At idle epilogue (`pages_in_use == 0`), `release_transient_elastic_pools_if_idle()` unmaps those transient pools back to zero, calls `reclaim_kv_reserves_for(*decoder)`, evicts wide lazy decode graphs above `eager_decode_graph_batch_limit_`, and invokes `trim_default_cuda_mem_pool()` so idle VRAM returns cleanly near baseline.
+  - Admission accounts for unmapped transient VMM pools + a `192 MiB` cushion (`required_admission_headroom_bytes()`), gates admission reclaim on `elastic_release_epoch_` (`budgeted_mem_get_info`), uses `O(1)` canonical blank-lane selection (`find_admission_lane`, `slot_headroom_exhausted` early bail) under 128-lane burst saturation, and raises recoverable `DeviceOutOfMemory` rather than terminating the worker loop if memory tightens mid-batch.
+  - Under `--elastic-kv`, `prepare_graphs()` sets `eager_decode_graph_batch_limit_ = 1`, removing the static per-concurrency graph pre-reservation; higher widths (`batch_size >= 2`) warm up once on first encounter (`lazy_warmed_batches_`) and capture CUDA Graphs lazily via `prepare_decode_graph_for_round()` with a `192 MiB` free-VRAM floor (`kLazyDecodeGraphHardFloorBytes`) and pressure-triggered LRU eviction.
+  - **Measured Result (commit `f2ef0c1`)**: `--max-num-seqs auto` exposes **`128` virtual slots** (`kMaximumBatchColumns = 128`) with idle VRAM differing by only **`8.0 MiB`** across `--max-num-seqs 1` (`8,489 MiB`), `32` (`8,487 MiB`), and `auto` (`8,481 MiB`), and `mapped_slot_vram_bytes = 0.0 MiB` at idle.
+- **Native 1M Zero YaRN & Unified Headroom**:
+  - Under `--max-model-len auto`, `targets/registry.cpp` strictly clamps single-stream `max_context` to native **`1,048,576` (1M, `yarn_enabled = false`, `rope_scaling_factor = 1.0`)**, never enabling a bogus `1.1406×` YaRN stretch when the elastic KV pool (`1,368,064` tokens) exceeds 1M — surplus KV capacity remains available for multi-lane concurrency.
+  - Planner headroom and runtime `PagedKVPool` protection headroom are unified to the same threshold (`512 MiB`), so a live **`1,048,576`-token pure-VRAM request** on the unified `--max-num-seqs auto + vision` process runs at **`14,858 tok/s`** cold prefill and **`262.4 tok/s`** decode while leaving **`1,194 MiB` free VRAM** (strictly above the runtime protection floor).
 
 ### 1.2 Strict Mechanism / Policy Separation (The Bitter Lesson)
 Lumenfold deliberately refuses to bury "smart auto-scheduling" or "auto-eviction" heuristics inside the C++ inference engine:
+- **Zero implicit eviction of named sessions**: Once a request carrying an explicit `session_id` enters `retained_vram`, the engine **never** evicts it via internal LRU or `(priority, last_active)` heuristics. When VRAM or virtual slots are exhausted, new requests wait in strict `(priority DESC, arrival_seq ASC)` order and `POST /v1/control/sessions/{id}/thaw` returns `409 Conflict` until an external orchestrator calls `park` or `DELETE`. Anonymous transient requests (no `session_id`) release their exclusive slot resources back to VMM immediately on completion, while `POST /v1/control/prefix-cache/clear` lets orchestrators explicitly flush unborrowed anonymous shared prefixes.
 - **Mechanisms & ground truth live inside the engine**:
-  - Exact physical telemetry (`kv_capacity_tokens`, `kv_used_tokens`, `kv_free_tokens`, VRAM / DDR5 / NVMe byte footprints and counters, live session states `running | retained_vram | parked_host | parked_disk`, and active/queued request lists);
-  - Strictly deterministic admission order `(priority DESC, arrival_seq ASC)` with zero silent preemption;
-  - Sub-millisecond `/v1/control/*` primitives that bypass the generation admission semaphore: live priority mutation, live cancellation (exact HTTP `499` / `finish_reason="cancelled"`), explicit `park` (returns exact `409 Conflict` on running sessions unless `preempt:true`), explicit `thaw` (returns `409` if insufficient room — never silently evicts peers), and explicit `DELETE`;
-  - **Deterministic in-batch VIP QoS isolation (`GET/POST /v1/control/qos`)**: default **OFF** (`vip_priority_threshold: null`, zero overhead). When explicitly configured by the orchestrator (`vip_priority_threshold`, `background_decode_stride`, `background_prefill_chunk_cap`, `defer_background_prefill`), the scheduler deterministically shields high-priority streams from saturated batch decode drag and heavy background prefill bubbles while guaranteeing zero starvation for background tasks.
-- **100% of orchestration policy lives outside**: humans or Cloud SOTA orchestrators combine application semantics, tool-call wait states, and SLA budgets to decide who jumps the queue, when to engage QoS isolation, who moves to DDR5/NVMe, and who gets evicted for cold recompute. See [Control Plane API Reference](control-plane.md) for full schemas and state transitions.
+  - Exact physical telemetry (`kv_capacity_tokens`, `kv_used_tokens`, `kv_free_tokens`, `kv_page_bytes = 399360`, `yarn_enabled`, `rope_scaling_factor`, `max_num_seqs_auto`, `virtual_slot_capacity`, `mapped_slot_vram_bytes`, VRAM/DDR5/NVMe byte footprints, session states `running | retained_vram | parked_host | parked_disk`, and active/queued request lists);
+  - Low-latency `/v1/control/*` primitives served on a physically isolated `--control-port 5095` (`127.0.0.1:5095`, dedicated 16-thread HTTP server, plus +32 reserved threads on the inference port); behind Station, `/v1/control/*` enforces **`loopbackOnly`** (`403 Forbidden` to LAN callers).
+- **Full-lifecycle In-Batch VIP QoS Isolation (`GET/POST /v1/control/qos`)**: default **OFF** (`vip_priority_threshold: null`, zero overhead). When enabled (`isolate_vip_batch: true` default when QoS is on):
+  1. `vip_active` engages whenever any VIP request is **decoding, prefilling, KV-stalled, or queued** (`vip_prefill_lanes`, `queued_vip_requests`);
+  2. Background prefills defer or slice down to `>= 64`-token chunks (`background_prefill_chunk_cap`), re-checking VIP arrivals at every chunk boundary;
+  3. With `isolate_vip_batch: true`, `stride - 1` ticks run **pure-VIP batches** (`vip_only_rounds`) and every `stride`-th tick runs a **pure-background batch** (`background_only_rounds`) — eliminating batch-width drag on VIP CUDA execution while guaranteeing zero starvation;
+  4. Multiple VIP requests order strictly by `(priority DESC, arrival_seq ASC)`.
 
 ---
 
-## 2. Three-Tier Memory Physics: When to `park` vs. When to `DELETE`
+## 2. Three-Tier Memory Physics: Exact Page Formula & When to `park` vs. `DELETE`
 
-`Qwen4-35B-A3B` is a hybrid architecture combining 30 Gated DeltaNet (GDN) linear-recurrent layers with 10 full-attention layers equipped with a Query-Sparse Attention (QSA) top-2048 indexer. That architecture dictates the real storage cost curve:
+`Qwen4-35B-A3B` is a hybrid architecture with **40 layers total**: **30 Gated DeltaNet (GDN) linear-recurrent layers** and **10 full-attention layers** (`full_attention_interval = 4`) equipped with a Query-Sparse Attention (QSA) top-2048 indexer (`kv_heads = 2`, `head_dim = 256`, `page_size = 64` tokens, `quant_group = 16`, `kQsaIndexerStorageHeadDim = 48`).
 
-- **Full-attention KV compresses to 4-bit NVFP4**: each 64-token page occupies just `491,520 B` and is dequantized inline via hardware `e2m1x2` instructions inside SM120 FlashAttention-2.
-- **GDN recurrent state stays in BF16 (`~50 MB` physical floor)**: recurrent state cannot be lossily truncated per page, so every parked session carries a fixed **`~50 MB` BF16 GDN snapshot** regardless of prompt length (measured on disk: `1,017` tokens = **`55.5 MB`**, `8,358` tokens = **`102.4 MB`**).
-- **2-Hit Shared Prefix Promotion**: first sight records 64-token page hashes; second hit automatically snapshots GDN + KV at the longest common page boundary; subsequent requests borrow whole VRAM pages zero-copy via `meet_held` BPE boundary anchoring. Measured multi-turn hit rate across 32 lanes is **`93.52%`** (Turns 2–4 **`95.60%`**), reaching **`99.1%`** across 8 coding agents sharing a 4K repo prefix, and **`98.07%`** across VRAM → DDR5 → NVMe spill/restore (`0` dropped sessions).
-- **Tier Concurrency Hardening**: resolved 4 NVMe concurrency/orphan-`.tmp`/accounting races in `file_store.cpp`, the `next_ticket_` atomic race in `host_pool.{h,cpp}`, and multi-lane evict/park cleanup bugs in `host_tier_impl.h`. All NVMe blocks use atomic temp-rename plus `xxHash64` checksums.
+### Exact 64-Token NVFP4 KV Page Derivation (Verified Against C++ Source)
+From `decoder_state.cpp`, `nvfp4_kv.h`, `qsa_indexer.h`, and `dtype.cpp`, each 64-token physical page allocates 5 planes across each of the 10 full-attention layers:
+- **K packed E2M1 codes (`DType::NVFP4`, 2 nibbles/B)**: `(256 / 2) × 2 × 64 = 16,384 B` / layer
+- **V packed E2M1 codes (`DType::NVFP4`, 2 nibbles/B)**: `(256 / 2) × 2 × 64 = 16,384 B` / layer
+- **K group-16 scales (`DType::FP8_E4M3FN`, 1 B)**: `(256 / 16) × 2 × 64 = 2,048 B` / layer
+- **V group-16 scales (`DType::FP8_E4M3FN`, 1 B)**: `(256 / 16) × 2 × 64 = 2,048 B` / layer
+- **QSA sparse indexer (`DType::FP8_E4M3FN`, `48 B/tok`)**: `48 × 1 × 64 = 3,072 B` / layer
+- **Per full-attention layer total**: `16,384 + 16,384 + 2,048 + 2,048 + 3,072 = 39,936 B` (`39 KiB`)
+- **Total per 64-token page (10 layers)**: **`10 × 39,936 B = 399,360 B`** (**`390 KiB/page`** = `6,240 B/token`)
 
-Combined with RTX 5090's **`~30K tok/s`** cold prefill throughput, external orchestrators get an exact physics-based rule of thumb:
+At `1,048,576` tokens (`16,384` pages), the full-attention NVFP4 + QSA payload is `16,384 × 399,360 B = 6,543,114,240 B` (`~6.094 GiB`).
 
-| Session Profile | Recommended Control Action | Empirical Basis on RTX 5090 |
+### GDN State Floor & Tier Robustness
+- **Active kernels never read SSD/DDR5 directly**: inference reads GPU VRAM only; DDR5 (`HostKvPool`) and NVMe (`FileKvStore`) serve session-level cold `park` and `thaw`.
+- **GDN recurrent state stays in BF16 (`~50+ MB` physical floor)**: recurrent state across 30 GDN layers (`30 MiB` recurrent matrix + conv state + QSA tail rings + serialization/block alignment) must be preserved intact, so every parked session carries a fixed **`~50 MB`+ BF16 GDN floor** regardless of prompt length (measured on NVMe: `1,191` tokens = **`90.5 MiB`**, `8,352` tokens = **`133.1 MiB`**).
+- **2-Hit Shared Prefix Promotion**: first sight hashes 64-token pages; second hit snapshots GDN + KV at the longest common page boundary; subsequent requests borrow whole VRAM pages zero-copy via `meet_held` BPE boundary anchoring (hot prefix **`108.1 ms` vs `745.8 ms` cold (`6.91×`)**, 107K Turn-2 `106,989` cached tokens, 8-coder 4K repo prefix **`86.6%`**).
+- **Tier Robustness & Zero Disk Orphans**: `file_store.cpp` handles legacy `SGK1` objects via per-read buffered fallback without disabling `O_DIRECT` process-wide; `host_tier_impl.h` waits with bounded backoff when DDR5 slots hold active leases; `FileKvStore::list_keys()`, `in_flight_disk_reads` tracking, and complete Checkpoint/Chunk erasure (`snapshot_sequence_to_host`, `evict_archived_prefixes`, `flush_pending_disk_erases`, `control_clear_prefix_cache`) eliminate un-clearable NVMe orphan files.
+
+Combined with RTX 5090's **`~20.0K tok/s`** peak cold prefill throughput, external orchestrators get an exact physics-based decision boundary:
+
+| Session Profile | Recommended Control Action | Empirical Basis on RTX 5090 (`f2ef0c1`) |
 |---|---|---|
-| **Short idle session (`< 2K` tokens)** | **`DELETE` & cold-recompute later** | Cold prefilling `2K` takes only `~65 ms` — faster than serializing/deserializing `~55 MB` of GDN state with zero SSD wear |
-| **Medium session waiting on tool I/O (`2K–8K`)** | **`POST /park` (`target="host"`)** | Stays in pinned DDR5; `DDR5 → VRAM` thaw takes only **`~5.5 ms`** |
-| **Long paused session (`8K–100K+`)** | **`POST /park` (`target="disk"`)** | Measured on `8,358`-token `batch-8` (`102.4 MB`): `57.25 ms` NVMe→DDR5 (incl. xxHash64 verify) + `5.54 ms` DDR5→VRAM + `22.09 ms` TTFT = **`84.88 ms`** vs `280.33 ms` cold prefill (**`12.69×` TTFT / `3.3×` net**), scaling even better at `50K–100K+` |
-| **Active low-priority job blocking urgent work** | **`POST /park` (`preempt=true`)** | Preempting live `batch-9` and writing `55.5 MB` to NVMe completed in **`141.2 ms`**, closing client SSE cleanly with `finish_reason="cancelled"` |
+| **Short idle session (`< 2K` tokens)** | **`DELETE` & cold-recompute later** | Cold prefilling `2K` computes in `~102 ms` — faster than serializing GDN state with zero SSD wear |
+| **Medium session waiting on tool I/O (`2K–8K`)** | **`POST /park` (`target="host"`)** | Stays in pinned DDR5; Scenario 2 `DDR5 → VRAM` thaw took **`14.71 ms`** (`5.26×` net vs cold) |
+| **Long paused session (`8K–100K+`)** | **`POST /park` (`target="disk"`)** | Measured in Scenario 2 (`8,352` tokens, `133.1 MiB`): `57.64 ms` NVMe→DDR5 (incl. xxHash64) + `14.71 ms` DDR5→VRAM + `65.91 ms` TTFT = **`138.26 ms`** vs `424.37 ms` cold (**`6.44×` TTFT / `3.07×` net**) (isolated 3-round `park_thaw` median on 8,420 tokens: `70.5 ms` warm vs `1412.3 ms` cold = **`20.03×` TTFT** / `1159.9 ms` net = **`1.22×`**, host tier **`19.38×` TTFT / `1.30×` net**) |
+| **Active low-priority job blocking urgent work** | **`POST /park` (`preempt=true`)** | Preempting live worker and writing `90.5 MiB` to NVMe completed in **`167.8 ms`**, closing SSE cleanly with `finish_reason="cancelled"` |
 
 ---
 
@@ -55,32 +76,12 @@ Combined with RTX 5090's **`~30K tok/s`** cold prefill throughput, external orch
 
 ![Lumenfold RTX 5090 Measured Performance Profile](assets/concurrency-scaling.svg)
 
-Lumenfold rebuilds the four critical hot paths for Blackwell (`sm_120a`) + CUDA 13.0:
+Lumenfold optimizes the four critical hot paths for Blackwell (`sm_120a`) + CUDA 13.0:
 
-### 3.1 Pure-GPU Unconstrained DFlash2 CUDA Graphs (Zero `cudaLaunchHostFunc`)
-Previously, unconstrained DFlash2 CUDA Graphs still bound a non-null constraint structure, baking `D2H + cudaLaunchHostFunc(&fill) + 248KB×B H2D` mid-graph on every single speculative round.
-- Encoding `has_constraints` in `dflash_impl.h` `variant_key` bit 16, initializing startup graphs with `constraints = nullptr`, and budgeting lazy/LRU CUDA Graph caches against raw free VRAM eliminated host round-trips on unconstrained requests while preserving exact grammar/schema dispatch whenever constraints are active.
-- On the **unified 32-lane + vision** server, continuous batching (`struct`, `cache=0`) scales to **`2,713.8 / 4,900.8 / 6,761.6 / 9,728.0 tok/s`** steady overlap (**peak `10,059.7 tok/s`**, **`9,466.9 tok/s` E2E**) at `C = 4 / 8 / 16 / 32`.
-
-### 3.2 Precision-Exact SM120 Small-T Fusion (`hc-fused` + `tma_w4a16 SmallT` + Dense `W4FP4`)
-- **Precision-exact `w8_hc_fused_kernel<T>` (`T ∈ [2..8]`)**: fuses Hyper-Connection side-branch movement and projections. Fixed an earlier precision bug where quantizing `x * gamma` to BF16 before multiplying by inverse RMS compounded to `1.20` RMSE / `17.3` max diff by Layer 39 (along with a missing `__threadfence()` in `hc_cta_signal_u32`). Switching to Phase-0 `hc_run_norm_item` eliminated greedy `T=0.0` unbounded JSON-array repetition loops (`conv.ids` went from `0/3` to **`3/3 PASS`, `rep=0.000`**, bit-identical between shortlist and full-head) while speeding up verify rounds by `0.43–1.83 ms`. `T=1` stays on the leaner unspeculated path (`raw-k0`: **`325.8 tok/s` (`3.07 ms/tok`)** with default `DENSE_W4=1`, **`266.7 tok/s`** with `DENSE_W4=0`).
-- **`tma_w4a16` Small-T MoE**: adds `TT=4` micro-tiles, a 3-stage `Down` pipeline, and single-wave 64-thread combine, plus fixes the inverted `fused_finalize()` default in `trtllm_moe.cu` (`sinfer_host_kv_tier_test` now passes `48/48` bit-identical with zero env flags).
-- **Default dense trunk W4FP4 (`LUMENFOLD_QWEN4_DENSE_W4=1`)**: drives memory bandwidth per decode step down to the hardware floor.
-
-### 3.3 `SoloDraftPolicy` + Layer-35 Early Commit + SM120 PDL
-- **`SoloDraftPolicy` (`T ∈ [2..8]`)**: dynamically adjusts single-stream verification window size based on recent acceptance behavior and locks onto zero-sync fused graphs during consecutive full-accept streaks (unified 32-lane / `seqs=1`):
-  - `prose`: **`356.5–412.3 tok/s`**;
-  - `conv`: **`451.2–464.4 tok/s`** (warm steady rounds up to `543 tok/s`);
-  - `struct`: **`941.8–1,097.5 tok/s`**;
-  - `grammar` (strict `T=0.0` unbounded JSON array): **`281.4 tok/s` (`3/3 PASS`)**.
-- **Layer-35 early side-stream commit + SM120 PDL**: overlaps draft hidden-state preparation with tail trunk layers and chains `dflash2` kernels via SM120 Programmatic Dependent Launch (`pdl::wait_for_dependencies()` / `trigger_secondary_kernel()`).
-
-### 3.4 Native Pure-VRAM 1M Long-Context Pipeline (Zero YaRN, Zero CPU Offload)
-- **SM120 `W4Fp4` prefill + `nvfp4_compact_prefill_warp` (`GPack=8` compact sparse gather)** + **FP8 E4M3FN QSA indexer + 8-CTA cluster DSMEM Top-K**:
-  - **`16K`**: `30,879 tok/s` cold prefill (`412.5 tok/s` deep decode);
-  - **`131K`**: `29,453 tok/s` cold prefill (`369.5 tok/s` deep decode);
-  - **`500K`**: `23,755 tok/s` cold prefill (`248.5 tok/s` deep decode);
-  - **`1,048,576 (1M)`**: `17,144 tok/s` cold prefill (`270.9 tok/s` deep decode at `seqs=1`; **`15,250 tok/s` prefill / `219.0 tok/s` decode** on unified `seqs=32 + vision` with **`910 MiB` free VRAM**).
+1. **Pure-GPU Unconstrained DFlash2 CUDA Graphs (Zero `cudaLaunchHostFunc`)**: Encoding `has_constraints` in `dflash_impl.h` (`variant_key` bit 16), initializing unconstrained startup graphs with `constraints = nullptr`, and budgeting lazy/LRU CUDA Graph caches against raw free VRAM eliminated host round-trips on unconstrained paths while keeping strict grammar/schema dispatch intact. On the same `--max-num-seqs auto` server, continuous batching (`struct`, `cache=0`) peaks at **`C = 32` (`9,272.6 tok/s` steady / `8,191.1 tok/s` E2E)** and scales without restart up to `C = 64` (`3,296.1 tok/s`).
+2. **Precision-Exact SM120 Small-T Fusion (`hc-fused` + `tma_w4a16 SmallT` + Dense `W4FP4`)**: Phase-0 `hc_run_norm_item` + `__threadfence()` eliminated 40-layer normalization drift on `w8_hc_fused_kernel<T>`, making strict `T=0.0` unbounded JSON grammar pass **`3/3` (`311.0 tok/s`, `rep=0.000`)** while keeping `raw-k0` at **`317.8 tok/s`** (`DENSE_W4=1`).
+3. **`SoloDraftPolicy` + Layer-35 Early Commit + SM120 PDL**: Dynamically adapts single-stream verify width (`T ∈ [2..8]`) and locks onto zero-sync fused graphs (`prose 397.0`, `conv 482.4`, `struct 963.6 tok/s`), overlapping draft hidden preparation from Layer 35 via SM120 PDL.
+4. **Native Pure-VRAM 1M Pipeline (Zero YaRN, Zero CPU Offload)**: SM120 `W4Fp4` prefill + `nvfp4_compact_prefill_warp` (`GPack=8`) + FP8 E4M3FN QSA indexer + 8-CTA cluster DSMEM Top-K deliver full `1,048,576` tokens (`YaRN=OFF`) on the exact same unified `--max-num-seqs auto + vision` process (`14,858 tok/s` prefill / `262.4 tok/s` decode, **`1,194 MiB` free VRAM**).
 
 ---
 
@@ -88,19 +89,17 @@ Previously, unconstrained DFlash2 CUDA Graphs still bound a non-null constraint 
 
 ![Live Production Dogfooding: 24-Tenant Mixed Workload + Explicit Control Plane on One 5090](assets/multi-tenant-dogfood.svg)
 
-Alongside **`16/16` CTests passing with zero skips** (including live GPU/HTTP control-plane integration, `sinfer_host_kv_tier_test`, `test_hyper_connection`, `test_file_kv_store`, `test_host_kv_pool`, and `test_elastic_kv_region`), two reproducible live harnesses validate real-world operation:
-1. **Production dogfooding [`bench/dogfood_suite.py`](../bench/dogfood_suite.py)** (`36.1 s` total, `17/17` control-plane assertions passed, peak `45.8 °C`):
-   - **Real output verification**: generated a **543-line standalone Python LSM-Tree storage engine** in `7.20 s` (`687.14 tok/s`) whose WAL crash recovery and 500+ differential fuzz tests passed live under `python3` in `0.73 s`; ingested **218 real Lumenfold C++ source files (`105,001` tokens)** in `3.689 s` (`28,460 tok/s`) with Turn 2/3 cached TTFT dropping to **`72.6 ms / 47.9 ms`** (`3/3` cross-file technical Q&A exact); passed **`5/5` production JSON schemas** (`598.6–712.2 tok/s`).
-   - **24-tenant live orchestration**: 4 VIPs + 8 shared-prefix coding agents + 10 background batch jobs + 2 heavy 48K analysts verified strict saturation priority, sub-millisecond priority boost (`0.37 ms`), exact cancellation (`499`), conflict enforcement (`409`), explicit DDR5/NVMe parking, instant `96,384`-token KV reclaim, and verified NVMe thaw.
-2. **In-batch QoS + 200-cycle chaos soak [`bench/soak_suite.py`](../bench/soak_suite.py)**:
-   - **Live VIP QoS isolation**: under saturated background concurrency on the unified 32-lane + vision + 1M server, VIP decode dropped to **`69.5 tok/s`** (range `42–70`) when QoS was OFF, recovered to **`200.9 tok/s`** (`2.89×`) with `stride+cap`, and climbed to **`321.0 tok/s` (`4.62×`)** with `defer_background_prefill`, all with `zero_starvation=True`.
-   - **200-cycle chaos soak (`10.67 s`)**: continuously interleaves `park(host/disk)`, `preempt=true`, `thaw`, `DELETE`, and concurrent traffic; verifies zero VRAM/DDR5/NVMe accounting drift and **`0` leftover sessions, `0` orphan files, and `0` `.tmp` partials** on disk after cleanup.
+From single commit `f2ef0c1`:
+- **CTest Suite**: **`223` passed / `36` skipped / `9` failed** (total `268`; skipped breakdown: 36 hardware/optional-model fixture guards (multi-GPU, SM90, LoRA, Inkling/Qwen3.5/Gemma artifacts); non-engine failures (`engine_code_failures=0`): 8 tests requiring unshipped external parser/frontend fixtures; 1 WSL2 WDDM `cudaMallocAsync` 0-KiB OOM sticky-error quirk (`sinfer_sampled_logprob_oom_test`)). Verified core suites passing on this build include `sinfer_file_kv_store_test`, `sinfer_host_kv_tier_test`, `sinfer_bounded_expert_cache_test`, `sinfer_gqa_attention_test`, `sinfer_sigmoid_mul_test`, `sinfer_vision_attention_test`, `sinfer_control_plane_test`.
+- **Production dogfooding [`bench/dogfood_suite.py`](../bench/dogfood_suite.py)** (`114.7 s`, 5/5 scenarios OK, 17/17 Scenario-2 checks passed, peak `75.4 °C`): verified 1A standalone Python LSM-Tree (664 lines in `11.46 s`, `694.09 tok/s`, live `python3` exec passed (`exit=0`, `1.45 s`)), 1B 107K real C++ repo comprehension (`5` files, `3/3` exact, Turn 2/3 TTFT `137.2 / 145.6 ms`), 1C `5/5` strict JSON schemas (`489.0–623.9 tok/s`), and 24-tenant live orchestration.
+- **Strict QoS + 200-cycle chaos soak [`bench/soak_suite.py`](../bench/soak_suite.py)**: verified VIP decode protection under load (`57.3 → 306.4 tok/s`, **`5.35×`** with `isolate+defer+cap`; `isolate` alone `113.6`, `stride+cap` `150.2`, `zero_starvation=True`), VIP prefill protection (`105.0 → 82.3 ms`), isolated `--control-port 5095` P99 `6.6 ms`, strict `kv_delta_tokens == 0`, `0` implicit named evictions, and `0` leftover sessions / orphan files / `.tmp` partials.
 
 ### Known Architectural Boundaries
 1. **Strict target scope**: engineered exclusively for `RTX 5090 (sm_120a) + CUDA 13.0+ + Linux/WSL2 + Qwen4 (qwen4exp)`. Older GPUs, CUDA 12.x, and native Windows builds are unsupported.
-2. **Accelerated chaos soak ≠ 72-hour wall-clock soak**: `bench/soak_suite.py` proves 200 cycles of high-density state-machine and NVMe hygiene, but does not substitute for multi-day real-time wall-clock production uptime under irregular agent traffic.
-3. **~50 MB fixed GDN state floor**: short `< 2K` idle sessions should be evicted (`DELETE`) and cold-recomputed; `park`/`thaw` delivers clear net wins starting from `≥ 8K`.
-4. **WSL2 virtualization tax**: all numbers above were measured under WSL2 WDDM; bare-metal Linux can trim small-graph sync latency further.
+2. **Windows `gaming` mode VRAM boundary**: pure-VRAM 1M (`1,048,576`) requires dedicated `ai` mode; switching to Windows `gaming` mode consumes desktop VRAM and reduces maximum available KV capacity below 1M.
+3. **Cold `park`/`thaw` with `~50 MB` GDN floor**: DDR5/NVMe do not serve active inference kernels directly; `<2K` idle sessions should be evicted (`DELETE`) and recomputed cold, while `park`/`thaw` pays off cleanly from `≥8K`.
+4. **Accelerated chaos soak ≠ 72-hour wall-clock soak**: `bench/soak_suite.py` proves 200 high-density cycles without leaks, not multi-day wall-clock production aging.
+5. **WSL2 virtualization tax**: all numbers were measured under WSL2 WDDM; bare-metal Linux can trim small-graph sync latency further.
 
 ---
 

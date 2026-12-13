@@ -1,21 +1,21 @@
 # Lumenfold 编排控制面（Control Plane）API 参考
 
-Lumenfold 在 `/v1/control/*` 提供类似操作系统原语的低层控制面接口，并在推理接口上支持由调用方控制的 `session_id` 与 `priority` 参数。
+Lumenfold 在 `/v1/control/*`（基于 commit `f2ef0c1` 实测）提供类似操作系统原语的低层控制面接口，并在推理接口上支持由调用方控制的 `session_id` 与 `priority` 参数。
 
 ## 设计哲学：机制与策略严格分离（The Bitter Lesson）
 
-推理引擎内部**绝不内置任何自作聪明的调度或驱逐启发式规则**，仅提供确定性机制与精确物理遥测：
+推理引擎内部**绝不内置任何自作聪明的调度或隐式驱逐启发式规则**，仅提供确定性机制与精确物理遥测：
 
-- **引擎职责（机制与物理事实）**：精确报告 VRAM / Paged KV / DDR5 主机内存 / NVMe 磁盘容量与占用，按 `(priority DESC, arrival_seq ASC)` 严格排队，执行显式取消与跨层迁移（`VRAM <-> DDR5 <-> NVMe <-> 释放`）。
-- **编排器职责（策略）**：由人类或外部 SOTA 云端编排器决定优先级顺序、何时将闲置会话挂起到 DDR5/NVMe、何时预热（`thaw`）回显存，以及何时直接销毁状态改用冷重算（`DELETE`）。
-- **禁止静态切分每路上下文上限**：每个会话始终保有完整逻辑上下文上限（如 `max_model_len = 1,048,576`），按需从共享弹性 `PagedKvCache` 页池动态申请物理页面。
+- **引擎职责（机制与物理事实）**：精确报告 VRAM / Paged KV（`kv_page_bytes = 399360`）/ VMM 槽位映射 / RoPE-YaRN 状态 / DDR5 主机内存 / NVMe 磁盘容量与占用，按 `(priority DESC, arrival_seq ASC)` 严格排队，执行显式取消与跨层迁移（`VRAM <-> DDR5 <-> NVMe <-> 释放`），并对具名 `session_id` 会话保证**零隐式驱逐**。
+- **编排器职责（策略）**：由人类或外部 SOTA 云端编排器决定优先级顺序、何时启用批内 QoS 隔离、何时将闲置会话挂起到 DDR5/NVMe、何时预热（`thaw`）回显存，以及何时直接销毁状态改用冷重算（`DELETE`）。
+- **零保底弹性并发（`--max-num-seqs auto`）与零每路上限切分**：每个会话始终保有完整原生逻辑上下文上限（`1,048,576`，`YaRN=OFF`），按需从共享弹性 `PagedKvCache` 与 `floor_slots = 0` CUDA VMM 池申请物理资源（`virtual_slot_capacity = 128`）。
 
 ## 会话生命周期状态机
 
 ```mermaid
 stateDiagram-v2
     [*] --> running : "提交请求 (session_id, priority)"
-    running --> retained_vram : "生成完成（驻留 VRAM）"
+    running --> retained_vram : "生成完成（具名会话绝不隐式驱逐）"
     running --> parked_host : "POST /park (target=host, preempt=true)"
     running --> parked_disk : "POST /park (target=disk, preempt=true)"
     running --> evicted : "DELETE /requests/{id} 或 DELETE /sessions/{id}?force=true"
@@ -33,27 +33,27 @@ stateDiagram-v2
     parked_disk --> evicted : "DELETE /sessions/{id}"
 ```
 
-## 鉴权与过载控制说明
+## 鉴权、端口隔离与安全边界
 
-- 若服务端启用 `--api-key`，所有 `/v1/control/*` 接口均需携带 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。
-- 所有控制面 `POST /v1/control/*` 请求均绕过推理并发入口闸门（`admission_`），确保即使推理队列完全饱和时仍可执行调优、挂起与取消操作。
-- 支持通过 `?model=<id>` 查询参数指定具体副本或加载的模型。
+- **独立控制端口物理隔离（`--control-port 5095`）**：开启后引擎在 `127.0.0.1:5095` 启动独立轻量 `httplib::Server` + 独立 16 线程池，仅挂载 `/v1/control/*` 与 `/health`。所有只读控制面（`control_telemetry()`、`control_sessions()`、`control_requests()`、`control_qos()`）仅持有轻量 `queue_mutex_` + 叶子锁 `control_snapshot_mutex_` 读取快照，彻底不阻塞于 GPU 推理锁 `execution_mutex_`；同时 `park`、`thaw`、`DELETE`、`prefix-cache/clear`、`qos` 等同步写操作在释放 `execution_mutex_` 前均通过 `refresh_control_snapshots_locked()` 同步刷新快照，保证强一致“读后写可见”并在 200 并发压满推理端口时保持 **P99 `6.6 ms`**；主推理端口也额外保留 `+32` 控制面专用线程并绕过并发准入闸门。
+- **Station 侧强制 `loopbackOnly`**：经由 Station 代理暴露时，`/v1/control` 与 `/v1/control/{path...}` 严格套用 `loopbackOnly`——任何局域网非本机回环请求直接返回 **`403 Forbidden`**，绝不代注高权限 token 越权转发；YAML 配有 `control_port` 时直接转发到独立控制口。
+- **API Key 与多副本参数**：启用 `--api-key` 时所有 `/v1/control/*` 接口需携带 `Authorization: Bearer <key>` 或 `x-api-key: <key>`；支持 `?model=<id>` 指定模型副本。
 
 ---
 
 ## 推理请求扩展字段
 
-`/v1/chat/completions`、`/v1/chat/completions/tokens` 与 `/v1/completions` 支持以下可选字段：
+`/v1/chat/completions`、`/v1/chat/completions/tokens` 与 `/v1/completions` 支持：
 
-- `priority`（`int32`，默认 `0`）：数值越大越早准入；等待队列严格按 `(priority DESC, arrival_seq ASC)` 排序（不会暗中抢占正在运行的请求）。
-- `session_id`（`string`，1-128 位不含 `/` 的可见 ASCII 字符）：可通过 JSON Body 字段传入，或通过 HTTP 请求头 `X-Session-Id` 传入（同时提供时以 Body 为准）。
+- `priority`（`int32`，默认 `0`）：数值越大越早准入；等待队列严格按 `(priority DESC, arrival_seq ASC)` 排序（不暗中抢占运行中请求）。
+- `session_id`（`string`，1-128 位不含 `/` 的可见 ASCII 字符）：可通过 JSON Body 或 HTTP 头 `X-Session-Id` 传入（以 Body 为准）。具名会话进入 `retained_vram` 后**绝不被内置启发式暗中驱逐**。
 
 ```bash
-curl -sS http://127.0.0.1:8000/v1/chat/completions \
+curl -sS http://127.0.0.1:5094/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -H 'X-Session-Id: agent-planner-42' \
   -d '{
-    "model": "qwen4",
+    "model": "Qwen4-35B-A3B-NVFP4",
     "session_id": "agent-planner-42",
     "priority": 10,
     "messages": [{"role": "user", "content": "请总结本次构建日志。"}],
@@ -67,168 +67,127 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 ### `GET /v1/control/telemetry`
 
-返回精确的显存 KV 池、主机 DDR5、NVMe 磁盘与执行队列实时物理状态（无隐藏阈值或估计值）。
+返回精确的显存 KV 池、VMM 槽位物理映射、RoPE/YaRN 状态、主机 DDR5、NVMe 磁盘与执行队列实时物理事实。
 
 ```bash
-curl -sS http://127.0.0.1:8000/v1/control/telemetry | jq .
+curl -sS http://127.0.0.1:5095/v1/control/telemetry | jq .
 ```
 
 **响应示例（`200 OK`）**：
 
 ```json
 {
-  "kv_capacity_tokens": 262144,
-  "kv_used_tokens": 32768,
-  "kv_free_tokens": 229376,
+  "kv_capacity_tokens": 1368064,
+  "kv_used_tokens": 0,
+  "kv_free_tokens": 1368064,
   "kv_page_size": 64,
-  "vram_free_bytes": 18432000000,
-  "vram_total_bytes": 34190000000,
+  "kv_page_bytes": 399360,
+  "vram_free_bytes": 8892973056,
+  "vram_total_bytes": 34162343936,
   "host_enabled": true,
-  "host_capacity_bytes": 34359738368,
-  "host_used_bytes": 4294967296,
-  "host_entries": 4,
-  "host_offloads": 12,
-  "host_restores": 7,
+  "host_capacity_bytes": 17175674880,
+  "host_used_bytes": 0,
+  "host_entries": 0,
+  "host_offloads": 0,
+  "host_restores": 0,
   "disk_enabled": true,
-  "disk_capacity_bytes": 274877906944,
-  "disk_used_bytes": 8589934592,
-  "disk_entries": 10,
-  "disk_spills": 5,
-  "disk_restores": 2,
-  "max_num_seqs": 8,
-  "active_lanes": 2,
-  "queued_requests": 1,
-  "max_model_len": 1048576
+  "disk_capacity_bytes": 17179869184,
+  "disk_used_bytes": 0,
+  "disk_entries": 0,
+  "disk_spills": 0,
+  "disk_restores": 0,
+  "max_num_seqs": 128,
+  "max_num_seqs_auto": true,
+  "virtual_slot_capacity": 128,
+  "mapped_slot_vram_bytes": 0,
+  "active_lanes": 0,
+  "queued_requests": 0,
+  "max_model_len": 1048576,
+  "yarn_enabled": false,
+  "rope_scaling_factor": 1.0
 }
 ```
 
 ### `GET /v1/control/sessions`
 
-列出当前存在于 VRAM、DDR5 主机内存或 NVMe 磁盘上的所有会话清单。
-
-```bash
-curl -sS http://127.0.0.1:8000/v1/control/sessions | jq .
-```
-
-`state` 可能取值为：`running` | `retained_vram` | `parked_host` | `parked_disk`。
+列出当前存在于 VRAM、DDR5 或 NVMe 上的全部会话状态（`running` | `retained_vram` | `parked_host` | `parked_disk`）。
 
 ---
 
 ## 请求队列与优先级控制
 
-### `GET /v1/control/requests`
-
-按 `(priority DESC, request_id ASC)` 列出当前正在运行（`running`）与排队等待（`queued`）的请求。
-
-```bash
-curl -sS http://127.0.0.1:8000/v1/control/requests | jq .
-```
-
-### `POST /v1/control/requests/{request_id}/priority`
-
-动态调整排队中或运行中请求的 `int32` 优先级。
-
-```bash
-curl -sS -X POST http://127.0.0.1:8000/v1/control/requests/14/priority \
-  -H 'Content-Type: application/json' \
-  -d '{"priority": 100}'
-```
-
-### `DELETE /v1/control/requests/{request_id}[?park=host|disk|none]`
-
-取消排队中或正在生成的请求，立即归还其 Lane 与显存 KV 页：
-
-- `park=none`（默认）：直接中止并释放资源。
-- `park=host`：将已完成前缀同步快照至 DDR5 后再释放显存。
-- `park=disk`：将已完成前缀同步落盘至 NVMe 并清理 DDR5 副本后再释放显存。
-
-等待中的 HTTP 客户端将优雅收到 HTTP `499`（流式 SSE 收到 `finish_reason: "cancelled"` 与 `[DONE]`）。
-
-```bash
-curl -sS -X DELETE "http://127.0.0.1:8000/v1/control/requests/12?park=host" | jq .
-```
+- `GET /v1/control/requests`：按 `(priority DESC, request_id ASC)` 列出所有 `running` 与 `queued` 请求。
+- `POST /v1/control/requests/{request_id}/priority`：在线修改 `int32` 优先级（实测 `~4.71 ms`）。
+- `DELETE /v1/control/requests/{request_id}[?park=host|disk|none]`：取消排队或运行中请求并立即归还显存页；非流式客户端收到精确 `499`，流式客户端收到 `finish_reason: "cancelled"` 与 `[DONE]`。
 
 ---
 
-## 显式会话挂起、预热与销毁原语
+## 显式会话挂起、预热、销毁与匿名共享前缀清理
 
-### `POST /v1/control/sessions/{session_id}/park`
+- `POST /v1/control/sessions/{session_id}/park`：`{"target": "host"|"disk", "preempt": false|true}`。运行中且 `preempt=false` 严格返回 **`409 Conflict`**；`preempt=true` 在当前边界平稳停流、快照 KV 与 `~50 MB` BF16 GDN 状态并立即归还显存。
+- `POST /v1/control/sessions/{session_id}/thaw`：`{"target": "host"|"vram"}`。`target="vram"` 时若显存或槽位不足直接返回 **`409 Conflict`**，绝不暗中驱逐任何具名会话。
+- `DELETE /v1/control/sessions/{session_id}[?tier=vram|host|disk|all&force=false]`：立即销毁会话并归还各层占用（仅删除未共享 NVMe 块，保留他人的 1,024-token 共享前缀块）。
 
-显式将会话 KV 与线性/GDN 状态迁出显存并**立即归还 VRAM KV 页**：
+### `POST /v1/control/prefix-cache/clear`
 
-- `target`: `"host"`（仅停留在 DDR5，不触发落盘）或 `"disk"`（写入 NVMe 并移除 DDR5 副本以释放内存）。
-- `preempt`（默认 `false`）：
-  - 会话正在运行且 `preempt=false` 时返回 **`409 Conflict`**（含 `active_request_id`）。
-  - `preempt=true` 时在当前 token/round 边界平稳中止生成、同步状态快照并立即归还显存。
+显式释放**未被任何活跃请求借用的匿名共享前缀页与缓存对象**，且**绝对不会驱逐任何活跃或具名 `session_id` 会话**。支持 `?tier=vram|host|disk|all` 或 JSON Body `{"tier": "all"}`（空体默认 `"all"`）。
 
 ```bash
-# 挂起闲置显存会话到 DDR5
-curl -sS -X POST http://127.0.0.1:8000/v1/control/sessions/agent-planner-42/park \
+curl -sS -X POST http://127.0.0.1:5095/v1/control/prefix-cache/clear \
   -H 'Content-Type: application/json' \
-  -d '{"target": "host"}'
-
-# 抢占运行中会话并落盘到 NVMe
-curl -sS -X POST http://127.0.0.1:8000/v1/control/sessions/batch-worker-3/park \
-  -H 'Content-Type: application/json' \
-  -d '{"target": "disk", "preempt": true}'
+  -d '{"tier": "all"}' | jq .
 ```
 
-### `POST /v1/control/sessions/{session_id}/thaw`
+**响应示例（`200 OK`）**：
 
-在下一轮请求到达前，主动将冷会话预热回更热的存储层：
-
-- `target: "host"`：将 `parked_disk` 会话从 NVMe 预加载回 DDR5。
-- `target: "vram"`：将 `parked_host` 或 `parked_disk` 会话装载到空闲 VRAM Lane（`retained_vram`）。若无空闲 Lane 或空闲 KV 页不足，直接返回 **`409 Conflict`**，绝不擅自驱逐其他会话。
-
-```bash
-curl -sS -X POST http://127.0.0.1:8000/v1/control/sessions/agent-planner-42/thaw \
-  -H 'Content-Type: application/json' \
-  -d '{"target": "vram"}'
-```
-
-### `DELETE /v1/control/sessions/{session_id}[?tier=vram|host|disk|all&force=false]`
-
-立即释放会话在指定层级占用的全部资源（默认 `tier=all`）。删除磁盘对象时仅擦除未被其他会话共享的独占 chunk 与边界文件。
-
-```bash
-curl -sS -X DELETE "http://127.0.0.1:8000/v1/control/sessions/agent-planner-42?tier=all" | jq .
+```json
+{
+  "ok": true,
+  "tier": "all",
+  "cleared_vram_pages": 64,
+  "cleared_vram_tokens": 4096,
+  "cleared_host_entries": 2,
+  "cleared_disk_entries": 2
+}
 ```
 
 ---
 
 ## 确定性批内 VIP QoS 隔离（`/v1/control/qos`）
 
-默认完全关闭（`vip_priority_threshold: null`），对未配置 QoS 的推理流 **零额外开销**。开启后，按调度器显式下发的阈值将高优先级请求（`priority >= vip_priority_threshold`）与普通后台请求在连续批内隔离，避免被满载大 batch 或后台长 Prefill 拖慢，同时保证低优先级永不饿死：
+默认完全关闭（`vip_priority_threshold: null`），零额外开销。开启后，只要存在处于 **decoding、prefilling、KV 等待或排队** 状态的 VIP 请求（`priority >= vip_priority_threshold`），`vip_active` 即为 `true`；多 VIP 严格按 `(priority DESC, arrival_seq ASC)` 排序调度。
 
 ### `GET /v1/control/qos`
 
-查询当前 QoS 策略及实时统计（`active_vip_lanes`、`active_background_lanes`、`vip_decode_rounds`、`background_strided_rounds`、`background_prefill_deferred_rounds`）。
+返回当前策略及实时统计：`vip_priority_threshold`、`isolate_vip_batch`、`background_decode_stride`、`background_prefill_chunk_cap`、`defer_background_prefill`、`active_vip_lanes`、`vip_prefill_lanes`、`queued_vip_requests`、`active_background_lanes`、`vip_decode_rounds`、`vip_only_rounds`、`background_only_rounds`、`background_strided_rounds`、`background_prefill_deferred_rounds`。
 
 ### `POST /v1/control/qos`
 
-支持增量部分更新或全量下发：
+支持增量部分更新：
 
 ```json
 {
   "vip_priority_threshold": 50,
+  "isolate_vip_batch": true,
   "background_decode_stride": 4,
-  "background_prefill_chunk_cap": 512,
-  "defer_background_prefill": false
+  "background_prefill_chunk_cap": 256,
+  "defer_background_prefill": true
 }
 ```
 
-- `vip_priority_threshold`（`int32 | null`，默认 `null`）：`priority >= threshold` 进入 VIP 快车道；设为 `null` 或 `enabled: false` 关闭隔离。
-- `background_decode_stride`（`uint32 >= 1`，默认 `1`）：当存在活跃 decode 的 VIP Lane 时，后台低优 Lane 每 `N` 轮 decode/mixed 步进 1 次（前 `N - 1` 轮为 VIP 独占小 batch 极速 decode，第 `N` 轮合批推进，零饿死）。
-- `background_prefill_chunk_cap`（`uint32 >= 1 | null`，默认 `null`）：存在活跃 decode 的 VIP Lane 时，限制后台低优请求的 prefill chunk 上限，避免长 Prefill 插入毛刺；VIP 请求自身不受此上限限制。
-- `defer_background_prefill`（`bool`，默认 `false`）：为 `true` 且存在活跃 decode 的 VIP Lane 时，暂停后台低优请求的 prefill 接入与步进。
+- `vip_priority_threshold`（`int32 | null`，默认 `null`）：`priority >= threshold` 进入 VIP 车道；设为 `null` 或 `enabled: false` 关闭。
+- `isolate_vip_batch`（`bool`，QoS 开启时默认 `true`）：当 VIP 与后台同时可运行时，`stride - 1` 轮运行**纯 VIP 独占 batch**（`vip_only_rounds`），第 `stride` 轮运行**纯后台 batch**（`background_only_rounds`），彻底消除后台批宽对 VIP 单步 CUDA 执行的拖慢并保证零饿死。
+- `background_decode_stride`（`uint32 >= 1`，默认 `1`）：`vip_active` 为 `true` 时后台解码/混合步进周期。
+- `background_prefill_chunk_cap`（`uint32 >= 64 | null`，默认 `null`）：与 64-token 页对齐（`< 64` 返回 `400 Bad Request`），限制后台单块 prefill 长度并在每块边界立即重检新到 VIP。
+- `defer_background_prefill`（`bool`，默认 `false`）：`true` 时只要 `vip_active` 为 `true` 即暂停接入后台 prefill。
 
 ```bash
-# 启用 VIP 隔离并验证后一键恢复默认关闭
-curl -sS -X POST http://127.0.0.1:8000/v1/control/qos \
+# 启用全生命周期 VIP 隔离并在压测后一键归零
+curl -sS -X POST http://127.0.0.1:5095/v1/control/qos \
   -H 'Content-Type: application/json' \
-  -d '{"vip_priority_threshold": 50, "background_decode_stride": 4, "background_prefill_chunk_cap": 512}' | jq .
+  -d '{"vip_priority_threshold": 50, "isolate_vip_batch": true, "background_decode_stride": 4, "background_prefill_chunk_cap": 256, "defer_background_prefill": true}' | jq .
 
-curl -sS -X POST http://127.0.0.1:8000/v1/control/qos \
+curl -sS -X POST http://127.0.0.1:5095/v1/control/qos \
   -H 'Content-Type: application/json' \
   -d '{"enabled": false, "background_decode_stride": null, "background_prefill_chunk_cap": null}' | jq .
 ```
