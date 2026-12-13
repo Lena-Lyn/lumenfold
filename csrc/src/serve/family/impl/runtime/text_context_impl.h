@@ -3526,10 +3526,36 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                                 const std::size_t row_bytes =
                                     static_cast<std::size_t>(qkv_b.ne[0]) *
                                     static_cast<std::size_t>(width) * sizeof(std::uint16_t);
-                                CUDA_CHECK(cudaMemcpy2DAsync(
+                                const cudaError_t copy_err = cudaMemcpy2DAsync(
                                     records.conv.data, static_cast<std::size_t>(records.conv.nb[2]),
                                     qkv_b.data, row_bytes, row_bytes,
-                                    static_cast<std::size_t>(batch), cudaMemcpyDeviceToDevice, s));
+                                    static_cast<std::size_t>(batch), cudaMemcpyDeviceToDevice, s);
+                                if (copy_err != cudaSuccess) {
+                                    cudaPointerAttributes dst_attr{}, dst_last_attr{}, src_attr{};
+                                    (void)cudaPointerGetAttributes(&dst_attr, records.conv.data);
+                                    const auto* last_dst =
+                                        static_cast<const unsigned char*>(records.conv.data) +
+                                        static_cast<std::size_t>(batch - 1) *
+                                            static_cast<std::size_t>(records.conv.nb[2]);
+                                    (void)cudaPointerGetAttributes(&dst_last_attr, last_dst);
+                                    (void)cudaPointerGetAttributes(&src_attr, qkv_b.data);
+                                    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                                    (void)cudaStreamIsCapturing(s, &cap_st);
+                                    std::fprintf(
+                                        stderr,
+                                        "mixed_gdn_conv_copy failed: err=%d (%s) gidx=%d batch=%d "
+                                        "width=%d ne0=%lld prefill_cols=%d decode_cols=%d total=%d "
+                                        "dst=%p dpitch=%zu src=%p spitch=%zu dst_type=%d "
+                                        "dst_last_type=%d src_type=%d capturing=%d\n",
+                                        static_cast<int>(copy_err), cudaGetErrorString(copy_err),
+                                        gidx, batch, width, static_cast<long long>(qkv_b.ne[0]),
+                                        prefill_cols, decode_columns, total, records.conv.data,
+                                        static_cast<std::size_t>(records.conv.nb[2]), qkv_b.data,
+                                        row_bytes, static_cast<int>(dst_attr.type),
+                                        static_cast<int>(dst_last_attr.type),
+                                        static_cast<int>(src_attr.type), static_cast<int>(cap_st));
+                                    CUDA_CHECK(copy_err);
+                                }
                             }
                             ops::detail::gdn_projected_conv_record_launch(qkv_b, *gdn.conv1d,
                                 state_.conv.at(static_cast<std::size_t>(gidx)), decode.valid_columns,

@@ -1,5 +1,6 @@
 #include "family/impl/runtime/target_support.h"
 #include "core/device_footprint.h"
+#include "core/device_memory_error.h"
 #include "core/memory_trace.h"
 #include "core/sleep.h"
 #include "ops/linear/marlin/marlin_plane.h"
@@ -364,6 +365,103 @@ make_workspace_prefix_pool(const SequencePlanImpl& plan, DeviceContext& device_i
     });
 }
 
+[[nodiscard]] std::size_t default_state_headroom_bytes() noexcept {
+    static const std::size_t bytes = [] {
+        const char* raw = std::getenv("LUMENFOLD_STATE_HEADROOM_MIB");
+        const long mib  = raw != nullptr && *raw != '\0' ? std::strtol(raw, nullptr, 10) : 256;
+        return static_cast<std::size_t>(mib > 0 ? mib : 0) << 20;
+    }();
+    return bytes;
+}
+
+[[nodiscard]] std::size_t
+aligned_prefix_ranges_bytes(const std::vector<ElasticPrefixRange>& ranges,
+                            std::size_t granule_bytes) noexcept {
+    if (ranges.empty() || granule_bytes == 0) { return 0; }
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    spans.reserve(ranges.size());
+    for (const ElasticPrefixRange& r : ranges) {
+        if (r.byte_len == 0) { continue; }
+        const std::size_t begin_g = r.byte_offset / granule_bytes;
+        const std::size_t end_g =
+            (r.byte_offset + r.byte_len + granule_bytes - 1U) / granule_bytes;
+        spans.emplace_back(begin_g, end_g);
+    }
+    if (spans.empty()) { return 0; }
+    std::sort(spans.begin(), spans.end());
+    std::size_t granules = 0;
+    std::size_t cur_begin = spans.front().first;
+    std::size_t cur_end   = spans.front().second;
+    for (std::size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].first <= cur_end) {
+            cur_end = std::max(cur_end, spans[i].second);
+        } else {
+            granules += (cur_end - cur_begin);
+            cur_begin = spans[i].first;
+            cur_end   = spans[i].second;
+        }
+    }
+    granules += (cur_end - cur_begin);
+    return granules * granule_bytes;
+}
+
+void reclaim_kv_reserves_for(family::DecoderState& decoder) noexcept {
+    const auto reclaim_pool = [](family::PagedKVCache* cache) noexcept {
+        if (cache == nullptr) { return; }
+        if (ElasticKvRegion* r = cache->pool().elastic_region(); r != nullptr) {
+            r->release_reserve();
+            r->flush_reserve_release();
+            try { r->wait_idle(); } catch (...) {}
+        }
+        if (ElasticKvRegion* wr = cache->pool().window_elastic_region(); wr != nullptr) {
+            wr->release_reserve();
+            wr->flush_reserve_release();
+            try { wr->wait_idle(); } catch (...) {}
+        }
+    };
+    reclaim_pool(&decoder.text_kv);
+    reclaim_pool(decoder.mtp_cache());
+}
+
+void trim_default_cuda_mem_pool(int device_id) noexcept {
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, device_id) == cudaSuccess && pool != nullptr) {
+        cudaMemPoolTrimTo(pool, 0);
+    }
+}
+
+bool evict_wide_decode_graphs_family(DecodeGraphFamily& fam, std::uint32_t max_keep_batch,
+                                     DeviceContext& device, bool& synced) noexcept {
+    bool evicted = false;
+    for (DecodeGraphTopology& t : fam.topologies) {
+        if (!t.executable.ready() || t.batch_size <= max_keep_batch) { continue; }
+        if (!synced) {
+            try { device.synchronize(); } catch (...) {}
+            synced = true;
+        }
+        schedule::invalidate_dflash_graphs_for_base_exec(&t.executable);
+        schedule::invalidate_ordinary_graphs_for_base_exec(&t.executable);
+        t.executable = DecodeGraphExecutable{};
+        t.installed_profile.reset();
+        t.last_use = 0;
+        evicted    = true;
+    }
+    for (DecodeGraphProfile& p : fam.profiles) {
+        if (p.batch_size > max_keep_batch && p.definition.ready()) {
+            p.definition.reset();
+            evicted = true;
+        }
+    }
+    return evicted;
+}
+
+bool evict_wide_decode_graphs_flavors(DecodeGraphFlavors& f, std::uint32_t max_keep_batch,
+                                      DeviceContext& device, bool& synced) noexcept {
+    bool evicted = evict_wide_decode_graphs_family(f.rounds, max_keep_batch, device, synced);
+    evicted |= evict_wide_decode_graphs_family(f.base_rounds, max_keep_batch, device, synced);
+    return evicted;
+}
+
 } // namespace
 
 std::size_t ProgramImplCore::device_raw_free_bytes() const noexcept {
@@ -377,7 +475,8 @@ std::size_t ProgramImplCore::device_raw_free_bytes() const noexcept {
 }
 
 void ProgramImplCore::evict_cold_decode_graphs(const DecodeGraphTopology* preserve,
-                                               std::size_t target_avail_bytes) noexcept {
+                                               std::size_t target_avail_bytes,
+                                               std::uint64_t min_idle_rounds) noexcept {
     bool synced = false;
     while (device_raw_free_bytes() < target_avail_bytes) {
         DecodeGraphTopology* victim = nullptr;
@@ -386,7 +485,11 @@ void ProgramImplCore::evict_cold_decode_graphs(const DecodeGraphTopology* preser
                 for (DecodeGraphTopology& t : fam.topologies) {
                     if (&t == preserve || !t.executable.ready()) { continue; }
                     if (only_wide && t.batch_size <= 2) { continue; }
-                    if (cold_only && t.last_use + 4 >= graph_topology_use_seq_) { continue; }
+                    if (cold_only &&
+                        t.last_use + std::max<std::uint64_t>(4ULL, min_idle_rounds) >=
+                            graph_topology_use_seq_) {
+                        continue;
+                    }
                     if (victim == nullptr || t.last_use < victim->last_use) { victim = &t; }
                 }
             };
@@ -400,8 +503,8 @@ void ProgramImplCore::evict_cold_decode_graphs(const DecodeGraphTopology* preser
             scan_flavors(mtp_narrow_graphs);
             for (DecodeGraphFlavors& df : dflash_graphs) { scan_flavors(df); }
         };
-        find_victim(/*only_wide=*/true, /*cold_only=*/false);
-        if (victim == nullptr) {
+        find_victim(/*only_wide=*/true, /*cold_only=*/min_idle_rounds > 0);
+        if (victim == nullptr && min_idle_rounds == 0) {
             const bool protect_warm =
                 preserve == nullptr && device_raw_free_bytes() >= (64ULL << 20);
             find_victim(/*only_wide=*/false, /*cold_only=*/protect_warm);
@@ -422,9 +525,11 @@ void ProgramImplCore::evict_cold_decode_graphs(const DecodeGraphTopology* preser
 void ProgramImplCore::reclaim_graph_memory_under_pressure() noexcept {
     try { device.synchronize(); } catch (...) {}
     if (prefill_graphs) { prefill_graphs->evict_under_pressure(); }
-    constexpr std::size_t kPressureTargetHeadroomBytes = 256ULL << 20;
-    schedule::evict_dflash_graphs_under_pressure(device.device, kPressureTargetHeadroomBytes);
-    evict_cold_decode_graphs(nullptr, kPressureTargetHeadroomBytes);
+    reclaim_kv_reserves_for(*decoder);
+    const std::size_t target_headroom = required_admission_headroom_bytes(
+        std::max<std::uint32_t>(1U, count_held_slot_lanes()), /*include_round_buffers=*/false);
+    schedule::evict_dflash_graphs_under_pressure(device.device, target_headroom);
+    evict_cold_decode_graphs(nullptr, target_headroom);
     if (in_flight_.rows == 0 && !mixed_in_flight_.valid) {
         release_transient_elastic_pools_if_idle();
         if (gdn_replay_pool_ && gdn_replay_pool_->mapped_bytes() > 0) {
@@ -438,6 +543,21 @@ void ProgramImplCore::reclaim_graph_memory_under_pressure() noexcept {
         }
         try { flush_lane_slot_releases(); } catch (...) {}
     }
+    trim_default_cuda_mem_pool(device.device);
+}
+
+void ProgramImplCore::reclaim_light_headroom_for_admission() noexcept {
+    reclaim_kv_reserves_for(*decoder);
+    try { flush_lane_slot_releases(); } catch (...) {}
+    const std::uint32_t target_rows =
+        std::min<std::uint32_t>(count_held_slot_lanes() + 1U, batch_capacity);
+    const std::size_t target_headroom =
+        required_admission_headroom_bytes(target_rows, /*include_round_buffers=*/true);
+    if (device_raw_free_bytes() < target_headroom) {
+        // Evict only truly stale wide graphs (>= 32 rounds idle) without thrashing active decode graphs.
+        evict_cold_decode_graphs(nullptr, target_headroom, /*min_idle_rounds=*/32ULL);
+    }
+    trim_default_cuda_mem_pool(device.device);
 }
 
 DecodeGraphExecutable* ProgramImplCore::install_decode_graph(DecodeGraphFamily& family,
@@ -612,7 +732,82 @@ bool ProgramImplCore::has_slot_resources(std::uint32_t lane) const noexcept {
             (lane < slot_prefix_lane_held_.size() && slot_prefix_lane_held_[lane] != 0));
 }
 
+std::uint32_t ProgramImplCore::count_held_slot_lanes() const noexcept {
+    std::uint32_t count = 0;
+    for (std::uint32_t l = 0; l < max_concurrency; ++l) {
+        if (has_slot_resources(l)) { ++count; }
+    }
+    return count;
+}
+
+std::size_t ProgramImplCore::unmapped_replay_bytes_for(std::uint32_t target_rows) const noexcept {
+    if (!gdn_replay_pool_ || target_rows == 0) { return 0; }
+    const std::uint32_t cap = std::min<std::uint32_t>(target_rows, gdn_replay_pool_->slot_count());
+    std::size_t unmapped    = 0;
+    for (std::uint32_t r = 0; r < cap; ++r) {
+        if (!gdn_replay_pool_->has_slot(r)) { unmapped += gdn_replay_pool_->slot_bytes(); }
+    }
+    return unmapped;
+}
+
+std::size_t
+ProgramImplCore::unmapped_round_prefix_bytes_for(std::uint32_t target_rows) const noexcept {
+    if (!round_prefix_pool_ || target_rows == 0 || batch_capacity == 0) { return 0; }
+    const std::uint32_t clamped = std::min<std::uint32_t>(target_rows, batch_capacity);
+    const std::uint32_t spec_w =
+        speculative_backend == SpeculativeBackend::DFlash
+            ? (active_dflash_window > 0 ? active_dflash_window + 1U : draft_window + 1U)
+            : (draft_window + 1U);
+    const std::vector<ElasticPrefixRange> ranges = round_prefix_ranges_for(
+        io.ordinary ? clamped : 0U, io.mtp_decode ? clamped : 0U, io.dflash_decode ? clamped : 0U,
+        spec_w, speculative_token_bitmask_in_prefix_ ? clamped : 0U, spec_w);
+    const std::size_t needed = aligned_prefix_ranges_bytes(ranges, round_prefix_pool_->granule_bytes());
+    const std::size_t mapped = round_prefix_pool_->mapped_bytes();
+    return needed > mapped ? (needed - mapped) : 0ULL;
+}
+
+std::size_t ProgramImplCore::required_admission_headroom_bytes(
+    std::uint32_t target_rows, bool include_round_buffers) const noexcept {
+    const std::size_t work_cap = workspace_storage.capacity();
+    const std::size_t mapped_work =
+        workspace_prefix_pool_
+            ? std::max(workspace_mapped_high_water_, workspace_prefix_pool_->mapped_bytes())
+            : work_cap;
+    const std::size_t unmapped_work = work_cap > mapped_work ? (work_cap - mapped_work) : 0ULL;
+    const std::size_t replay_need =
+        include_round_buffers ? unmapped_replay_bytes_for(target_rows) : 0ULL;
+    const std::size_t round_need =
+        include_round_buffers ? unmapped_round_prefix_bytes_for(target_rows) : 0ULL;
+    const std::size_t fence = std::max(slot_headroom_bytes_, default_state_headroom_bytes());
+    const std::size_t cushion = 192ULL << 20;
+    return fence + unmapped_work + replay_need + round_need + cushion;
+}
+
 bool ProgramImplCore::can_acquire_slot_resources(std::uint32_t lane) const noexcept {
+    if (!has_slot_resources(lane) &&
+        (workspace_prefix_pool_ || gdn_replay_pool_ || round_prefix_pool_)) {
+        const std::uint32_t held_slots  = count_held_slot_lanes();
+        const std::uint32_t target_rows = std::min<std::uint32_t>(held_slots + 1U, batch_capacity);
+        const std::size_t required =
+            required_admission_headroom_bytes(target_rows, /*include_round_buffers=*/true);
+        const auto current_free = [&]() noexcept {
+            std::size_t free_bytes  = 0;
+            std::size_t total_bytes = 0;
+            if (!budgeted_mem_get_info(free_bytes, total_bytes)) { return std::size_t{0}; }
+            return free_bytes;
+        };
+        if (current_free() < required) {
+            if (held_slots == 0 || last_admission_reclaim_epoch_ != elastic_release_epoch_) {
+                last_admission_reclaim_epoch_ = elastic_release_epoch_;
+                if (held_slots == 0) {
+                    const_cast<ProgramImplCore*>(this)->reclaim_graph_memory_under_pressure();
+                } else {
+                    const_cast<ProgramImplCore*>(this)->reclaim_light_headroom_for_admission();
+                }
+            }
+            if (current_free() < required) { return false; }
+        }
+    }
     const std::uint32_t state_slot = LinearStateSlots::current_state_slot(lane, max_concurrency);
     if (!decoder->can_acquire_lane_state(state_slot)) { return false; }
     if (gdn_pending_pool_ && !gdn_pending_pool_->can_acquire(lane)) { return false; }
@@ -677,6 +872,18 @@ bool ProgramImplCore::try_acquire_slot_resources(std::uint32_t slot) {
             ? (slot < slot_prefix_lane_held_.size() && slot_prefix_lane_held_[slot] != 0)
             : true;
     if (dec_was && pending_was && dflash_was && sampling_was && prefix_was) { return true; }
+    if (slot < max_concurrency &&
+        (workspace_prefix_pool_ || gdn_replay_pool_ || round_prefix_pool_)) {
+        const std::uint32_t held_slots  = count_held_slot_lanes();
+        const std::uint32_t target_rows = std::min<std::uint32_t>(held_slots + 1U, batch_capacity);
+        const std::size_t required =
+            required_admission_headroom_bytes(target_rows, /*include_round_buffers=*/true);
+        std::size_t free_bytes  = 0;
+        std::size_t total_bytes = 0;
+        if (!budgeted_mem_get_info(free_bytes, total_bytes) || free_bytes < required) {
+            return false;
+        }
+    }
     const auto rollback = [&]() noexcept {
         if (slot < max_concurrency) {
             if (!prefix_was) { release_slot_prefix_lane(slot); }
@@ -748,6 +955,7 @@ void ProgramImplCore::release_lane_slot_resources(std::uint32_t slot) noexcept {
         if (sampling_pool_) { sampling_pool_->release(slot); }
         release_slot_prefix_lane(slot);
     }
+    ++elastic_release_epoch_;
 }
 
 void ProgramImplCore::flush_lane_slot_releases() {
@@ -889,12 +1097,29 @@ void ProgramImplCore::release_transient_elastic_pools_if_idle() noexcept {
         if (schedule::dflash_commit_mapped_bytes(&*dflash) > 0) { released_any = true; }
         schedule::release_dflash_commit_elastic_pool(&*dflash);
     }
+    if (decoder->text_kv.pool().occupancy().pages_in_use == 0) {
+        reclaim_kv_reserves_for(*decoder);
+        bool synced = false;
+        const std::uint32_t max_keep = std::max<std::uint32_t>(1U, eager_decode_graph_batch_limit_);
+        bool evicted_graphs =
+            evict_wide_decode_graphs_flavors(ordinary_graphs, max_keep, device, synced);
+        evicted_graphs |=
+            evict_wide_decode_graphs_flavors(ordinary_chained_graphs, max_keep, device, synced);
+        evicted_graphs |= evict_wide_decode_graphs_flavors(mtp_graphs, max_keep, device, synced);
+        evicted_graphs |=
+            evict_wide_decode_graphs_flavors(mtp_narrow_graphs, max_keep, device, synced);
+        for (DecodeGraphFlavors& df : dflash_graphs) {
+            evicted_graphs |= evict_wide_decode_graphs_flavors(df, max_keep, device, synced);
+        }
+        if (prefill_graphs && prefill_graphs->evict_under_pressure() != 0) {
+            evicted_graphs = true;
+        }
+        if (evicted_graphs) { released_any = true; }
+    }
     if (released_any) {
         try { flush_lane_slot_releases(); } catch (...) {}
-        cudaMemPool_t pool = nullptr;
-        if (cudaDeviceGetDefaultMemPool(&pool, device.device) == cudaSuccess && pool != nullptr) {
-            cudaMemPoolTrimTo(pool, 0);
-        }
+        trim_default_cuda_mem_pool(device.device);
+        ++elastic_release_epoch_;
     }
 }
 
@@ -915,7 +1140,7 @@ bool ProgramImplCore::acquire_lane_state_with_reclaim(std::uint32_t slot) {
 void ProgramImplCore::ensure_lane_state(std::uint32_t lane) {
     if (!acquire_lane_state_with_reclaim(
             LinearStateSlots::current_state_slot(lane, max_concurrency))) {
-        throw std::bad_alloc();
+        throw DeviceOutOfMemory("lane state elastic pool out of device memory");
     }
 }
 
@@ -1111,11 +1336,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
                 raw != nullptr && *raw != '\0' ? std::strtol(raw, nullptr, 10) : default_mib;
             return static_cast<std::size_t>(mib > 0 ? mib : 0) << 20;
         }(),
-        .state_headroom_bytes = [] {
-            const char* raw = std::getenv("LUMENFOLD_STATE_HEADROOM_MIB");
-            const long mib  = raw != nullptr && *raw != '\0' ? std::strtol(raw, nullptr, 10) : 256;
-            return static_cast<std::size_t>(mib > 0 ? mib : 0) << 20;
-        }(),
+        .state_headroom_bytes = default_state_headroom_bytes(),
         .engine_scope = this,
     };
     decoder = std::make_unique<family::DecoderState>(backing, plan.persistent.decoder, &elastic_kv);
@@ -1131,6 +1352,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     const std::size_t slot_headroom_bytes =
         elastic_kv.state_headroom_bytes != 0 ? elastic_kv.state_headroom_bytes
                                              : elastic_kv.headroom_bytes;
+    slot_headroom_bytes_ = slot_headroom_bytes;
     if (plan.persistent.replay_records) {
         const auto& rl = *plan.persistent.replay_records;
         DeviceSpan row_backing = backing;
@@ -2956,6 +3178,7 @@ void ProgramImplCore::release_ended_sequence(SequenceState& sequence) noexcept {
     decoder->release_checkpoint(sequence.lane);
     release_lane_slot_resources(
         LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
+    ++elastic_release_epoch_;
     release_prefill_scratch_if_idle();
     sequence.rewrite_checkpoint = {};
     // The task is over. Drop its tokens. The lane keeps the capacity it reserved
@@ -3018,6 +3241,7 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
     decoder->release_checkpoint(sequence.lane);
     release_lane_slot_resources(
         LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
+    ++elastic_release_epoch_;
     release_prefill_scratch_if_idle();
     sequence.kv.reset();
     request.lifecycle           = Lifecycle::Empty;
@@ -4336,7 +4560,7 @@ void ProgramImplCore::ensure_workspace_bytes(std::size_t bytes) {
             reclaim_graph_memory_under_pressure();
             try { flush_lane_slot_releases(); } catch (...) {}
             if (!workspace_prefix_pool_->try_ensure_range(0, clamped)) {
-                throw std::bad_alloc();
+                throw DeviceOutOfMemory("workspace prefix pool out of device memory");
             }
         }
     }
@@ -4713,7 +4937,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                                     1, static_cast<std::int32_t>(result.processed_tokens) - 1, 1));
         } else {
             if (!ensure_round_prefix_ranges(1U, 0, 0, 0, 0, 0)) {
-                throw std::bad_alloc();
+                throw DeviceOutOfMemory("round prefix pool out of device memory during prefill");
             }
             mark_workspace_usage(workspace_plan.ordinary_round_b1);
             if (!sequence.tail_hidden_valid) {
@@ -5000,7 +5224,7 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
             chain_one};
 
         if (!ensure_round_prefix_ranges(static_cast<std::uint32_t>(lanes.size()), 0, 0, 0, 0, 0)) {
-            throw std::bad_alloc();
+            throw DeviceOutOfMemory("round prefix pool out of device memory during ordinary round");
         }
         mark_workspace_usage(lanes.size() <= 1 ? workspace_plan.ordinary_round_b1
                                                : workspace_plan.ordinary_round);
@@ -5663,7 +5887,7 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
         const bool final_candidate = staged.cursor + nominal == staged.prompt_tokens;
         mark_workspace_usage(workspace_plan.text_prefill);
         if (!ensure_round_prefix_ranges(static_cast<std::uint32_t>(lanes.size()), 0, 0, 0, 0, 0)) {
-            throw std::bad_alloc();
+            throw DeviceOutOfMemory("round prefix pool out of device memory during mixed round");
         }
         mark_workspace_usage(workspace_plan.ordinary_round);
         if (head) {
@@ -5721,7 +5945,7 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
             const std::uint32_t mtp_rows_need =
                 (head && stage_holds_head()) ? static_cast<std::uint32_t>(rows) : 0U;
             if (!ensure_round_prefix_ranges(ord_rows, mtp_rows_need, 0, 0, 0, 0)) {
-                throw std::bad_alloc();
+                throw DeviceOutOfMemory("round prefix pool out of device memory for mixed decode");
             }
         }
 
@@ -6325,7 +6549,7 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
         if (!ensure_replay_rows(rows_u32) ||
             !ensure_round_prefix_ranges(0, rows_u32, 0, 0, narrow ? 0U : rows_u32,
                                         narrow ? 0U : width)) {
-            throw std::bad_alloc();
+            throw DeviceOutOfMemory("replay/round prefix pool out of device memory during MTP round");
         }
         DecodeGraphExecutable* executable = nullptr;
         DecodeGraphProfile* profile_ptr   = nullptr;
@@ -6863,7 +7087,8 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         const std::uint32_t rows_u32 = static_cast<std::uint32_t>(lanes.size());
         if (!ensure_replay_rows(rows_u32) ||
             !ensure_round_prefix_ranges(0, 0, rows_u32, width, rows_u32, width)) {
-            throw std::bad_alloc();
+            throw DeviceOutOfMemory(
+                "replay/round prefix pool out of device memory during DFlash round");
         }
         DecodeGraphExecutable* executable   = nullptr;
         DecodeGraphFamily* dflash_family    = nullptr;
@@ -7013,7 +7238,8 @@ std::span<const std::byte> ProgramImplCore::prepare_pipeline_drafts(std::span<co
     const std::uint32_t rows_u32 = static_cast<std::uint32_t>(lanes.size());
     if (!ensure_replay_rows(rows_u32) ||
         !ensure_round_prefix_ranges(0, 0, rows_u32, width, rows_u32, width)) {
-        throw std::bad_alloc();
+        throw DeviceOutOfMemory(
+            "replay/round prefix pool out of device memory during DSpark proposal");
     }
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];

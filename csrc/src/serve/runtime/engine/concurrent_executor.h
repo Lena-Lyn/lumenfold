@@ -2519,7 +2519,12 @@ private:
             qos_cfg.is_vip(request->priority.load(std::memory_order_acquire)) ? 0U : qos_prefill_cap;
         const PrefillStepResult step = [&] {
             control::ScopedQosPrefillCap cap_guard(effective_cap);
-            return instance_.program->advance_prefill_lane(lane);
+            try {
+                return instance_.program->advance_prefill_lane(lane);
+            } catch (const std::bad_alloc& error) {
+                throw DeviceOutOfMemory(
+                    std::string("device allocation failed during prefill step: ") + error.what());
+            }
         }();
         const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
         resolve_prefill_step(request, step, cancel_at_boundary);
@@ -2963,12 +2968,46 @@ private:
             }
             return false;
         };
+        // All blank free slots (!has_retained_lane && !has_slot_resources) produce identical
+        // plans and admission results; among them only the cheapest (oldest released) can win.
+        std::optional<std::uint32_t> canonical_blank_lane;
+        const auto is_blank_free_lane = [&](std::uint32_t lane) {
+            if (instance_.program->has_retained_lane(lane)) { return false; }
+            if constexpr (requires(const typename Package::Program& p, std::uint32_t l) {
+                              p.has_slot_resources(l);
+                          }) {
+                if (instance_.program->has_slot_resources(lane)) { return false; }
+            }
+            return true;
+        };
+        const auto can_acquire_slot = [&](std::uint32_t lane) {
+            if constexpr (requires(const typename Package::Program& p, std::uint32_t l) {
+                              p.can_acquire_slot_resources(l);
+                          }) {
+                return instance_.program->can_acquire_slot_resources(lane);
+            } else {
+                (void)lane;
+                return true;
+            }
+        };
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane] != nullptr || lane_held_by_other_named_session(lane)) { continue; }
+            if (is_blank_free_lane(lane) &&
+                (!canonical_blank_lane ||
+                 lane_released_at_[lane] < lane_released_at_[*canonical_blank_lane])) {
+                canonical_blank_lane = lane;
+            }
+        }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             // A running lane keeps its pages. A frozen lane keeps this slot: its
             // file snapshot is restored onto it, not onto some other lane. A named
             // persistent session in retained_vram keeps its lane unless this request
             // continues that same session_id.
             if (slots_[lane] != nullptr || lane_held_by_other_named_session(lane)) { continue; }
+            if (is_blank_free_lane(lane) && (!canonical_blank_lane || lane != *canonical_blank_lane)) {
+                continue;
+            }
+            if (!can_acquire_slot(lane)) { continue; }
             ensure_lane_plan(request, lane);
             const Plan& plan          = *request->lane_plans[lane];
             if (!instance_.request_memory.can_activate_lane(lane, plan.summary().transient_bytes,
@@ -2983,6 +3022,18 @@ private:
 
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] != nullptr || lane_held_by_other_named_session(lane)) { continue; }
+            if (is_blank_free_lane(lane) && (!canonical_blank_lane || lane != *canonical_blank_lane)) {
+                continue;
+            }
+            if constexpr (requires(const typename Package::Program& p, std::uint32_t l) {
+                              p.can_acquire_lane_state_after_retained_eviction(l);
+                          }) {
+                if (!instance_.program->can_acquire_lane_state_after_retained_eviction(lane)) {
+                    continue;
+                }
+            } else {
+                if (!can_acquire_slot(lane)) { continue; }
+            }
             ensure_lane_plan(request, lane);
             const Plan& plan          = *request->lane_plans[lane];
             if (!instance_.request_memory.can_activate_lane(lane, plan.summary().transient_bytes,
@@ -3489,6 +3540,48 @@ private:
                 qos_dec.vip_active && qos_dec.defer_background_prefill;
             bool skipped_for_qos = false;
 
+            // When every free slot is blank and even slot/VRAM headroom is exhausted (with no
+            // evictable retained lane), no pending non-frozen waiter can be admitted on this pass.
+            bool any_nonblank_free_slot = false;
+            std::optional<std::uint32_t> probe_blank_lane;
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                if (slots_[lane] != nullptr) { continue; }
+                bool slot_held = instance_.program->has_retained_lane(lane);
+                if (!slot_held) {
+                    if constexpr (requires(const typename Package::Program& p, std::uint32_t l) {
+                                      p.has_slot_resources(l);
+                                  }) {
+                        slot_held = instance_.program->has_slot_resources(lane);
+                    }
+                }
+                if (slot_held) {
+                    any_nonblank_free_slot = true;
+                    break;
+                }
+                if (!probe_blank_lane) { probe_blank_lane = lane; }
+            }
+            bool slot_headroom_exhausted = !any_nonblank_free_slot && !probe_blank_lane;
+            if (!any_nonblank_free_slot && probe_blank_lane) {
+                bool can_blank_now = true;
+                if constexpr (requires(const typename Package::Program& p, std::uint32_t l) {
+                                  p.can_acquire_slot_resources(l);
+                              }) {
+                    can_blank_now =
+                        instance_.program->can_acquire_slot_resources(*probe_blank_lane);
+                }
+                bool can_blank_evict = can_blank_now;
+                if (!can_blank_now) {
+                    if constexpr (requires(const typename Package::Program& p, std::uint32_t l) {
+                                      p.can_acquire_lane_state_after_retained_eviction(l);
+                                  }) {
+                        can_blank_evict =
+                            instance_.program->can_acquire_lane_state_after_retained_eviction(
+                                *probe_blank_lane);
+                    }
+                }
+                slot_headroom_exhausted = !can_blank_evict;
+            }
+
             std::vector<std::uint64_t> arrival;
             std::vector<std::uint8_t> fits;
             std::vector<std::uint8_t> coalescing(waiters.size(), 0);
@@ -3511,6 +3604,25 @@ private:
                         probe = WaiterProbe::Miss;
                     } else {
                         probe = frozen_snapshot_fits(waiter.lane) ? WaiterProbe::Hit : WaiterProbe::Miss;
+                    }
+                } else if (slot_headroom_exhausted) {
+                    // Preserve base_plan validation for oversized/invalid queued requests once.
+                    if (!waiter.request->base_plan) {
+                        try {
+                            ensure_base_plan(waiter.request);
+                            if (!admission_resources_fit(waiter.request->base_plan->summary().reservation,
+                                                         admission_capacity_)) {
+                                (void)remove_pending_error(
+                                    waiter.request,
+                                    std::make_exception_ptr(RequestError(
+                                        RequestErrorKind::ContextLengthExceeded,
+                                        "request reservation exceeds Engine shared KV capacity")));
+                                probe = WaiterProbe::Restart;
+                            }
+                        } catch (...) {
+                            (void)remove_pending_error(waiter.request, std::current_exception());
+                            probe = WaiterProbe::Restart;
+                        }
                     }
                 } else {
                     probe = probe_pending_waiter(waiter);
@@ -3985,8 +4097,14 @@ private:
             (qos_dec.vip_only_round || qos_dec.background_only_round || qos_dec.isolated_vip_round)
                 ? static_cast<std::uint32_t>(lanes.size())
                 : static_cast<std::uint32_t>(ready));
-        const BatchedGeneratedRound round =
-            instance_.program->decode_batch(lanes, membership.budget_span());
+        const BatchedGeneratedRound round = [&] {
+            try {
+                return instance_.program->decode_batch(lanes, membership.budget_span());
+            } catch (const std::bad_alloc& error) {
+                throw DeviceOutOfMemory(
+                    std::string("device allocation failed during decode round: ") + error.what());
+            }
+        }();
         // Commit round/QoS telemetry before complete_success wakes HTTP clients (anonymous slot
         // VMM unmap runs inside process_decode_round -> remove_completed_slot).
         ++cumulative_stats_.decode_rounds;
@@ -4073,9 +4191,14 @@ private:
         const std::uint32_t effective_cap = front_vip ? 0U : qos_prefill_cap;
         const MixedRoundResult mixed = [&] {
             control::ScopedQosPrefillCap cap_guard(effective_cap);
-            return instance_.program->advance_prefill_mixed(
-                std::span<const std::uint32_t>(staged.data(), staged_count), lanes,
-                membership.budget_span());
+            try {
+                return instance_.program->advance_prefill_mixed(
+                    std::span<const std::uint32_t>(staged.data(), staged_count), lanes,
+                    membership.budget_span());
+            } catch (const std::bad_alloc& error) {
+                throw DeviceOutOfMemory(
+                    std::string("device allocation failed during mixed round: ") + error.what());
+            }
         }();
         // What each decode lane got out of the round, for the decode share: a verify round
         // licenses several tokens per lane, an ordinary one exactly one.

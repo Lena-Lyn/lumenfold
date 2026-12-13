@@ -228,6 +228,22 @@ bool Program<Variant>::has_retained_lane(std::uint32_t lane) const noexcept {
 }
 
 template <>
+bool Program<Variant>::has_slot_resources(std::uint32_t lane) const noexcept {
+    return impl_->has_slot_resources(lane);
+}
+
+template <>
+bool Program<Variant>::can_acquire_slot_resources(std::uint32_t lane) const noexcept {
+    return impl_->can_acquire_slot_resources(lane);
+}
+
+template <>
+bool Program<Variant>::can_acquire_lane_state_after_retained_eviction(
+    std::uint32_t lane) const noexcept {
+    return impl_->can_acquire_lane_state_after_retained_eviction(lane);
+}
+
+template <>
 std::span<const TokenId> Program<Variant>::retained_prefix_tokens(std::uint32_t lane) const noexcept {
     return impl_->retained_prefix_tokens(lane);
 }

@@ -619,6 +619,9 @@ public:
     /// Brings the device's deferred fold counts up to date before a round can read them.
     void flush_deferred_fold_counts();
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool has_slot_resources(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool can_acquire_slot_resources(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool can_acquire_lane_state_after_retained_eviction(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool has_evictable_retained_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool is_protected_named_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::string lane_session_id(std::uint32_t lane) const;
@@ -904,6 +907,9 @@ public:
     bool speculative_token_bitmask_in_prefix_ = false;
     std::uint32_t last_replay_rows_           = 0;
     std::vector<ElasticPrefixRange> last_round_prefix_ranges_;
+    std::size_t slot_headroom_bytes_          = 0;
+    mutable std::uint64_t elastic_release_epoch_        = 0;
+    mutable std::uint64_t last_admission_reclaim_epoch_ = std::numeric_limits<std::uint64_t>::max();
     std::optional<GdnReplayRecords> replay_records;
     /// Each lane's deferred GDN fold (replay_records->defers_fold()): the transitions its last
     /// round accepted and its next verify applies, as the device's pending_columns holds them
@@ -1173,8 +1179,15 @@ float* host_token_logprob = nullptr;
 private:
     [[nodiscard]] std::size_t device_raw_free_bytes() const noexcept;
     void evict_cold_decode_graphs(const DecodeGraphTopology* preserve,
-                                  std::size_t target_avail_bytes) noexcept;
+                                  std::size_t target_avail_bytes,
+                                  std::uint64_t min_idle_rounds = 0) noexcept;
     void reclaim_graph_memory_under_pressure() noexcept;
+    void reclaim_light_headroom_for_admission() noexcept;
+    [[nodiscard]] std::uint32_t count_held_slot_lanes() const noexcept;
+    [[nodiscard]] std::size_t unmapped_replay_bytes_for(std::uint32_t target_rows) const noexcept;
+    [[nodiscard]] std::size_t unmapped_round_prefix_bytes_for(std::uint32_t target_rows) const noexcept;
+    [[nodiscard]] std::size_t required_admission_headroom_bytes(
+        std::uint32_t target_rows, bool include_round_buffers = true) const noexcept;
     [[nodiscard]] bool lazy_batch_warmed(const DecodeGraphFamily& family,
                                          std::uint32_t batch_size) const noexcept;
     void mark_lazy_batch_warmed(const DecodeGraphFamily& family, std::uint32_t batch_size);
@@ -1187,8 +1200,6 @@ private:
                                                               DecodeGraphProfile& profile,
                                                               const char* label);
     [[nodiscard]] bool has_any_elastic_slot_pool() const noexcept;
-    [[nodiscard]] bool has_slot_resources(std::uint32_t lane) const noexcept;
-    [[nodiscard]] bool can_acquire_slot_resources(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool try_acquire_slot_resources(std::uint32_t slot);
     [[nodiscard]] bool try_acquire_slot_prefix_lane(std::uint32_t lane);
     void release_slot_prefix_lane(std::uint32_t lane) noexcept;
@@ -1206,7 +1217,6 @@ private:
         std::uint32_t spec_bitmask_width, bool shrink_excess = false);
     [[nodiscard]] bool ensure_replay_rows(std::uint32_t rows, bool shrink_excess = false);
     void release_transient_elastic_pools_if_idle() noexcept;
-    [[nodiscard]] bool can_acquire_lane_state_after_retained_eviction(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool evict_oldest_retained_lane() noexcept;
     void release_prefill_scratch_if_idle() noexcept;
     void clear_lane(SequenceState& sequence, RequestControl& request) noexcept;

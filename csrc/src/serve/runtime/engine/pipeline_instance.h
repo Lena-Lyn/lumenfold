@@ -348,6 +348,27 @@ public:
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept {
         return stages_.front()->program->has_retained_lane(lane);
     }
+    [[nodiscard]] bool has_slot_resources(std::uint32_t lane) const noexcept {
+        for (const auto* stage : stages_) {
+            if (stage->program->has_slot_resources(lane)) { return true; }
+        }
+        return false;
+    }
+    [[nodiscard]] bool can_acquire_slot_resources(std::uint32_t lane) const noexcept {
+        for (const auto* stage : stages_) {
+            if (!stage->program->can_acquire_slot_resources(lane)) { return false; }
+        }
+        return true;
+    }
+    [[nodiscard]] bool can_acquire_lane_state_after_retained_eviction(
+        std::uint32_t lane) const noexcept {
+        for (const auto* stage : stages_) {
+            if (!stage->program->can_acquire_lane_state_after_retained_eviction(lane)) {
+                return false;
+            }
+        }
+        return true;
+    }
     [[nodiscard]] bool has_evictable_retained_lane(std::uint32_t lane) const noexcept {
         return stages_.front()->program->has_evictable_retained_lane(lane);
     }

@@ -921,6 +921,7 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(320, max_num_seqs * 2 + 64))
     background_filler_futures: list[concurrent.futures.Future[dict[str, Any]]] = []
     bg_queued_futures: list[concurrent.futures.Future[dict[str, Any]]] = []
+    topup_futures: list[concurrent.futures.Future[dict[str, Any]]] = []
     batch_futures: dict[str, concurrent.futures.Future[dict[str, Any]]] = {}
     batch9_active_future: concurrent.futures.Future[dict[str, Any]] | None = None
 
@@ -1085,7 +1086,6 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
         running_anon = [r for r in reqs_live if r.get("state") == "running" and r.get("session_id") is None]
 
         used_queue_topup = False
-        topup_futures: list[concurrent.futures.Future[dict[str, Any]]] = []
         if len(queued_anon) < 2:
             used_queue_topup = True
             for k in range(max_num_seqs + 6):

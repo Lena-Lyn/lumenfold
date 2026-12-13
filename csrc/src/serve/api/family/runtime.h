@@ -291,6 +291,9 @@ public:
                                std::span<const std::uint8_t> cancelled);
     void abort_lane(std::uint32_t lane) noexcept;
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool has_slot_resources(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool can_acquire_slot_resources(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool can_acquire_lane_state_after_retained_eviction(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool has_evictable_retained_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool is_protected_named_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::string lane_session_id(std::uint32_t lane) const;
