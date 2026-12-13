@@ -285,7 +285,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
  */
 [[nodiscard]] std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows, LinearPolicy policy,
-    std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width);
+    std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width,
+    bool strided_conv_record = false);
 
 /**
  * Op: gdn_input_proj_conv_record

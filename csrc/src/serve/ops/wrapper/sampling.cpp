@@ -23,6 +23,8 @@ void sampling_update_greedy_targets(const Tensor& logits, Tensor& targets,
     detail::sampling_update_greedy_targets_launch(logits, targets, token_domain, configs, stream);
 }
 
+inline constexpr std::int32_t kSamplerWideBatchChunk = 32;
+
 std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain, std::int32_t min_lanes,
                                               std::int32_t max_lanes) {
     if (token_domain <= 0 || min_lanes <= 0 || max_lanes < min_lanes) {
@@ -33,8 +35,10 @@ std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain, std::in
         if (min_lanes > kSamplerMaxColumns) { return 0; }
         return detail::sampling_workspace_exact_bytes(token_domain, std::min(max_lanes, kSamplerMaxColumns));
     }
-    auto bytes = detail::sampling_workspace_exact_bytes(token_domain, max_lanes);
-    if (min_lanes <= kSamplerMaxColumns && max_lanes > kSamplerMaxColumns) {
+    const std::int32_t capped_max = std::min(max_lanes, kSamplerWideBatchChunk);
+    const std::int32_t capped_min = std::min(min_lanes, capped_max);
+    auto bytes = detail::sampling_workspace_exact_bytes(token_domain, capped_max);
+    if (capped_min <= kSamplerMaxColumns && capped_max > kSamplerMaxColumns) {
         bytes = std::max(bytes, detail::sampling_workspace_exact_bytes(token_domain, kSamplerMaxColumns));
     }
     return bytes;
@@ -75,8 +79,23 @@ void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
     if (configs == nullptr) { throw std::invalid_argument("sample: configs must be non-null"); }
 
     auto scratch_scope = workspace.scope();
+    const std::int32_t total_batch = logits.ne[1];
+    if (token_domain > kSamplerSortTile && total_batch > kSamplerWideBatchChunk) {
+        const std::size_t bytes = sampling_workspace_capacity_bytes(
+            token_domain, kSamplerWideBatchChunk, kSamplerWideBatchChunk);
+        const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
+        for (std::int32_t offset = 0; offset < total_batch; offset += kSamplerWideBatchChunk) {
+            const std::int32_t chunk = std::min(kSamplerWideBatchChunk, total_batch - offset);
+            Tensor logits_chunk      = logits.slice(1, offset, chunk);
+            Tensor out_chunk         = out.slice(0, offset, chunk);
+            Tensor pos_chunk         = logical_positions.slice(0, offset, chunk);
+            detail::sample_batch_launch(logits_chunk, out_chunk, token_domain, configs + offset,
+                                        pos_chunk, purpose, scratch, stream);
+        }
+        return;
+    }
     const std::size_t bytes =
-        sampling_workspace_capacity_bytes(token_domain, logits.ne[1], logits.ne[1]);
+        sampling_workspace_capacity_bytes(token_domain, total_batch, total_batch);
     const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
     detail::sample_batch_launch(logits, out, token_domain, configs, logical_positions, purpose,
                                 scratch, stream);

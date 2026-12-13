@@ -52,6 +52,8 @@ void require_matrix(const Tensor& t, DType dtype, std::int32_t rows, std::int32_
 
 } // namespace
 
+inline constexpr std::int32_t kSpeculativeAcceptBatchChunk = 32;
+
 std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32_t token_domain,
                                                                       std::int32_t min_drafts,
                                                                       std::int32_t max_drafts,
@@ -62,6 +64,9 @@ std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32
         max_batch < min_batch || max_drafts == std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument("speculative accept workspace: invalid draft interval");
     }
+    const std::int32_t effective_batch =
+        token_domain > kSamplerSortTile ? std::min(max_batch, kSpeculativeAcceptBatchChunk)
+                                        : max_batch;
     const std::int32_t min_cols = min_drafts + 1;
     const std::int32_t max_cols = max_drafts + 1;
     auto per_row_bytes = [&](std::int32_t cols) -> std::size_t {
@@ -89,13 +94,13 @@ std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32
             sort_bytes = std::max(sort_bytes, sort_row_bytes(kSamplerMaxColumns));
         }
     }
-    if (row_bytes != 0 &&
-        static_cast<std::size_t>(max_batch) > std::numeric_limits<std::size_t>::max() / row_bytes) {
+    if (row_bytes != 0 && static_cast<std::size_t>(effective_batch) >
+                              std::numeric_limits<std::size_t>::max() / row_bytes) {
         throw std::overflow_error("speculative accept workspace capacity overflows size_t");
     }
-    const std::size_t rows_total = row_bytes * static_cast<std::size_t>(max_batch);
+    const std::size_t rows_total = row_bytes * static_cast<std::size_t>(effective_batch);
     const std::size_t sort_window =
-        static_cast<std::size_t>(std::min(max_batch, kSpeculativeSortWindowRows));
+        static_cast<std::size_t>(std::min(effective_batch, kSpeculativeSortWindowRows));
     if (sort_bytes != 0 &&
         sort_window > (std::numeric_limits<std::size_t>::max() - rows_total) / sort_bytes) {
         throw std::overflow_error("speculative accept workspace capacity overflows size_t");
@@ -214,6 +219,33 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
     const std::size_t bytes =
         speculative_accept_greedy_drafts_workspace_capacity_bytes(token_domain, k, k, batch, batch, split_routes);
     const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
+    if (token_domain > kSamplerSortTile && batch > kSpeculativeAcceptBatchChunk) {
+        for (std::int32_t offset = 0; offset < batch; offset += kSpeculativeAcceptBatchChunk) {
+            const std::int32_t chunk = std::min(kSpeculativeAcceptBatchChunk, batch - offset);
+            Tensor t_tokens          = target_tokens.slice(1, offset, chunk);
+            Tensor t_logits          = logits.slice(2, offset, chunk);
+            Tensor t_drafts          = drafts.slice(1, offset, chunk);
+            Tensor t_extents         = current_extents.slice(0, offset, chunk);
+            Tensor t_lengths         = lengths.slice(0, offset, chunk);
+            Tensor t_anchors         = anchors.slice(0, offset, chunk);
+            Tensor t_lic_tokens      = licensed_tokens.slice(1, offset, chunk);
+            Tensor t_lic_counts      = licensed_counts.slice(0, offset, chunk);
+            Tensor t_accepted        = accepted.slice(0, offset, chunk);
+            Tensor t_dist_ids, t_dist_probs, t_chosen_prob;
+            const bool pass_dist = !no_drafts && draft_dist_ids != nullptr;
+            if (pass_dist) {
+                t_dist_ids    = draft_dist_ids->slice(2, offset, chunk);
+                t_dist_probs  = draft_dist_probs->slice(2, offset, chunk);
+                t_chosen_prob = draft_chosen_prob->slice(1, offset, chunk);
+            }
+            detail::speculative_accept_greedy_drafts_launch(
+                t_tokens, t_logits, t_drafts, t_extents, t_lengths, t_anchors, t_lic_tokens,
+                t_lic_counts, t_accepted, token_domain, configs + offset, scratch, stream, k,
+                split_routes, pass_dist ? &t_dist_ids : nullptr,
+                pass_dist ? &t_dist_probs : nullptr, pass_dist ? &t_chosen_prob : nullptr);
+        }
+        return;
+    }
     detail::speculative_accept_greedy_drafts_launch(
         target_tokens, logits, drafts, current_extents, lengths, anchors, licensed_tokens,
         licensed_counts, accepted, token_domain, configs, scratch, stream, k, split_routes,

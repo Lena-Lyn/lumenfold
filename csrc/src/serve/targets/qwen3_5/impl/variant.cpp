@@ -118,7 +118,8 @@ std::size_t gdn_record_workspace_bytes(const Tensor& hidden,
     return std::max(
         kMinimumLeafWorkspaceBytes,
         ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-            parent.qtype, parent.n, parent.k, text_policy(parent), batch, width, width));
+            parent.qtype, parent.n, parent.k, text_policy(parent), batch, width, width,
+            /*strided_conv_record=*/true));
 }
 
 std::size_t post_mixer_workspace_bytes(const family::TextGeometry& g, QType gate_up_qtype,
@@ -715,7 +716,9 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(const 
                 });
         }
         return matrix_workspace(geometry, prefix + "gdn/query_key_value_z", [&](QType type, int n, int k) {
-            return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(type, n, k, text_policy(type), batch_size, first, last);
+            return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                type, n, k, text_policy(type), batch_size, first, last,
+                /*strided_conv_record=*/true);
         });
         };
         return std::max(kMinimumLeafWorkspaceBytes, capacity());

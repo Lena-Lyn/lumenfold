@@ -1034,7 +1034,8 @@ void Variant::gdn_input_projection_record(const Tensor& hidden,
         auto leaf_scope = workspace.scope();
         const std::size_t leaf_bytes = ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
             weights.query_key_value_z.qtype, weights.query_key_value_z.n,
-            weights.query_key_value_z.k, policy, batch, width, width);
+            weights.query_key_value_z.k, policy, batch, width, width,
+            /*strided_conv_record=*/!conv_record.is_contiguous());
         WorkspaceArena leaf_workspace(leaf_bytes > 0 ? workspace.alloc_bytes(leaf_bytes) : DeviceSpan{});
         Tensor output_gate_view = output_gate.view({g.value_dim(), width, batch});
         ops::gdn_input_proj_conv_record(
@@ -1263,7 +1264,8 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(
                     g, prefix + "gdn/query_key_value_z", [&](QType format, int rows, int columns) {
                         return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
                             return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                                format, rows, columns, policy, batch, rec_first, rec_last);
+                                format, rows, columns, policy, batch, rec_first, rec_last,
+                                /*strided_conv_record=*/true);
                         });
                     });
             });

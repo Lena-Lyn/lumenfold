@@ -46,6 +46,9 @@ int run(std::int32_t hidden, std::int32_t tokens, std::int32_t count, std::uint3
 
     DeviceBuffer dx = to_device_bf16(x);
     DeviceBuffer dout(static_cast<std::size_t>(hidden) * sizeof(float));
+    // Order the default-stream H2D copy in to_device_bf16() before launching on a
+    // cudaStreamNonBlocking stream, which does not synchronize with stream 0.
+    cuda_synchronize();
     Tensor tx(dx.p, DType::BF16, {hidden, tokens});
     Tensor to(dout.p, DType::FP32, {hidden});
 
@@ -74,6 +77,7 @@ int run_chunked(std::int32_t hidden, std::int32_t tokens, std::uint32_t seed) {
 
     DeviceBuffer dx = to_device_bf16(x);
     DeviceBuffer dout(static_cast<std::size_t>(hidden) * sizeof(float));
+    cuda_synchronize();
     Tensor to(dout.p, DType::FP32, {hidden});
 
     const std::int32_t split = tokens / 2;

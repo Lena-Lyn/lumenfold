@@ -64,9 +64,9 @@ std::size_t snapshot_capacity(Fp8GdnConvPlan maximum_plan, std::int32_t material
 }
 
 std::size_t record_capacity(Fp8GdnConvPlan plan, std::int32_t batch_size,
-                            std::int32_t aggregate_columns) {
+                            std::int32_t aggregate_columns, bool strided_conv_record) {
     WorkspaceLayoutBuilder layout;
-    if (batch_size > 1) { (void)allocate_projected(layout, aggregate_columns); }
+    if (strided_conv_record && batch_size > 1) { (void)allocate_projected(layout, aggregate_columns); }
     if (plan.schedule == Fp8GdnConvScheduleId::MaterializedA8) {
         // The cuBLASLt route stages its fp32 product here exactly as the snapshot path does; the
         // record path used to omit it, which only stayed hidden while every caller ran below the
@@ -155,13 +155,14 @@ std::size_t fp8_gdn_snapshot_workspace_capacity_bytes(LinearPolicy policy, std::
 
 std::size_t fp8_gdn_record_workspace_capacity_bytes(LinearPolicy policy, std::int32_t batch_size,
                                                     std::int32_t min_width,
-                                                    std::int32_t max_width) {
+                                                    std::int32_t max_width,
+                                                    bool strided_conv_record) {
     if (min_width < 2 || max_width < min_width) {
         throw std::invalid_argument("fp8 GDN record workspace: invalid width interval");
     }
     (void)fp8_gdn_record_resolve_plan(policy, min_width, batch_size);
     const Fp8GdnConvPlan maximum = fp8_gdn_record_resolve_plan(policy, max_width, batch_size);
-    return record_capacity(maximum, batch_size, batch_size * max_width);
+    return record_capacity(maximum, batch_size, batch_size * max_width, strided_conv_record);
 }
 
 namespace {

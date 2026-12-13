@@ -168,16 +168,19 @@ int main() {
 
     // Under --elastic-kv, static graph allowance is NOT deducted from device_reservation_bytes
     // even at kMaximumBatchColumns (128 virtual slots).
-    const Planned e32_base  = plan(device, g, 32, false, false, 0, true);
-    const Planned e128_base = plan(device, g, 128, false, false, 0, true);
-    const Planned e128_arm  = plan(device, g, 128, true, false, 0, true);
-    const Planned e128_mtp  = plan(device, g, 128, true, true, 0, true);
+    const Planned e32_base      = plan(device, g, 32, false, false, 0, true);
+    const Planned e128_base     = plan(device, g, 128, false, false, 0, true);
+    const Planned e128_arm      = plan(device, g, 128, true, false, 0, true);
+    const Planned e128_mtp_base = plan(device, g, 128, false, true, 0, true);
+    const Planned e128_mtp      = plan(device, g, 128, true, true, 0, true);
     assert(e128_base.graph_allowance == 12 * kMiB * 2);
     assert(e128_arm.graph_allowance == 2 * 12 * kMiB * 2);
     assert(e128_arm.reservation == e128_base.reservation);
     assert(e128_base.reservation >= e32_base.reservation);
     assert(e128_base.reservation - e32_base.reservation < 32 * kMiB);
-    assert(e128_mtp.reservation - e128_base.reservation < e128_mtp.graph_allowance);
+    assert(e128_mtp.reservation == e128_mtp_base.reservation);
+    assert(e128_mtp.graph_allowance < 128 * kMiB);
+    assert(e128_mtp.reservation < plan(device, g, 128, true, true, 0, false).reservation);
     std::cout << "ok\n";
     return 0;
 }

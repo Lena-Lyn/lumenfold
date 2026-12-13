@@ -66,7 +66,8 @@ std::size_t gdn_record_workspace_bytes(const Tensor& hidden,
     const auto& w = weights.query_key_value_z;
     return std::max(kMinimumLeafWorkspaceBytes,
         ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-            w.qtype, w.n, w.k, linear_policy_for(w), hidden.ne[2], hidden.ne[1], hidden.ne[1]));
+            w.qtype, w.n, w.k, linear_policy_for(w), hidden.ne[2], hidden.ne[1], hidden.ne[1],
+            /*strided_conv_record=*/true));
 }
 
 ops::SparseMoeGeometry moe_geometry(const family::TextGeometry& g) {
@@ -429,7 +430,9 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(const 
                 });
         }
         return matrix_workspace(geometry, prefix + "gdn/query_key_value_z", [&](QType type, int n, int k) {
-            return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(type, n, k, ops::LinearPolicy::A16Only, batch_size, first, last);
+            return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                type, n, k, ops::LinearPolicy::A16Only, batch_size, first, last,
+                /*strided_conv_record=*/true);
         });
         };
         return std::max(kMinimumLeafWorkspaceBytes, capacity());

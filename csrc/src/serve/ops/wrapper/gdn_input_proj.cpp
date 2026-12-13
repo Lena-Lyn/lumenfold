@@ -584,10 +584,14 @@ void compose_record(const Tensor& x, const Tensor& conv_weight, const Tensor& co
         const std::size_t row_bytes = static_cast<std::size_t>(channels) *
                                       static_cast<std::size_t>(geometry.width) *
                                       sizeof(std::uint16_t);
-        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
-                                     scratch.projected.data, row_bytes, row_bytes,
-                                     static_cast<std::size_t>(geometry.batch),
-                                     cudaMemcpyDeviceToDevice, stream));
+        const std::size_t dst_stride = static_cast<std::size_t>(conv_record.nb[2]);
+        auto* dst_base               = static_cast<unsigned char*>(conv_record.data);
+        const auto* src_base         = static_cast<const unsigned char*>(scratch.projected.data);
+        for (std::int32_t r = 0; r < geometry.batch; ++r) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(r) * dst_stride,
+                                       src_base + static_cast<std::size_t>(r) * row_bytes,
+                                       row_bytes, cudaMemcpyDeviceToDevice, stream));
+        }
         Tensor projected(scratch.projected.data, DType::BF16,
                          {channels, geometry.width, geometry.batch});
         detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
@@ -1486,10 +1490,14 @@ void gdn_input_proj_conv_record_pair(
         const std::size_t row_bytes = static_cast<std::size_t>(kChannels) *
                                       static_cast<std::size_t>(geometry.width) *
                                       sizeof(std::uint16_t);
-        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
-                                     scratch.projected.data, row_bytes, row_bytes,
-                                     static_cast<std::size_t>(geometry.batch),
-                                     cudaMemcpyDeviceToDevice, stream));
+        const std::size_t dst_stride = static_cast<std::size_t>(conv_record.nb[2]);
+        auto* dst_base               = static_cast<unsigned char*>(conv_record.data);
+        const auto* src_base         = static_cast<const unsigned char*>(scratch.projected.data);
+        for (std::int32_t r = 0; r < geometry.batch; ++r) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(r) * dst_stride,
+                                       src_base + static_cast<std::size_t>(r) * row_bytes,
+                                       row_bytes, cudaMemcpyDeviceToDevice, stream));
+        }
         Tensor projected(scratch.projected.data, DType::BF16,
                          {kChannels, geometry.width, geometry.batch});
         detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
@@ -1571,10 +1579,14 @@ void gdn_input_proj_conv_record_split(
         const std::size_t row_bytes = static_cast<std::size_t>(kChannels) *
                                       static_cast<std::size_t>(geometry.width) *
                                       sizeof(std::uint16_t);
-        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
-                                     scratch.projected.data, row_bytes, row_bytes,
-                                     static_cast<std::size_t>(geometry.batch),
-                                     cudaMemcpyDeviceToDevice, stream));
+        const std::size_t dst_stride = static_cast<std::size_t>(conv_record.nb[2]);
+        auto* dst_base               = static_cast<unsigned char*>(conv_record.data);
+        const auto* src_base         = static_cast<const unsigned char*>(scratch.projected.data);
+        for (std::int32_t r = 0; r < geometry.batch; ++r) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(r) * dst_stride,
+                                       src_base + static_cast<std::size_t>(r) * row_bytes,
+                                       row_bytes, cudaMemcpyDeviceToDevice, stream));
+        }
         Tensor projected(scratch.projected.data, DType::BF16,
                          {kChannels, geometry.width, geometry.batch});
         detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
@@ -1750,7 +1762,8 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
 
 std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows, LinearPolicy policy,
-    std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width) {
+    std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width,
+    bool strided_conv_record) {
     validate_policy(policy);
     if (parent_qtype == QType::BF16_CTRL && policy != LinearPolicy::A16Only) {
         throw std::invalid_argument("BF16 input projection admits only A16");
@@ -1759,7 +1772,7 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     if (row_projectable(parent_qtype) || w8_row_projected(parent_qtype, parent_rows, input_rows)) {
         const std::size_t proj_ws = row_projectable_workspace_capacity_bytes(
             parent_qtype, parent_rows, input_rows, batch_size * max_width, policy);
-        return batch_size > 1
+        return (strided_conv_record && batch_size > 1)
                    ? composed_snapshot_capacity(parent_rows, batch_size * max_width, proj_ws)
                    : proj_ws;
     }
@@ -1768,7 +1781,7 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
         input_rows == detail::Fp8GdnInputGeometry::kInputRows &&
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8)) {
         return detail::fp8_gdn_record_workspace_capacity_bytes(policy, batch_size, min_width,
-                                                               max_width);
+                                                               max_width, strided_conv_record);
     }
     // lumenfold vendor patch (PATCHES.md #13/#15): W8 fused parents (35B
     // 12288/2048, qwen3.5-0.8b 8192/1024) size through the split-dimension
@@ -1779,9 +1792,10 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
         const std::int32_t value_rows = parent_rows == 12288 ? 4096 : 2048;
         const std::size_t proj_ws     = gdn_input_proj_conv_record_workspace_capacity_bytes(
             2048, 2048, value_rows, batch_size, min_width, max_width);
-        return batch_size > 1 ? composed_snapshot_capacity(2048 + 2048 + value_rows,
-                                                           batch_size * max_width, proj_ws)
-                              : proj_ws;
+        return (strided_conv_record && batch_size > 1)
+                   ? composed_snapshot_capacity(2048 + 2048 + value_rows,
+                                                batch_size * max_width, proj_ws)
+                   : proj_ws;
     }
     if (parent_qtype == QType::NVFP4 &&
         (parent_rows != detail::Nvfp4GdnInputGeometry::kOutputRows ||
@@ -1790,7 +1804,7 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA4)) {
         const std::size_t proj_ws = detail::nvfp4_gdn_input_workspace_capacity_bytes(
             policy, batch_size * min_width, batch_size * max_width, parent_rows, input_rows);
-        return batch_size > 1
+        return (strided_conv_record && batch_size > 1)
                    ? composed_snapshot_capacity(parent_rows, batch_size * max_width, proj_ws)
                    : proj_ws;
     }
@@ -1814,7 +1828,9 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     }
     const std::size_t proj_ws = detail::nvfp4_gdn_input_workspace_capacity_bytes(
         policy, batch_size * min_width, batch_size * max_width, parent_rows, input_rows);
-    return composed_snapshot_capacity(10240, batch_size * max_width, proj_ws);
+    return strided_conv_record
+               ? composed_snapshot_capacity(10240, batch_size * max_width, proj_ws)
+               : proj_ws;
 }
 
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,

@@ -19,7 +19,8 @@ namespace sinfer::ops::detail {
 [[nodiscard]] std::size_t fp8_gdn_record_workspace_capacity_bytes(LinearPolicy policy,
                                                                   std::int32_t batch_size,
                                                                   std::int32_t min_width,
-                                                                  std::int32_t max_width);
+                                                                  std::int32_t max_width,
+                                                                  bool strided_conv_record = false);
 
 void fp8_gdn_snapshot_fused_launch(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                                    Tensor& conv_states, const Tensor& valid_columns,
