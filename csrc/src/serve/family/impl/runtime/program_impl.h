@@ -2782,6 +2782,7 @@ std::span<const TokenId> ProgramImplCore::retained_prefix_tokens(std::uint32_t l
 
 void ProgramImplCore::evict_archived_prefixes() noexcept {
     std::unordered_set<const ArchivedSequence*> protected_archives;
+    std::vector<kvtier::Key> evicted_disk_keys;
     try {
         for (const auto& [unused_sid, rec] : control_sessions_map) {
             if (auto img = rec.pinned_archive ? rec.pinned_archive : rec.weak_archive.lock()) {
@@ -2792,7 +2793,23 @@ void ProgramImplCore::evict_archived_prefixes() noexcept {
             if (!value.state.session_id.empty() || protected_archives.contains(&value)) {
                 return false;
             }
-            if (value.tier && value.tier->pool) { value.tier->pool->drop_entry(value.tier->entry); }
+            if (value.tier) {
+                if (host_tier_state && host_tier_state->disk_store &&
+                    !value.tier->disk_objects.empty()) {
+                    for (const auto& obj : value.tier->disk_objects) {
+                        evicted_disk_keys.push_back(obj.key);
+                    }
+                }
+                if (value.tier->pool) {
+                    const auto old_entry      = value.tier->entry;
+                    value.tier->resident_in_ram = false;
+                    value.tier->entry           = 0;
+                    value.tier->chunk_objects.clear();
+                    value.tier->boundary   = 0;
+                    value.tier->checkpoint = 0;
+                    if (old_entry != 0) { value.tier->pool->drop_entry(old_entry); }
+                }
+            }
             return true;
         });
     } catch (...) {}
@@ -2802,6 +2819,14 @@ void ProgramImplCore::evict_archived_prefixes() noexcept {
             if (!is_protected_named_lane(lane)) { host_tier_state->lane_snapshot[lane].reset(); }
         }
         ++host_tier_state->epoch;
+        if (host_tier_state->disk_store && !evicted_disk_keys.empty()) {
+            try {
+                host_tier_state->pending_disk_erases.insert(
+                    host_tier_state->pending_disk_erases.end(),
+                    evicted_disk_keys.begin(), evicted_disk_keys.end());
+                flush_pending_disk_erases();
+            } catch (...) {}
+        }
     }
     prune_gpu_prefixes();
     drop_shared_prefixes();

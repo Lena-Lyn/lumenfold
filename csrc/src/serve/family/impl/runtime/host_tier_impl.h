@@ -638,6 +638,7 @@ void ProgramImplCore::flush_pending_disk_erases() noexcept {
         for (const auto& dp : tier.disk_puts) {
             for (const auto& key : dp.keys) { in_flight_keys.push_back(key); }
         }
+        for (const auto& key : tier.in_flight_disk_reads) { in_flight_keys.push_back(key); }
         std::sort(in_flight_keys.begin(), in_flight_keys.end(), key_less);
 
         std::vector<kvtier::Key> live_archived_keys;
@@ -806,6 +807,23 @@ std::shared_ptr<family::detail::HostKvPool::Lease> ProgramImplCore::lease_host_s
             if (!wait_for_host_room(deadline)) { return nullptr; }
         }
         if (!fetch_refs.empty()) {
+            const std::size_t read_pin_base = tier.in_flight_disk_reads.size();
+            for (const auto& ref : fetch_refs) {
+                tier.in_flight_disk_reads.push_back(ref.key);
+            }
+            struct ReadPinGuard {
+                ProgramImplCore* core;
+                ProgramImplCore::HostTier& tier;
+                std::size_t base;
+                ~ReadPinGuard() {
+                    if (tier.in_flight_disk_reads.size() > base) {
+                        tier.in_flight_disk_reads.resize(base);
+                    }
+                    if (!tier.pending_disk_erases.empty()) {
+                        core->flush_pending_disk_erases();
+                    }
+                }
+            } read_pin_guard{this, tier, read_pin_base};
             const auto ticket = tier.disk_store->get(fetch_refs, fetch_spans);
             int st = SINFER_KVTIER_PENDING;
             while ((st = tier.disk_store->poll(ticket)) == SINFER_KVTIER_PENDING) {
@@ -1133,7 +1151,7 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     const std::uint64_t bytes = snapshot->bytes;
     image->tier = std::move(snapshot);
     const std::size_t ledger_limit = image->state.ledger.size();
-    std::vector<kvtier::Key> superseded_boundary_keys;
+    std::vector<kvtier::Key> superseded_disk_keys;
     if (copy_lane < max_concurrency) {
         const auto parent = tier.lane_parent[copy_lane].lock();
         host_superseded += archived_prefixes.erase_if([&](const ArchivedSequence& value) {
@@ -1151,9 +1169,7 @@ bool ProgramImplCore::snapshot_sequence_to_host(
             }
             if (superseded && value.tier && tier.disk_store) {
                 for (const auto& obj : value.tier->disk_objects) {
-                    if (obj.kind == kvtier::Kind::Boundary) {
-                        superseded_boundary_keys.push_back(obj.key);
-                    }
+                    superseded_disk_keys.push_back(obj.key);
                 }
             }
             return superseded;
@@ -1163,7 +1179,8 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     std::vector<std::uint32_t> boundaries{frontier};
     if (checkpoint && checkpoint_frontier != frontier) { boundaries.push_back(checkpoint_frontier); }
     const std::size_t index_bytes = sizeof(ArchivedSequence) + ledger_limit * (9 * sizeof(TokenId) + 1);
-    if (!archived_prefixes.insert(image->state.ledger, boundaries, image, index_bytes)) {
+    const bool inserted = archived_prefixes.insert(image->state.ledger, boundaries, image, index_bytes);
+    if (!inserted) {
         ++host_refused;
     } else {
         ++host_archived;
@@ -1171,17 +1188,19 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     if (!seq_state.session_id.empty()) {
         record_control_archive(image, control_force);
     }
+    const bool copy_skip_disk = skip_disk || (!inserted && seq_state.session_id.empty());
     tier.copies.push_back(HostTier::Copy{start, done, reason, copy_lane, std::move(created),
                                          std::move(writer), bytes, image,
-                                         HostTier::SharedCopyPin{std::move(shared_pin)}, skip_disk});
+                                         HostTier::SharedCopyPin{std::move(shared_pin)},
+                                         copy_skip_disk});
     if (copy_lane < tier.lane_copy.size()) {
         tier.lane_copy[copy_lane]     = done;
         tier.lane_snapshot[copy_lane] = image;
     }
-    if (!superseded_boundary_keys.empty() && tier.disk_store) {
+    if (!superseded_disk_keys.empty() && tier.disk_store) {
         tier.pending_disk_erases.insert(tier.pending_disk_erases.end(),
-                                        superseded_boundary_keys.begin(),
-                                        superseded_boundary_keys.end());
+                                        superseded_disk_keys.begin(),
+                                        superseded_disk_keys.end());
         flush_pending_disk_erases();
     }
     tier.offload_bytes += bytes;
@@ -3018,16 +3037,40 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
         }
     }
 
-    std::vector<kvtier::ObjectRef> candidate_disk_objs;
+    std::vector<kvtier::Key> candidate_disk_keys;
     if (clear_disk && host_tier_state && host_tier_state->disk_store) {
+        auto& tier = *host_tier_state;
+        // Finish in-flight anonymous host copies and disk puts before enumerating disk keys so
+        // no concurrent disk write completes as an untracked orphan right after clear().
+        for (const auto& c : tier.copies) {
+            const auto c_img = c.archived.lock();
+            if (c.done != nullptr && c_img && c_img->state.session_id.empty() &&
+                !protected_archives.contains(c_img.get())) {
+                if (cudaEventSynchronize(c.done) != cudaSuccess) { (void)cudaGetLastError(); }
+            }
+        }
+        poll_host_copies();
+        for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
+            while (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            it = tier.disk_puts.erase(it);
+        }
         (void)archived_prefixes.erase_if([&](const ArchivedSequence& val) {
             if (!val.state.session_id.empty() || protected_archives.contains(&val) || !val.tier) {
                 return false;
             }
-            candidate_disk_objs.insert(candidate_disk_objs.end(), val.tier->disk_objects.begin(),
-                                       val.tier->disk_objects.end());
+            for (const auto& obj : val.tier->disk_objects) {
+                candidate_disk_keys.push_back(obj.key);
+            }
             return false;
         });
+        for (const std::string& hex : tier.disk_store->list_keys()) {
+            kvtier::Key key;
+            if (family::detail::FileKvStore::parse_key_hex(hex, key)) {
+                candidate_disk_keys.push_back(key);
+            }
+        }
     }
 
     if (clear_host) {
@@ -3072,15 +3115,8 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
         }
     }
 
-    if (clear_disk && host_tier_state && host_tier_state->disk_store &&
-        !candidate_disk_objs.empty()) {
+    if (clear_disk && host_tier_state && host_tier_state->disk_store) {
         auto& tier = *host_tier_state;
-        for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
-            while (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-            }
-            it = tier.disk_puts.erase(it);
-        }
         std::vector<kvtier::Key> protected_keys;
         auto collect_from = [&](const ArchivedSequence& other) {
             if (!other.tier) { return; }
@@ -3109,16 +3145,21 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
         for (const auto& dp : tier.disk_puts) {
             protected_keys.insert(protected_keys.end(), dp.keys.begin(), dp.keys.end());
         }
+        for (const auto& k : tier.in_flight_disk_reads) {
+            protected_keys.push_back(k);
+        }
         const auto sorted_protected =
             host_tier_detail::disk_keys_less_sorted(std::move(protected_keys));
+        const auto sorted_candidates =
+            host_tier_detail::disk_keys_less_sorted(std::move(candidate_disk_keys));
         const auto key_less = [](const kvtier::Key& a, const kvtier::Key& b) {
             return std::memcmp(a.bytes.data(), b.bytes.data(), a.bytes.size()) < 0;
         };
         std::vector<kvtier::Key> to_erase;
-        for (const auto& obj : candidate_disk_objs) {
-            if (!std::binary_search(sorted_protected.begin(), sorted_protected.end(), obj.key,
+        for (const auto& key : sorted_candidates) {
+            if (!std::binary_search(sorted_protected.begin(), sorted_protected.end(), key,
                                     key_less)) {
-                to_erase.push_back(obj.key);
+                to_erase.push_back(key);
             }
         }
         if (!to_erase.empty()) {
@@ -3126,6 +3167,13 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
                 host_tier_detail::disk_keys_less_sorted(std::move(to_erase));
             tier.disk_store->erase(sorted_erased);
             res.cleared_disk_entries = static_cast<std::uint64_t>(sorted_erased.size());
+            tier.pending_disk_erases.erase(
+                std::remove_if(tier.pending_disk_erases.begin(), tier.pending_disk_erases.end(),
+                               [&](const kvtier::Key& k) {
+                                   return std::binary_search(sorted_erased.begin(),
+                                                             sorted_erased.end(), k, key_less);
+                               }),
+                tier.pending_disk_erases.end());
             std::lock_guard lock(tier.disk_mutex);
             tier.disk_evicted.erase(
                 std::remove_if(tier.disk_evicted.begin(), tier.disk_evicted.end(),
@@ -3134,6 +3182,23 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
                                                              sorted_erased.end(), k, key_less);
                                }),
                 tier.disk_evicted.end());
+        }
+        if (!clear_host) {
+            (void)archived_prefixes.erase_if([&](const ArchivedSequence& val) {
+                if (!val.state.session_id.empty() || protected_archives.contains(&val) ||
+                    !val.tier) {
+                    return false;
+                }
+                val.tier->disk_objects.erase(
+                    std::remove_if(val.tier->disk_objects.begin(), val.tier->disk_objects.end(),
+                                   [&](const kvtier::ObjectRef& obj) {
+                                       return !std::binary_search(sorted_protected.begin(),
+                                                                  sorted_protected.end(), obj.key,
+                                                                  key_less);
+                                   }),
+                    val.tier->disk_objects.end());
+                return !val.tier->resident_in_ram && val.tier->disk_objects.empty();
+            });
         }
     }
 

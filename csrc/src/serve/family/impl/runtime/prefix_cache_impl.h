@@ -671,13 +671,36 @@ void ProgramImplCore::drop_stale_adapter_prefixes() noexcept {
     if (clock == adapter_kv_clock_seen) { return; }
     adapter_kv_clock_seen = clock;
     try {
+        std::vector<kvtier::Key> evicted_disk_keys;
         // As evict_archived_prefixes does for all of them: a host-tier entry leaves the pool now,
         // not when the last plan holding it lets go.
-        (void)archived_prefixes.erase_if([](const ArchivedSequence& value) {
+        (void)archived_prefixes.erase_if([&](const ArchivedSequence& value) {
             if (adapter_kv_current(value.state.prefix_identity)) { return false; }
-            if (value.tier && value.tier->pool) { value.tier->pool->drop_entry(value.tier->entry); }
+            if (value.tier) {
+                if (host_tier_state && host_tier_state->disk_store &&
+                    !value.tier->disk_objects.empty()) {
+                    for (const auto& obj : value.tier->disk_objects) {
+                        evicted_disk_keys.push_back(obj.key);
+                    }
+                }
+                if (value.tier->pool) {
+                    const auto old_entry      = value.tier->entry;
+                    value.tier->resident_in_ram = false;
+                    value.tier->entry           = 0;
+                    value.tier->chunk_objects.clear();
+                    value.tier->boundary   = 0;
+                    value.tier->checkpoint = 0;
+                    if (old_entry != 0) { value.tier->pool->drop_entry(old_entry); }
+                }
+            }
             return true;
         });
+        if (host_tier_state && host_tier_state->disk_store && !evicted_disk_keys.empty()) {
+            host_tier_state->pending_disk_erases.insert(
+                host_tier_state->pending_disk_erases.end(),
+                evicted_disk_keys.begin(), evicted_disk_keys.end());
+            flush_pending_disk_erases();
+        }
     } catch (...) {}
     // Pages a running or retained fork still borrows stay with it until it lets them go.
     for (auto it = shared_prefixes.begin(); it != shared_prefixes.end();) {

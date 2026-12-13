@@ -138,7 +138,23 @@ void ProgramImplCore::release_spilled_lane_pages(std::uint32_t lane) noexcept {
             if (lane < host_tier_state->lane_parent.size()) { host_tier_state->lane_parent[lane].reset(); }
         }
         const auto ledger = sequences[lane].ledger;
-        (void)archived_prefixes.erase_if([&](const ArchivedSequence& value) { return value.state.ledger == ledger; });
+        std::vector<kvtier::Key> evicted_disk_keys;
+        (void)archived_prefixes.erase_if([&](const ArchivedSequence& value) {
+            if (value.state.ledger != ledger) { return false; }
+            if (host_tier_state && host_tier_state->disk_store && value.tier &&
+                !value.tier->disk_objects.empty()) {
+                for (const auto& obj : value.tier->disk_objects) {
+                    evicted_disk_keys.push_back(obj.key);
+                }
+            }
+            return true;
+        });
+        if (host_tier_state && host_tier_state->disk_store && !evicted_disk_keys.empty()) {
+            host_tier_state->pending_disk_erases.insert(
+                host_tier_state->pending_disk_erases.end(),
+                evicted_disk_keys.begin(), evicted_disk_keys.end());
+            flush_pending_disk_erases();
+        }
     } catch (...) {}
     sequences[lane].kv.reset();
 }

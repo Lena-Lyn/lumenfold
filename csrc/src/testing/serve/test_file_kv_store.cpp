@@ -82,6 +82,12 @@ void roundtrip() {
     std::uint8_t present[2] = {};
     backend.contains(refs, present);
     assert(present[0] == 1 && present[1] == 1);
+    {
+        const auto listed = store->list_keys();
+        assert(listed.size() == 2);
+        kvtier::Key parsed{};
+        for (const std::string& hex : listed) { assert(FileKvStore::parse_key_hex(hex, parsed)); }
+    }
 
     std::vector<std::uint8_t> chunk_out(kChunkBytes, 0);
     std::vector<std::uint8_t> boundary_out(kBoundaryBytes, 0);

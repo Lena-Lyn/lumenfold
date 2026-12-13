@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace sinfer::family::detail {
 
@@ -26,6 +28,8 @@ public:
     [[nodiscard]] std::size_t budget_bytes() const noexcept;
     [[nodiscard]] std::size_t used_bytes() const noexcept;
     [[nodiscard]] std::size_t entry_count() const noexcept;
+    [[nodiscard]] std::vector<std::string> list_keys() const;
+    [[nodiscard]] static bool parse_key_hex(std::string_view hex, kvtier::Key& out) noexcept;
     [[nodiscard]] bool direct_io() const noexcept;
 
     /// Deletes `path` and everything under it. Missing paths are not an error.

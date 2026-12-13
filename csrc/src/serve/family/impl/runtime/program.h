@@ -1421,6 +1421,7 @@ struct ProgramImplCore::HostTier {
     std::mutex disk_mutex;
     std::vector<kvtier::Key> disk_evicted;
     std::vector<kvtier::Key> pending_disk_erases;
+    std::vector<kvtier::Key> in_flight_disk_reads;
     std::deque<Copy> copies;
     /// Per lane: the last copy that reads or writes its pages or state, null once it has run.
     std::vector<cudaEvent_t> lane_copy;

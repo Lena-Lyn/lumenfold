@@ -737,6 +737,19 @@ struct FileKvStore::Impl {
         return by_key.size();
     }
 
+    [[nodiscard]] std::vector<std::string> list_keys() const {
+        std::vector<std::string> keys;
+        {
+            std::lock_guard lock(index_mutex);
+            keys.reserve(by_key.size());
+            for (const auto& [unused_key, entry_it] : by_key) {
+                if (!entry_it->corrupted) { keys.push_back(hex_key(entry_it->ref.key)); }
+            }
+        }
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    }
+
     [[nodiscard]] bool direct_io() const noexcept {
         return direct_observed.load(std::memory_order_relaxed) ||
                direct_supported.load(std::memory_order_relaxed);
@@ -1086,6 +1099,12 @@ std::size_t FileKvStore::budget_bytes() const noexcept { return impl_->budget();
 std::size_t FileKvStore::used_bytes() const noexcept { return impl_->used(); }
 
 std::size_t FileKvStore::entry_count() const noexcept { return impl_->entries(); }
+
+std::vector<std::string> FileKvStore::list_keys() const { return impl_->list_keys(); }
+
+bool FileKvStore::parse_key_hex(std::string_view hex, kvtier::Key& out) noexcept {
+    return parse_hex_key(hex, out);
+}
 
 bool FileKvStore::direct_io() const noexcept { return impl_->direct_io(); }
 
