@@ -129,9 +129,12 @@ int main(int argc, char** argv) {
         using Clock = std::chrono::steady_clock;
         sinfer::serve::HttpServer server(options);
         if (!server.bind()) {
-            sinfer::serve::write_console_log(sinfer::serve::ConsoleLogLevel::Error,
-                                             "failed to bind " + options.host + ':' +
-                                                 std::to_string(options.port));
+            sinfer::serve::write_console_log(
+                sinfer::serve::ConsoleLogLevel::Error,
+                options.control_port != 0
+                    ? ("failed to bind " + options.host + ':' + std::to_string(options.port) +
+                       " or control port 127.0.0.1:" + std::to_string(options.control_port))
+                    : ("failed to bind " + options.host + ':' + std::to_string(options.port)));
             return 1;
         }
 
@@ -310,8 +313,11 @@ int main(int argc, char** argv) {
         }
 
         std::ostringstream listening;
-        listening << "listening on http://" << options.host << ':' << options.port
-                  << " (model id: " << server.public_model_id()
+        listening << "listening on http://" << options.host << ':' << options.port;
+        if (options.control_port != 0) {
+            listening << " (control: http://127.0.0.1:" << options.control_port << ')';
+        }
+        listening << " (model id: " << server.public_model_id()
                   << ", auth: " << (options.api_key.empty() ? "disabled" : "bearer");
         if (options.thinking_retention != sinfer::serve::ThinkingRetentionMode::Off) {
             listening << ", thinking retention: "

@@ -1115,14 +1115,19 @@ foreach(candidate IN ITEMS
 endforeach()
 
 add_library(sinfer_shared SHARED ${SERVE_ROOT}/shared_library.cpp)
+set(LUMENFOLD_SERVE_RPATH
+  "$ORIGIN:$ORIGIN/../cu13/lib:$ORIGIN/../sysroot/usr/lib/x86_64-linux-gnu:$ORIGIN/../lib")
 set_target_properties(sinfer_shared PROPERTIES
-  OUTPUT_NAME sinfer
+  OUTPUT_NAME lumenfold
   # The library has no CUDA sources of its own, and every archive resolved its
   # device symbols when it was created (sinfer_cuda_archive above). Asking for a
   # second device link here does not just waste a step: CMake runs it as a host
   # `gcc -c`, and the whole-archive block below reaches it as input files.
   CUDA_RESOLVE_DEVICE_SYMBOLS OFF
-  POSITION_INDEPENDENT_CODE ON)
+  POSITION_INDEPENDENT_CODE ON
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${LUMENFOLD_SERVE_RPATH}")
 target_compile_definitions(sinfer_shared PRIVATE
   SINFER_BUILD_CUDA_ARCHS="${SINFER_BUILD_CUDA_ARCHS_TEXT}")
 target_include_directories(sinfer_shared PUBLIC ${SERVE_ROOT})
@@ -1150,7 +1155,10 @@ foreach(archive IN LISTS SINFER_SHARED_ARCHIVES)
   list(APPEND SINFER_SHARED_WHOLE "$<TARGET_FILE:${archive}>")
 endforeach()
 list(APPEND SINFER_SHARED_WHOLE "LINKER:--pop-state")
-target_link_options(sinfer_shared PRIVATE ${SINFER_SHARED_WHOLE})
+target_link_options(sinfer_shared PRIVATE
+  ${SINFER_SHARED_WHOLE}
+  "LINKER:--as-needed"
+  "LINKER:--disable-new-dtags")
 add_dependencies(sinfer_shared ${SINFER_SHARED_ARCHIVES})
 # Linked as targets too, for their usage requirements: cudart, FFmpeg, libcurl,
 # sentencepiece, numa, Threads. Their objects are all in by this point, so the
@@ -1181,8 +1189,25 @@ target_link_libraries(lumenfold-embed PRIVATE sinfer_shared)
 
 # lumenfold vendor patch (csrc/src/serve/PATCHES.md): the product binaries carry
 # lumenfold's name; SInfer attribution lives in NOTICE, not in process names.
-set_target_properties(sinfer PROPERTIES OUTPUT_NAME lumenfold-cli)
-set_target_properties(sinfer-serve PROPERTIES OUTPUT_NAME lumenfold-engine)
+set_target_properties(sinfer PROPERTIES
+  OUTPUT_NAME lumenfold-cli
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${LUMENFOLD_SERVE_RPATH}")
+set_target_properties(sinfer-serve PROPERTIES
+  OUTPUT_NAME lumenfold-engine
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${LUMENFOLD_SERVE_RPATH}")
+set_target_properties(lumenfold-embed PROPERTIES
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${LUMENFOLD_SERVE_RPATH}")
+foreach(_lumenfold_bin IN ITEMS sinfer sinfer-serve lumenfold-embed)
+  target_link_options(${_lumenfold_bin} PRIVATE
+    "LINKER:--as-needed"
+    "LINKER:--disable-new-dtags")
+endforeach()
 
 
         if(LUMENFOLD_SERVE_TESTS)

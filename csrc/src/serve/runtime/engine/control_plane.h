@@ -3,9 +3,11 @@
 #include "api/engine.h"
 #include "runtime/engine/kv_admission_policy.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -148,11 +150,15 @@ struct CancelRequestResult {
 
 using ScopedQosPrefillCap = sinfer::runtime::ScopedQosPrefillCap;
 
+inline constexpr std::uint32_t kDefaultQosBackgroundPrefillChunkCap = 256;
+inline constexpr std::uint32_t kMinQosBackgroundPrefillChunkCap = 64;
+
 struct QosConfig {
     std::optional<std::int32_t> vip_priority_threshold;
     std::uint32_t background_decode_stride = 1;
     std::optional<std::uint32_t> background_prefill_chunk_cap;
     bool defer_background_prefill = false;
+    bool isolate_vip_batch = true;
 
     [[nodiscard]] bool enabled() const noexcept {
         return vip_priority_threshold.has_value();
@@ -168,12 +174,17 @@ struct QosSnapshot {
     std::uint32_t background_decode_stride = 1;
     std::optional<std::uint32_t> background_prefill_chunk_cap;
     bool defer_background_prefill = false;
+    bool isolate_vip_batch = true;
 
     std::uint32_t active_vip_lanes = 0;
     std::uint32_t active_background_lanes = 0;
+    std::uint32_t vip_prefill_lanes = 0;
+    std::uint32_t queued_vip_requests = 0;
     std::uint64_t vip_decode_rounds = 0;
     std::uint64_t background_strided_rounds = 0;
     std::uint64_t background_prefill_deferred_rounds = 0;
+    std::uint64_t vip_only_rounds = 0;
+    std::uint64_t background_only_rounds = 0;
 };
 
 struct QosUpdateResult {
@@ -194,22 +205,30 @@ struct QosLaneState {
 
 struct QosRoundDecision {
     bool vip_active = false;
+    bool include_vip_decode = true;
     bool include_background_decode = true;
     bool isolated_vip_round = false;
     bool throttling_background = false;
     bool defer_background_prefill = false;
+    bool vip_only_round = false;
+    bool background_only_round = false;
     std::uint32_t prefill_chunk_cap = 0;
     std::uint32_t active_vip_lanes = 0;
     std::uint32_t active_background_lanes = 0;
     std::uint32_t runnable_vip_decode_lanes = 0;
     std::uint32_t runnable_background_decode_lanes = 0;
+    std::uint32_t vip_prefilling_lanes = 0;
+    std::uint32_t vip_stalled_lanes = 0;
+    std::uint32_t queued_vip_requests = 0;
 };
 
 [[nodiscard]] inline QosRoundDecision evaluate_qos_round(
     const QosConfig& config,
     std::span<const QosLaneState> lanes,
-    std::uint64_t decode_round_counter) noexcept {
+    std::uint64_t decode_round_counter,
+    std::uint32_t queued_vip_requests = 0) noexcept {
     QosRoundDecision out;
+    out.queued_vip_requests = queued_vip_requests;
     if (!config.enabled()) {
         out.active_background_lanes = static_cast<std::uint32_t>(lanes.size());
         for (const auto& lane : lanes) {
@@ -217,31 +236,128 @@ struct QosRoundDecision {
         }
         return out;
     }
+    std::uint32_t bg_prefilling_lanes = 0;
     for (const auto& lane : lanes) {
         const bool vip = config.is_vip(lane.priority);
         if (vip) {
             ++out.active_vip_lanes;
             if (lane.decode_ready && !lane.kv_stalled) { ++out.runnable_vip_decode_lanes; }
+            if (lane.prefilling) { ++out.vip_prefilling_lanes; }
+            if (lane.kv_stalled) { ++out.vip_stalled_lanes; }
         } else {
             ++out.active_background_lanes;
             if (lane.decode_ready && !lane.kv_stalled) { ++out.runnable_background_decode_lanes; }
+            if (lane.prefilling && !lane.kv_stalled) { ++bg_prefilling_lanes; }
         }
     }
-    out.vip_active = out.runnable_vip_decode_lanes > 0;
+    out.vip_active = out.runnable_vip_decode_lanes > 0 ||
+                     out.vip_prefilling_lanes > 0 ||
+                     out.vip_stalled_lanes > 0 ||
+                     out.active_vip_lanes > 0 ||
+                     out.queued_vip_requests > 0;
     if (!out.vip_active) {
         return out;
     }
-    const std::uint32_t stride = std::max<std::uint32_t>(1U, config.background_decode_stride);
-    out.throttling_background = (stride > 1U && out.runnable_background_decode_lanes > 0);
-    out.include_background_decode =
-        (stride <= 1U) || (((decode_round_counter + 1ULL) % static_cast<std::uint64_t>(stride)) == 0ULL);
-    out.isolated_vip_round =
-        !out.include_background_decode && out.runnable_background_decode_lanes > 0;
+
     out.defer_background_prefill = config.defer_background_prefill;
-    if (!config.defer_background_prefill && config.background_prefill_chunk_cap &&
-        *config.background_prefill_chunk_cap > 0) {
-        out.prefill_chunk_cap = *config.background_prefill_chunk_cap;
+    if (!config.defer_background_prefill) {
+        if (config.background_prefill_chunk_cap && *config.background_prefill_chunk_cap > 0) {
+            out.prefill_chunk_cap = *config.background_prefill_chunk_cap;
+        } else {
+            out.prefill_chunk_cap = kDefaultQosBackgroundPrefillChunkCap;
+        }
     }
+
+    const std::uint32_t stride = std::max<std::uint32_t>(1U, config.background_decode_stride);
+    const bool has_vip_decode = out.runnable_vip_decode_lanes > 0;
+    const bool has_bg_decode  = out.runnable_background_decode_lanes > 0;
+
+    if (has_vip_decode && has_bg_decode) {
+        if (config.isolate_vip_batch) {
+            const std::uint64_t bg_period =
+                (stride <= 1U) ? 2ULL : static_cast<std::uint64_t>(stride);
+            const bool bg_tick =
+                ((decode_round_counter + 1ULL) % bg_period) == 0ULL;
+            out.throttling_background = true;
+            if (bg_tick) {
+                out.include_vip_decode        = false;
+                out.include_background_decode = true;
+                out.background_only_round     = true;
+                out.vip_only_round            = false;
+                out.isolated_vip_round        = false;
+            } else {
+                out.include_vip_decode        = true;
+                out.include_background_decode = false;
+                out.vip_only_round            = true;
+                out.background_only_round     = false;
+                out.isolated_vip_round        = true;
+            }
+        } else {
+            out.throttling_background = (stride > 1U);
+            out.include_vip_decode    = true;
+            out.include_background_decode =
+                (stride <= 1U) ||
+                (((decode_round_counter + 1ULL) % static_cast<std::uint64_t>(stride)) == 0ULL);
+            out.isolated_vip_round = !out.include_background_decode;
+            out.vip_only_round     = out.isolated_vip_round;
+        }
+        return out;
+    }
+
+    if (has_vip_decode) {
+        if (config.isolate_vip_batch) {
+            if (bg_prefilling_lanes > 0 && !out.defer_background_prefill) {
+                const std::uint64_t bg_period =
+                    (stride <= 1U) ? 2ULL : static_cast<std::uint64_t>(stride);
+                const bool bg_tick =
+                    ((decode_round_counter + 1ULL) % bg_period) == 0ULL;
+                if (bg_tick) {
+                    out.include_vip_decode        = false;
+                    out.include_background_decode = false;
+                    out.background_only_round     = true;
+                    out.vip_only_round            = false;
+                    out.throttling_background     = true;
+                    return out;
+                }
+            }
+            out.include_vip_decode        = true;
+            out.include_background_decode = false;
+            out.vip_only_round            = true;
+            out.throttling_background     = out.defer_background_prefill && bg_prefilling_lanes > 0;
+        } else {
+            out.include_vip_decode = true;
+            out.include_background_decode =
+                (stride <= 1U) ||
+                (((decode_round_counter + 1ULL) % static_cast<std::uint64_t>(stride)) == 0ULL);
+        }
+        return out;
+    }
+
+    if (has_bg_decode) {
+        if (out.vip_prefilling_lanes > 0) {
+            if (config.isolate_vip_batch || stride > 1U) {
+                const std::uint64_t bg_period =
+                    (stride <= 1U) ? 2ULL : static_cast<std::uint64_t>(stride);
+                const bool bg_tick =
+                    ((decode_round_counter + 1ULL) % bg_period) == 0ULL;
+                out.throttling_background     = true;
+                out.include_vip_decode        = false;
+                out.include_background_decode = bg_tick;
+                out.background_only_round     = bg_tick;
+            } else {
+                out.include_vip_decode        = false;
+                out.include_background_decode = true;
+            }
+        } else {
+            out.include_vip_decode        = false;
+            out.include_background_decode = true;
+            out.background_only_round     = true;
+        }
+        return out;
+    }
+
+    out.include_vip_decode        = false;
+    out.include_background_decode = false;
     return out;
 }
 

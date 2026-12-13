@@ -14,6 +14,7 @@
 //   fresh nothing cached: the whole prompt is prefilled. Generated tokens' KV then comes from
 //         the prefill kernels instead of the decode rounds, so log-probabilities move by
 //         rounding; reported, and checked against a loose bound.
+#include "artifact/reader.h"
 #include "core/device.h"
 #include "targets/registry.h"
 
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -272,9 +274,51 @@ void exercise(Instance& instance, bool tier, bool mtp) {
 } // namespace
 
 int main() {
+    auto discover_default_artifact = []() -> std::string {
+        namespace fs = std::filesystem;
+        std::vector<fs::path> dirs;
+        if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+            dirs.push_back(fs::path(home) / ".cache/lumenfold/serve");
+        }
+        dirs.emplace_back("/home/lena/.cache/lumenfold/serve");
+        std::string fallback_sinfer;
+        std::string fallback_any_lumenfold;
+        std::string fallback_any_sinfer;
+        for (const fs::path& dir : dirs) {
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) { continue; }
+            std::vector<fs::path> entries;
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                if (ec) { break; }
+                entries.push_back(entry.path());
+            }
+            std::sort(entries.begin(), entries.end());
+            for (const fs::path& p : entries) {
+                const std::string ext  = p.extension().string();
+                const std::string name = p.filename().string();
+                const bool is_qwen4    = name.rfind("qwen4exp-", 0) == 0;
+                if (ext == ".lumenfold") {
+                    if (is_qwen4) { return p.string(); }
+                    if (fallback_any_lumenfold.empty()) { fallback_any_lumenfold = p.string(); }
+                } else if (ext == ".sinfer") {
+                    if (is_qwen4 && fallback_sinfer.empty()) { fallback_sinfer = p.string(); }
+                    if (fallback_any_sinfer.empty()) { fallback_any_sinfer = p.string(); }
+                }
+            }
+        }
+        if (!fallback_sinfer.empty()) { return fallback_sinfer; }
+        if (!fallback_any_lumenfold.empty()) { return fallback_any_lumenfold; }
+        return fallback_any_sinfer;
+    };
+
+    std::string discovered_artifact;
     const auto* artifact = std::getenv("LUMENFOLD_HOST_KV_TEST_ARTIFACT");
+    if (artifact == nullptr || *artifact == '\0') {
+        discovered_artifact = discover_default_artifact();
+        artifact            = discovered_artifact.empty() ? nullptr : discovered_artifact.c_str();
+    }
     if (!artifact) {
-        std::cout << "SKIP: set LUMENFOLD_HOST_KV_TEST_ARTIFACT\n";
+        std::cout << "SKIP: set LUMENFOLD_HOST_KV_TEST_ARTIFACT (no cached artifact found)\n";
         return 77;
     }
     try {
@@ -284,17 +328,44 @@ int main() {
         const bool tier = std::getenv("LUMENFOLD_HOST_KV_TEST_LEGACY") == nullptr;
         const bool mtp  = std::getenv("LUMENFOLD_HOST_KV_TEST_MTP") != nullptr;
         sinfer::DeviceContext device(0);
+        sinfer::artifact::Reader reader(artifact);
+        const bool has_dflash = !reader.dflash_geometry().empty();
+        const bool is_qwen4exp =
+            reader.identity().weights_id == "routed-nvfp4-hc-v1" ||
+            reader.identity().weights_id == "w8-hc-v1" ||
+            reader.identity().architecture.find("qwen4") != std::string::npos ||
+            has_dflash;
+        const bool use_dflash = !mtp && is_qwen4exp && has_dflash &&
+                                std::getenv("LUMENFOLD_HOST_KV_TEST_NO_DFLASH") == nullptr;
+
         sinfer::EngineOptions options;
         options.artifact_path   = artifact;
         options.max_context     = 8192;
         options.kv_capacity     = sinfer::KvCapacityPolicy::explicit_capacity(16384);
         options.max_concurrency = 2;
         options.prefill_chunk   = 2048;
-        options.kv_cache        = sinfer::KvCacheStorage::Fp8E4M3;
+        options.kv_cache =
+            is_qwen4exp ? sinfer::KvCacheStorage::Nvfp4 : sinfer::KvCacheStorage::Fp8E4M3;
+        if (const char* kv_override = std::getenv("LUMENFOLD_HOST_KV_TEST_KV")) {
+            if (std::string_view(kv_override) == "fp8") {
+                options.kv_cache = sinfer::KvCacheStorage::Fp8E4M3;
+            } else if (std::string_view(kv_override) == "bf16") {
+                options.kv_cache = sinfer::KvCacheStorage::BFloat16;
+            }
+        }
         options.use_cuda_graph  = !std::getenv("LUMENFOLD_HOST_KV_TEST_EAGER");
         if (mtp) {
             options.speculative.backend      = sinfer::SpeculativeBackend::Mtp;
             options.speculative.draft_tokens = 2;
+            options.speculative.max_lanes    = sinfer::kSpeculateAtAnyWidth;
+        } else if (use_dflash) {
+            std::uint32_t block_size = 16;
+            if (const auto it = reader.dflash_geometry().find("block_size");
+                it != reader.dflash_geometry().end() && it->second >= 2.0) {
+                block_size = static_cast<std::uint32_t>(it->second);
+            }
+            options.speculative.backend      = sinfer::SpeculativeBackend::DFlash;
+            options.speculative.draft_tokens = std::min<std::uint32_t>(7U, block_size - 1U);
             options.speculative.max_lanes    = sinfer::kSpeculateAtAnyWidth;
         }
         if (tier) { options.prefix_cache_host_bytes = std::size_t{2} << 30; }
@@ -303,8 +374,10 @@ int main() {
             exercise(**moe, tier, mtp);
         } else if (auto* dense = std::get_if<std::unique_ptr<sinfer::targets::Qwen3_5Instance>>(&target.active)) {
             exercise(**dense, tier, mtp);
+        } else if (auto* qwen4 = std::get_if<std::unique_ptr<sinfer::targets::Qwen38FlashNextInstance>>(&target.active)) {
+            exercise(**qwen4, tier, mtp || use_dflash);
         } else {
-            throw std::runtime_error("use a Qwen3.5/3.6 hybrid artifact");
+            throw std::runtime_error("use a Qwen3.5/3.6 or Qwen4/Qwen3.8-Flash-Next hybrid artifact");
         }
         std::cout << "host KV tier: OK\n";
         return 0;

@@ -1,6 +1,9 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 
+set(_SINFER_TEST_RPATH
+  "$ORIGIN:$ORIGIN/..:$ORIGIN/../../cu13/lib:$ORIGIN/../../sysroot/usr/lib/x86_64-linux-gnu:$ORIGIN/../lib")
+
 add_executable(sinfer_adaptive_dflash_test test_adaptive_dflash.cpp)
 target_include_directories(sinfer_adaptive_dflash_test PRIVATE ${SERVE_ROOT})
 target_compile_options(sinfer_adaptive_dflash_test PRIVATE -UNDEBUG -fno-fast-math)
@@ -95,6 +98,13 @@ target_include_directories(sinfer_inkling_vision_test PRIVATE
 target_compile_definitions(sinfer_inkling_vision_test PRIVATE FMT_HEADER_ONLY=1)
 target_compile_options(sinfer_inkling_vision_test PRIVATE -UNDEBUG)
 target_link_libraries(sinfer_inkling_vision_test PRIVATE sinfer_text sinfer_media_decode Threads::Threads)
+set_target_properties(sinfer_inkling_vision_test PROPERTIES
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${_SINFER_TEST_RPATH}")
+target_link_options(sinfer_inkling_vision_test PRIVATE
+  "LINKER:--as-needed"
+  "LINKER:--disable-new-dtags")
 add_test(NAME sinfer_inkling_vision_test COMMAND sinfer_inkling_vision_test)
 set_tests_properties(sinfer_inkling_vision_test PROPERTIES SKIP_RETURN_CODE 77)
 set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS sinfer_inkling_vision_test)
@@ -154,6 +164,13 @@ function(sinfer_add_test name)
   endif()
   list(REMOVE_DUPLICATES test_libraries)
   target_link_libraries(${name} PRIVATE ${test_libraries})
+  set_target_properties(${name} PROPERTIES
+    BUILD_RPATH_USE_ORIGIN ON
+    BUILD_WITH_INSTALL_RPATH ON
+    INSTALL_RPATH "${_SINFER_TEST_RPATH}")
+  target_link_options(${name} PRIVATE
+    "LINKER:--as-needed"
+    "LINKER:--disable-new-dtags")
   if(arg_NEEDS_SOURCE_DIR)
     target_compile_definitions(${name} PRIVATE
       SINFER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1064,6 +1081,11 @@ add_executable(sinfer_inkling_attention_test EXCLUDE_FROM_ALL ops/test_inkling_a
 target_include_directories(sinfer_inkling_attention_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${SERVE_ROOT} ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(sinfer_inkling_attention_test PRIVATE sinfer_inkling_attention)
+set_target_properties(sinfer_inkling_attention_test PROPERTIES
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${_SINFER_TEST_RPATH}")
+target_link_options(sinfer_inkling_attention_test PRIVATE "LINKER:--as-needed" "LINKER:--disable-new-dtags")
 target_compile_options(sinfer_inkling_attention_test PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math> $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off> -UNDEBUG)
 add_test(NAME sinfer_inkling_attention_test COMMAND sinfer_inkling_attention_test)
@@ -1076,6 +1098,11 @@ add_executable(sinfer_sampling_split_test EXCLUDE_FROM_ALL ops/test_sampling_spl
 target_include_directories(sinfer_sampling_split_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${SERVE_ROOT} ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(sinfer_sampling_split_test PRIVATE sinfer_core)
+set_target_properties(sinfer_sampling_split_test PROPERTIES
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${_SINFER_TEST_RPATH}")
+target_link_options(sinfer_sampling_split_test PRIVATE "LINKER:--as-needed" "LINKER:--disable-new-dtags")
 target_compile_options(sinfer_sampling_split_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 
 # The split route of untruncated stochastic verify rows through
@@ -1087,6 +1114,11 @@ add_executable(sinfer_spec_exact_split_test EXCLUDE_FROM_ALL ops/test_spec_exact
 target_include_directories(sinfer_spec_exact_split_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${SERVE_ROOT} ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(sinfer_spec_exact_split_test PRIVATE sinfer_core)
+set_target_properties(sinfer_spec_exact_split_test PROPERTIES
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${_SINFER_TEST_RPATH}")
+target_link_options(sinfer_spec_exact_split_test PRIVATE "LINKER:--as-needed" "LINKER:--disable-new-dtags")
 target_compile_options(sinfer_spec_exact_split_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 
 # The engine-op trainer's fast-route shim (extern "C", ctypes from
@@ -1096,7 +1128,12 @@ add_library(sinfer_inkling_train SHARED EXCLUDE_FROM_ALL ${SERVE_ROOT}/inkling_f
 target_include_directories(sinfer_inkling_train PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${SERVE_ROOT} ${SINFER_JSON_INCLUDE} ${LUMENFOLD_VENDOR_DIR} ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(sinfer_inkling_train PRIVATE sinfer_shared CUDA::cudart)
-set_target_properties(sinfer_inkling_train PROPERTIES BUILD_RPATH "$ORIGIN:$ORIGIN/.." CXX_VISIBILITY_PRESET default)
+set_target_properties(sinfer_inkling_train PROPERTIES
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${_SINFER_TEST_RPATH}"
+  CXX_VISIBILITY_PRESET default)
+target_link_options(sinfer_inkling_train PRIVATE "LINKER:--as-needed" "LINKER:--disable-new-dtags")
 target_compile_options(sinfer_inkling_train PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math> $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
 # Additive: the same shim + explicit S10 attention LoRA (inkling_fastpath/inkling_train_shim_t8.cpp); nothing links it.
@@ -1104,7 +1141,12 @@ add_library(sinfer_inkling_train_t8 SHARED EXCLUDE_FROM_ALL ${SERVE_ROOT}/inklin
 target_include_directories(sinfer_inkling_train_t8 PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${SERVE_ROOT} ${SINFER_JSON_INCLUDE} ${LUMENFOLD_VENDOR_DIR} ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(sinfer_inkling_train_t8 PRIVATE sinfer_shared CUDA::cudart)
-set_target_properties(sinfer_inkling_train_t8 PROPERTIES BUILD_RPATH "$ORIGIN:$ORIGIN/.." CXX_VISIBILITY_PRESET default)
+set_target_properties(sinfer_inkling_train_t8 PROPERTIES
+  BUILD_RPATH_USE_ORIGIN ON
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "${_SINFER_TEST_RPATH}"
+  CXX_VISIBILITY_PRESET default)
+target_link_options(sinfer_inkling_train_t8 PRIVATE "LINKER:--as-needed" "LINKER:--disable-new-dtags")
 target_compile_options(sinfer_inkling_train_t8 PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math> $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
 

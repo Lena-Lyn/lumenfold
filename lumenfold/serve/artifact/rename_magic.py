@@ -33,7 +33,8 @@ CURRENT_MAGIC = b"SINFER\x00\x02"
 LEGACY_V1_MAGIC = b"NINFER\x00\x01"
 
 LEGACY_SUFFIX = ".ninfer"
-CURRENT_SUFFIX = ".sinfer"
+LEGACY_SINFER_SUFFIX = ".sinfer"
+CURRENT_SUFFIX = ".lumenfold"
 
 
 def inspect(path: Path) -> bytes:
@@ -47,7 +48,7 @@ def migrate(path: Path, *, dry_run: bool, keep_name: bool) -> bool:
     magic = inspect(path)
     if magic == CURRENT_MAGIC:
         target = path.with_suffix(CURRENT_SUFFIX)
-        if not keep_name and path.suffix == LEGACY_SUFFIX:
+        if not keep_name and path.suffix in (LEGACY_SUFFIX, LEGACY_SINFER_SUFFIX):
             if not dry_run:
                 path.rename(target)
             print(f"{path}: magic already current; {'would rename' if dry_run else 'renamed'} "

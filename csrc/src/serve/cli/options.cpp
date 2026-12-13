@@ -89,7 +89,7 @@ ReasoningEffort parse_reasoning_effort(std::string_view text) {
 
 std::string usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
-           " <model.sinfer> (--prompt <text>|--messages <messages.json>)\n"
+           " <model.lumenfold> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N|auto] [--kv-capacity N|auto] [--gpu-layers N|all] "
            "[--host-moe-layers N|auto|all] [--expert-slots N] [--host-expert-bank auto|w8|q4] "
            "[--cpu-moe-share F|auto] [--cpu-moe-prefill-share F] [--cpu-moe-min-tokens N] "
@@ -125,7 +125,7 @@ Options parse_options(int argc, char** argv) {
         options.help_requested = true;
         return options;
     }
-    if (argc < 2) { throw std::invalid_argument(".sinfer model path is required"); }
+    if (argc < 2) { throw std::invalid_argument(".lumenfold (or .sinfer) model path is required"); }
     options.artifact_path     = argv[1];
     bool kv_capacity_explicit = false;
     bool max_context_explicit = false;

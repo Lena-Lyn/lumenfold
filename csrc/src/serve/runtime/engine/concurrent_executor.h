@@ -523,8 +523,9 @@ public:
             return {400, false, "background_decode_stride must be >= 1",
                     "invalid_background_decode_stride", control_qos()};
         }
-        if (next.background_prefill_chunk_cap && *next.background_prefill_chunk_cap == 0) {
-            return {400, false, "background_prefill_chunk_cap must be >= 1 when set",
+        if (next.background_prefill_chunk_cap &&
+            *next.background_prefill_chunk_cap < control::kMinQosBackgroundPrefillChunkCap) {
+            return {400, false, "background_prefill_chunk_cap must be >= 64 when set",
                     "invalid_background_prefill_chunk_cap", control_qos()};
         }
         {
@@ -786,66 +787,6 @@ public:
         out.error       = prog_res.error;
         out.error_code  = prog_res.error_code;
         if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
-        return out;
-    }
-
-    [[nodiscard]] control::PrefixCacheClearResult
-    control_clear_prefix_cache(control::TierTarget tier) {
-        if (tier != control::TierTarget::Vram && tier != control::TierTarget::Host &&
-            tier != control::TierTarget::Disk && tier != control::TierTarget::All) {
-            return {400, false, "tier must be 'vram', 'host', 'disk', or 'all'",
-                    "invalid_target", "all", 0, 0, 0, 0};
-        }
-        auto paused = pause_execution_promptly();
-        {
-            std::lock_guard lock(queue_mutex_);
-            if (asleep_ || stopping_ || failed_) {
-                return {503, false, "inference engine is unavailable or asleep",
-                        "engine_unavailable", "all", 0, 0, 0, 0};
-            }
-        }
-        control::PrefixCacheClearResult out;
-        switch (tier) {
-        case control::TierTarget::Vram: out.tier = "vram"; break;
-        case control::TierTarget::Host: out.tier = "host"; break;
-        case control::TierTarget::Disk: out.tier = "disk"; break;
-        case control::TierTarget::All:
-        default: out.tier = "all"; break;
-        }
-        if constexpr (requires {
-                          instance_.program->control_clear_prefix_cache(
-                              to_family_tier_target(tier));
-                      }) {
-            const auto prog_res =
-                instance_.program->control_clear_prefix_cache(to_family_tier_target(tier));
-            out.http_status          = prog_res.http_status;
-            out.ok                   = prog_res.ok;
-            out.error                = prog_res.error;
-            out.error_code           = prog_res.error_code;
-            out.cleared_vram_pages   = prog_res.cleared_vram_pages;
-            out.cleared_vram_tokens  = prog_res.cleared_vram_tokens;
-            out.cleared_host_entries = prog_res.cleared_host_entries;
-            out.cleared_disk_entries = prog_res.cleared_disk_entries;
-        } else {
-            if (tier == control::TierTarget::Vram || tier == control::TierTarget::All) {
-                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                    if (slots_[lane] == nullptr &&
-                        instance_.program->has_evictable_retained_lane(lane)) {
-                        instance_.program->evict_retained_lane(lane);
-                    }
-                }
-                if constexpr (requires(typename Package::Program& p) { p.drop_shared_prefixes(); }) {
-                    instance_.program->drop_shared_prefixes();
-                }
-                instance_.program->kv_settle();
-            }
-        }
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            invalidate_lane_plans(lane);
-        }
-        note_pages_released();
-        publish_runtime_stats();
-        queue_cv_.notify_all();
         return out;
     }
 
@@ -2428,21 +2369,46 @@ private:
             }
             return membership;
         }
-        for (std::uint32_t offset = 0;
-             offset < max_concurrency_ && membership.size < max_round_rows_; ++offset) {
-            const auto lane = static_cast<std::uint32_t>(
-                (static_cast<std::uint64_t>(next_vip_decode_lane_) + offset) % max_concurrency_);
-            const auto& request = slots_[lane];
-            if (request == nullptr || !request->decode_ready || kv_stalled_[lane] != 0) {
-                continue;
+        if (qos_dec.include_vip_decode) {
+            struct VipDecodeCandidate {
+                std::uint32_t lane = 0;
+                std::int32_t priority = 0;
+                std::uint64_t arrival_seq = 0;
+                RoundBudget budget{};
+            };
+            std::vector<VipDecodeCandidate> vip_candidates;
+            vip_candidates.reserve(max_concurrency_);
+            for (std::uint32_t offset = 0; offset < max_concurrency_; ++offset) {
+                const auto lane = static_cast<std::uint32_t>(
+                    (static_cast<std::uint64_t>(next_vip_decode_lane_) + offset) % max_concurrency_);
+                const auto& request = slots_[lane];
+                if (request == nullptr || !request->decode_ready || kv_stalled_[lane] != 0) {
+                    continue;
+                }
+                const std::int32_t prio = request->priority.load(std::memory_order_acquire);
+                if (!qos_cfg.is_vip(prio)) { continue; }
+                if (!request->budget) {
+                    throw std::logic_error("decode-ready request has no generation budget");
+                }
+                vip_candidates.push_back(VipDecodeCandidate{
+                    .lane        = lane,
+                    .priority    = prio,
+                    .arrival_seq = request->id,
+                    .budget      = request->budget->round_budget(),
+                });
             }
-            if (!qos_cfg.is_vip(request->priority.load(std::memory_order_acquire))) { continue; }
-            if (!request->budget) {
-                throw std::logic_error("decode-ready request has no generation budget");
+            std::sort(vip_candidates.begin(), vip_candidates.end(),
+                      [](const VipDecodeCandidate& a, const VipDecodeCandidate& b) {
+                          return control::priority_arrival_before(
+                              control::PriorityArrivalKey{a.priority, a.arrival_seq},
+                              control::PriorityArrivalKey{b.priority, b.arrival_seq});
+                      });
+            for (const auto& vip : vip_candidates) {
+                if (membership.size >= max_round_rows_) { break; }
+                membership.lanes[membership.size]   = vip.lane;
+                membership.budgets[membership.size] = vip.budget;
+                ++membership.size;
             }
-            membership.lanes[membership.size]   = lane;
-            membership.budgets[membership.size] = request->budget->round_budget();
-            ++membership.size;
         }
         if (qos_dec.include_background_decode) {
             for (std::uint32_t offset = 0;
@@ -3716,20 +3682,25 @@ private:
         // is decode-ready, whichever group it rides in.
         {
             std::uint32_t decode_lanes = 0;
+            const bool vip_round_only = qos_dec.vip_only_round || qos_dec.isolated_vip_round;
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                 const auto& request = slots_[lane];
-                if (request != nullptr && request->decode_ready &&
-                    (!qos_dec.isolated_vip_round ||
-                     qos_cfg.is_vip(request->priority.load(std::memory_order_acquire)))) {
-                    ++decode_lanes;
-                }
+                if (request == nullptr || !request->decode_ready) { continue; }
+                const bool is_vip =
+                    qos_cfg.enabled() &&
+                    qos_cfg.is_vip(request->priority.load(std::memory_order_acquire));
+                if (vip_round_only && !is_vip) { continue; }
+                if (qos_dec.background_only_round && is_vip) { continue; }
+                ++decode_lanes;
             }
             program.set_round_width_hint(decode_lanes);
         }
         // Launch every idle group that has work.
         bool launched = false;
         bool any_decode_launched = false;
+        bool any_vip_prefill_launched = false;
         bool deferred_bg_prefill = false;
+        const bool any_vip_prefill_pipelined = has_vip_prefill(qos_cfg);
         for (std::uint32_t g = 0; g < groups; ++g) {
             // A group whose flight finished inside an earlier launch of this same loop is
             // handed back by the next tick; until then its lane is neither decode-ready nor
@@ -3754,19 +3725,44 @@ private:
                     ++meta.membership.size;
                 }
             } else {
-                for (std::uint32_t offset = 0;
-                     offset < max_concurrency_ && meta.membership.size < max_round_rows_;
-                     ++offset) {
-                    const auto lane = static_cast<std::uint32_t>(
-                        (static_cast<std::uint64_t>(meta.next_vip_lane) + offset) % max_concurrency_);
-                    if (lane % groups != g) { continue; }
-                    const auto& request = slots_[lane];
-                    if (request == nullptr || !request->decode_ready) { continue; }
-                    if (!qos_cfg.is_vip(request->priority.load(std::memory_order_acquire))) { continue; }
-                    if (!request->budget) { throw std::logic_error("decode-ready request has no generation budget"); }
-                    meta.membership.lanes[meta.membership.size]   = lane;
-                    meta.membership.budgets[meta.membership.size] = request->budget->round_budget();
-                    ++meta.membership.size;
+                if (qos_dec.include_vip_decode) {
+                    struct VipDecodeCandidate {
+                        std::uint32_t lane = 0;
+                        std::int32_t priority = 0;
+                        std::uint64_t arrival_seq = 0;
+                        RoundBudget budget{};
+                    };
+                    std::vector<VipDecodeCandidate> vip_candidates;
+                    vip_candidates.reserve(max_concurrency_);
+                    for (std::uint32_t offset = 0; offset < max_concurrency_; ++offset) {
+                        const auto lane = static_cast<std::uint32_t>(
+                            (static_cast<std::uint64_t>(meta.next_vip_lane) + offset) % max_concurrency_);
+                        if (lane % groups != g) { continue; }
+                        const auto& request = slots_[lane];
+                        if (request == nullptr || !request->decode_ready) { continue; }
+                        const std::int32_t prio =
+                            request->priority.load(std::memory_order_acquire);
+                        if (!qos_cfg.is_vip(prio)) { continue; }
+                        if (!request->budget) { throw std::logic_error("decode-ready request has no generation budget"); }
+                        vip_candidates.push_back(VipDecodeCandidate{
+                            .lane        = lane,
+                            .priority    = prio,
+                            .arrival_seq = request->id,
+                            .budget      = request->budget->round_budget(),
+                        });
+                    }
+                    std::sort(vip_candidates.begin(), vip_candidates.end(),
+                              [](const VipDecodeCandidate& a, const VipDecodeCandidate& b) {
+                                  return control::priority_arrival_before(
+                                      control::PriorityArrivalKey{a.priority, a.arrival_seq},
+                                      control::PriorityArrivalKey{b.priority, b.arrival_seq});
+                              });
+                    for (const auto& vip : vip_candidates) {
+                        if (meta.membership.size >= max_round_rows_) { break; }
+                        meta.membership.lanes[meta.membership.size]   = vip.lane;
+                        meta.membership.budgets[meta.membership.size] = vip.budget;
+                        ++meta.membership.size;
+                    }
                 }
                 if (qos_dec.include_background_decode) {
                     for (std::uint32_t offset = 0;
@@ -3789,7 +3785,10 @@ private:
             // ones the program can advance inside a mixed round ride with the decode lanes.
             meta.staged_count       = 0;
             std::uint32_t lone_lane = max_concurrency_;
-            const bool defer_bg_now = qos_dec.vip_active && qos_dec.defer_background_prefill;
+            const bool defer_bg_now =
+                qos_dec.vip_active &&
+                (qos_dec.defer_background_prefill ||
+                 (!any_vip_prefill_pipelined && qos_dec.vip_only_round && !meta.membership.empty()));
             for (const std::uint32_t candidate : prefill_lanes_.span()) {
                 if (candidate % groups != g) { continue; }
                 const auto& owner = slots_[candidate];
@@ -3797,10 +3796,12 @@ private:
                 const bool owner_vip =
                     qos_cfg.enabled() &&
                     qos_cfg.is_vip(owner->priority.load(std::memory_order_acquire));
+                if (qos_dec.background_only_round && owner_vip) { continue; }
                 if (defer_bg_now && !owner_vip) {
                     deferred_bg_prefill = true;
                     continue;
                 }
+                if (owner_vip) { any_vip_prefill_launched = true; }
                 if (lone_lane == max_concurrency_) { lone_lane = candidate; }
                 if (!program.mixed_round_supported(candidate, meta.membership.size)) { continue; }
                 if (meta.staged_count > 0 &&
@@ -3863,7 +3864,11 @@ private:
                 any_decode_launched = true;
             }
         }
-        if (any_decode_launched) { record_qos_decode_round(qos_dec, 1); }
+        if (any_decode_launched) {
+            record_qos_decode_round(qos_dec, 1);
+        } else if (launched && any_vip_prefill_launched) {
+            record_qos_vip_prefill_round(qos_dec);
+        }
         if (deferred_bg_prefill && qos_dec.vip_active) {
             qos_bg_prefill_deferred_rounds_.fetch_add(1ULL, std::memory_order_relaxed);
         }
@@ -3977,7 +3982,7 @@ private:
             slots_.begin(), slots_.end(),
             [](const auto& request) { return request && request->decode_ready; });
         instance_.program->set_round_width_hint(
-            qos_dec.isolated_vip_round
+            (qos_dec.vip_only_round || qos_dec.background_only_round || qos_dec.isolated_vip_round)
                 ? static_cast<std::uint32_t>(lanes.size())
                 : static_cast<std::uint32_t>(ready));
         const BatchedGeneratedRound round =
@@ -4084,6 +4089,8 @@ private:
         if (!membership.empty()) {
             ++cumulative_stats_.decode_rounds;
             record_qos_decode_round(qos_dec, membership.size);
+        } else if (qos_dec.background_only_round) {
+            record_qos_bg_prefill_only_round(qos_dec);
         }
         // Resolve each staged prompt against its own result. resolve_prefill_step can retire a
         // lane and edit prefill_lanes_, so the lanes were captured before the round ran.
@@ -5088,12 +5095,15 @@ private:
                     const std::uint32_t bg_prefill_cap =
                         any_vip_prefill ? 0U : prefill_qos_dec.prefill_chunk_cap;
                     const RoundMembership prefill_membership =
-                        (prefill_qos_dec.vip_active != qos_dec.vip_active ||
+                        (qos_cfg.enabled() ||
+                         prefill_qos_dec.vip_active != qos_dec.vip_active ||
                          any_vip_prefill != had_vip_prefill)
                             ? build_round_membership(qos_cfg, prefill_qos_dec)
                             : membership;
                     if (!any_vip_prefill && prefill_qos_dec.vip_active &&
-                        prefill_qos_dec.defer_background_prefill && !prefill_membership.empty()) {
+                        (prefill_qos_dec.defer_background_prefill ||
+                         prefill_qos_dec.vip_only_round) &&
+                        !prefill_membership.empty()) {
                         const auto t_decode = Clock::now();
                         last_round_ = LastRound{"decode",
                                                 static_cast<std::uint32_t>(prefill_membership.size), 0,
@@ -5123,9 +5133,22 @@ private:
                         seg_timer_.finish_steps += 1;
                         continue;
                     }
+                    if (any_vip_prefill && prefill_qos_dec.background_only_round &&
+                        !prefill_membership.empty()) {
+                        const auto t_decode = Clock::now();
+                        last_round_ = LastRound{"decode",
+                                                static_cast<std::uint32_t>(prefill_membership.size), 0,
+                                                last_round_.index + 1};
+                        run_decode_round(prefill_membership, qos_cfg, prefill_qos_dec);
+                        seg_timer_.decode +=
+                            std::chrono::duration<double>(Clock::now() - t_decode).count();
+                        seg_timer_.decode_rounds += 1;
+                        previous_unit_was_decode = true;
+                        continue;
+                    }
                     // Let the staged set grow before spending a round on it (#88). Bounded, so
                     // a prompt whose neighbours never arrive still goes out promptly.
-                    if (!coalescing_pending_ && have_pending &&
+                    if (!any_vip_prefill && !coalescing_pending_ && have_pending &&
                         prefill_lanes_.size() < mixed_prefill_batch_target() &&
                         !prefill_lanes_.full() && !prefill_membership.empty() &&
                         deferred_mixed_rounds_ < mixed_prefill_batch_wait_rounds()) {
@@ -5201,6 +5224,7 @@ private:
                             const std::size_t prompts =
                                 run_mixed_round(RoundMembership{}, qos_cfg, prefill_qos_dec,
                                                 bg_prefill_cap);
+                            if (any_vip_prefill) { record_qos_vip_prefill_round(prefill_qos_dec); }
                             const double packed_seconds =
                                 std::chrono::duration<double>(Clock::now() - t_packed).count();
                             seg_timer_.mixed += packed_seconds;
@@ -5214,6 +5238,7 @@ private:
                             const auto ov = pick_overtake_lane(front, /*match_mixed_kind=*/false, 0);
                             const auto t_prefill = Clock::now();
                             run_prefill_step(ov.value_or(front), bg_prefill_cap);
+                            if (any_vip_prefill) { record_qos_vip_prefill_round(prefill_qos_dec); }
                             const double solo_seconds =
                                 std::chrono::duration<double>(Clock::now() - t_prefill).count();
                             account_overtake_step(ov.has_value(), solo_seconds, front);
@@ -5283,6 +5308,11 @@ private:
                         const auto ov = pick_overtake_lane(front, /*match_mixed_kind=*/false, 0);
                         const auto t_prefill = Clock::now();
                         run_prefill_step(ov.value_or(front), bg_prefill_cap);
+                        if (any_vip_prefill) {
+                            record_qos_vip_prefill_round(prefill_qos_dec);
+                        } else if (prefill_qos_dec.background_only_round) {
+                            record_qos_bg_prefill_only_round(prefill_qos_dec);
+                        }
                         const double prefill_seconds =
                             std::chrono::duration<double>(Clock::now() - t_prefill).count();
                         seg_timer_.prefill += prefill_seconds;
@@ -5652,6 +5682,7 @@ private:
         snap.background_decode_stride     = std::max<std::uint32_t>(1U, cfg.background_decode_stride);
         snap.background_prefill_chunk_cap = cfg.background_prefill_chunk_cap;
         snap.defer_background_prefill     = cfg.defer_background_prefill;
+        snap.isolate_vip_batch            = cfg.isolate_vip_batch;
         {
             std::lock_guard lock(queue_mutex_);
             for (const auto& kv : live_requests_) {
@@ -5665,16 +5696,30 @@ private:
                     ++snap.active_background_lanes;
                 }
             }
+            for (const auto& pending_req : pending_) {
+                if (pending_req != nullptr &&
+                    !pending_req->cancelled.load(std::memory_order_acquire) &&
+                    cfg.is_vip(pending_req->priority.load(std::memory_order_acquire))) {
+                    ++snap.queued_vip_requests;
+                }
+            }
         }
-        snap.vip_decode_rounds                 = qos_vip_decode_rounds_.load(std::memory_order_relaxed);
-        snap.background_strided_rounds         = qos_bg_strided_rounds_.load(std::memory_order_relaxed);
+        snap.vip_prefill_lanes =
+            snap.active_vip_lanes > 0 ? qos_vip_prefill_lanes_.load(std::memory_order_relaxed) : 0U;
+        snap.vip_decode_rounds         = qos_vip_decode_rounds_.load(std::memory_order_relaxed);
+        snap.background_strided_rounds = qos_bg_strided_rounds_.load(std::memory_order_relaxed);
         snap.background_prefill_deferred_rounds =
             qos_bg_prefill_deferred_rounds_.load(std::memory_order_relaxed);
+        snap.vip_only_rounds        = qos_vip_only_rounds_.load(std::memory_order_relaxed);
+        snap.background_only_rounds = qos_bg_only_rounds_.load(std::memory_order_relaxed);
         return snap;
     }
 
     [[nodiscard]] control::QosRoundDecision evaluate_qos_state(const control::QosConfig& cfg) {
-        if (!cfg.enabled()) { return {}; }
+        if (!cfg.enabled()) {
+            qos_vip_prefill_lanes_.store(0U, std::memory_order_relaxed);
+            return {};
+        }
         qos_lanes_scratch_.clear();
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& req = slots_[lane];
@@ -5683,11 +5728,25 @@ private:
                 .lane         = lane,
                 .priority     = req->priority.load(std::memory_order_acquire),
                 .decode_ready = req->decode_ready,
-                .kv_stalled   = kv_stalled_[lane] != 0,
+                .kv_stalled   = (kv_stalled_[lane] != 0) || req->host_kv_spilled,
                 .prefilling   = prefill_lanes_.contains(lane),
             });
         }
-        return control::evaluate_qos_round(cfg, qos_lanes_scratch_, qos_decode_round_counter_);
+        std::uint32_t queued_vip = 0;
+        {
+            std::lock_guard lock(queue_mutex_);
+            for (const auto& pending_req : pending_) {
+                if (pending_req != nullptr &&
+                    !pending_req->cancelled.load(std::memory_order_acquire) &&
+                    cfg.is_vip(pending_req->priority.load(std::memory_order_acquire))) {
+                    ++queued_vip;
+                }
+            }
+        }
+        const auto decision = control::evaluate_qos_round(
+            cfg, qos_lanes_scratch_, qos_decode_round_counter_, queued_vip);
+        qos_vip_prefill_lanes_.store(decision.vip_prefilling_lanes, std::memory_order_relaxed);
+        return decision;
     }
 
     [[nodiscard]] bool has_vip_prefill(const control::QosConfig& cfg) const noexcept {
@@ -5703,28 +5762,68 @@ private:
 
     void reorder_prefill_lanes_for_qos(const control::QosConfig& cfg) {
         if (!cfg.enabled() || prefill_lanes_.size() < 2) { return; }
-        std::array<std::uint32_t, runtime::kMaximumMixedPrefills> vip{};
+        struct VipPrefillItem {
+            std::uint32_t lane = 0;
+            std::int32_t priority = 0;
+            std::uint64_t arrival_seq = 0;
+        };
+        std::array<VipPrefillItem, runtime::kMaximumMixedPrefills> vip{};
         std::array<std::uint32_t, runtime::kMaximumMixedPrefills> bg{};
         std::size_t vip_count = 0;
         std::size_t bg_count  = 0;
-        bool seen_bg          = false;
-        bool need_reorder     = false;
         for (const std::uint32_t lane : prefill_lanes_.span()) {
             const auto& req = slots_[lane];
-            const bool is_vip =
-                req != nullptr && cfg.is_vip(req->priority.load(std::memory_order_acquire));
+            const std::int32_t prio =
+                req != nullptr ? req->priority.load(std::memory_order_acquire) : 0;
+            const bool is_vip = req != nullptr && cfg.is_vip(prio);
             if (is_vip) {
-                if (seen_bg) { need_reorder = true; }
-                vip[vip_count++] = lane;
+                vip[vip_count++] = VipPrefillItem{lane, prio, req->id};
             } else {
-                seen_bg       = true;
                 bg[bg_count++] = lane;
             }
         }
-        if (!need_reorder) { return; }
+        if (vip_count > 1) {
+            std::sort(vip.begin(), vip.begin() + static_cast<std::ptrdiff_t>(vip_count),
+                      [](const VipPrefillItem& a, const VipPrefillItem& b) {
+                          return control::priority_arrival_before(
+                              control::PriorityArrivalKey{a.priority, a.arrival_seq},
+                              control::PriorityArrivalKey{b.priority, b.arrival_seq});
+                      });
+        }
+        const auto current = prefill_lanes_.span();
+        bool matches       = true;
+        std::size_t idx    = 0;
+        for (std::size_t i = 0; i < vip_count; ++i, ++idx) {
+            if (current[idx] != vip[i].lane) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches) {
+            for (std::size_t i = 0; i < bg_count; ++i, ++idx) {
+                if (current[idx] != bg[i]) {
+                    matches = false;
+                    break;
+                }
+            }
+        }
+        if (matches) { return; }
         prefill_lanes_.clear();
-        for (std::size_t i = 0; i < vip_count; ++i) { prefill_lanes_.add(vip[i]); }
+        for (std::size_t i = 0; i < vip_count; ++i) { prefill_lanes_.add(vip[i].lane); }
         for (std::size_t i = 0; i < bg_count; ++i) { prefill_lanes_.add(bg[i]); }
+    }
+
+    void record_qos_vip_prefill_round(const control::QosRoundDecision& qos_dec) noexcept {
+        if (!qos_enabled_.load(std::memory_order_acquire) || !qos_dec.vip_active) { return; }
+        if (qos_dec.runnable_background_decode_lanes > 0) { ++qos_decode_round_counter_; }
+    }
+
+    void record_qos_bg_prefill_only_round(const control::QosRoundDecision& qos_dec) noexcept {
+        if (!qos_enabled_.load(std::memory_order_acquire) || !qos_dec.vip_active) { return; }
+        ++qos_decode_round_counter_;
+        if (qos_dec.background_only_round) {
+            qos_bg_only_rounds_.fetch_add(1ULL, std::memory_order_relaxed);
+        }
     }
 
     void record_qos_decode_round(const control::QosRoundDecision& qos_dec,
@@ -5736,6 +5835,12 @@ private:
         if (qos_dec.isolated_vip_round) {
             qos_bg_strided_rounds_.fetch_add(1ULL, std::memory_order_relaxed);
         }
+        if (qos_dec.vip_only_round) {
+            qos_vip_only_rounds_.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        if (qos_dec.background_only_round) {
+            qos_bg_only_rounds_.fetch_add(1ULL, std::memory_order_relaxed);
+        }
     }
 
     mutable std::mutex qos_mutex_;
@@ -5743,9 +5848,12 @@ private:
     control::QosConfig qos_config_;
     std::vector<control::QosLaneState> qos_lanes_scratch_;
     std::uint64_t qos_decode_round_counter_ = 0;
+    std::atomic<std::uint32_t> qos_vip_prefill_lanes_{0};
     std::atomic<std::uint64_t> qos_vip_decode_rounds_{0};
     std::atomic<std::uint64_t> qos_bg_strided_rounds_{0};
     std::atomic<std::uint64_t> qos_bg_prefill_deferred_rounds_{0};
+    std::atomic<std::uint64_t> qos_vip_only_rounds_{0};
+    std::atomic<std::uint64_t> qos_bg_only_rounds_{0};
     std::optional<AdmissionProtection> protection_;
     std::uint64_t next_protection_epoch_ = 1;
     RuntimeStats cumulative_stats_;

@@ -1,4 +1,4 @@
-The surogate serve engine in this directory is derived from NInfer
+The Lumenfold serve engine in this directory is derived from NInfer
 (https://github.com/Neroued/ninfer), Copyright (c) NInfer contributors,
 licensed under the Apache License, Version 2.0 (see LICENSE.ninfer).
 
@@ -9,7 +9,7 @@ and this directory is not a redistribution of that project. As of
 2026-08-31, measured against the upstream snapshot:
 
   * 221 source files have no NInfer counterpart at all; they were written
-    for surogate. Whole subsystems are among them, including the
+    for Lumenfold. Whole subsystems are among them, including the
     Qwen3.8-Flash-Next target, hyper-connections, the n-gram PLE memory,
     the TRT-LLM cutlass MoE path, host expert offload, and the vision
     tower's geometry generalisation.
@@ -22,7 +22,8 @@ and this directory is not a redistribution of that project. As of
 
 Every identifier the engine owns was renamed ninfer -> sinfer on
 2026-08-31 (namespace, macros, build targets, the artifact magic and the
-.sinfer extension). That rename is surogate's; NInfer's name is retained
+legacy .sinfer extension, alongside .lumenfold). That historical rename
+preceded the Lumenfold fork; NInfer's name is retained
 in this file, in LICENSE.ninfer, and wherever provenance is discussed,
 because it names their work rather than ours.
 
@@ -31,12 +32,12 @@ engineering log.
 
 LAYOUT
 ------
-As of 2026-08-26 the code lives here directly as first-class surogate
+As of 2026-08-26 the code lives here directly as first-class Lumenfold
 source (the former vendor and sub-project layouts are dropped): engine
 modules sit under csrc/src/serve/<module>, the public API under
 csrc/src/serve/api, executables under cli/ and server/, C++ tests and
 benches under csrc/src/testing/serve, and the Python conversion/parity
-tooling under surogate/serve/tools. Targets are defined by the main
+tooling under lumenfold/serve/. Targets are defined by the main
 csrc/CMakeLists.txt.
 
 OTHER THIRD-PARTY CODE

@@ -1,4 +1,5 @@
 #include "ops/linear/w8/w8_dispatch.h"
+#include "api/ops/batch_invariant.h"
 #include "ops/linear/w8/cert_w8_head.h"
 
 #include "ops/linear/w8/w8_rowsplit_wgmma_sm90.h"
@@ -431,13 +432,15 @@ bool generic_mma_enabled() {
 W8Launch generic_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     const bool k_aligned   = k % kW8MmaScaleRowAlignmentK == 0;
     const bool row_split_k = k % kW8RowSplitMmaScaleRowAlignmentK == 0;
-    if (!generic_mma_enabled()) {
+    if (!generic_mma_enabled() || batch_invariant()) {
         if (!k_aligned || n % kW8MmaRowAlignmentN != 0) { return launch_w8_simt_r8_c4; }
         return launch_w8_consistent;
     }
-    // Rows in whole 64s: the MMA tiles' measured reach (262,208 = 4,097 x 64 matched SIMT on
-    // every route); anything else, or a k no MMA family stages, keeps SIMT at every width.
-    if (n % 64 != 0 || !row_split_k) { return launch_w8_simt_r8_c4; }
+    // Rows in whole 128-row MMA tile groups (kW8MmaRowAlignmentN = 128), plus the measured
+    // 262,208-row Gemma 3 head; any smaller/unaligned shape keeps SIMT at every width.
+    if ((n % kW8MmaRowAlignmentN != 0 && n != 262208) || !row_split_k) {
+        return launch_w8_simt_r8_c4;
+    }
     if (k_aligned) {
         if (t <= 64 || w8_wgmma_available()) { return launch_w8_consistent; }
     } else {
@@ -454,7 +457,9 @@ W8Launch generic_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
 
 W8Launch select_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     if (t <= 0) { throw std::invalid_argument("w8 linear: unsupported shape or T"); }
-    if (const W8Launch measured = measured_w8_a16_launch(n, k, t)) { return measured; }
+    if (!batch_invariant()) {
+        if (const W8Launch measured = measured_w8_a16_launch(n, k, t)) { return measured; }
+    }
     return generic_w8_a16_launch(n, k, t);
 }
 

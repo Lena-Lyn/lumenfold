@@ -77,6 +77,7 @@ HttpPoolSizes http_pool_sizes(const ServeOptions& options);
 class HttpServer {
 public:
     explicit HttpServer(ServeOptions options);
+    ~HttpServer();
 
     // Reserves the configured address before model loading. The service is attached only after its
     // Engine is ready, then listen() enters the blocking accept loop on the already-bound socket.
@@ -112,6 +113,8 @@ private:
     PreparationGate wake_gate();
     std::function<bool()> request_cancelled(const httplib::Request& request);
     void register_routes();
+    void configure_server_common(httplib::Server& srv, bool is_control_server);
+    void register_control_routes(httplib::Server& srv);
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_tokenize(const httplib::Request& req, httplib::Response& res);
     void handle_completions(const httplib::Request& req, httplib::Response& res);
@@ -143,6 +146,7 @@ private:
     void handle_control_request_cancel(const httplib::Request& req, httplib::Response& res);
     void handle_control_qos_get(const httplib::Request& req, httplib::Response& res);
     void handle_control_qos_post(const httplib::Request& req, httplib::Response& res);
+    void handle_control_prefix_cache_clear(const httplib::Request& req, httplib::Response& res);
     /// Prometheus text exposition of the same snapshot `/kv_stats` reads. Behind the API key
     /// when one is set: it names every attached model and its token counts, which is not
     /// something to hand an unauthenticated caller. A scraper sends the key like any client.
@@ -233,6 +237,8 @@ private:
     /// The process-wide reasoning store (--thinking-retention), shared by every replica and model; null when off.
     std::unique_ptr<ThinkingRetentionStore> thinking_retention_;
     httplib::Server server_;
+    std::unique_ptr<httplib::Server> control_server_;
+    std::thread control_thread_;
     /// Set by stop(); every in-flight request's cancellation predicate reads it.
     std::atomic<bool> stopping_{false};
     std::atomic<std::uint64_t> request_seq_{0};
