@@ -619,8 +619,12 @@ public:
     /// Brings the device's deferred fold counts up to date before a round can read them.
     void flush_deferred_fold_counts();
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool has_evictable_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] bool is_protected_named_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::string lane_session_id(std::uint32_t lane) const;
     [[nodiscard]] std::span<const TokenId> retained_prefix_tokens(std::uint32_t lane) const noexcept;
     void evict_retained_lane(std::uint32_t lane) noexcept;
+    void release_anonymous_completed_lane(std::uint32_t lane) noexcept;
     /// The KV pool needs a retained lane's pages back. With the host tier its conversation goes
     /// to host memory first (when it fits) and the other snapshots stay; without it this is
     /// `evict_retained_lane`. Counted either way (HostKvStats::spills / dropped_lanes).
@@ -886,7 +890,19 @@ public:
     WorkspaceArena work;
     std::unique_ptr<family::DecoderState> decoder;
     std::unique_ptr<ElasticSlotPool> gdn_pending_pool_;
+    std::unique_ptr<ElasticSlotPool> gdn_replay_pool_;
+    std::unique_ptr<ElasticSlotPool> dflash_slot_pool_;
     std::unique_ptr<ElasticSlotPool> sampling_pool_;
+    std::unique_ptr<ElasticPrefixPool> slot_prefix_pool_;
+    std::unique_ptr<ElasticPrefixPool> round_prefix_pool_;
+    std::vector<std::vector<std::uint32_t>> slot_prefix_lane_granules_;
+    std::vector<std::uint32_t> slot_prefix_granule_refs_;
+    std::vector<std::uint8_t> slot_prefix_lane_held_;
+    family::RoundStateLayout round_state_layout_;
+    std::optional<TensorRegion> speculative_token_bitmask_region_;
+    bool speculative_token_bitmask_in_prefix_ = false;
+    std::uint32_t last_replay_rows_           = 0;
+    std::vector<ElasticPrefixRange> last_round_prefix_ranges_;
     std::optional<GdnReplayRecords> replay_records;
     /// Each lane's deferred GDN fold (replay_records->defers_fold()): the transitions its last
     /// round accepted and its next verify applies, as the device's pending_columns holds them
@@ -987,6 +1003,8 @@ public:
                                                                     family::ControlTierTarget target);
     [[nodiscard]] family::ControlProgramResult control_evict_session(const std::string& session_id,
                                                                      family::ControlTierTarget tier);
+    [[nodiscard]] family::ControlPrefixClearResult
+    control_clear_prefix_cache(family::ControlTierTarget tier);
     /// Prompt tokens requests reused, by where they came from (HostKvStats).
     std::uint64_t reuse_tokens_gpu = 0, reuse_tokens_shared = 0, reuse_tokens_host = 0;
     std::uint64_t reuse_requests_gpu = 0, reuse_requests_shared = 0, reuse_requests_host = 0, reuse_requests_none = 0;
@@ -1155,10 +1173,22 @@ private:
     [[nodiscard]] bool has_slot_resources(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool can_acquire_slot_resources(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool try_acquire_slot_resources(std::uint32_t slot);
+    [[nodiscard]] bool try_acquire_slot_prefix_lane(std::uint32_t lane);
+    void release_slot_prefix_lane(std::uint32_t lane) noexcept;
     void release_lane_slot_resources(std::uint32_t slot) noexcept;
     void flush_lane_slot_releases();
     [[nodiscard]] bool acquire_lane_state_with_reclaim(std::uint32_t slot);
     void ensure_lane_state(std::uint32_t lane);
+    [[nodiscard]] std::vector<ElasticPrefixRange> round_prefix_ranges_for(
+        std::uint32_t ordinary_batch, std::uint32_t mtp_batch, std::uint32_t dflash_batch,
+        std::uint32_t dflash_width, std::uint32_t spec_bitmask_batch,
+        std::uint32_t spec_bitmask_width) const;
+    [[nodiscard]] bool ensure_round_prefix_ranges(
+        std::uint32_t ordinary_batch, std::uint32_t mtp_batch, std::uint32_t dflash_batch,
+        std::uint32_t dflash_width, std::uint32_t spec_bitmask_batch,
+        std::uint32_t spec_bitmask_width, bool shrink_excess = false);
+    [[nodiscard]] bool ensure_replay_rows(std::uint32_t rows, bool shrink_excess = false);
+    void release_transient_elastic_pools_if_idle() noexcept;
     [[nodiscard]] bool can_acquire_lane_state_after_retained_eviction(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool evict_oldest_retained_lane() noexcept;
     void release_prefill_scratch_if_idle() noexcept;

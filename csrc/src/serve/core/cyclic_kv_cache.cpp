@@ -53,6 +53,40 @@ CyclicKVCacheLayout plan_cyclic_kv_cache(LayoutBuilder& builder, std::uint32_t l
     return layout;
 }
 
+CyclicKVCacheLayout plan_slot_major_cyclic_kv_cache(LayoutBuilder& slot_builder,
+                                                    std::uint32_t layers, std::uint32_t capacity,
+                                                    std::int32_t num_kv_heads,
+                                                    std::int32_t head_dim,
+                                                    std::int32_t lane_capacity,
+                                                    std::size_t slot_alignment, DType dtype) {
+    if (layers == 0 || capacity == 0 ||
+        capacity > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
+        num_kv_heads <= 0 || head_dim <= 0 || lane_capacity <= 0 ||
+        (dtype != DType::BF16 && dtype != DType::FP8_E4M3FN)) {
+        throw std::invalid_argument("Cyclic KV geometry is invalid");
+    }
+
+    CyclicKVCacheLayout layout;
+    layout.capacity        = capacity;
+    layout.padded_capacity = align_up_u32(capacity, 128);
+    layout.num_kv_heads    = num_kv_heads;
+    layout.head_dim        = head_dim;
+    layout.lane_capacity   = lane_capacity;
+    layout.k.reserve(layers);
+    layout.v.reserve(layers);
+    const auto padded = static_cast<std::int32_t>(layout.padded_capacity);
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        const std::string prefix = "Cyclic KV slot layer " + std::to_string(layer);
+        layout.k.push_back(slot_builder.add_tensor(
+            dtype, {head_dim, padded, num_kv_heads, 1}, kArenaAlign, prefix + " K"));
+        layout.v.push_back(slot_builder.add_tensor(
+            dtype, {head_dim, padded, num_kv_heads, 1}, kArenaAlign, prefix + " V"));
+    }
+    const std::size_t align = std::max(slot_alignment, kArenaAlign);
+    layout.slot_stride_bytes = slot_builder.finish(align, "Cyclic KV slot");
+    return layout;
+}
+
 std::size_t CyclicKVCacheLayout::payload_bytes() const noexcept {
     std::size_t total = 0;
     for (const TensorRegion& region : k) { total += region.region.bytes; }
@@ -69,8 +103,10 @@ CyclicKVCache::CyclicKVCache(DeviceSpan backing, const CyclicKVCacheLayout& layo
         lane_capacity_ <= 0) {
         throw std::invalid_argument("Cyclic KV layout is inconsistent");
     }
+    const bool slot_major = layout.slot_stride_bytes != 0;
     const std::array<std::int32_t, 4> expected_shape{
-        head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_, lane_capacity_};
+        head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_,
+        slot_major ? 1 : lane_capacity_};
     k_.reserve(layout.k.size());
     v_.reserve(layout.v.size());
     for (std::size_t layer = 0; layer < layout.k.size(); ++layer) {
@@ -80,8 +116,20 @@ CyclicKVCache::CyclicKVCache(DeviceSpan backing, const CyclicKVCacheLayout& layo
             layout.k[layer].shape != expected_shape || layout.v[layer].shape != expected_shape) {
             throw std::invalid_argument("Cyclic KV layer layout is inconsistent");
         }
-        k_.push_back(layout.k[layer].bind(backing));
-        v_.push_back(layout.v[layer].bind(backing));
+        Tensor kt = layout.k[layer].bind(backing);
+        Tensor vt = layout.v[layer].bind(backing);
+        if (slot_major) {
+            kt = Tensor(kt.data, kt.dtype,
+                        {head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_,
+                         lane_capacity_});
+            vt = Tensor(vt.data, vt.dtype,
+                        {head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_,
+                         lane_capacity_});
+            kt.nb[3] = static_cast<std::int64_t>(layout.slot_stride_bytes);
+            vt.nb[3] = static_cast<std::int64_t>(layout.slot_stride_bytes);
+        }
+        k_.push_back(kt);
+        v_.push_back(vt);
     }
 }
 

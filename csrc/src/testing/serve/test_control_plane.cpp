@@ -736,6 +736,14 @@ void test_qos_policy_and_scope() {
     assert(dec_defer.vip_active);
     assert(dec_defer.defer_background_prefill);
     assert(dec_defer.prefill_chunk_cap == 0);
+
+    sinfer::runtime::control::TelemetrySnapshot tel{};
+    assert(tel.mapped_slot_vram_bytes == 0);
+    assert(tel.max_num_seqs == 0);
+    assert(tel.max_model_len == 0);
+    sinfer::runtime::control::PrefixCacheClearResult clr{};
+    assert(!clr.ok);
+    (void)sinfer::runtime::control::TierTarget::Vram;
 }
 
 } // namespace

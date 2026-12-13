@@ -150,7 +150,7 @@ std::uint32_t elastic_reserve_granules() noexcept {
 }
 
 std::size_t default_kv_headroom_bytes(bool elastic_kv) noexcept {
-    if (elastic_kv && elastic_reserve_granules() <= 1U) { return std::size_t{256} << 20; }
+    if (elastic_kv) { return default_elastic_kv_headroom_bytes(elastic_reserve_granules()); }
     return kDefaultKvCapacityHeadroomBytes;
 }
 
@@ -496,6 +496,34 @@ ConstructedTarget construct_registered(const EngineOptions& raw_options, DeviceC
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
     const EngineOptions options = with_effective_kv_headroom(raw_options);
+    // Native 1M under `--max-model-len auto` (`options.max_context == 0`): never auto-enable YaRN
+    // on pipeline stages; only stretch when explicitly requested via `--rope-scaling` or
+    // explicit `--max-model-len > native`.
+    if (options.max_context != 0 && options.rope_scaling.factor == 0.0F) {
+        const std::string_view key(Target::target_key);
+        if (key == "qwen3_5_moe" || key == "qwen4exp") {
+            const auto declared = Target::declared_geometry(reader);
+            const auto native = static_cast<std::uint32_t>(std::max<std::int64_t>(declared.max_context, 0));
+            const std::uint32_t requested =
+                std::min(options.max_context, ops::kGqaAttentionMaximumVisibleKeys);
+            if (native > 0 && requested > native) {
+                EngineOptions stretched                 = options;
+                stretched.rope_scaling.original_context = native;
+                double factor = static_cast<double>(requested) / static_cast<double>(native);
+                while (std::floor(static_cast<double>(native) * factor) <
+                       static_cast<double>(requested)) {
+                    factor = std::nextafter(factor, 1.0e9);
+                }
+                stretched.rope_scaling.factor = static_cast<float>(factor);
+                std::fprintf(stderr,
+                             "engine: explicit --max-model-len %u > native %u enables "
+                             "YaRN factor %.4f\n",
+                             requested, native, static_cast<double>(stretched.rope_scaling.factor));
+                return construct_pipeline<Target, Loaded, Instance>(
+                    stretched, reader, load_start, target_key, layers);
+            }
+        }
+    }
     struct ContextBinding {
         ops::EngineOpsContext* previous;
         explicit ContextBinding(ops::EngineOpsContext* context)
@@ -507,30 +535,30 @@ ConstructedTarget construct_registered(const EngineOptions& raw_options, DeviceC
     } context_binding(options.ops_context);
     const auto& identity                          = reader.identity();
     const auto weights_profile                    = Target::resolve_weights(identity);
-    // One request on an automatic pool is capped at the checkpoint's native context even when
-    // the card holds more tokens. Stretch YaRN so that one sequence may use the whole pool.
-    // An explicit --max-model-len or --rope-scaling is left alone. Recurses once: the copy
-    // has a nonzero factor, so this block does not run again.
-    if (options.max_context == 0 && options.rope_scaling.factor == 0.0F) {
+    // Native 1M under `--max-model-len auto` (`options.max_context == 0`): NEVER auto-enable YaRN
+    // even when the elastic KV pool holds more tokens (`pool > native`). Single-stream max_context
+    // stays clamped at `native`, leaving surplus pool capacity for concurrent requests. YaRN is
+    // enabled ONLY when explicitly requested via `--rope-scaling` or `--max-model-len > native`.
+    if (options.max_context != 0 && options.rope_scaling.factor == 0.0F) {
         const std::string_view key(Target::target_key);
         if (key == "qwen3_5_moe" || key == "qwen4exp") {
             const auto declared = Target::declared_geometry(reader);
             const auto native = static_cast<std::uint32_t>(std::max<std::int64_t>(declared.max_context, 0));
-            const std::uint32_t raw_pool = native == 0 ? 0
-                : automatic_pool_tokens<Target>(device, reader, options, weights_profile, native);
-            const std::uint32_t pool = std::min(raw_pool, ops::kGqaAttentionMaximumVisibleKeys);
-            if (pool > native) {
-                EngineOptions stretched = options;
+            const std::uint32_t requested =
+                std::min(options.max_context, ops::kGqaAttentionMaximumVisibleKeys);
+            if (native > 0 && requested > native) {
+                EngineOptions stretched                 = options;
                 stretched.rope_scaling.original_context = native;
-                double factor = static_cast<double>(pool) / static_cast<double>(native);
-                while (std::floor(static_cast<double>(native) * factor) < static_cast<double>(pool)) {
+                double factor = static_cast<double>(requested) / static_cast<double>(native);
+                while (std::floor(static_cast<double>(native) * factor) <
+                       static_cast<double>(requested)) {
                     factor = std::nextafter(factor, 1.0e9);
                 }
                 stretched.rope_scaling.factor = static_cast<float>(factor);
                 std::fprintf(stderr,
-                             "engine: one sequence may use the whole KV pool (%u tokens); "
-                             "YaRN factor %.4f from native %u\n",
-                             pool, static_cast<double>(stretched.rope_scaling.factor), native);
+                             "engine: explicit --max-model-len %u > native %u enables "
+                             "YaRN factor %.4f\n",
+                             requested, native, static_cast<double>(stretched.rope_scaling.factor));
                 return construct_registered<Target, Loaded, Instance>(
                     stretched, device, reader, load_start, target_key);
             }
@@ -722,10 +750,17 @@ ConstructedTarget construct_registered(const EngineOptions& raw_options, DeviceC
     summary.peak_staging_bytes   = stats.peak_staging_bytes;
     summary.tensor_count         = stats.tensor_count;
     summary.resource_count       = stats.resource_count;
-    return ConstructedTarget{.active               = ActiveTarget(std::move(instance)),
-                             .load                 = std::move(summary),
-                             .sampling_defaults    = sampling_defaults,
-                             .resolved_max_context = effective.max_context};
+    const bool yarn_enabled = geometry.rope_yarn_factor > 1.0F;
+    const double rope_scaling_factor =
+        yarn_enabled ? static_cast<double>(geometry.rope_yarn_factor) : 1.0;
+    return ConstructedTarget{.active                   = ActiveTarget(std::move(instance)),
+                             .load                     = std::move(summary),
+                             .sampling_defaults        = sampling_defaults,
+                             .resolved_max_context     = effective.max_context,
+                             .resolved_max_concurrency = effective.max_concurrency,
+                             .max_num_seqs_auto        = effective.max_concurrency_auto,
+                             .yarn_enabled             = yarn_enabled,
+                             .rope_scaling_factor      = rope_scaling_factor};
 }
 
 } // namespace
@@ -739,7 +774,8 @@ ConstructedTarget construct_registered(const EngineOptions& raw_options, DeviceC
 
 
 
-ConstructedTarget construct_target(const EngineOptions& requested, DeviceContext& device) {
+ConstructedTarget construct_target(const EngineOptions& raw_requested, DeviceContext& device) {
+    const EngineOptions requested = resolve_effective_concurrency_options(raw_requested);
     validate_options(requested);
     const auto load_start = Clock::now();
 
@@ -1050,6 +1086,34 @@ ConstructedTarget construct_pipeline(const EngineOptions& raw_options, artifact:
                                      Clock::time_point load_start, std::string_view target_key,
                                      int layers) {
     const EngineOptions options = with_effective_kv_headroom(raw_options);
+    // Native 1M under `--max-model-len auto` (`options.max_context == 0`): never auto-enable YaRN
+    // on pipeline stages; only stretch when explicitly requested via `--rope-scaling` or
+    // explicit `--max-model-len > native`.
+    if (options.max_context != 0 && options.rope_scaling.factor == 0.0F) {
+        const std::string_view key(Target::target_key);
+        if (key == "qwen3_5_moe" || key == "qwen4exp") {
+            const auto declared = Target::declared_geometry(reader);
+            const auto native = static_cast<std::uint32_t>(std::max<std::int64_t>(declared.max_context, 0));
+            const std::uint32_t requested =
+                std::min(options.max_context, ops::kGqaAttentionMaximumVisibleKeys);
+            if (native > 0 && requested > native) {
+                EngineOptions stretched                 = options;
+                stretched.rope_scaling.original_context = native;
+                double factor = static_cast<double>(requested) / static_cast<double>(native);
+                while (std::floor(static_cast<double>(native) * factor) <
+                       static_cast<double>(requested)) {
+                    factor = std::nextafter(factor, 1.0e9);
+                }
+                stretched.rope_scaling.factor = static_cast<float>(factor);
+                std::fprintf(stderr,
+                             "engine: explicit --max-model-len %u > native %u enables "
+                             "YaRN factor %.4f\n",
+                             requested, native, static_cast<double>(stretched.rope_scaling.factor));
+                return construct_pipeline<Target, Loaded, Instance>(
+                    stretched, reader, load_start, target_key, layers);
+            }
+        }
+    }
     const int stage_count = static_cast<int>(options.devices.size());
     if (stage_count > layers) { throw std::invalid_argument("more pipeline stages than layers"); }
     std::vector<std::unique_ptr<DeviceContext>> devices;
@@ -1194,14 +1258,24 @@ ConstructedTarget construct_pipeline(const EngineOptions& raw_options, artifact:
     }
     summary.load_seconds = std::chrono::duration<double>(Clock::now() - load_start).count();
     auto pipeline = std::make_unique<runtime::PipelineInstance<Instance>>(std::move(devices), std::move(stages));
-    return ConstructedTarget{.active               = ActiveTarget(std::move(pipeline)),
-                             .load                 = std::move(summary),
-                             .sampling_defaults    = sampling_defaults,
-                             .resolved_max_context = resolved_context != 0 ? resolved_context
-                                                                          : options.max_context};
+    const EngineOptions& primary_options = stage_options_for(0);
+    const auto primary_geom = served_geometry<Target>(reader, primary_options);
+    const bool yarn_enabled = primary_geom.rope_yarn_factor > 1.0F;
+    const double rope_scaling_factor =
+        yarn_enabled ? static_cast<double>(primary_geom.rope_yarn_factor) : 1.0;
+    return ConstructedTarget{.active                   = ActiveTarget(std::move(pipeline)),
+                             .load                     = std::move(summary),
+                             .sampling_defaults        = sampling_defaults,
+                             .resolved_max_context     = resolved_context != 0 ? resolved_context
+                                                                               : options.max_context,
+                             .resolved_max_concurrency = options.max_concurrency,
+                             .max_num_seqs_auto        = options.max_concurrency_auto,
+                             .yarn_enabled             = yarn_enabled,
+                             .rope_scaling_factor      = rope_scaling_factor};
 }
 
-ConstructedTarget construct_pipeline_target(const EngineOptions& requested) {
+ConstructedTarget construct_pipeline_target(const EngineOptions& raw_requested) {
+    const EngineOptions requested = resolve_effective_concurrency_options(raw_requested);
     validate_options(requested);
     if (requested.devices.size() < 2) {
         throw std::invalid_argument("pipeline parallelism needs at least two devices");

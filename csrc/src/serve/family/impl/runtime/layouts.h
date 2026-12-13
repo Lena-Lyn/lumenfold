@@ -31,9 +31,13 @@ struct DFlashPersistentLayout {
     TensorLayout pending_features;
     /// DSpark only (family/impl/runtime/dspark_round.h): BF16 [hidden, lanes], each lane's Markov feature.
     std::optional<TensorLayout> dspark_f_rnn;
+    bool local_zero_floor = false;
 
     [[nodiscard]] std::size_t kv_payload_bytes() const noexcept {
         return local.payload_bytes() + (full ? full->payload_bytes() : 0);
+    }
+    [[nodiscard]] std::size_t local_reservation_bytes() const noexcept {
+        return (local_zero_floor || local.slot_stride_bytes != 0) ? 0 : local.payload_bytes();
     }
 };
 
@@ -58,10 +62,16 @@ struct PersistentLayout {
     TensorLayout rewrite_checkpoint_hidden;
     std::size_t bytes            = 0;
     std::size_t kv_payload_bytes = 0;
+    std::size_t round_prefix_bytes = 0;
+    std::size_t slot_prefix_bytes  = 0;
+    bool speculative_token_bitmask_in_prefix = false;
+    bool slot_buffers_in_prefix              = false;
     std::size_t sampling_slot_stride_bytes = 0;
     std::uint32_t sampling_slots           = 0;
     std::uint32_t sampling_floor_slots     = 0;
+    bool sampling_zero_floor               = false;
     [[nodiscard]] std::size_t sampling_reservation_bytes() const noexcept {
+        if (sampling_zero_floor) { return 0; }
         return sampling_slot_stride_bytes * static_cast<std::size_t>(sampling_floor_slots);
     }
     /// Bytes of the Main pool's planes living outside the arena (elastic pools), counted in the

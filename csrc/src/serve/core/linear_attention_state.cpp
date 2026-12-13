@@ -178,6 +178,38 @@ plan_slot_major_recurrent_state_pool(LayoutBuilder& conv_builder,
     return layout;
 }
 
+LinearAttentionStatePoolLayout
+plan_slot_major_state_pool(LayoutBuilder& slot_builder, const LinearAttentionStatePoolSpec& spec) {
+    if (spec.layers == 0) { return plan_linear_attention_state_pool(slot_builder, spec); }
+    validate_spec(spec);
+
+    const Tensor conv_shape(nullptr, spec.conv_dtype, {spec.conv_channels, spec.conv_width, 1});
+    const Tensor recurrent_shape =
+        spec.has_recurrent() ? Tensor(nullptr, DType::BF16,
+                                      {spec.key_head_dim, spec.value_head_dim, spec.value_heads, 1})
+                             : Tensor{};
+
+    LinearAttentionStatePoolLayout layout;
+    layout.spec = spec;
+    layout.conv.reserve(spec.layers);
+    if (spec.has_recurrent()) { layout.recurrent.reserve(spec.layers); }
+    // Group all conv layers consecutively, then all recurrent layers consecutively, inside one
+    // slot so all_layers_view() observes constant inter-layer strides in both planes.
+    for (std::uint32_t layer = 0; layer < spec.layers; ++layer) {
+        layout.conv.push_back(slot_builder.add(
+            conv_shape.bytes(), kArenaAlign,
+            "Linear Attention slot conv layer " + std::to_string(layer)));
+    }
+    if (spec.has_recurrent()) {
+        for (std::uint32_t layer = 0; layer < spec.layers; ++layer) {
+            layout.recurrent.push_back(slot_builder.add(
+                recurrent_shape.bytes(), kArenaAlign,
+                "Linear Attention slot recurrent layer " + std::to_string(layer)));
+        }
+    }
+    return layout;
+}
+
 LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
                                                    const LinearAttentionStatePoolLayout& layout)
     : LinearAttentionStatePool(backing, backing, layout) {}
@@ -200,16 +232,26 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan conv_backing,
             "LinearAttentionStatePool layout layer counts are inconsistent");
     }
 
-    const bool slot_major           = layout.recurrent_slot_stride_bytes != 0;
-    const std::int32_t rec_slots    = slot_major ? 1 : spec.slot_count;
+    const bool conv_slot_major      = layout.conv_slot_stride_bytes != 0;
+    const bool rec_slot_major       = layout.recurrent_slot_stride_bytes != 0;
+    const std::int32_t conv_slots   = conv_slot_major ? 1 : spec.slot_count;
+    const std::int32_t rec_slots    = rec_slot_major ? 1 : spec.slot_count;
     const Tensor conv_shape(nullptr, spec.conv_dtype,
-                            {spec.conv_channels, spec.conv_width, spec.slot_count});
+                            {spec.conv_channels, spec.conv_width, conv_slots});
     const Tensor recurrent_shape =
         spec.has_recurrent() ? Tensor(nullptr, DType::BF16,
                                       {spec.key_head_dim, spec.value_head_dim, spec.value_heads,
                                        rec_slots})
                              : Tensor{};
-    if (slot_major) {
+    if (conv_slot_major) {
+        if (layout.conv_slot_stride_bytes < conv_shape.bytes() ||
+            (layout.conv_slot_stride_bytes % kArenaAlign) != 0 ||
+            layout.conv_slot_stride_bytes >
+                static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw std::logic_error("LinearAttentionStatePool conv_slot_stride_bytes is invalid");
+        }
+    }
+    if (rec_slot_major) {
         if (!spec.has_recurrent() || layout.recurrent_slot_stride_bytes < recurrent_shape.bytes() ||
             (layout.recurrent_slot_stride_bytes % kArenaAlign) != 0 ||
             layout.recurrent_slot_stride_bytes >
@@ -228,6 +270,9 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan conv_backing,
         conv.emplace_back(layout.conv[layer].bind(conv_backing).data, spec.conv_dtype,
                           std::initializer_list<std::int32_t>{spec.conv_channels, spec.conv_width,
                                                               spec.slot_count});
+        if (conv_slot_major) {
+            conv.back().nb[2] = static_cast<std::int64_t>(layout.conv_slot_stride_bytes);
+        }
         if (!spec.has_recurrent()) { continue; }
         if (layout.recurrent[layer].bytes != recurrent_shape.bytes()) {
             throw std::logic_error(
@@ -237,7 +282,7 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan conv_backing,
             layout.recurrent[layer].bind(recurrent_backing).data, DType::BF16,
             std::initializer_list<std::int32_t>{spec.key_head_dim, spec.value_head_dim,
                                                 spec.value_heads, rec_slots ? spec.slot_count : 0});
-        if (slot_major) {
+        if (rec_slot_major) {
             recurrent.back().nb[3] = static_cast<std::int64_t>(layout.recurrent_slot_stride_bytes);
         }
     }

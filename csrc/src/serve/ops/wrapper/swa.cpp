@@ -39,6 +39,25 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
     }
 }
 
+void require_slot_major_nonnull(const Tensor& tensor, int outer_dim, const char* op,
+                                  const char* name) {
+    if (tensor.data == nullptr) {
+        throw std::invalid_argument(std::string(op) + ": " + name + " data must be non-null");
+    }
+    std::int64_t expected = static_cast<std::int64_t>(dtype_size(tensor.dtype));
+    for (int d = 0; d < outer_dim; ++d) {
+        if (tensor.ne[d] <= 0 || (tensor.ne[d] != 1 && tensor.nb[d] != expected)) {
+            throw std::invalid_argument(std::string(op) + ": " + name +
+                                        " must be contiguous within each lane");
+        }
+        expected *= tensor.ne[d];
+    }
+    if (tensor.nb[outer_dim] < expected ||
+        (tensor.nb[outer_dim] % static_cast<std::int64_t>(dtype_size(tensor.dtype))) != 0) {
+        throw std::invalid_argument(std::string(op) + ": " + name + " slot stride is invalid");
+    }
+}
+
 void validate_context(const CyclicKVCacheLayerView& context, std::int32_t kv_heads, const char* op) {
     if (context.num_kv_heads != kv_heads || context.head_dim != kHeadDim ||
         (context.capacity != 2048 && context.capacity != kWindow) ||
@@ -57,8 +76,12 @@ void validate_context(const CyclicKVCacheLayerView& context, std::int32_t kv_hea
     }
     require_shape(context.k, kHeadDim, padded, kv_heads, context.lane_capacity, op, "context k");
     require_shape(context.v, kHeadDim, padded, kv_heads, context.lane_capacity, op, "context v");
-    require_contiguous_nonnull(context.k, op, "context k");
-    require_contiguous_nonnull(context.v, op, "context v");
+    require_slot_major_nonnull(context.k, 3, op, "context k");
+    require_slot_major_nonnull(context.v, 3, op, "context v");
+    if (context.k.nb[3] != context.v.nb[3]) {
+        throw std::invalid_argument(std::string(op) +
+                                    ": context K/V must share one slot stride");
+    }
 }
 
 struct PartialWorkspace {

@@ -12,12 +12,14 @@ struct SnapshotHistoryPublish {
     __nv_bfloat16* state_write;
     const std::int32_t* snapshot_base_slots;
     std::int32_t channels;
+    std::int64_t slot_stride = 0;
 
     __device__ __forceinline__ void publish(std::int32_t token, std::int32_t batch,
                                             std::int32_t row, float s1, float s2, float p) const {
-        const std::int64_t slot_stride = static_cast<std::int64_t>(channels) * 3;
+        const std::int64_t stride =
+            slot_stride > 0 ? slot_stride : static_cast<std::int64_t>(channels) * 3;
         const std::int64_t base =
-            static_cast<std::int64_t>(snapshot_base_slots[batch] + token) * slot_stride;
+            static_cast<std::int64_t>(snapshot_base_slots[batch] + token) * stride;
         state_write[base + row]                  = __float2bfloat16_rn(s1);
         state_write[base + channels + row]       = __float2bfloat16_rn(s2);
         state_write[base + 2LL * channels + row] = __float2bfloat16_rn(p);
@@ -61,15 +63,17 @@ struct GdnConvEpilogue {
     std::int32_t width;
     std::int32_t batch_row;
     Publish publish;
+    std::int64_t slot_stride = 0;
 
     template <int Tokens>
     __device__ __forceinline__ void store(std::int32_t local_row,
                                           const float (&projected)[Tokens]) const {
         static_assert(Tokens >= 1);
-        const std::int32_t row         = global_row_offset + local_row;
-        const std::int64_t slot_stride = static_cast<std::int64_t>(channels) * 3;
+        const std::int32_t row  = global_row_offset + local_row;
+        const std::int64_t stride =
+            slot_stride > 0 ? slot_stride : static_cast<std::int64_t>(channels) * 3;
         const std::int64_t initial_base =
-            static_cast<std::int64_t>(initial_slots[batch_row]) * slot_stride;
+            static_cast<std::int64_t>(initial_slots[batch_row]) * stride;
         std::int32_t valid = valid_columns == nullptr ? Tokens : valid_columns[batch_row];
         valid              = valid < 0 ? 0 : (valid > Tokens ? Tokens : valid);
 

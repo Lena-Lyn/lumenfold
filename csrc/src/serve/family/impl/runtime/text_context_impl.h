@@ -2142,10 +2142,24 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
                 if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
                     GdnReplayRecordLayer records =
                         slice_solo_replay_layer(*replay_records_, gidx, active_sequence_batch_, width);
+                    auto rec_scope = work_.scope();
                     Tensor qkv_batch =
-                        records.conv.view({cfg_.conv_dim, width, active_sequence_batch_});
+                        records.conv.is_contiguous()
+                            ? records.conv.view({cfg_.conv_dim, width, active_sequence_batch_})
+                            : work_.alloc(DType::BF16,
+                                          {cfg_.conv_dim, width, active_sequence_batch_});
                     Tensor qkv_flat = qkv_batch.view({cfg_.conv_dim, T});
                     Variant::gdn_input_projection(h, *w.projection, qkv_flat, z_flat, ph, work_, s);
+                    if (!records.conv.is_contiguous()) {
+                        const std::size_t row_bytes =
+                            static_cast<std::size_t>(cfg_.conv_dim) *
+                            static_cast<std::size_t>(width) * sizeof(std::uint16_t);
+                        CUDA_CHECK(cudaMemcpy2DAsync(
+                            records.conv.data, static_cast<std::size_t>(records.conv.nb[2]),
+                            qkv_batch.data, row_bytes, row_bytes,
+                            static_cast<std::size_t>(active_sequence_batch_),
+                            cudaMemcpyDeviceToDevice, s));
+                    }
                     ops::gdn_mid_chain_record(
                         qkv_batch, *w.conv1d, conv_states, g_batch, beta_batch, cfg_.gdn_scale,
                         true, recurrent_states, *w.gdn_norm, z_batch, cfg_.rms_eps,
@@ -3501,9 +3515,19 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                                 records.conv.ne[2] != batch) {
                                 throw std::logic_error("mixed verification conv record does not match the projection");
                             }
-                            CUDA_CHECK(cudaMemcpyAsync(records.conv.data, qkv_b.data, qkv_b.bytes(),
-                                                       cudaMemcpyDeviceToDevice, s));
-                            ops::detail::gdn_projected_conv_record_launch(records.conv, *gdn.conv1d,
+                            if (records.conv.is_contiguous()) {
+                                CUDA_CHECK(cudaMemcpyAsync(records.conv.data, qkv_b.data, qkv_b.bytes(),
+                                                           cudaMemcpyDeviceToDevice, s));
+                            } else {
+                                const std::size_t row_bytes =
+                                    static_cast<std::size_t>(qkv_b.ne[0]) *
+                                    static_cast<std::size_t>(width) * sizeof(std::uint16_t);
+                                CUDA_CHECK(cudaMemcpy2DAsync(
+                                    records.conv.data, static_cast<std::size_t>(records.conv.nb[2]),
+                                    qkv_b.data, row_bytes, row_bytes,
+                                    static_cast<std::size_t>(batch), cudaMemcpyDeviceToDevice, s));
+                            }
+                            ops::detail::gdn_projected_conv_record_launch(qkv_b, *gdn.conv1d,
                                 state_.conv.at(static_cast<std::size_t>(gidx)), decode.valid_columns,
                                 decode.linear_state_slots, qb, kb, vb, s);
                         }

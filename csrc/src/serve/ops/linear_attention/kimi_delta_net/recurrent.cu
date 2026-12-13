@@ -97,7 +97,7 @@ void kda_launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const T
     const dim3 block(kWarpSize, kNumWarps, 1);
     const std::int64_t state_slot_stride =
         ssm_states.nb[3] / static_cast<std::int64_t>(sizeof(GdnStateStorage));
-    const RecordAccess<Masked, ForgetGate::Diagonal> access{
+    RecordAccess<Masked, ForgetGate::Diagonal> access{
         static_cast<const __nv_bfloat16*>(q.data),
         static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data),
@@ -116,6 +116,17 @@ void kda_launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const T
         state_slot_stride,
         scale,
     };
+    access.key_record_row_stride =
+        key_record.ne[3] > 1 ? key_record.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+                             : 0;
+    access.value_record_row_stride =
+        value_record.ne[3] > 1
+            ? value_record.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0;
+    access.gate_record_row_stride =
+        gate_record.ne[3] > 1 ? gate_record.nb[3] / static_cast<std::int64_t>(sizeof(float)) : 0;
+    access.beta_record_row_stride =
+        beta_record.ne[2] > 1 ? beta_record.nb[2] / static_cast<std::int64_t>(sizeof(float)) : 0;
     recurrent_record_kernel<Masked, ForgetGate::Diagonal><<<grid, block, 0, stream>>>(access);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -124,7 +135,7 @@ void kda_launch_replay_fold_resolved(const GdnReplayRecords& records,
                                   LinearAttentionStateAllLayersView states,
                                   const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
                                   cudaStream_t stream) {
-    const FoldAccess<ForgetGate::Diagonal> access{
+    FoldAccess<ForgetGate::Diagonal> access{
         static_cast<const __nv_bfloat16*>(records.key.data),
         static_cast<const __nv_bfloat16*>(records.value.data),
         static_cast<const float*>(records.gate.data),
@@ -143,6 +154,33 @@ void kda_launch_replay_fold_resolved(const GdnReplayRecords& records,
         records.spec.conv_channels,
         rows,
     };
+    if (records.row_is_slot_major()) {
+        access.key_layer_stride =
+            static_cast<std::int64_t>(records.key_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.value_layer_stride =
+            static_cast<std::int64_t>(records.value_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.gate_layer_stride =
+            static_cast<std::int64_t>(records.gate_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(float));
+        access.key_slot_stride =
+            records.key.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.value_slot_stride =
+            records.value.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.gate_slot_stride =
+            records.gate.nb[3] / static_cast<std::int64_t>(sizeof(float));
+        access.beta_layer_stride =
+            static_cast<std::int64_t>(records.beta_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(float));
+        access.beta_slot_stride =
+            records.beta.nb[2] / static_cast<std::int64_t>(sizeof(float));
+        access.conv_record_layer_stride =
+            static_cast<std::int64_t>(records.conv_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.conv_record_slot_stride =
+            records.conv.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+    }
     const dim3 grid(static_cast<unsigned>(records.spec.value_heads),
                     static_cast<unsigned>(active_rows),
                     static_cast<unsigned>(records.spec.layers * (kStateDim / kBlockDv)));

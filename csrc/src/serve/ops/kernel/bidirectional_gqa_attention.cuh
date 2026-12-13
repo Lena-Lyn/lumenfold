@@ -197,7 +197,7 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     const std::int32_t* __restrict__ block_tables, int context_stride, int logical_pages,
     int max_context, int split_capacity, float scale, __nv_bfloat16* __restrict__ partial_acc,
     float* __restrict__ partial_m, float* __restrict__ partial_l, __nv_bfloat16* __restrict__ out,
-    bool causal_block = false) {
+    bool causal_block = false, std::int64_t context_lane_stride = 0) {
     constexpr int Group = QHeads / KVHeads;
     static_assert(KVHeads * Group == QHeads);
     static_assert(Tokens >= 1 && Tokens <= 16);
@@ -240,7 +240,9 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     if constexpr (CyclicSwa) {
         context_state += static_cast<std::int64_t>(Tokens) * batch;
         const std::int64_t lane_elements =
-            static_cast<std::int64_t>(D) * context_stride * KVHeads;
+            context_lane_stride > 0
+                ? context_lane_stride
+                : static_cast<std::int64_t>(D) * context_stride * KVHeads;
         context_k += lane_elements * selectors[batch];
         context_v += lane_elements * selectors[batch];
     } else {
@@ -702,12 +704,12 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void swa_split_partial_kernel(
     const CacheT* __restrict__ context_k, const CacheT* __restrict__ context_v, int padded_context,
     int max_context, int split_capacity, float scale, __nv_bfloat16* __restrict__ partial_acc,
     float* __restrict__ partial_m, float* __restrict__ partial_l, __nv_bfloat16* __restrict__ out,
-    bool causal_block) {
+    bool causal_block, std::int64_t context_lane_stride = 0) {
     noncausal_gqa_split_partial_body<true, Tokens, WarpsPerCta, KeyBlock, DirectOutput, CacheT,
                                      Window, QHeads, KVHeads>(
         q, query_k, query_v, positions, valid_columns, lanes, context_k, context_v, nullptr,
         padded_context, 0, max_context, split_capacity, scale, partial_acc, partial_m, partial_l,
-        out, causal_block);
+        out, causal_block, context_lane_stride);
 }
 
 template <bool CyclicSwa, int Tokens, int KeyBlock, int QHeads = kBidirectionalGqaQHeads,

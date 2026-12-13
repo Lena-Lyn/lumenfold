@@ -545,9 +545,9 @@ void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Te
     require_slot_major_nonnull(conv_states, 2, sizeof(std::uint16_t), "conv_states");
     require_slot_major_nonnull(ssm_states, 3, sizeof(std::uint16_t), "ssm_states");
     require_contiguous_nonnull(initial_state_slots, "initial_state_slots");
-    require_contiguous_nonnull(key_record, "key_record");
-    require_contiguous_nonnull(value_record, "value_record");
-    require_contiguous_nonnull(gate_record, "gate_record");
+    require_slot_major_nonnull(key_record, 3, 8, "key_record");
+    require_slot_major_nonnull(value_record, 3, sizeof(std::uint16_t), "value_record");
+    require_slot_major_nonnull(gate_record, 3, 8, "gate_record");
     if (conv_states.ne[0] != channels || conv_states.ne[1] != 3 || conv_states.ne[2] <= 0 ||
         conv_states.ne[3] != 1) {
         throw std::invalid_argument("gdn_mid_chain_record: invalid conv_states shape");

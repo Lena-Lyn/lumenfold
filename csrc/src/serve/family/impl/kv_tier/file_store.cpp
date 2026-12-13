@@ -238,7 +238,7 @@ struct ScopedFd {
     return true;
 }
 
-enum class IoStatus { Ok, DirectUnsupported, Failed };
+enum class IoStatus { Ok, DirectUnsupported, LegacyUnaligned, Failed };
 
 [[nodiscard]] IoStatus pwrite_all(int fd, const void* buf, std::size_t bytes,
                                   std::uint64_t offset) noexcept {
@@ -570,18 +570,23 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
         if (stored.bytes != wanted.bytes) { return IoStatus::Failed; }
         if (wanted.bytes == 0) { return IoStatus::Ok; }
         if (opened_direct) {
-            // Unaligned offset (24) cannot safely pread under O_DIRECT: retry buffered.
-            return IoStatus::DirectUnsupported;
+            // Unaligned offset (24) cannot safely pread under O_DIRECT: retry this single legacy object buffered.
+            return IoStatus::LegacyUnaligned;
         }
         const IoStatus pst =
             pread_all(fd.fd, span.data, static_cast<std::size_t>(wanted.bytes), kHeaderV1Bytes);
-        if (pst != IoStatus::Ok && pst != IoStatus::DirectUnsupported) { out_corrupted = true; }
+        if (pst != IoStatus::Ok && pst != IoStatus::DirectUnsupported &&
+            pst != IoStatus::LegacyUnaligned) {
+            out_corrupted = true;
+        }
         return pst;
     };
 
     IoStatus st = read_pass(try_direct);
     if (st == IoStatus::DirectUnsupported) {
         direct_supported.store(false, std::memory_order_relaxed);
+        st = read_pass(false);
+    } else if (st == IoStatus::LegacyUnaligned) {
         st = read_pass(false);
     }
     return st == IoStatus::Ok;

@@ -10,11 +10,13 @@
 namespace sinfer::family {
 namespace {
 
-constexpr std::size_t kArenaAlign = 256;
+constexpr std::size_t kArenaAlign       = 256;
+constexpr std::size_t kRoundPrefixAlign = std::size_t{2} << 20;
 
 TensorRegion add_tensor(LayoutBuilder& builder, DType dtype,
-                        std::initializer_list<std::int32_t> shape, const char* label) {
-    return builder.add_tensor(dtype, shape, kArenaAlign, label);
+                        std::initializer_list<std::int32_t> shape, const char* label,
+                        std::size_t alignment = kArenaAlign) {
+    return builder.add_tensor(dtype, shape, alignment, label);
 }
 
 std::int32_t checked_i32(std::uint64_t value, const char* label) {
@@ -53,9 +55,17 @@ void validate_spec(const RoundStateSpec& spec) {
 } // namespace
 
 RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundStateSpec& spec) {
+    return begin_round_state_layout(builder, nullptr, spec);
+}
+
+RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, LayoutBuilder* prefix_builder,
+                                          const RoundStateSpec& spec) {
     validate_spec(spec);
     RoundStateLayout layout;
     layout.spec = spec;
+    LayoutBuilder& large =
+        (spec.elastic_round_prefix && prefix_builder != nullptr) ? *prefix_builder : builder;
+    const std::size_t large_align = (&large == prefix_builder) ? kRoundPrefixAlign : kArenaAlign;
     // The ordinary frame carries every round that samples one token per lane: the ordinary
     // round, and the mixed round -- which runs under the draft head too, its decode lanes
     // one column each, so the frame exists there as well. DFlash never mixes.
@@ -65,13 +75,13 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
             builder.add(sizeof(OrdinaryDecodeIngress), 256, "ordinary decode ingress");
         ordinary.egress = builder.add(sizeof(OrdinaryDecodeEgress), 256, "ordinary decode egress");
         ordinary.logits = add_tensor(
-            builder, spec.logits_dtype,
+            large, spec.logits_dtype,
             {spec.output_rows, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
-            "ordinary decode logits");
+            "ordinary decode logits", large_align);
         ordinary.hidden =
-            add_tensor(builder, DType::BF16,
+            add_tensor(large, DType::BF16,
                        {spec.hidden, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
-                       "ordinary decode hidden");
+                       "ordinary decode hidden", large_align);
     }
     {
         MixedPrefillFinalizeLayout& finalize = layout.prefill_finalize;
@@ -106,7 +116,7 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
     return layout;
 }
 
-OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
+OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing, DeviceSpan prefix_backing,
                                          const OrdinaryDecodeStateLayout& layout,
                                          std::uint32_t batch_capacity) {
     if (batch_capacity == 0 || batch_capacity > kMaximumBatchColumns) {
@@ -137,13 +147,21 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     sampled_logprobs = Tensor(static_cast<unsigned char*>(egress.data) +
                                   offsetof(OrdinaryDecodeEgress, sampled_logprobs),
                               DType::FP32, {count});
-    logits         = layout.logits.bind(backing);
-    hidden         = layout.hidden.bind(backing);
+    logits         = layout.logits.bind(prefix_backing);
+    hidden         = layout.hidden.bind(prefix_backing);
 }
 
 void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layout) {
+    complete_round_state_layout(builder, nullptr, layout);
+}
+
+void complete_round_state_layout(LayoutBuilder& builder, LayoutBuilder* prefix_builder,
+                                 RoundStateLayout& layout) {
     if (layout.complete) { throw std::logic_error("RoundState layout is already complete"); }
     validate_spec(layout.spec);
+    LayoutBuilder& large =
+        (layout.spec.elastic_round_prefix && prefix_builder != nullptr) ? *prefix_builder : builder;
+    const std::size_t large_align = (&large == prefix_builder) ? kRoundPrefixAlign : kArenaAlign;
     const std::int32_t columns =
         checked_i32(static_cast<std::uint64_t>(layout.spec.draft_window) + 1ULL,
                     "RoundState columns exceed int32");
@@ -178,20 +196,21 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
         decode.target_argmax =
             add_tensor(builder, DType::I32, {columns, batch}, "MTP decode target argmax");
         decode.target_logits =
-            add_tensor(builder, layout.spec.logits_dtype, {layout.spec.output_rows, columns, batch},
-                       "MTP decode target logits");
+            add_tensor(large, layout.spec.logits_dtype, {layout.spec.output_rows, columns, batch},
+                       "MTP decode target logits", large_align);
         decode.target_hidden = add_tensor(
-            builder, DType::BF16, {layout.spec.hidden, columns, batch}, "MTP decode target hidden");
+            large, DType::BF16, {layout.spec.hidden, columns, batch}, "MTP decode target hidden",
+            large_align);
         decode.target_continuation_hidden =
             add_tensor(builder, DType::BF16, {layout.spec.hidden, batch},
                        "MTP decode target continuation hidden");
-        decode.proposal_logits = add_tensor(builder, DType::BF16, {layout.spec.output_rows, batch},
-                                            "MTP decode proposal logits");
+        decode.proposal_logits = add_tensor(large, DType::BF16, {layout.spec.output_rows, batch},
+                                            "MTP decode proposal logits", large_align);
         decode.alignment_ids =
             add_tensor(builder, DType::I32, {columns, batch}, "MTP decode alignment ids");
         decode.alignment_hidden =
-            add_tensor(builder, DType::BF16, {layout.spec.hidden, columns, batch},
-                       "MTP decode alignment hidden");
+            add_tensor(large, DType::BF16, {layout.spec.hidden, columns, batch},
+                       "MTP decode alignment hidden", large_align);
         decode.ar_hidden = add_tensor(builder, DType::BF16, {layout.spec.hidden, batch},
                                       "MTP decode autoregressive hidden");
         decode.next_hidden =
@@ -227,10 +246,11 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
         decode.target_argmax =
             add_tensor(builder, DType::I32, {columns, batch}, "DFlash target argmax");
         decode.target_logits =
-            add_tensor(builder, layout.spec.logits_dtype, {layout.spec.output_rows, columns, batch},
-                       "DFlash target logits");
+            add_tensor(large, layout.spec.logits_dtype, {layout.spec.output_rows, columns, batch},
+                       "DFlash target logits", large_align);
         decode.target_hidden = add_tensor(
-            builder, DType::BF16, {layout.spec.hidden, columns, batch}, "DFlash target hidden");
+            large, DType::BF16, {layout.spec.hidden, columns, batch}, "DFlash target hidden",
+            large_align);
         decode.target_continuation_hidden = add_tensor(
             builder, DType::BF16, {layout.spec.hidden, batch}, "DFlash target continuation hidden");
     }
@@ -246,8 +266,9 @@ MtpPrefillState::MtpPrefillState(DeviceSpan backing, const MtpPrefillStateLayout
 DFlashPrefillState::DFlashPrefillState(DeviceSpan backing, const DFlashPrefillStateLayout& layout)
     : produced_count(layout.produced_count.bind(backing)) {}
 
-MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& layout,
-                               std::uint32_t batch_capacity, std::uint32_t draft_window) {
+MtpDecodeState::MtpDecodeState(DeviceSpan backing, DeviceSpan prefix_backing,
+                               const MtpDecodeStateLayout& layout, std::uint32_t batch_capacity,
+                               std::uint32_t draft_window) {
     if (batch_capacity == 0 || batch_capacity > kMaximumBatchColumns || draft_window == 0 ||
         draft_window > kMtpDecodeMaximumDrafts) {
         throw std::invalid_argument("MTP decode state dimensions are outside the supported domain");
@@ -304,12 +325,12 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     verify_ids       = layout.verify_ids.bind(backing);
     target_positions = layout.target_positions.bind(backing);
     target_argmax    = layout.target_argmax.bind(backing);
-    target_logits    = layout.target_logits.bind(backing);
-    target_hidden    = layout.target_hidden.bind(backing);
+    target_logits    = layout.target_logits.bind(prefix_backing);
+    target_hidden    = layout.target_hidden.bind(prefix_backing);
     target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
-    proposal_logits            = layout.proposal_logits.bind(backing);
+    proposal_logits            = layout.proposal_logits.bind(prefix_backing);
     alignment_ids              = layout.alignment_ids.bind(backing);
-    alignment_hidden           = layout.alignment_hidden.bind(backing);
+    alignment_hidden           = layout.alignment_hidden.bind(prefix_backing);
     ar_hidden                  = layout.ar_hidden.bind(backing);
     next_hidden                = layout.next_hidden.bind(backing);
     ar_positions               = layout.ar_positions.bind(backing);
@@ -338,7 +359,8 @@ void DFlashDecodeState::set_width(std::uint32_t width) {
     // append_positions retains maximum width: the previous round can be wider.
 }
 
-DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
+DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, DeviceSpan prefix_backing,
+                                     const DFlashDecodeStateLayout& layout,
                                      std::uint32_t batch_capacity, std::uint32_t draft_window) {
     if (batch_capacity == 0 || batch_capacity > kMaximumBatchColumns || draft_window == 0 ||
         draft_window > kDFlashDecodeMaximumDrafts) {
@@ -393,15 +415,15 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
     draft_tokens               = layout.draft_tokens.bind(backing);
     verify_ids                 = layout.verify_ids.bind(backing);
     target_argmax              = layout.target_argmax.bind(backing);
-    target_logits              = layout.target_logits.bind(backing);
-    target_hidden              = layout.target_hidden.bind(backing);
+    target_logits              = layout.target_logits.bind(prefix_backing);
+    target_hidden              = layout.target_hidden.bind(prefix_backing);
     target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
 }
 
-RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
+RoundState::RoundState(DeviceSpan backing, DeviceSpan prefix_backing, const RoundStateLayout& layout) {
     if (!layout.complete) { throw std::invalid_argument("RoundState layout is incomplete"); }
     if (layout.ordinary) {
-        ordinary.emplace(backing, *layout.ordinary, layout.spec.batch_capacity);
+        ordinary.emplace(backing, prefix_backing, *layout.ordinary, layout.spec.batch_capacity);
     }
     {
         const MixedPrefillFinalizeLayout& fl = layout.prefill_finalize;
@@ -426,12 +448,12 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     if (layout.mtp) { mtp.emplace(backing, *layout.mtp); }
     if (layout.dflash_prefill) { dflash_prefill.emplace(backing, *layout.dflash_prefill); }
     if (layout.mtp_decode) {
-        mtp_decode.emplace(backing, *layout.mtp_decode, layout.spec.batch_capacity,
+        mtp_decode.emplace(backing, prefix_backing, *layout.mtp_decode, layout.spec.batch_capacity,
                            layout.spec.draft_window);
     }
     if (layout.dflash_decode) {
-        dflash_decode.emplace(backing, *layout.dflash_decode, layout.spec.batch_capacity,
-                              layout.spec.draft_window);
+        dflash_decode.emplace(backing, prefix_backing, *layout.dflash_decode,
+                              layout.spec.batch_capacity, layout.spec.draft_window);
     }
 }
 

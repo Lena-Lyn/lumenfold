@@ -20,6 +20,10 @@ struct DFlashPersistentState {
     Tensor dspark_f_rnn; ///< DSpark only: BF16 [hidden, lanes]; empty for DFlash
 
     DFlashPersistentState(DeviceSpan backing, const DFlashPersistentLayout& layout,
+                          family::DecoderState& decoder_state)
+        : DFlashPersistentState(backing, backing, backing, layout, decoder_state) {}
+    DFlashPersistentState(DeviceSpan backing, DeviceSpan local_backing, DeviceSpan prefix_backing,
+                          const DFlashPersistentLayout& layout,
                           family::DecoderState& decoder_state);
 
     [[nodiscard]] CyclicKVCacheLayerView local_layer(std::uint32_t layer) const;

@@ -33,6 +33,7 @@ struct CyclicKVCacheLayout {
     std::int32_t num_kv_heads     = 0;
     std::int32_t head_dim         = 0;
     std::int32_t lane_capacity    = 0;
+    std::size_t slot_stride_bytes = 0;
     std::vector<TensorRegion> k;
     std::vector<TensorRegion> v;
 
@@ -43,6 +44,11 @@ struct CyclicKVCacheLayout {
 plan_cyclic_kv_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
                      std::int32_t num_kv_heads, std::int32_t head_dim, std::int32_t lane_capacity,
                      DType dtype = DType::BF16);
+[[nodiscard]] CyclicKVCacheLayout
+plan_slot_major_cyclic_kv_cache(LayoutBuilder& slot_builder, std::uint32_t layers,
+                                std::uint32_t capacity, std::int32_t num_kv_heads,
+                                std::int32_t head_dim, std::int32_t lane_capacity,
+                                std::size_t slot_alignment, DType dtype = DType::BF16);
 
 class CyclicKVCache {
 public:

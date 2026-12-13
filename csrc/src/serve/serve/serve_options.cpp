@@ -217,7 +217,7 @@ std::string serve_usage_text(const char* argv0) {
            "N|all] [--host-moe-layers N|auto|all] [--expert-slots N] [--host-expert-bank "
            "auto|w8|q4] [--cpu-moe-share F|auto] [--cpu-moe-prefill-share F] [--cpu-moe-min-tokens "
            "N] "
-           "[--max-num-seqs N] "
+           "[--max-num-seqs N|auto] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
            "[--kv-admission reserve|ondemand] [--kv-admission-headroom N] "
            "[--kv-admission-watermark F] "
@@ -496,8 +496,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             // which here is the lane count. The engine speaks vLLM's option
             // vocabulary so a command line transfers directly and a benchmark
             // comparison is like-for-like without translation.
-            options.max_concurrency = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--max-num-seqs"), "max-num-seqs"));
+            const std::string text = require_value("--max-num-seqs");
+            if (text == "auto" || text == "0") {
+                options.max_concurrency      = 0;
+                options.max_concurrency_auto = true;
+            } else {
+                options.max_concurrency =
+                    static_cast<std::uint32_t>(parse_nonnegative_int(text.c_str(), "max-num-seqs"));
+                options.max_concurrency_auto = false;
+            }
         } else if (arg == "--kv-admission") {
             const std::string mode = require_value("--kv-admission");
             if (mode == "reserve") {
@@ -769,7 +776,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 } else if (key == "kv-tokens") {
                     extra.kv_tokens = parse_model_count(val, "kv-tokens");
                 } else if (key == "max-num-seqs") {
-                    extra.max_num_seqs = parse_model_count(val, "max-num-seqs");
+                    if (val == "auto" || val == "0") {
+                        extra.max_num_seqs      = 0;
+                        extra.max_num_seqs_auto = true;
+                    } else {
+                        extra.max_num_seqs      = parse_model_count(val, "max-num-seqs");
+                        extra.max_num_seqs_auto = false;
+                    }
                 } else if (key == "max-model-len") {
                     extra.max_context = parse_model_count(val, "max-model-len");
                 } else if (key == "spec") {
@@ -1007,7 +1020,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         options.kv_capacity.explicit_tokens < options.max_context) {
         throw std::invalid_argument("--kv-capacity must be at least --max-model-len");
     }
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
+    if (options.max_concurrency_auto || options.max_concurrency == 0) {
+        if (!options.elastic_kv) {
+            throw std::invalid_argument("--max-num-seqs auto requires --elastic-kv");
+        }
+        options.max_concurrency      = static_cast<std::uint32_t>(kMaximumBatchColumns);
+        options.max_concurrency_auto = true;
+    } else if (options.max_concurrency > kMaximumConcurrency) {
         // Device state uses signed 32-bit lane indices; there is no fixed lane array.
         throw std::invalid_argument("--max-num-seqs must be in [1," +
                                     std::to_string(kMaximumConcurrency) + "]");
@@ -1038,7 +1057,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     {
         std::vector<std::string> names;
         for (const auto& extra : options.extra_models) {
-            if (extra.max_num_seqs > kMaximumConcurrency) {
+            if (extra.max_num_seqs_auto) {
+                if (!options.elastic_kv) {
+                    throw std::invalid_argument("--model: max-num-seqs=auto requires --elastic-kv");
+                }
+            } else if (extra.max_num_seqs > kMaximumConcurrency) {
                 throw std::invalid_argument("--model: max-num-seqs exceeds " +
                                             std::to_string(kMaximumConcurrency));
             }
@@ -1219,7 +1242,13 @@ ServeOptions extra_model_options(const ServeOptions& primary, const ServeOptions
         out.device = extra.devices.front();
     }
     if (extra.kv_tokens != 0) { out.kv_capacity = KvCapacityPolicy::explicit_capacity(extra.kv_tokens); }
-    if (extra.max_num_seqs != 0) { out.max_concurrency = extra.max_num_seqs; }
+    if (extra.max_num_seqs_auto) {
+        out.max_concurrency      = static_cast<std::uint32_t>(kMaximumBatchColumns);
+        out.max_concurrency_auto = true;
+    } else if (extra.max_num_seqs != 0) {
+        out.max_concurrency      = extra.max_num_seqs;
+        out.max_concurrency_auto = false;
+    }
     if (extra.max_context != 0) { out.max_context = extra.max_context; }
     out.enable_lora = primary.enable_lora || !extra.lora.empty();
     out.lora_modules = extra.lora;

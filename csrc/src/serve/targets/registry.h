@@ -181,7 +181,25 @@ struct ConstructedTarget {
     /// The per-request context ceiling this target was planned with — the value the caller
     /// asked for, or, when it asked for 0, the largest the device's free memory allowed.
     std::uint32_t resolved_max_context = 0;
+    std::uint32_t resolved_max_concurrency = 0;
+    bool max_num_seqs_auto                 = false;
+    bool yarn_enabled                      = false;
+    double rope_scaling_factor             = 1.0;
 };
+
+/// Resolves `--max-num-seqs auto` (`max_concurrency == 0` under elastic KV -> `kMaximumBatchColumns`).
+inline EngineOptions resolve_effective_concurrency_options(EngineOptions options) {
+    if (options.elastic_kv_overcommit) { options.elastic_kv = true; }
+    if (options.max_concurrency == 0) {
+        if (!options.elastic_kv) {
+            throw std::invalid_argument(
+                "Engine max_concurrency == 0 (auto) requires elastic_kv");
+        }
+        options.max_concurrency      = static_cast<std::uint32_t>(kMaximumBatchColumns);
+        options.max_concurrency_auto = true;
+    }
+    return options;
+}
 
 /// Pipeline parallelism: one stage instance per device in `options.devices`, layers split
 /// evenly, the residual handed over through pinned memory (Flash-Next, Qwen3.8-27B, 35B-A3B).

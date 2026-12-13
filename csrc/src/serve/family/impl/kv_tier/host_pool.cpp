@@ -117,6 +117,34 @@ std::size_t HostKvPool::used_bytes() const {
     return (total_blocks_ - free_blocks_.size()) * block_bytes_;
 }
 
+std::size_t HostKvPool::free_bytes() const {
+    std::lock_guard lock(mutex_);
+    return free_blocks_.size() * block_bytes_;
+}
+
+std::size_t HostKvPool::active_leases() const {
+    std::lock_guard lock(mutex_);
+    return active_leases_;
+}
+
+bool HostKvPool::has_inflight_writes() const {
+    std::lock_guard lock(mutex_);
+    for (const Object& o : objects_) {
+        if (o.live && !o.poisoned && !o.ready && o.holds > 0) { return true; }
+    }
+    return false;
+}
+
+void HostKvPool::wait_for_room_change(std::chrono::steady_clock::time_point step_deadline,
+                                      std::size_t observed_free_bytes,
+                                      std::size_t observed_active_leases) const {
+    std::unique_lock lock(mutex_);
+    room_cv_.wait_until(lock, step_deadline, [&] {
+        return free_blocks_.size() * block_bytes_ != observed_free_bytes ||
+               active_leases_ != observed_active_leases;
+    });
+}
+
 std::size_t HostKvPool::entries() const {
     std::lock_guard lock(mutex_);
     std::size_t alive = 0;
@@ -265,6 +293,7 @@ void HostKvPool::release_objects(std::span<const Placement> placements) {
             unhold(placement.object, removed);
         }
     }
+    room_cv_.notify_all();
     notify(removed, false);
 }
 
@@ -291,6 +320,7 @@ void HostKvPool::mark_ready(std::span<const ObjectId> objects) {
             stored.push_back(object.ref);
         }
     }
+    room_cv_.notify_all();
     notify(stored, true);
 }
 
@@ -303,6 +333,7 @@ void HostKvPool::drop_entry(EntryId id) {
         it->second.alive = false;
         if (it->second.leases == 0) { retire_entry(id, removed); }
     }
+    room_cv_.notify_all();
     notify(removed, false);
 }
 
@@ -320,6 +351,7 @@ HostKvPool::Lease HostKvPool::lease(EntryId id, OwnerId reader) {
         if (o.poisoned || (!o.ready && o.writer != reader)) { return {}; }
     }
     ++it->second.leases;
+    ++active_leases_;
     it->second.last_use = ++clock_;
     return Lease(shared_from_this(), id);
 }
@@ -329,6 +361,7 @@ HostKvPool::Lease HostKvPool::hold(EntryId id) {
     auto it = entries_.find(id);
     if (it == entries_.end()) { return {}; }
     ++it->second.leases;
+    ++active_leases_;
     return Lease(shared_from_this(), id);
 }
 
@@ -359,10 +392,14 @@ void HostKvPool::Lease::reset() noexcept {
 void HostKvPool::release_lease(EntryId id) noexcept {
     std::vector<kvtier::ObjectRef> removed;
     try {
-        std::lock_guard lock(mutex_);
-        auto it = entries_.find(id);
-        if (it == entries_.end() || it->second.leases == 0) { return; }
-        if (--it->second.leases == 0 && !it->second.alive) { retire_entry(id, removed); }
+        {
+            std::lock_guard lock(mutex_);
+            auto it = entries_.find(id);
+            if (it == entries_.end() || it->second.leases == 0) { return; }
+            if (active_leases_ > 0) { --active_leases_; }
+            if (--it->second.leases == 0 && !it->second.alive) { retire_entry(id, removed); }
+        }
+        room_cv_.notify_all();
     } catch (...) {
         return;
     }

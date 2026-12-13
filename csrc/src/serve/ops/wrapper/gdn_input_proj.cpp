@@ -119,10 +119,30 @@ void require_conv_tensor(const Tensor& tensor, std::int32_t rows, std::int32_t w
     }
 }
 
+void require_conv_record_tensor(const Tensor& tensor, std::int32_t rows, std::int32_t width,
+                                std::int32_t batch, const char* op, const char* label) {
+    const Tensor expected(nullptr, DType::BF16, {rows, width, batch});
+    if (tensor.dtype != DType::BF16 || tensor.ne[0] != rows || tensor.ne[1] != width ||
+        tensor.ne[2] != batch || tensor.ne[3] != 1 || !aligned_to(tensor.data, 16) ||
+        (rows > 1 && tensor.nb[0] != expected.nb[0]) ||
+        (width > 1 && tensor.nb[1] != expected.nb[1]) || tensor.nb[2] < expected.nb[2] ||
+        (tensor.nb[2] % 16) != 0) {
+        throw std::invalid_argument(std::string(op) + ": invalid " + label);
+    }
+}
+
+std::size_t tensor_span_bytes(const Tensor& tensor) {
+    if (tensor.data == nullptr || tensor.is_contiguous()) { return tensor.bytes(); }
+    const std::size_t one_row = tensor.slice(2, 0, 1).bytes();
+    return static_cast<std::size_t>(tensor.ne[2] - 1) * static_cast<std::size_t>(tensor.nb[2]) +
+           one_row;
+}
+
 bool overlaps(const Tensor& lhs, const Tensor& rhs) {
     const auto lhs_begin = reinterpret_cast<std::uintptr_t>(lhs.data);
     const auto rhs_begin = reinterpret_cast<std::uintptr_t>(rhs.data);
-    return lhs_begin < rhs_begin + rhs.bytes() && rhs_begin < lhs_begin + lhs.bytes();
+    return lhs_begin < rhs_begin + tensor_span_bytes(rhs) &&
+           rhs_begin < lhs_begin + tensor_span_bytes(lhs);
 }
 
 
@@ -168,10 +188,15 @@ void require_snapshot_operands(const Tensor& conv_weight, const Tensor& conv_sta
                                const Tensor& snapshot_base_slots, std::int32_t channels,
                                ConvGeometry geometry) {
     require_matrix(conv_weight, channels, 4, "conv weight");
-    if (conv_states.dtype != DType::BF16 || conv_states.ne[0] != channels ||
-        conv_states.ne[1] != 3 || conv_states.ne[2] < geometry.aggregate_columns ||
-        conv_states.ne[3] != 1 || !conv_states.is_contiguous() ||
-        !aligned_to(conv_states.data, 16)) {
+    const std::int64_t min_slot_bytes = static_cast<std::int64_t>(channels) * 3 * 2;
+    const bool conv_layout_ok =
+        conv_states.dtype == DType::BF16 && conv_states.ne[0] == channels &&
+        conv_states.ne[1] == 3 && conv_states.ne[2] >= geometry.aggregate_columns &&
+        conv_states.ne[3] == 1 && conv_states.nb[0] == 2 &&
+        conv_states.nb[1] == static_cast<std::int64_t>(channels) * 2 &&
+        conv_states.nb[2] >= min_slot_bytes && (conv_states.nb[2] % 16) == 0 &&
+        aligned_to(conv_states.data, 16);
+    if (!conv_layout_ok) {
         throw std::invalid_argument(
             "gdn_input_proj_conv_snapshot: invalid convolution snapshot state");
     }
@@ -198,9 +223,15 @@ void require_record_operands(const Tensor& conv_weight, const Tensor& conv_state
                              const Tensor& valid_columns, const Tensor& initial_state_slots,
                              std::int32_t channels, ConvGeometry geometry) {
     require_matrix(conv_weight, channels, 4, "conv weight");
-    if (conv_states.dtype != DType::BF16 || conv_states.ne[0] != channels ||
-        conv_states.ne[1] != 3 || conv_states.ne[2] <= 0 || conv_states.ne[3] != 1 ||
-        !conv_states.is_contiguous() || !aligned_to(conv_states.data, 16)) {
+    const std::int64_t min_slot_bytes = static_cast<std::int64_t>(channels) * 3 * 2;
+    const bool conv_layout_ok =
+        conv_states.dtype == DType::BF16 && conv_states.ne[0] == channels &&
+        conv_states.ne[1] == 3 && conv_states.ne[2] > 0 && conv_states.ne[3] == 1 &&
+        conv_states.nb[0] == 2 &&
+        conv_states.nb[1] == static_cast<std::int64_t>(channels) * 2 &&
+        conv_states.nb[2] >= min_slot_bytes && (conv_states.nb[2] % 16) == 0 &&
+        aligned_to(conv_states.data, 16);
+    if (!conv_layout_ok) {
         throw std::invalid_argument("gdn_input_proj_conv_record: invalid convolution state");
     }
     const auto valid_selector = [batch = geometry.batch](const Tensor& selector) {
@@ -220,7 +251,8 @@ bool overlaps_range(const Tensor& tensor, const void* base, std::size_t bytes) {
     if (tensor.data == nullptr || base == nullptr || bytes == 0) { return false; }
     const auto tensor_begin = reinterpret_cast<std::uintptr_t>(tensor.data);
     const auto range_begin  = reinterpret_cast<std::uintptr_t>(base);
-    return tensor_begin < range_begin + bytes && range_begin < tensor_begin + tensor.bytes();
+    return tensor_begin < range_begin + bytes &&
+           range_begin < tensor_begin + tensor_span_bytes(tensor);
 }
 
 void require_record_nonoverlap(const Tensor& x, const Tensor& conv_weight,
@@ -541,10 +573,28 @@ void compose_record(const Tensor& x, const Tensor& conv_weight, const Tensor& co
                     Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                     ConvGeometry geometry, WorkspaceArena& workspace, cudaStream_t stream,
                     Project&& project) {
-    auto scope         = workspace.scope();
-    Tensor x_flat      = flatten_columns(x, x.ne[0], geometry);
+    auto scope    = workspace.scope();
+    Tensor x_flat = flatten_columns(x, x.ne[0], geometry);
+    Tensor z_flat = flatten_columns(z, z.ne[0], geometry);
+    if (!conv_record.is_contiguous()) {
+        const std::int32_t channels = conv_record.ne[0];
+        ProjectedWorkspace scratch =
+            allocate_projected_workspace(workspace, channels, geometry.aggregate_columns);
+        project(x_flat, scratch.projected, z_flat);
+        const std::size_t row_bytes = static_cast<std::size_t>(channels) *
+                                      static_cast<std::size_t>(geometry.width) *
+                                      sizeof(std::uint16_t);
+        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
+                                     scratch.projected.data, row_bytes, row_bytes,
+                                     static_cast<std::size_t>(geometry.batch),
+                                     cudaMemcpyDeviceToDevice, stream));
+        Tensor projected(scratch.projected.data, DType::BF16,
+                         {channels, geometry.width, geometry.batch});
+        detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
+                                                 initial_state_slots, query, key, value, stream);
+        return;
+    }
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
-    Tensor z_flat      = flatten_columns(z, z.ne[0], geometry);
     project(x_flat, record_flat, z_flat);
     detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
                                              initial_state_slots, query, key, value, stream);
@@ -805,8 +855,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         }
         require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                                 kChannels, geometry);
-        require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "conv record");
+        require_conv_record_tensor(conv_record, kChannels, geometry.width, geometry.batch,
+                                   "gdn_input_proj_conv_record", "conv record");
         require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
                             "gdn_input_proj_conv_record", "query");
         require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
@@ -856,8 +906,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         }
         require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                                 kChannels, geometry);
-        require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "conv record");
+        require_conv_record_tensor(conv_record, kChannels, geometry.width, geometry.batch,
+                                   "gdn_input_proj_conv_record", "conv record");
         require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
                             "gdn_input_proj_conv_record", "query");
         require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
@@ -918,8 +968,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         }
         require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                                 kChannels, geometry);
-        require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "conv record");
+        require_conv_record_tensor(conv_record, kChannels, geometry.width, geometry.batch,
+                                   "gdn_input_proj_conv_record", "conv record");
         require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
                             "gdn_input_proj_conv_record", "query");
         require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
@@ -960,8 +1010,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
     require_w8_rowsplit(weight, kChannels + kZRows, "query/key/value/z weight");
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, kChannels,
                             geometry);
-    require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_record", "conv record");
+    require_conv_record_tensor(conv_record, kChannels, geometry.width, geometry.batch,
+                               "gdn_input_proj_conv_record", "conv record");
     require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_record", "query");
     require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
@@ -1415,8 +1465,8 @@ void gdn_input_proj_conv_record_pair(
     const ConvGeometry geometry   = require_record_input(x, qk_weight.k);
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, kChannels,
                             geometry);
-    require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_record", "conv record");
+    require_conv_record_tensor(conv_record, kChannels, geometry.width, geometry.batch,
+                               "gdn_input_proj_conv_record", "conv record");
     require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_record", "query");
     require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
@@ -1425,10 +1475,28 @@ void gdn_input_proj_conv_record_pair(
                         "gdn_input_proj_conv_record", "value");
     require_conv_tensor(z, z.ne[0], geometry.width, geometry.batch, "gdn_input_proj_conv_record",
                         "z");
-    auto scope         = workspace.scope();
-    Tensor x_flat      = flatten_columns(x, x.ne[0], geometry);
+    auto scope    = workspace.scope();
+    Tensor x_flat = flatten_columns(x, x.ne[0], geometry);
+    Tensor z_flat = flatten_columns(z, z.ne[0], geometry);
+    if (!conv_record.is_contiguous()) {
+        ProjectedWorkspace scratch =
+            allocate_projected_workspace(workspace, kChannels, geometry.aggregate_columns);
+        project_pair(x_flat, qk_weight, value_z_weight, scratch.projected, z_flat, first_policy,
+                     second_policy, workspace, stream);
+        const std::size_t row_bytes = static_cast<std::size_t>(kChannels) *
+                                      static_cast<std::size_t>(geometry.width) *
+                                      sizeof(std::uint16_t);
+        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
+                                     scratch.projected.data, row_bytes, row_bytes,
+                                     static_cast<std::size_t>(geometry.batch),
+                                     cudaMemcpyDeviceToDevice, stream));
+        Tensor projected(scratch.projected.data, DType::BF16,
+                         {kChannels, geometry.width, geometry.batch});
+        detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
+                                                 initial_state_slots, query, key, value, stream);
+        return;
+    }
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
-    Tensor z_flat      = flatten_columns(z, z.ne[0], geometry);
     project_pair(x_flat, qk_weight, value_z_weight, record_flat, z_flat, first_policy, second_policy, workspace, stream);
     detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
                                              initial_state_slots, query, key, value, stream);
@@ -1442,8 +1510,11 @@ std::size_t gdn_input_proj_conv_record_pair_workspace_capacity_bytes(
     validate_policy(second_policy);
     require_snapshot_capacity_domain(batch_size, min_width, max_width);
     const std::int32_t widest = batch_size * max_width;
-    return pair_projection_capacity(qk_qtype, value_z_qtype, qk_rows, value_rows, z_rows,
-                                    input_rows, first_policy, second_policy, batch_size * min_width, widest);
+    const std::size_t proj_ws = pair_projection_capacity(
+        qk_qtype, value_z_qtype, qk_rows, value_rows, z_rows, input_rows, first_policy,
+        second_policy, batch_size * min_width, widest);
+    return batch_size > 1 ? composed_snapshot_capacity(qk_rows + value_rows, widest, proj_ws)
+                          : proj_ws;
 }
 
 void gdn_input_proj_conv_record_split(
@@ -1465,8 +1536,8 @@ void gdn_input_proj_conv_record_split(
     const ConvGeometry geometry   = require_record_input(x, query_key_value_weight.k);
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, kChannels,
                             geometry);
-    require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_record", "conv record");
+    require_conv_record_tensor(conv_record, kChannels, geometry.width, geometry.batch,
+                               "gdn_input_proj_conv_record", "conv record");
     require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_record", "query");
     require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
@@ -1489,10 +1560,28 @@ void gdn_input_proj_conv_record_split(
             stream);
         return;
     }
-    auto scope         = workspace.scope();
-    Tensor x_flat      = flatten_columns(x, x.ne[0], geometry);
+    auto scope    = workspace.scope();
+    Tensor x_flat = flatten_columns(x, x.ne[0], geometry);
+    Tensor z_flat = flatten_columns(z, z.ne[0], geometry);
+    if (!conv_record.is_contiguous()) {
+        ProjectedWorkspace scratch =
+            allocate_projected_workspace(workspace, kChannels, geometry.aggregate_columns);
+        project_split(x_flat, query_key_value_weight, z_weight, scratch.projected, z_flat,
+                      first_policy, second_policy, workspace, stream);
+        const std::size_t row_bytes = static_cast<std::size_t>(kChannels) *
+                                      static_cast<std::size_t>(geometry.width) *
+                                      sizeof(std::uint16_t);
+        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
+                                     scratch.projected.data, row_bytes, row_bytes,
+                                     static_cast<std::size_t>(geometry.batch),
+                                     cudaMemcpyDeviceToDevice, stream));
+        Tensor projected(scratch.projected.data, DType::BF16,
+                         {kChannels, geometry.width, geometry.batch});
+        detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
+                                                 initial_state_slots, query, key, value, stream);
+        return;
+    }
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
-    Tensor z_flat      = flatten_columns(z, z.ne[0], geometry);
     project_split(x_flat, query_key_value_weight, z_weight, record_flat, z_flat, first_policy, second_policy, workspace,
                   stream);
     detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
@@ -1505,9 +1594,12 @@ std::size_t gdn_input_proj_conv_record_split_workspace_capacity_bytes(
     validate_policy(first_policy);
     validate_policy(second_policy);
     require_snapshot_capacity_domain(batch_size, min_width, max_width);
-    // The record plane is the caller's; only the two projections need scratch.
-    return split_projection_capacity(qtype, z_qtype, qkv_rows, z_rows, input_rows, first_policy, second_policy,
-                                     batch_size * min_width, batch_size * max_width);
+    const std::size_t proj_ws = split_projection_capacity(
+        qtype, z_qtype, qkv_rows, z_rows, input_rows, first_policy, second_policy,
+        batch_size * min_width, batch_size * max_width);
+    return batch_size > 1
+               ? composed_snapshot_capacity(qkv_rows, batch_size * max_width, proj_ws)
+               : proj_ws;
 }
 
 void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Tensor& qkv, Tensor& z,
@@ -1665,8 +1757,11 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     }
     require_record_capacity_domain(batch_size, min_width, max_width);
     if (row_projectable(parent_qtype) || w8_row_projected(parent_qtype, parent_rows, input_rows)) {
-        return row_projectable_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows,
-                                                          batch_size * max_width, policy);
+        const std::size_t proj_ws = row_projectable_workspace_capacity_bytes(
+            parent_qtype, parent_rows, input_rows, batch_size * max_width, policy);
+        return batch_size > 1
+                   ? composed_snapshot_capacity(parent_rows, batch_size * max_width, proj_ws)
+                   : proj_ws;
     }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16S &&
         parent_rows == detail::Fp8GdnInputGeometry::kOutputRows &&
@@ -1682,19 +1777,22 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8) &&
         w8_fused_admits(parent_rows, input_rows)) {
         const std::int32_t value_rows = parent_rows == 12288 ? 4096 : 2048;
-        return gdn_input_proj_conv_record_workspace_capacity_bytes(2048, 2048, value_rows,
-                                                                   batch_size, min_width,
-                                                                   max_width);
+        const std::size_t proj_ws     = gdn_input_proj_conv_record_workspace_capacity_bytes(
+            2048, 2048, value_rows, batch_size, min_width, max_width);
+        return batch_size > 1 ? composed_snapshot_capacity(2048 + 2048 + value_rows,
+                                                           batch_size * max_width, proj_ws)
+                              : proj_ws;
     }
     if (parent_qtype == QType::NVFP4 &&
         (parent_rows != detail::Nvfp4GdnInputGeometry::kOutputRows ||
          input_rows != detail::Nvfp4GdnInputGeometry::kInputRows) &&
         detail::is_nvfp4_generic_problem(parent_rows, input_rows) &&
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA4)) {
-        // The record plane is the caller's; only the projection scratch is ours (#84).
-        return detail::nvfp4_gdn_input_workspace_capacity_bytes(policy, batch_size * min_width,
-                                                                batch_size * max_width, parent_rows,
-                                                                input_rows);
+        const std::size_t proj_ws = detail::nvfp4_gdn_input_workspace_capacity_bytes(
+            policy, batch_size * min_width, batch_size * max_width, parent_rows, input_rows);
+        return batch_size > 1
+                   ? composed_snapshot_capacity(parent_rows, batch_size * max_width, proj_ws)
+                   : proj_ws;
     }
     if (parent_qtype != QType::NVFP4 || parent_rows != detail::Nvfp4GdnInputGeometry::kOutputRows ||
         input_rows != detail::Nvfp4GdnInputGeometry::kInputRows ||
@@ -1714,8 +1812,9 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
         return detail::nvfp4_gdn_input_workspace_capacity_bytes(
             LinearPolicy::AllowA4, std::max(min_width, 4), max_width, parent_rows, input_rows);
     }
-    return detail::nvfp4_gdn_input_workspace_capacity_bytes(
+    const std::size_t proj_ws = detail::nvfp4_gdn_input_workspace_capacity_bytes(
         policy, batch_size * min_width, batch_size * max_width, parent_rows, input_rows);
+    return composed_snapshot_capacity(10240, batch_size * max_width, proj_ws);
 }
 
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
@@ -1791,8 +1890,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
     require_rowsplit(value_z_weight, QType::Q5G64_F16S, kParentRows, "value/z weight");
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, kChannels,
                             geometry);
-    require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_record", "conv record");
+    require_conv_record_tensor(conv_record, kChannels, geometry.width, geometry.batch,
+                               "gdn_input_proj_conv_record", "conv record");
     require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_record", "query");
     require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",

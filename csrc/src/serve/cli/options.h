@@ -18,6 +18,8 @@ struct Options {
     std::filesystem::path messages_path;
 
     std::uint32_t max_new        = 128;
+    std::uint32_t max_concurrency = 1;
+    bool max_concurrency_auto    = false;
     std::uint32_t max_context    = 2048;
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::explicit_capacity(2048);
     // --host-moe-layers N|all: experts of this many mixture layers live in pinned host memory,

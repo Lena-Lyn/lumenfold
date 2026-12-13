@@ -32,7 +32,8 @@ struct LinearAttentionStatePoolLayout {
 
     std::vector<LayoutRegion> conv;
     std::vector<LayoutRegion> recurrent;
-    /// Nonzero when recurrent slots occupy VMM-aligned blocks (slot-major layout).
+    /// Nonzero when conv / recurrent slots occupy VMM-aligned blocks (slot-major layout).
+    std::size_t conv_slot_stride_bytes      = 0;
     std::size_t recurrent_slot_stride_bytes = 0;
 };
 
@@ -52,6 +53,10 @@ plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionSt
 plan_slot_major_recurrent_state_pool(LayoutBuilder& conv_builder,
                                      LayoutBuilder& recurrent_slot_builder,
                                      const LinearAttentionStatePoolSpec& spec);
+
+/// Plan BOTH conv layers and (when present) recurrent layers into one slot-major `slot_builder`.
+[[nodiscard]] LinearAttentionStatePoolLayout
+plan_slot_major_state_pool(LayoutBuilder& slot_builder, const LinearAttentionStatePoolSpec& spec);
 
 /**
  * Fixed-capacity physical storage for model-level Linear Attention state images.

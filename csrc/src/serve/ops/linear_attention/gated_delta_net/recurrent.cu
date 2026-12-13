@@ -137,6 +137,13 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
         pending.present() ? pending.value.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
                           : 0,
         pending.present() ? pending.gate.nb[3] / static_cast<std::int64_t>(sizeof(uint2)) : 0,
+        key_record.ne[3] > 1 ? key_record.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+                             : 0,
+        value_record.ne[3] > 1
+            ? value_record.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0,
+        gate_record.ne[3] > 1 ? gate_record.nb[3] / static_cast<std::int64_t>(sizeof(uint2)) : 0,
+        0,
     };
     CUDA_CHECK(pdl::launch_dependent(
         {grid, block, 0, stream}, recurrent_record_kernel<Masked, ForgetGate::Scalar, true>,
@@ -146,7 +153,7 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
 FoldAccess<> record_fold_access(const GdnReplayRecords& records,
                                 LinearAttentionStateAllLayersView states,
                                 const GdnReplayFoldKernelRows& rows) {
-    return FoldAccess<>{
+    FoldAccess<> access{
         static_cast<const __nv_bfloat16*>(records.key.data),
         static_cast<const __nv_bfloat16*>(records.value.data),
         reinterpret_cast<const uint2*>(records.gate.data),
@@ -165,6 +172,29 @@ FoldAccess<> record_fold_access(const GdnReplayRecords& records,
         records.spec.conv_channels,
         rows,
     };
+    if (records.row_is_slot_major()) {
+        access.key_layer_stride =
+            static_cast<std::int64_t>(records.key_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.value_layer_stride =
+            static_cast<std::int64_t>(records.value_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.gate_layer_stride =
+            static_cast<std::int64_t>(records.gate_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(uint2));
+        access.key_slot_stride =
+            records.key.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.value_slot_stride =
+            records.value.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.gate_slot_stride =
+            records.gate.nb[3] / static_cast<std::int64_t>(sizeof(uint2));
+        access.conv_record_layer_stride =
+            static_cast<std::int64_t>(records.conv_layer_stride_bytes) /
+            static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        access.conv_record_slot_stride =
+            records.conv.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+    }
+    return access;
 }
 
 dim3 fold_grid(const GdnReplayRecords& records, std::int32_t active_rows) {

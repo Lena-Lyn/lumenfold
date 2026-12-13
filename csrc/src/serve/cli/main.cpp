@@ -276,6 +276,8 @@ int main(int argc, char** argv) {
             std::cerr << narrowed << '\n';
         }
         engine_options.max_context    = cli.max_context;
+        engine_options.max_concurrency = cli.max_concurrency;
+        engine_options.max_concurrency_auto = cli.max_concurrency_auto;
         engine_options.kv_capacity    = cli.kv_capacity;
         engine_options.host_moe_layers = cli.host_moe_layers;
         engine_options.gpu_layers     = cli.gpu_layers;

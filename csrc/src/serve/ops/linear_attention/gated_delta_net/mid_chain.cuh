@@ -120,6 +120,9 @@ struct MidChainAccess {
     std::int64_t pending_key_slot_stride   = 0;
     std::int64_t pending_value_slot_stride = 0;
     std::int64_t pending_gate_slot_stride  = 0;
+    std::int64_t key_record_row_stride     = 0;
+    std::int64_t value_record_row_stride   = 0;
+    std::int64_t gate_record_row_stride    = 0;
 };
 
 __device__ __forceinline__ Bf16x4Pack load_bf16x4(const __nv_bfloat16* ptr) {
@@ -291,7 +294,7 @@ conv_silu_128_warp(const __nv_bfloat16* __restrict__ qkv,
                    std::int32_t batch, std::int32_t width, std::int32_t active, int lane,
                    __nv_bfloat16 (&smem_out)[WidthMax][kStateDim],
                    __nv_bfloat16* __restrict__ rec_base, std::int64_t rec_col_stride,
-                   Bf16x4Pack (&s_hist)[3], bool write_state) {
+                   Bf16x4Pack (&s_hist)[3], bool write_state, std::int64_t rec_row_stride = 0) {
     const int d_base          = lane * 4;
     const std::int64_t row_off = ch0 + d_base;
 
@@ -331,9 +334,14 @@ conv_silu_128_warp(const __nv_bfloat16* __restrict__ qkv,
                 out_f[c]  = silu(acc);
             }
             const Bf16x4Pack silu_pack = floats_to_bf16x4_rn(out_f);
+            const std::int64_t rec_off =
+                (rec_row_stride > 0 ? static_cast<std::int64_t>(batch) * rec_row_stride +
+                                          static_cast<std::int64_t>(t) * rec_col_stride
+                                    : col * rec_col_stride) +
+                d_base;
             if constexpr (WriteRecord) {
                 if (rec_base != nullptr) {
-                    store_bf16x4_safe(rec_base + col * rec_col_stride + d_base, silu_pack);
+                    store_bf16x4_safe(rec_base + rec_off, silu_pack);
                 }
             }
             if constexpr (Normalize) {
@@ -360,7 +368,12 @@ conv_silu_128_warp(const __nv_bfloat16* __restrict__ qkv,
             if constexpr (WriteRecord) {
                 if (rec_base != nullptr) {
                     const Bf16x4Pack zero_pack{};
-                    store_bf16x4_safe(rec_base + col * rec_col_stride + d_base, zero_pack);
+                    const std::int64_t rec_off =
+                        (rec_row_stride > 0 ? static_cast<std::int64_t>(batch) * rec_row_stride +
+                                                  static_cast<std::int64_t>(t) * rec_col_stride
+                                            : col * rec_col_stride) +
+                        d_base;
+                    store_bf16x4_safe(rec_base + rec_off, zero_pack);
                 }
             }
         }
@@ -685,7 +698,7 @@ __global__ void __launch_bounds__(kMidThreads, 2)
             access.qkv, access.conv_weight, access.conv_weight_ch_stride,
             access.conv_weight_tap_stride, conv_in_slot, conv_out_base, access.conv_slot_stride,
             snap_slot, k_ch0, channels, b, width, active, lane, smem.k, k_rec, key_dim, conv_hist,
-            is_qk_leader);
+            is_qk_leader, access.key_record_row_stride);
     } else if (warp_id == 2) {
         const std::int64_t v_ch0 = 2LL * key_dim + static_cast<std::int64_t>(h_v) * kStateDim;
         const std::int64_t val_stride = static_cast<std::int64_t>(access.heads.H_v) * kStateDim;
@@ -695,24 +708,29 @@ __global__ void __launch_bounds__(kMidThreads, 2)
             access.qkv, access.conv_weight, access.conv_weight_ch_stride,
             access.conv_weight_tap_stride, conv_in_slot, conv_out_base, access.conv_slot_stride,
             snap_slot, v_ch0, channels, b, width, active, lane, smem.v, v_rec, val_stride,
-            conv_hist, true);
+            conv_hist, true, access.value_record_row_stride);
     } else if (warp_id == 3) {
         if (lane < width) {
             const std::int64_t gb_off =
                 (static_cast<std::int64_t>(b) * width + lane) * access.heads.H_v + h_v;
+            const std::int64_t rec_gb_off =
+                access.gate_record_row_stride > 0
+                    ? static_cast<std::int64_t>(b) * access.gate_record_row_stride +
+                          static_cast<std::int64_t>(lane) * access.heads.H_v + h_v
+                    : gb_off;
             if (lane < active) {
                 const float gv     = access.g[gb_off];
                 const float bv     = access.beta[gb_off];
                 smem.g[lane]       = gv;
                 smem.beta[lane]    = bv;
                 if constexpr (kWriteRec) {
-                    access.gate_record[gb_off] =
+                    access.gate_record[rec_gb_off] =
                         make_uint2(__float_as_uint(gv), __float_as_uint(bv));
                 }
             } else {
                 smem.g[lane]    = 0.0f;
                 smem.beta[lane] = 0.0f;
-                if constexpr (kWriteRec) { access.gate_record[gb_off] = make_uint2(0u, 0u); }
+                if constexpr (kWriteRec) { access.gate_record[rec_gb_off] = make_uint2(0u, 0u); }
             }
         }
     }
@@ -984,7 +1002,7 @@ __global__ void __launch_bounds__(kMidClusterThreads, 4)
             access.qkv, access.conv_weight, access.conv_weight_ch_stride,
             access.conv_weight_tap_stride, conv_in_slot, conv_out_base, access.conv_slot_stride,
             snap_slot, k_ch0, channels, b, width, active, lane, smem.k, k_rec, key_dim, conv_hist,
-            is_qk_leader && is_rank0);
+            is_qk_leader && is_rank0, access.key_record_row_stride);
     } else if (warp_id == 2) {
         const std::int64_t v_ch0 = 2LL * key_dim + static_cast<std::int64_t>(h_v) * kStateDim;
         const std::int64_t val_stride = static_cast<std::int64_t>(access.heads.H_v) * kStateDim;
@@ -996,11 +1014,16 @@ __global__ void __launch_bounds__(kMidClusterThreads, 4)
             access.qkv, access.conv_weight, access.conv_weight_ch_stride,
             access.conv_weight_tap_stride, conv_in_slot, conv_out_base, access.conv_slot_stride,
             snap_slot, v_ch0, channels, b, width, active, lane, smem.v, v_rec, val_stride,
-            conv_hist, is_rank0);
+            conv_hist, is_rank0, access.value_record_row_stride);
     } else if (warp_id == 3) {
         if (lane < width) {
             const std::int64_t gb_off =
                 (static_cast<std::int64_t>(b) * width + lane) * access.heads.H_v + h_v;
+            const std::int64_t rec_gb_off =
+                access.gate_record_row_stride > 0
+                    ? static_cast<std::int64_t>(b) * access.gate_record_row_stride +
+                          static_cast<std::int64_t>(lane) * access.heads.H_v + h_v
+                    : gb_off;
             if (lane < active) {
                 const float gv  = access.g[gb_off];
                 const float bv  = access.beta[gb_off];
@@ -1008,7 +1031,7 @@ __global__ void __launch_bounds__(kMidClusterThreads, 4)
                 smem.beta[lane] = bv;
                 if constexpr (kWriteRec) {
                     if (is_rank0) {
-                        access.gate_record[gb_off] =
+                        access.gate_record[rec_gb_off] =
                             make_uint2(__float_as_uint(gv), __float_as_uint(bv));
                     }
                 }
@@ -1016,7 +1039,7 @@ __global__ void __launch_bounds__(kMidClusterThreads, 4)
                 smem.g[lane]    = 0.0f;
                 smem.beta[lane] = 0.0f;
                 if constexpr (kWriteRec) {
-                    if (is_rank0) { access.gate_record[gb_off] = make_uint2(0u, 0u); }
+                    if (is_rank0) { access.gate_record[rec_gb_off] = make_uint2(0u, 0u); }
                 }
             }
         }

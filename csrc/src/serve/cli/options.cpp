@@ -93,7 +93,7 @@ std::string usage_text(const char* argv0) {
            "       [--max-context N|auto] [--kv-capacity N|auto] [--gpu-layers N|all] "
            "[--host-moe-layers N|auto|all] [--expert-slots N] [--host-expert-bank auto|w8|q4] "
            "[--cpu-moe-share F|auto] [--cpu-moe-prefill-share F] [--cpu-moe-min-tokens N] "
-           "[--prefill-chunk N] [--max-new N]\n"
+           "[--prefill-chunk N] [--max-new N] [--max-num-seqs N|auto]\n"
            "       [--device N] [--devices A,B,...]\n"
            "       [--kv-dtype auto|bf16|fp8|fp8_e4m3|int8|nvfp4] [--spec mtp|dflash --draft-tokens N] "
            "[--spec-max-lanes N|all] [--spec-adaptive]\n"
@@ -143,6 +143,15 @@ Options parse_options(int argc, char** argv) {
             options.messages_path = value(arg);
         } else if (arg == "--max-new") {
             options.max_new = parse_u32(value(arg), "max-new");
+        } else if (arg == "--max-num-seqs") {
+            const std::string text = value(arg);
+            if (text == "auto" || text == "0") {
+                options.max_concurrency      = static_cast<std::uint32_t>(kMaximumBatchColumns);
+                options.max_concurrency_auto = true;
+            } else {
+                options.max_concurrency      = parse_u32(text.c_str(), "max-num-seqs");
+                options.max_concurrency_auto = false;
+            }
         } else if (arg == "--max-context") {
             const std::string text = value(arg);
             options.max_context    = text == "auto" ? 0U : parse_u32(text.c_str(), "max-context");

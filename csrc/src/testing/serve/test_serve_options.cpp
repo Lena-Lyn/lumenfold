@@ -675,6 +675,30 @@ int main() {
                               .speculative.max_lanes == sinfer::kSpeculateAtAnyWidth,
                       "--spec-max-lanes all failed");
 
+    // --max-num-seqs auto|0: resolves dynamically to full virtual concurrency under elastic KV.
+    {
+        const auto seqs_auto = parse({"sinfer-serve", "model.sinfer", "--max-num-seqs", "auto"});
+        failures += check(seqs_auto.max_concurrency == sinfer::kMaximumBatchColumns &&
+                              seqs_auto.max_concurrency_auto,
+                          "--max-num-seqs auto did not enable dynamic concurrency");
+        const auto seqs_zero = parse({"sinfer-serve", "model.sinfer", "--max-num-seqs", "0"});
+        failures += check(seqs_zero.max_concurrency == sinfer::kMaximumBatchColumns &&
+                              seqs_zero.max_concurrency_auto,
+                          "--max-num-seqs 0 did not enable dynamic concurrency");
+        bool rejected = false;
+        try {
+            (void)parse({"sinfer-serve", "model.sinfer", "--no-elastic-kv", "--max-num-seqs", "auto"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--max-num-seqs auto without elastic-kv was accepted");
+        const auto m = parse({"sinfer-serve", "model.sinfer", "--model",
+                              "other=other.sinfer,max-num-seqs=auto"});
+        const auto extra = extra_model_options(m, m.extra_models.front());
+        failures += check(m.extra_models.front().max_num_seqs_auto &&
+                              extra.max_concurrency == sinfer::kMaximumBatchColumns &&
+                              extra.max_concurrency_auto,
+                          "--model max-num-seqs=auto failed");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

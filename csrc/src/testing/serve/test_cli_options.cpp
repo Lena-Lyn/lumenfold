@@ -150,9 +150,23 @@ int main() {
         rejects(server, {"serve", "model.sinfer", "--max-loras", "0", "--model", "other=m.sinfer,lora=a:b"});
         rejects(server, {"serve", "model.sinfer", "--served-model-name", "other", "--model", "other=m.sinfer"});
         const auto s = parse(server, {"serve", "model.sinfer", "--host-expert-bank", "w8",
-            "--host-expert-bank", "auto", "--model", "other=m.sinfer,spec=mtp,draft-tokens=2"});
+            "--host-expert-bank", "auto", "--max-num-seqs", "auto",
+            "--model", "other=m.sinfer,spec=mtp,draft-tokens=2,max-num-seqs=auto"});
         require(s.host_expert_bank == EngineOptions::HostExpertBank::Auto &&
-                    s.extra_models.front().speculative.draft_tokens == 2, "server override lost");
+                    s.max_concurrency == sinfer::kMaximumBatchColumns &&
+                    s.max_concurrency_auto &&
+                    s.extra_models.front().max_num_seqs == 0 &&
+                    s.extra_models.front().max_num_seqs_auto &&
+                    s.extra_models.front().speculative.draft_tokens == 2,
+                "server override or --max-num-seqs auto lost");
+        const auto g_auto = parse(gen, {"generate", "model.sinfer", "--prompt", "x", "--max-num-seqs", "auto"});
+        const auto g_zero = parse(gen, {"generate", "model.sinfer", "--prompt", "x", "--max-num-seqs", "0"});
+        const auto s_zero = parse(server, {"serve", "model.sinfer", "--max-num-seqs", "0"});
+        require(g_auto.max_concurrency == sinfer::kMaximumBatchColumns && g_auto.max_concurrency_auto &&
+                    g_zero.max_concurrency == sinfer::kMaximumBatchColumns && g_zero.max_concurrency_auto &&
+                    s_zero.max_concurrency == sinfer::kMaximumBatchColumns && s_zero.max_concurrency_auto,
+                "--max-num-seqs auto/0 did not normalize to full virtual concurrency");
+        rejects(server, {"serve", "model.sinfer", "--no-elastic-kv", "--max-num-seqs", "auto"});
         require(parse(embed, {"embed", "--help"}).help_requested, "embedding help loads a model");
         const auto e = parse(embed, {"embed", "--host", "localhost", "--device", "cpu",
                                      "model.sinfer", "--port", "9000"});

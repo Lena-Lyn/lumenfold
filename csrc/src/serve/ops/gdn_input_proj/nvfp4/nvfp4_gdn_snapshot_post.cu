@@ -17,7 +17,7 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void nvfp4_gdn_conv_post_kernel(
     const __nv_bfloat16* __restrict__ conv_states, const std::int32_t* __restrict__ initial_slot,
     const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* __restrict__ query,
     __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, std::int32_t tokens,
-    Publish publish) {
+    std::int64_t slot_stride, Publish publish) {
     static_assert((kGdnChannels % 32) == 0);
 
     struct Shared {
@@ -27,14 +27,13 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void nvfp4_gdn_conv_post_kernel(
 
     __shared__ Shared shared;
 
-    const int warp                     = static_cast<int>(threadIdx.x) >> 5;
-    const int lane                     = static_cast<int>(threadIdx.x) & 31;
-    const int row                      = static_cast<int>(blockIdx.x) * 32 + lane;
-    constexpr std::int64_t kSlotStride = static_cast<std::int64_t>(kGdnChannels) * 3;
-    std::int32_t valid                 = valid_columns == nullptr ? tokens : *valid_columns;
-    valid                              = valid < 0 ? 0 : (valid > tokens ? tokens : valid);
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int row      = static_cast<int>(blockIdx.x) * 32 + lane;
+    std::int32_t valid = valid_columns == nullptr ? tokens : *valid_columns;
+    valid              = valid < 0 ? 0 : (valid > tokens ? tokens : valid);
     if (warp == 0) {
-        const std::int64_t initial_base = static_cast<std::int64_t>(*initial_slot) * kSlotStride;
+        const std::int64_t initial_base = static_cast<std::int64_t>(*initial_slot) * slot_stride;
 #pragma unroll
         for (int history = 0; history < 3; ++history) {
             shared.initial[history][lane] = __bfloat162float(
@@ -116,6 +115,8 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& co
     constexpr int kWarpsPerCta = 32;
     constexpr int kTokenTile   = 8;
     constexpr int kBlocks      = kGdnChannels / 32;
+    const std::int64_t slot_stride =
+        conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
     nvfp4_gdn_conv_post_kernel<kWarpsPerCta, kTokenTile><<<kBlocks, kWarpsPerCta * 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(projected.data),
         static_cast<const __nv_bfloat16*>(conv_weight.data),
@@ -124,7 +125,7 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& co
         valid_columns.data == nullptr ? nullptr
                                       : static_cast<const std::int32_t*>(valid_columns.data),
         static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-        static_cast<__nv_bfloat16*>(value.data), projected.ne[1], publish);
+        static_cast<__nv_bfloat16*>(value.data), projected.ne[1], slot_stride, publish);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -138,7 +139,9 @@ void nvfp4_gdn_snapshot_post_launch(const Tensor& projected, const Tensor& conv_
     launch(projected, conv_weight, conv_states, valid_columns, initial_slot, query, key, value,
            SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                   static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                  kGdnChannels},
+                                  kGdnChannels,
+                                  conv_states.nb[2] /
+                                      static_cast<std::int64_t>(sizeof(__nv_bfloat16))},
            stream);
 }
 

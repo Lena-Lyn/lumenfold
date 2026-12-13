@@ -459,7 +459,10 @@ ElasticKvRegion::ElasticKvRegion(ElasticKvRegionSpec spec) : impl_(std::make_uni
     {
         // Commit the cap against what is free once every other region's unmapped remainder is
         // set aside. The same refusal an arena pool gets at cudaMalloc time, without paying it.
-        const std::uint32_t cap_pages = impl.spec.cap_pages != 0 ? impl.spec.cap_pages : impl.spec.page_count;
+        const std::uint32_t cap_pages =
+            impl.spec.zero_floor
+                ? 0U
+                : (impl.spec.cap_pages != 0 ? impl.spec.cap_pages : impl.spec.page_count);
         const std::size_t cap_granules = (cap_pages + impl.spec.granule_pages - 1) / impl.spec.granule_pages;
         const std::size_t cap_bytes    = cap_granules * impl.granule_bytes;
         const std::size_t free_bytes =
@@ -824,7 +827,10 @@ ElasticSlotPool::ElasticSlotPool(const ElasticSlotPoolSpec& spec)
     : slot_count_(spec.slot_count), slot_bytes_(spec.slot_bytes),
       floor_slots_(std::min(spec.floor_slots, spec.slot_count)),
       overcommit_(spec.overcommit && floor_slots_ < slot_count_), acquired_(slot_count_, 0) {
-    if (slot_count_ == 0 || slot_bytes_ == 0 || floor_slots_ == 0) {
+    const bool allow_zero_floor =
+        (spec.zero_floor || (floor_slots_ == 0 && overcommit_)) && floor_slots_ == 0;
+    if (slot_count_ == 0 || slot_bytes_ == 0 || (floor_slots_ == 0 && !allow_zero_floor) ||
+        (allow_zero_floor && !overcommit_)) {
         throw std::invalid_argument("Invalid elastic slot pool specification");
     }
     region_ = std::make_unique<ElasticKvRegion>(ElasticKvRegionSpec{
@@ -835,6 +841,7 @@ ElasticSlotPool::ElasticSlotPool(const ElasticSlotPoolSpec& spec)
         .granule_pages    = 1,
         .reserve_granules = 0,
         .cap_pages        = floor_slots_,
+        .zero_floor       = floor_slots_ == 0,
         .overcommit       = overcommit_,
         .headroom_bytes   = spec.headroom_bytes,
         .free_bytes_probe = spec.free_bytes_probe,
@@ -907,6 +914,293 @@ void ElasticSlotPool::release(std::uint32_t slot) noexcept {
 }
 
 void ElasticSlotPool::flush_releases() {
+    if (region_) {
+        region_->flush_reserve_release();
+        region_->wait_idle();
+    }
+}
+
+ElasticPrefixPool::ElasticPrefixPool(const ElasticPrefixPoolSpec& spec) {
+    if (spec.bytes == 0 || spec.granule_bytes == 0) {
+        throw std::invalid_argument("Invalid elastic prefix pool specification");
+    }
+    CUDA_CHECK(cudaSetDevice(spec.device));
+    CUDA_CHECK(cudaFree(nullptr));
+    const CUmemAllocationProp prop = allocation_prop(spec.device);
+    std::size_t hw_granularity     = 0;
+    driver_check(
+        cuMemGetAllocationGranularity(&hw_granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+        "cuMemGetAllocationGranularity");
+    if (hw_granularity == 0 || spec.granule_bytes < hw_granularity ||
+        (spec.granule_bytes % hw_granularity) != 0) {
+        throw std::invalid_argument("Elastic prefix pool granule_bytes is not hardware-aligned");
+    }
+    granule_bytes_             = spec.granule_bytes;
+    const std::size_t granules = (spec.bytes + granule_bytes_ - 1) / granule_bytes_;
+    if (granules == 0 || granules > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::out_of_range("Elastic prefix pool granule count exceeds uint32");
+    }
+    granules_    = static_cast<std::uint32_t>(granules);
+    total_bytes_ = static_cast<std::size_t>(granules_) * granule_bytes_;
+    active_.assign(granules_, 0);
+    region_ = std::make_unique<ElasticKvRegion>(ElasticKvRegionSpec{
+        .device           = spec.device,
+        .fence_stream     = spec.fence_stream,
+        .bytes            = total_bytes_,
+        .page_count       = granules_,
+        .granule_pages    = 1,
+        .reserve_granules = 0,
+        .warm_granules    = 0,
+        .cap_pages        = 0,
+        .zero_floor       = true,
+        .overcommit       = true,
+        .headroom_bytes   = spec.headroom_bytes,
+        .free_bytes_probe = spec.free_bytes_probe,
+        .engine_scope     = spec.engine_scope,
+        .planes           = {{.offset = 0, .page_bytes = granule_bytes_}},
+    });
+}
+
+void* ElasticPrefixPool::base() const noexcept { return region_ ? region_->base() : nullptr; }
+
+std::size_t ElasticPrefixPool::bytes() const noexcept { return region_ ? region_->bytes() : 0; }
+
+std::size_t ElasticPrefixPool::mapped_bytes() const noexcept {
+    return region_ ? region_->mapped_bytes() : 0;
+}
+
+std::size_t ElasticPrefixPool::peak_bytes() const noexcept {
+    return std::max(peak_bytes_, mapped_bytes());
+}
+
+bool ElasticPrefixPool::can_ensure_range(std::size_t byte_offset,
+                                         std::size_t byte_len) const noexcept {
+    if (byte_len == 0) { return true; }
+    if (!region_ || byte_offset > total_bytes_ || byte_len > total_bytes_ - byte_offset) {
+        return false;
+    }
+    const std::size_t begin_g = byte_offset / granule_bytes_;
+    const std::size_t end_g   = (byte_offset + byte_len + granule_bytes_ - 1) / granule_bytes_;
+    std::uint32_t to_add      = 0;
+    for (std::size_t g = begin_g; g < end_g; ++g) {
+        if (active_[g] == 0) { ++to_add; }
+    }
+    if (to_add == 0) { return true; }
+    return region_->can_entitle(active_count_ + to_add);
+}
+
+bool ElasticPrefixPool::try_ensure_range(std::size_t byte_offset, std::size_t byte_len) {
+    if (byte_len == 0) { return true; }
+    if (!region_ || byte_offset > total_bytes_ || byte_len > total_bytes_ - byte_offset) {
+        throw std::out_of_range("Elastic prefix pool range out of bounds");
+    }
+    const std::size_t begin_g = byte_offset / granule_bytes_;
+    const std::size_t end_g   = (byte_offset + byte_len + granule_bytes_ - 1) / granule_bytes_;
+    std::uint32_t to_add      = 0;
+    for (std::size_t g = begin_g; g < end_g; ++g) {
+        if (active_[g] == 0) { ++to_add; }
+    }
+    if (to_add == 0) { return true; }
+    const std::uint32_t needed = active_count_ + to_add;
+    if (!region_->try_entitle(needed)) { return false; }
+    std::vector<std::uint32_t> newly_acquired;
+    newly_acquired.reserve(to_add);
+    const auto rollback = [&]() noexcept {
+        for (const std::uint32_t g : newly_acquired) {
+            region_->release_page(static_cast<std::int32_t>(g));
+        }
+        region_->set_entitled_pages(active_count_);
+        region_->release_above_limit();
+    };
+    try {
+        for (std::size_t g = begin_g; g < end_g; ++g) {
+            if (active_[g] != 0) { continue; }
+            region_->acquire_page(static_cast<std::int32_t>(g));
+            newly_acquired.push_back(static_cast<std::uint32_t>(g));
+        }
+        peak_bytes_ = std::max(peak_bytes_, region_->mapped_bytes());
+    } catch (const DeviceOutOfMemory&) {
+        rollback();
+        return false;
+    } catch (...) {
+        rollback();
+        throw;
+    }
+    for (const std::uint32_t g : newly_acquired) { active_[g] = 1; }
+    active_count_ = needed;
+    return true;
+}
+
+bool ElasticPrefixPool::can_ensure_granules(
+    std::span<const std::uint32_t> granules) const noexcept {
+    if (granules.empty()) { return true; }
+    if (!region_) { return false; }
+    std::vector<std::uint8_t> seen(granules_, 0);
+    std::uint32_t to_add = 0;
+    for (const std::uint32_t g : granules) {
+        if (g >= granules_) { return false; }
+        if (active_[g] == 0 && seen[g] == 0) {
+            seen[g] = 1;
+            ++to_add;
+        }
+    }
+    if (to_add == 0) { return true; }
+    return region_->can_entitle(active_count_ + to_add);
+}
+
+bool ElasticPrefixPool::try_ensure_granules(std::span<const std::uint32_t> granules) {
+    if (granules.empty()) { return true; }
+    if (!region_) { throw std::logic_error("Elastic prefix pool has no backing region"); }
+    std::vector<std::uint32_t> missing;
+    missing.reserve(granules.size());
+    std::vector<std::uint8_t> seen(granules_, 0);
+    for (const std::uint32_t g : granules) {
+        if (g >= granules_) { throw std::out_of_range("Elastic prefix pool granule out of bounds"); }
+        if (active_[g] == 0 && seen[g] == 0) {
+            seen[g] = 1;
+            missing.push_back(g);
+        }
+    }
+    if (missing.empty()) { return true; }
+    const std::uint32_t needed = active_count_ + static_cast<std::uint32_t>(missing.size());
+    if (!region_->try_entitle(needed)) { return false; }
+    std::vector<std::uint32_t> newly_acquired;
+    newly_acquired.reserve(missing.size());
+    const auto rollback = [&]() noexcept {
+        for (const std::uint32_t g : newly_acquired) {
+            region_->release_page(static_cast<std::int32_t>(g));
+        }
+        region_->set_entitled_pages(active_count_);
+        region_->release_above_limit();
+    };
+    try {
+        for (const std::uint32_t g : missing) {
+            region_->acquire_page(static_cast<std::int32_t>(g));
+            newly_acquired.push_back(g);
+        }
+        peak_bytes_ = std::max(peak_bytes_, region_->mapped_bytes());
+    } catch (const DeviceOutOfMemory&) {
+        rollback();
+        return false;
+    } catch (...) {
+        rollback();
+        throw;
+    }
+    for (const std::uint32_t g : newly_acquired) { active_[g] = 1; }
+    active_count_ = needed;
+    return true;
+}
+
+void ElasticPrefixPool::release_granules(std::span<const std::uint32_t> granules) noexcept {
+    if (!region_ || granules.empty()) { return; }
+    bool any_released = false;
+    for (const std::uint32_t g : granules) {
+        if (g >= granules_ || active_[g] == 0) { continue; }
+        active_[g] = 0;
+        --active_count_;
+        region_->release_page(static_cast<std::int32_t>(g));
+        any_released = true;
+    }
+    if (any_released) {
+        region_->set_entitled_pages(active_count_);
+        region_->release_above_limit();
+    }
+}
+
+bool ElasticPrefixPool::try_ensure_ranges(std::span<const ElasticPrefixRange> ranges) {
+    if (ranges.empty()) { return true; }
+    if (!region_) { throw std::logic_error("Elastic prefix pool has no backing region"); }
+    std::vector<std::uint32_t> missing;
+    std::vector<std::uint8_t> seen(granules_, 0);
+    for (const ElasticPrefixRange& r : ranges) {
+        if (r.byte_len == 0) { continue; }
+        if (r.byte_offset > total_bytes_ || r.byte_len > total_bytes_ - r.byte_offset) {
+            throw std::out_of_range("Elastic prefix pool range out of bounds");
+        }
+        const std::size_t begin_g = r.byte_offset / granule_bytes_;
+        const std::size_t end_g   = (r.byte_offset + r.byte_len + granule_bytes_ - 1) / granule_bytes_;
+        for (std::size_t g = begin_g; g < end_g; ++g) {
+            if (active_[g] == 0 && seen[g] == 0) {
+                seen[g] = 1;
+                missing.push_back(static_cast<std::uint32_t>(g));
+            }
+        }
+    }
+    return try_ensure_granules(missing);
+}
+
+void ElasticPrefixPool::shrink_to_ranges(std::span<const ElasticPrefixRange> keep_ranges) noexcept {
+    if (!region_ || active_count_ == 0) { return; }
+    if (keep_ranges.empty()) {
+        release_all();
+        return;
+    }
+    std::vector<std::uint8_t> keep(granules_, 0);
+    for (const ElasticPrefixRange& r : keep_ranges) {
+        if (r.byte_len == 0 || r.byte_offset >= total_bytes_) { continue; }
+        const std::size_t clamped_len = std::min(r.byte_len, total_bytes_ - r.byte_offset);
+        const std::size_t begin_g     = r.byte_offset / granule_bytes_;
+        const std::size_t end_g =
+            (r.byte_offset + clamped_len + granule_bytes_ - 1) / granule_bytes_;
+        for (std::size_t g = begin_g; g < end_g; ++g) { keep[g] = 1; }
+    }
+    bool any_released = false;
+    for (std::uint32_t g = 0; g < granules_; ++g) {
+        if (active_[g] != 0 && keep[g] == 0) {
+            active_[g] = 0;
+            --active_count_;
+            region_->release_page(static_cast<std::int32_t>(g));
+            any_released = true;
+        }
+    }
+    if (any_released) {
+        region_->set_entitled_pages(active_count_);
+        region_->release_above_limit();
+    }
+}
+
+void ElasticPrefixPool::release_range_above(std::size_t byte_offset, std::size_t span_bytes,
+                                            std::size_t keep_bytes) noexcept {
+    if (!region_ || span_bytes == 0 || byte_offset >= total_bytes_) { return; }
+    const std::size_t clamped_span  = std::min(span_bytes, total_bytes_ - byte_offset);
+    const std::size_t clamped_keep  = std::min(keep_bytes, clamped_span);
+    const std::size_t keep_end_g    = clamped_keep == 0
+                                          ? (byte_offset / granule_bytes_)
+                                          : ((byte_offset + clamped_keep + granule_bytes_ - 1) /
+                                             granule_bytes_);
+    const std::size_t span_end_g    =
+        (byte_offset + clamped_span + granule_bytes_ - 1) / granule_bytes_;
+    bool any_released = false;
+    for (std::size_t g = keep_end_g; g < span_end_g; ++g) {
+        if (active_[g] == 0) { continue; }
+        active_[g] = 0;
+        --active_count_;
+        region_->release_page(static_cast<std::int32_t>(g));
+        any_released = true;
+    }
+    if (any_released) {
+        region_->set_entitled_pages(active_count_);
+        region_->release_above_limit();
+    }
+}
+
+void ElasticPrefixPool::release_range(std::size_t byte_offset, std::size_t byte_len) noexcept {
+    release_range_above(byte_offset, byte_len, 0);
+}
+
+void ElasticPrefixPool::release_all() noexcept {
+    if (!region_ || active_count_ == 0) { return; }
+    for (std::uint32_t g = 0; g < granules_; ++g) {
+        if (active_[g] == 0) { continue; }
+        active_[g] = 0;
+        region_->release_page(static_cast<std::int32_t>(g));
+    }
+    active_count_ = 0;
+    region_->set_entitled_pages(0);
+    region_->release_above_limit();
+}
+
+void ElasticPrefixPool::flush_releases() {
     if (region_) {
         region_->flush_reserve_release();
         region_->wait_idle();

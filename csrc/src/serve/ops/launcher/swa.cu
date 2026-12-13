@@ -97,6 +97,8 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
         constexpr int SmemRows = (2 * KeyBlock > Warps * 16) ? (2 * KeyBlock) : (Warps * 16);
         constexpr std::size_t SmemBytes =
             static_cast<std::size_t>(SmemRows) * kBidirectionalGqaHeadDim * sizeof(__nv_bfloat16);
+        const std::int64_t context_lane_stride =
+            context.k.nb[3] / static_cast<std::int64_t>(sizeof(CacheT));
         if (direct) {
             const dim3 direct_grid(KVHeads, 1, q.ne[3]);
             swa_split_partial_kernel<Tokens, Warps, KeyBlock, true, CacheT, Window, QHeads, KVHeads>
@@ -112,7 +114,7 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
                     static_cast<int>(context.padded_capacity), plan.max_context, 1, scale,
                     static_cast<__nv_bfloat16*>(partial_acc.data),
                     static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-                    static_cast<__nv_bfloat16*>(out.data), causal_block);
+                    static_cast<__nv_bfloat16*>(out.data), causal_block, context_lane_stride);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -131,7 +133,7 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
                 static_cast<int>(context.padded_capacity), plan.max_context, plan.split_capacity,
                 scale, static_cast<__nv_bfloat16*>(partial_acc.data),
                 static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-                static_cast<__nv_bfloat16*>(out.data), causal_block);
+                static_cast<__nv_bfloat16*>(out.data), causal_block, context_lane_stride);
         CUDA_CHECK(cudaGetLastError());
 
         constexpr int ReduceWarps = 1;

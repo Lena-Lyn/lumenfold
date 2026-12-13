@@ -68,7 +68,7 @@ void launch_typed(gg::GgmlType type, const void* blocks, std::int32_t rows, std:
 }
 
 template <class Publish>
-GdnConvEpilogue<Publish> conv_epilogue(const Tensor& conv_weight, const void* state_read,
+GdnConvEpilogue<Publish> conv_epilogue(const Tensor& conv_weight, const Tensor& conv_states,
                                        const Tensor& valid_columns, const Tensor& initial_slot,
                                        Tensor& query, Tensor& key, Tensor& value,
                                        std::int32_t channels, Publish publish) {
@@ -76,7 +76,7 @@ GdnConvEpilogue<Publish> conv_epilogue(const Tensor& conv_weight, const void* st
     const std::int32_t key_rows   = key.ne[0];
     return {
         static_cast<const __nv_bfloat16*>(conv_weight.data),
-        static_cast<const __nv_bfloat16*>(state_read),
+        static_cast<const __nv_bfloat16*>(conv_states.data),
         static_cast<const std::int32_t*>(initial_slot.data),
         valid_columns.data == nullptr ? nullptr
                                       : static_cast<const std::int32_t*>(valid_columns.data),
@@ -91,6 +91,7 @@ GdnConvEpilogue<Publish> conv_epilogue(const Tensor& conv_weight, const void* st
         1,
         0,
         publish,
+        conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
     };
 }
 
@@ -131,10 +132,12 @@ void ggml_gdn_input_conv_snapshot_decode_launch(
     const std::int32_t channels = query_key_value.n;
     const auto* y               = quantise_once(x, k, scratch, scratch_bytes, stream);
     const GgmlConvStore<SnapshotHistoryPublish> conv{conv_epilogue(
-        conv_weight, conv_states.data, valid_columns, initial_slot, query, key, value, channels,
+        conv_weight, conv_states, valid_columns, initial_slot, query, key, value, channels,
         SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                               channels})};
+                               channels,
+                               conv_states.nb[2] /
+                                   static_cast<std::int64_t>(sizeof(__nv_bfloat16))})};
     launch_typed(ggml::ggml_type_for(query_key_value.qtype), query_key_value.qdata, channels, k, y,
                  conv, stream);
     launch_typed(ggml::ggml_type_for(z_weight.qtype), z_weight.qdata, z_weight.n, k, y,
@@ -151,7 +154,7 @@ void ggml_gdn_input_conv_record_decode_launch(
     const std::int32_t channels = query_key_value.n;
     const auto* y               = quantise_once(x, k, scratch, scratch_bytes, stream);
     const GgmlConvStore<RecordColumnPublish> conv{conv_epilogue(
-        conv_weight, conv_states.data, valid_columns, initial_slot, query, key, value, channels,
+        conv_weight, conv_states, valid_columns, initial_slot, query, key, value, channels,
         RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data), channels, 1})};
     launch_typed(ggml::ggml_type_for(query_key_value.qtype), query_key_value.qdata, channels, k, y,
                  conv, stream);
