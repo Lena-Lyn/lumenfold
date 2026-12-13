@@ -103,6 +103,7 @@ public:
         } else {
             instance_.program->evict_retained_lane(lane);
         }
+        mark_control_snapshots_dirty();
     }
 
     /// Window KV: LUMENFOLD_KV_IDLE_RELEASE=0 turns the two idle-KV releases below off (the
@@ -124,10 +125,12 @@ public:
         if constexpr (requires(typename Package::Program& p) { p.drop_oldest_shared_prefix(); }) {
             if (!instance_.program->drop_oldest_shared_prefix()) { return false; }
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) { invalidate_lane_plans(lane); }
+            mark_control_snapshots_dirty();
             return true;
         } else if constexpr (requires(typename Package::Program& p) { p.drop_shared_prefixes(); }) {
             instance_.program->drop_shared_prefixes();
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) { invalidate_lane_plans(lane); }
+            mark_control_snapshots_dirty();
             return true;
         } else {
             return false;
@@ -175,7 +178,8 @@ public:
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
-          admission_capacity_(instance.program->admission_capacity()) {
+          admission_capacity_(instance.program->admission_capacity()),
+          logical_max_context_(options.max_context) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("concurrent executor bounds are invalid");
@@ -215,6 +219,7 @@ public:
         // device 0, and only a run that asked for device 0 works by coincidence.
         device_ = options.devices.empty() ? options.device
                                           : options.devices.front();
+        refresh_control_snapshots_locked();
         worker_ = std::thread([this] { worker_loop(); });
     }
 
@@ -226,6 +231,9 @@ public:
             std::lock_guard lock(queue_mutex_);
             asleep_ = asleep;
             accepting_ = !asleep;
+        }
+        if (!asleep) {
+            control_snapshot_dirty_.store(true, std::memory_order_release);
         }
         queue_cv_.notify_all();
     }
@@ -295,6 +303,7 @@ public:
             }
         }
         instance_.program->kv_settle();
+        refresh_control_snapshots_locked();
     }
 
     /// Freeze, resume, or cancel one lane by the id the server logs (`[req N]`).
@@ -342,8 +351,8 @@ public:
         }
     }
 
-    [[nodiscard]] control::TelemetrySnapshot control_telemetry(std::uint64_t logical_max_context) {
-        auto paused = pause_execution_promptly();
+    /// Non-blocking cached telemetry snapshot (`queue_mutex_` + leaf `control_snapshot_mutex_`, zero execution pause).
+    [[nodiscard]] control::TelemetrySnapshot control_telemetry(std::uint64_t logical_max_context) const {
         bool is_asleep = false;
         std::uint32_t active = 0;
         std::uint32_t queued = 0;
@@ -351,87 +360,39 @@ public:
             std::lock_guard lock(queue_mutex_);
             is_asleep = asleep_;
             queued    = static_cast<std::uint32_t>(pending_.size());
-            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                if (slots_[lane] != nullptr) { ++active; }
+            for (const auto& kv : live_requests_) {
+                if (kv.second != nullptr && kv.second->admitted_flag.load(std::memory_order_acquire)) {
+                    ++active;
+                }
             }
         }
-        control::TelemetrySnapshot out;
-        if (!is_asleep) {
-            const auto prog = instance_.program->control_telemetry();
-            out.kv_capacity_tokens = prog.kv_capacity_tokens;
-            out.kv_used_tokens     = prog.kv_used_tokens;
-            out.kv_free_tokens     = prog.kv_free_tokens;
-            out.kv_page_size       = prog.kv_page_size;
-            out.vram_free_bytes    = prog.vram_free_bytes;
-            out.vram_total_bytes   = prog.vram_total_bytes;
-            out.host_enabled        = prog.host_enabled;
-            out.host_capacity_bytes = prog.host_capacity_bytes;
-            out.host_used_bytes     = prog.host_used_bytes;
-            out.host_entries        = prog.host_entries;
-            out.host_offloads       = prog.host_offloads;
-            out.host_restores       = prog.host_restores;
-            out.disk_enabled        = prog.disk_enabled;
-            out.disk_capacity_bytes = prog.disk_capacity_bytes;
-            out.disk_used_bytes     = prog.disk_used_bytes;
-            out.disk_entries        = prog.disk_entries;
-            out.disk_spills         = prog.disk_spills;
-            out.disk_restores       = prog.disk_restores;
-            out.max_num_seqs           = prog.max_num_seqs;
-            out.max_model_len          = logical_max_context != 0 ? logical_max_context : prog.max_model_len;
-            out.mapped_slot_vram_bytes = prog.mapped_slot_vram_bytes;
-        } else {
-            out.max_num_seqs  = max_concurrency_;
-            out.max_model_len = logical_max_context;
+        if (is_asleep) {
+            control::TelemetrySnapshot out;
+            out.max_num_seqs    = max_concurrency_;
+            out.max_model_len   = logical_max_context;
+            out.active_lanes    = active;
+            out.queued_requests = queued;
+            return out;
         }
+        control::TelemetrySnapshot out;
+        {
+            std::lock_guard lock(control_snapshot_mutex_);
+            out = cached_control_telemetry_;
+        }
+        if (logical_max_context != 0) { out.max_model_len = logical_max_context; }
         out.active_lanes    = active;
         out.queued_requests = queued;
         return out;
     }
 
-    [[nodiscard]] std::vector<control::SessionSnapshot> control_sessions() {
-        auto paused = pause_execution_promptly();
+    /// Non-blocking cached session snapshot (`queue_mutex_` + leaf `control_snapshot_mutex_`, zero execution pause).
+    [[nodiscard]] std::vector<control::SessionSnapshot> control_sessions() const {
         {
             std::lock_guard lock(queue_mutex_);
             if (asleep_) { return {}; }
         }
-        const auto prog_sessions = instance_.program->control_sessions();
-        std::vector<control::SessionSnapshot> out;
-        out.reserve(prog_sessions.size() + max_concurrency_);
-        std::unordered_map<std::string, std::size_t> by_id;
-        for (const auto& s : prog_sessions) {
-            if (s.state == "active_vram") { continue; }
-            by_id.emplace(s.session_id, out.size());
-            out.push_back(to_session_snapshot(s));
-        }
-        std::unordered_map<std::string, std::uint64_t> active_vram_by_id;
-        for (const auto& s : prog_sessions) {
-            if (s.vram_bytes > 0) { active_vram_by_id[s.session_id] = s.vram_bytes; }
-        }
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            const auto& req = slots_[lane];
-            if (req == nullptr || req->session_id.empty()) { continue; }
-            auto it = by_id.find(req->session_id);
-            if (it == by_id.end()) {
-                by_id.emplace(req->session_id, out.size());
-                out.push_back(control::SessionSnapshot{.session_id = req->session_id});
-                it = by_id.find(req->session_id);
-            }
-            control::SessionSnapshot& snap = out[it->second];
-            snap.state             = "running";
-            snap.active_request_id = public_request_id(*req);
-            snap.priority          = req->priority.load(std::memory_order_acquire);
-            snap.last_active_ms    = epoch_ms_now();
-            snap.token_count       = std::max<std::uint32_t>(
-                snap.token_count,
-                req->prompt_summary.prompt_tokens + req->generated_count.load(std::memory_order_acquire));
-            if (auto vit = active_vram_by_id.find(req->session_id); vit != active_vram_by_id.end()) {
-                snap.vram_bytes = vit->second;
-            }
-        }
-        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
-            return a.session_id < b.session_id;
-        });
-        return out;
+        std::lock_guard lock(control_snapshot_mutex_);
+        return cached_control_sessions_;
     }
 
     /// Queue-only inspection (`queue_mutex_` only, zero execution pause).
@@ -495,6 +456,13 @@ public:
             }
             match->priority.store(priority, std::memory_order_release);
         }
+        if (!match->session_id.empty()) {
+            std::lock_guard lock(control_snapshot_mutex_);
+            for (auto& row : cached_control_sessions_) {
+                if (row.session_id == match->session_id) { row.priority = priority; }
+            }
+        }
+        control_snapshot_dirty_.store(true, std::memory_order_release);
         queue_cv_.notify_all();
         control::RequestSnapshot item;
         item.request_id       = public_request_id(*match);
@@ -596,6 +564,7 @@ public:
                     remove_completed_slot(*running_lane);
                     pages_released_ = true;
                     publish_runtime_stats();
+                    refresh_control_snapshots_locked();
                     queue_cv_.notify_all();
                     control::SessionActionResult out;
                     out.http_status = prog_res.http_status;
@@ -614,6 +583,7 @@ public:
                     publish_runtime_stats();
                     queue_cv_.notify_all();
                 }
+                refresh_control_snapshots_locked();
                 control::SessionActionResult out;
                 out.http_status = prog_res.http_status;
                 out.ok          = prog_res.ok;
@@ -660,6 +630,7 @@ public:
             }
         }
         publish_runtime_stats();
+        refresh_control_snapshots_locked();
         control::SessionActionResult out;
         out.http_status = prog_res.http_status;
         out.ok          = prog_res.ok;
@@ -725,6 +696,7 @@ public:
         }
         note_pages_released();
         publish_runtime_stats();
+        refresh_control_snapshots_locked();
         queue_cv_.notify_all();
         return out;
     }
@@ -777,6 +749,7 @@ public:
             invalidate_lane_plans(lane);
         }
         publish_runtime_stats();
+        refresh_control_snapshots_locked();
         queue_cv_.notify_all();
         if (cancelled_running && !prog_res.ok && prog_res.http_status == 404) {
             return {200, true, "", "", {}, {}};
@@ -829,6 +802,7 @@ public:
                 clear_protection_if_head(pending_match);
                 complete_cancelled(pending_match);
                 publish_runtime_stats();
+                refresh_control_snapshots_locked();
                 queue_cv_.notify_all();
                 return {200, true, "", "", resolved_id, pending_match->session_id, "queued", false, {}};
             }
@@ -851,6 +825,7 @@ public:
                 instance_.program->kv_settle();
                 pages_released_ = true;
                 publish_runtime_stats();
+                refresh_control_snapshots_locked();
                 queue_cv_.notify_all();
                 return {200, true, "", "", resolved_id, req->session_id, "running", false, {}};
             }
@@ -880,6 +855,7 @@ public:
                 remove_completed_slot(lane);
                 pages_released_ = true;
                 publish_runtime_stats();
+                refresh_control_snapshots_locked();
                 queue_cv_.notify_all();
                 control::CancelRequestResult out{200, true, "", "", resolved_id,
                                                  req->session_id, "running", true, {}};
@@ -1667,6 +1643,7 @@ private:
                                             "request failed before parking completed",
                                             "request_failed");
         if (mark_completed(request)) { release_request_capacity(request); }
+        mark_control_snapshots_dirty();
         request->cv.notify_one();
     }
 
@@ -1735,6 +1712,7 @@ private:
                                               : "request finished before parking completed",
             reason == FinishReason::Cancelled ? "request_cancelled" : "request_completed");
         if (mark_completed(request)) { release_request_capacity(request); }
+        mark_control_snapshots_dirty();
         request->cv.notify_one();
     }
 
@@ -1818,6 +1796,7 @@ private:
         lane_released_at_[lane] = ++lane_release_clock_;
         invalidate_lane_plans(lane);
         note_pages_released();
+        mark_control_snapshots_dirty();
     }
 
     [[nodiscard]] static std::size_t prompt_media_bytes(const family::PreparedPrompt& prompt) {
@@ -1920,8 +1899,10 @@ private:
             lane_released_at_[lane] = ++lane_release_clock_;
             invalidate_lane_plans(lane);
             note_pages_released();
+            mark_control_snapshots_dirty();
 
             request->lane.reset();
+            request->admitted_flag.store(false, std::memory_order_release);
             request->decode_ready           = false;
             request->prefill_remaining      = 0;
             request->remaining_service_work = 0;
@@ -2081,6 +2062,7 @@ private:
             if (restored_any) {
                 kv_short_log_valid_ = false;
                 publish_runtime_stats();
+                mark_control_snapshots_dirty();
             }
             return restored_any;
         }
@@ -3242,6 +3224,7 @@ private:
                 lane, request->session_id,
                 request->priority.load(std::memory_order_acquire),
                 request->submitted_epoch_ms);
+            mark_control_snapshots_dirty();
             admit_trace_step("start prefill", request->id, start_started);
             if (!first.complete && !prefill_lanes_.contains(lane)) {
                 // A fully cached prompt can still defer its first-token step (DFlash
@@ -3293,8 +3276,10 @@ private:
                 release_prefill_owner(lane);
             }
             slots_[lane].reset();
+            request->admitted_flag.store(false, std::memory_order_release);
             invalidate_lane_plans(lane);
             note_pages_released();
+            mark_control_snapshots_dirty();
             if (is_device_oom(error)) {
                 // Survivable, and only this request asked for the memory: its lane is cleaned up
                 // above, so it alone fails, in words a client retries, and the lanes decoding
@@ -4385,11 +4370,14 @@ private:
                 complete_success(request, finish_reasons[row]);
                 remove_completed_slot(lane);
                 if (park_info.active && park_info.promise) {
+                    invalidate_lane_plans(lane);
+                    pages_released_ = true;
                     try {
                         const auto fam_target = to_family_tier_target(park_info.target);
                         const auto prog_res   = instance_.program->control_park_lane(
                             lane, request->session_id, fam_target,
                             request->priority.load(std::memory_order_acquire), epoch_ms_now());
+                        refresh_control_snapshots_locked();
                         control::SessionActionResult out;
                         out.http_status = prog_res.http_status;
                         out.ok          = prog_res.ok;
@@ -4398,12 +4386,11 @@ private:
                         if (prog_res.session) { out.session = to_session_snapshot(*prog_res.session); }
                         park_info.promise->set_value(std::move(out));
                     } catch (...) {
+                        mark_control_snapshots_dirty();
                         try {
                             park_info.promise->set_exception(std::current_exception());
                         } catch (...) {}
                     }
-                    invalidate_lane_plans(lane);
-                    pages_released_ = true;
                 }
             }
         }
@@ -4516,6 +4503,7 @@ private:
             relieve_device_memory();
             ++device_oom_rounds_;
             publish_runtime_stats();
+            refresh_control_snapshots_locked();
         } catch (...) {
             fail_all(std::current_exception());
             return false;
@@ -4612,6 +4600,7 @@ private:
         }
         for (const auto& request : pending) { complete_error(request, error); }
         publish_runtime_stats();
+        refresh_control_snapshots_locked();
     }
 
     struct LaneControlOp {
@@ -4915,6 +4904,7 @@ private:
                     fill_freeze_status(*op, instance_.program->lane_file_report(op->lane));
                     request->spill_bytes = op->status.bytes;
                     publish_runtime_stats();
+                    mark_control_snapshots_dirty();
                     finish_lane_op(op);
                     it = lane_file_inflight_.erase(it);
                     continue;
@@ -4954,6 +4944,7 @@ private:
                 op->status.bytes         = report.bytes;
                 op->status.boundary      = report.boundary;
                 publish_runtime_stats();
+                mark_control_snapshots_dirty();
                 finish_lane_op(op);
                 it = lane_file_inflight_.erase(it);
             } catch (const std::exception& error) {
@@ -5067,10 +5058,25 @@ private:
                     if (!working && lane_ops_.empty() && !file_busy && !need_offload) {
                         idle_offload_done  = false;
                         idle_offload_polls = 0;
+                        if (!control_snapshot_settled_idle_ ||
+                            control_snapshot_dirty_.load(std::memory_order_acquire)) {
+                            lock.unlock();
+                            {
+                                auto execution_lock = lock_awake_execution();
+                                if (execution_lock.owns_lock()) {
+                                    refresh_control_snapshots_locked();
+                                    control_snapshot_settled_idle_ = true;
+                                }
+                            }
+                            continue;
+                        }
                         queue_cv_.wait(lock, [&] {
                             return stopping_ || !lane_ops_.empty() ||
                                    lane_file_busy_.load(std::memory_order_acquire) != 0 ||
-                                   (!pending_.empty() && !asleep_);
+                                   (!pending_.empty() && !asleep_) ||
+                                   (!asleep_ &&
+                                    (!control_snapshot_settled_idle_ ||
+                                     control_snapshot_dirty_.load(std::memory_order_acquire)));
                         });
                     } else if (!working && lane_ops_.empty() && (file_busy || need_offload)) {
                         if (need_offload && !file_busy) {
@@ -5126,6 +5132,18 @@ private:
             try {
                 auto execution_lock = lock_awake_execution();
                 if (!execution_lock.owns_lock()) { continue; }
+                control_snapshot_settled_idle_ = false;
+                struct ControlSnapshotGuard {
+                    ConcurrentExecutor& self;
+                    std::unique_lock<std::mutex>& lock;
+                    ~ControlSnapshotGuard() {
+                        if (lock.owns_lock()) {
+                            try {
+                                self.maybe_refresh_control_snapshots_locked();
+                            } catch (...) {}
+                        }
+                    }
+                } control_snapshot_guard{*this, execution_lock};
                 const auto seg_t0                = Clock::now();
                 const bool have_pending          = expire_pending_requests();
                 auto cancelled_at_boundary = snapshot_cancellations();
@@ -5717,11 +5735,138 @@ private:
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;
     const AdmissionResources admission_capacity_;
+    const std::uint64_t logical_max_context_;
 
     mutable std::mutex execution_mutex_;
     std::atomic<int> pause_waiters_{0};
     mutable std::mutex queue_mutex_;
     mutable std::mutex stats_mutex_;
+    mutable std::mutex control_snapshot_mutex_;
+    control::TelemetrySnapshot cached_control_telemetry_{};
+    std::vector<control::SessionSnapshot> cached_control_sessions_;
+    std::atomic<bool> control_snapshot_dirty_{true};
+    Clock::time_point last_control_snapshot_at_{};
+    bool control_snapshot_settled_idle_ = false;
+    static constexpr auto kControlSnapshotRefreshInterval = std::chrono::milliseconds(25);
+
+    void mark_control_snapshots_dirty() noexcept {
+        control_snapshot_dirty_.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] control::TelemetrySnapshot
+    build_control_telemetry_locked(std::uint64_t logical_max_context) const {
+        bool is_asleep = false;
+        std::uint32_t active = 0;
+        std::uint32_t queued = 0;
+        {
+            std::lock_guard lock(queue_mutex_);
+            is_asleep = asleep_;
+            queued    = static_cast<std::uint32_t>(pending_.size());
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                if (slots_[lane] != nullptr) { ++active; }
+            }
+        }
+        control::TelemetrySnapshot out;
+        if (!is_asleep) {
+            const auto prog = instance_.program->control_telemetry();
+            out.kv_capacity_tokens     = prog.kv_capacity_tokens;
+            out.kv_used_tokens         = prog.kv_used_tokens;
+            out.kv_free_tokens         = prog.kv_free_tokens;
+            out.kv_page_size           = prog.kv_page_size;
+            out.vram_free_bytes        = prog.vram_free_bytes;
+            out.vram_total_bytes       = prog.vram_total_bytes;
+            out.host_enabled           = prog.host_enabled;
+            out.host_capacity_bytes    = prog.host_capacity_bytes;
+            out.host_used_bytes        = prog.host_used_bytes;
+            out.host_entries           = prog.host_entries;
+            out.host_offloads          = prog.host_offloads;
+            out.host_restores          = prog.host_restores;
+            out.disk_enabled           = prog.disk_enabled;
+            out.disk_capacity_bytes    = prog.disk_capacity_bytes;
+            out.disk_used_bytes        = prog.disk_used_bytes;
+            out.disk_entries           = prog.disk_entries;
+            out.disk_spills            = prog.disk_spills;
+            out.disk_restores          = prog.disk_restores;
+            out.max_num_seqs           = prog.max_num_seqs;
+            out.max_model_len          = logical_max_context != 0 ? logical_max_context : prog.max_model_len;
+            out.mapped_slot_vram_bytes = prog.mapped_slot_vram_bytes;
+        } else {
+            out.max_num_seqs  = max_concurrency_;
+            out.max_model_len = logical_max_context;
+        }
+        out.active_lanes    = active;
+        out.queued_requests = queued;
+        return out;
+    }
+
+    [[nodiscard]] std::vector<control::SessionSnapshot> build_control_sessions_locked() const {
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (asleep_) { return {}; }
+        }
+        const auto prog_sessions = instance_.program->control_sessions();
+        std::vector<control::SessionSnapshot> out;
+        out.reserve(prog_sessions.size() + max_concurrency_);
+        std::unordered_map<std::string, std::size_t> by_id;
+        for (const auto& s : prog_sessions) {
+            if (s.state == "active_vram") { continue; }
+            by_id.emplace(s.session_id, out.size());
+            out.push_back(to_session_snapshot(s));
+        }
+        std::unordered_map<std::string, std::uint64_t> active_vram_by_id;
+        for (const auto& s : prog_sessions) {
+            if (s.vram_bytes > 0) { active_vram_by_id[s.session_id] = s.vram_bytes; }
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& req = slots_[lane];
+            if (req == nullptr || req->session_id.empty()) { continue; }
+            auto it = by_id.find(req->session_id);
+            if (it == by_id.end()) {
+                by_id.emplace(req->session_id, out.size());
+                out.push_back(control::SessionSnapshot{.session_id = req->session_id});
+                it = by_id.find(req->session_id);
+            }
+            control::SessionSnapshot& snap = out[it->second];
+            snap.state             = "running";
+            snap.active_request_id = public_request_id(*req);
+            snap.priority          = req->priority.load(std::memory_order_acquire);
+            snap.last_active_ms    = epoch_ms_now();
+            snap.token_count       = std::max<std::uint32_t>(
+                snap.token_count,
+                req->prompt_summary.prompt_tokens + req->generated_count.load(std::memory_order_acquire));
+            if (auto vit = active_vram_by_id.find(req->session_id); vit != active_vram_by_id.end()) {
+                snap.vram_bytes = vit->second;
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            return a.session_id < b.session_id;
+        });
+        return out;
+    }
+
+    void refresh_control_snapshots_locked() {
+        auto tel       = build_control_telemetry_locked(logical_max_context_);
+        auto sessions  = build_control_sessions_locked();
+        const auto now = Clock::now();
+        {
+            std::lock_guard lock(control_snapshot_mutex_);
+            cached_control_telemetry_ = std::move(tel);
+            cached_control_sessions_  = std::move(sessions);
+            last_control_snapshot_at_ = now;
+        }
+        control_snapshot_dirty_.store(false, std::memory_order_release);
+    }
+
+    void maybe_refresh_control_snapshots_locked() {
+        bool due = control_snapshot_dirty_.load(std::memory_order_acquire);
+        if (!due) {
+            const auto now = Clock::now();
+            std::lock_guard lock(control_snapshot_mutex_);
+            due = (last_control_snapshot_at_ == Clock::time_point{}) ||
+                  (now - last_control_snapshot_at_ >= kControlSnapshotRefreshInterval);
+        }
+        if (due) { refresh_control_snapshots_locked(); }
+    }
     std::condition_variable queue_cv_;
     std::condition_variable places_cv_; ///< with queue_mutex_: reserve() waits here for places
     struct ReservationWaiter {

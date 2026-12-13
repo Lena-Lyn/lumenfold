@@ -1336,6 +1336,7 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
         # Summaries & assertions
         vip_ttfts = _extract_ttft_list(list(vip_results.values()))
         coder_ttfts = _extract_ttft_list(list(coder_results.values()))
+        pre_vip_filler_ttfts = [float(r["ttft_s"]) for r in filler_results if r.get("ttft_s") is not None]
         bg_queued_ttfts = [float(r["ttft_s"]) for r in bg_queued_results if r.get("ttft_s") is not None]
         overflow_admitted_ttfts = [float(r["ttft_s"]) for r in overflow_results if r.get("ttft_s") is not None]
 
@@ -1385,14 +1386,21 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
         )
         kv_delta_final = int(tel_final.get("kv_used_tokens") or 0) - int(tel_start.get("kv_used_tokens") or 0)
 
-        ref_batch_ttfts = bg_queued_ttfts or overflow_admitted_ttfts
+        # Never fall back to pre-VIP background_filler_futures (admitted before VIP arrival).
+        ref_batch_ttfts = bg_queued_ttfts or coder_ttfts
+        ref_comparator_source = "bg_queued" if bg_queued_ttfts else ("coder_prio10" if coder_ttfts else "none")
+        vip_med_ttft = round(statistics.median(vip_ttfts), 6) if vip_ttfts else None
+        coder_med_ttft = round(statistics.median(coder_ttfts), 6) if coder_ttfts else None
+        bg_queued_med_ttft = round(statistics.median(bg_queued_ttfts), 6) if bg_queued_ttfts else None
+        pre_vip_filler_med_ttft = (
+            round(statistics.median(pre_vip_filler_ttfts), 6) if pre_vip_filler_ttfts else None
+        )
         checks = {
             "vip_all_ok": all(r.get("ok") for r in vip_results.values()),
             "coders_all_ok": all(r.get("ok") for r in coder_results.values()),
             "vip_faster_median_than_queued_batch": (
-                True if not ref_batch_ttfts
-                else statistics.median(vip_ttfts) < statistics.median(ref_batch_ttfts)
-            ) if vip_ttfts else False,
+                statistics.median(vip_ttfts) < statistics.median(ref_batch_ttfts)
+            ) if (vip_ttfts and ref_batch_ttfts) else False,
             "priority_boost_200": bool(priority_boost_res and priority_boost_res.get("status") == 200),
             "cancel_running_200": bool(cancel_running_res and cancel_running_res.get("status") == 200),
             "nonstream_cancel_499": bool(nonstream_probe_result.get("status") == 499 and nonstream_probe_result.get("cancelled")),
@@ -1457,7 +1465,13 @@ def run_scenario_2(client: LumenfoldClient, model: str, repo_root: Path) -> dict
                 "vip_ttft_summary_s": summarize_timings(vip_ttfts),
                 "coder_ttft_summary_s": summarize_timings(coder_ttfts),
                 "bg_queued_ttft_summary_s": summarize_timings(bg_queued_ttfts),
+                "pre_vip_filler_ttft_summary_s": summarize_timings(pre_vip_filler_ttfts),
                 "overflow_admitted_ttft_summary_s": summarize_timings(overflow_admitted_ttfts),
+                "vip_med_ttft": vip_med_ttft,
+                "coder_med_ttft": coder_med_ttft,
+                "bg_queued_med_ttft": bg_queued_med_ttft,
+                "pre_vip_filler_med_ttft": pre_vip_filler_med_ttft,
+                "comparator_source": ref_comparator_source,
                 "vip_per_tenant": {
                     sid: {
                         "ttft_s": r.get("ttft_s"),
@@ -1942,8 +1956,11 @@ def main() -> int:
             s21 = sv.get("step_2_1_priority_saturation") or {}
             s25 = sv.get("step_2_5_thaw_and_turn2_reuse") or {}
             print(
-                f"       vip_med_ttft={(s21.get('vip_ttft_summary_s') or {}).get('median')}s "
-                f"bg_med_ttft={(s21.get('bg_queued_ttft_summary_s') or {}).get('median')}s "
+                f"       vip_med_ttft={s21.get('vip_med_ttft')}s "
+                f"coder_med_ttft={s21.get('coder_med_ttft')}s "
+                f"bg_queued_med_ttft={s21.get('bg_queued_med_ttft')}s "
+                f"pre_vip_filler_med_ttft={s21.get('pre_vip_filler_med_ttft')}s "
+                f"(cmp={s21.get('comparator_source')}) "
                 f"warm_turn2_ttft={(s25.get('batch8_warm_turn2') or {}).get('ttft_s')}s "
                 f"cold_ttft={(s25.get('cold_control') or {}).get('ttft_s')}s "
                 f"pure_ttft_speedup={s25.get('pure_ttft_speedup')}x "

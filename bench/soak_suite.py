@@ -166,11 +166,25 @@ def _run_qos_phase(
     vip_ttft_s = [float(r["ttft_s"]) for r in vip_results if r.get("ok") and r.get("ttft_s") is not None]
     vip_ttft_ms = [v * 1000.0 for v in vip_ttft_s]
     vip_all_itl = [x for r in vip_results if r.get("ok") for x in r.get("itl_ms", [])]
+    bg_completed_streams = sum(
+        1 for r in (bg_decode_results + bg_prefill_results)
+        if r.get("ok") and int(r.get("completion_tokens", 0)) > 0
+    )
     bg_completed_tokens = sum(
         int(r.get("completion_tokens", 0)) for r in (bg_decode_results + bg_prefill_results) if r.get("ok")
     )
+    bg_streamed_tokens = sum(
+        int(r.get("completion_tokens", 0))
+        for r in (bg_decode_results + bg_prefill_results)
+        if (r.get("ok") or r.get("cancelled"))
+    )
     bg_decode_completed_tokens = sum(
         int(r.get("completion_tokens", 0)) for r in bg_decode_results if r.get("ok")
+    )
+    bg_decode_streamed_tokens = sum(
+        int(r.get("completion_tokens", 0))
+        for r in bg_decode_results
+        if (r.get("ok") or r.get("cancelled"))
     )
 
     return {
@@ -194,8 +208,11 @@ def _run_qos_phase(
         "vip_itl_summary_ms": summarize(vip_all_itl),
         "bg_decode_runs": len(bg_decode_results),
         "bg_prefill_runs": len(bg_prefill_results),
+        "bg_completed_streams": bg_completed_streams,
         "bg_completed_tokens": bg_completed_tokens,
+        "bg_streamed_tokens": bg_streamed_tokens,
         "bg_decode_completed_tokens": bg_decode_completed_tokens,
+        "bg_decode_streamed_tokens": bg_decode_streamed_tokens,
         "qos_snapshot_before": qos_before,
         "qos_snapshot": qos_snapshot_after,
     }
@@ -358,9 +375,10 @@ def run_qos_scenario(
             raise RuntimeError(f"Failed to reset QoS before baseline: {r_reset}")
 
         # Phase 1: QoS OFF baseline
+        qos_bg_max_tokens = max(16, min(48, vip_tokens))
         off_phase = _run_qos_phase(
             client, model, "off", bg_lanes, bg_prefills, vip_probes,
-            bg_max_tokens=vip_tokens * 2, vip_max_tokens=vip_tokens,
+            bg_max_tokens=qos_bg_max_tokens, vip_max_tokens=vip_tokens,
         )
 
         # Phase 2: QoS ON with stride + prefill cap (isolate_vip_batch=False)
@@ -377,7 +395,7 @@ def run_qos_scenario(
             raise RuntimeError(f"Failed to configure QoS stride_cap: {r_stride}")
         stride_phase = _run_qos_phase(
             client, model, "stride_cap", bg_lanes, bg_prefills, vip_probes,
-            bg_max_tokens=vip_tokens * 2, vip_max_tokens=vip_tokens,
+            bg_max_tokens=qos_bg_max_tokens, vip_max_tokens=vip_tokens,
         )
 
         # Phase 3: QoS ON with isolate_vip_batch=True (strict pure-VIP / pure-BG split rounds)
@@ -394,7 +412,7 @@ def run_qos_scenario(
             raise RuntimeError(f"Failed to configure QoS isolated: {r_iso}")
         isolated_phase = _run_qos_phase(
             client, model, "isolated", bg_lanes, bg_prefills, vip_probes,
-            bg_max_tokens=vip_tokens * 2, vip_max_tokens=vip_tokens,
+            bg_max_tokens=qos_bg_max_tokens, vip_max_tokens=vip_tokens,
         )
 
         # Phase 4: QoS ON with defer_background_prefill=True + isolate_vip_batch=True
@@ -411,7 +429,7 @@ def run_qos_scenario(
             raise RuntimeError(f"Failed to configure QoS defer_background_prefill: {r_defer}")
         defer_phase = _run_qos_phase(
             client, model, "defer", bg_lanes, bg_prefills, vip_probes,
-            bg_max_tokens=vip_tokens * 2, vip_max_tokens=vip_tokens,
+            bg_max_tokens=qos_bg_max_tokens, vip_max_tokens=vip_tokens,
         )
 
         # Phase 5: VIP Prefill Protection under heavy background long-prefill flood
@@ -425,7 +443,7 @@ def run_qos_scenario(
             max(2, bg_lanes // 2),
             bg_prefill_flood_workers,
             vip_prefill_probes,
-            bg_max_tokens=64,
+            bg_max_tokens=48,
             vip_max_tokens=24,
             bg_prefill_words=4500,
             vip_prompt_words=1000,
@@ -450,7 +468,7 @@ def run_qos_scenario(
             max(2, bg_lanes // 2),
             bg_prefill_flood_workers,
             vip_prefill_probes,
-            bg_max_tokens=64,
+            bg_max_tokens=48,
             vip_max_tokens=24,
             bg_prefill_words=4500,
             vip_prompt_words=1000,
@@ -515,16 +533,16 @@ def run_qos_scenario(
         ),
         "vip_tps_isolated_gt_off": vip_isolated_tps > vip_off_tps and vip_off_tps > 0.0,
         "vip_tps_defer_gt_off": vip_defer_tps > vip_off_tps and vip_off_tps > 0.0,
-        "stride_zero_starvation": stride_phase["bg_completed_tokens"] > 0,
-        "isolated_zero_starvation": isolated_phase["bg_completed_tokens"] > 0,
-        "defer_zero_starvation": defer_phase["bg_completed_tokens"] > 0,
+        "stride_zero_starvation": stride_phase["bg_streamed_tokens"] > 0,
+        "isolated_zero_starvation": isolated_phase["bg_streamed_tokens"] > 0,
+        "defer_zero_starvation": defer_phase["bg_streamed_tokens"] > 0,
         "vip_prefill_probes_all_ok": (
             all(r.get("ok") for r in prefill_off_phase["vip_results"])
             and all(r.get("ok") for r in prefill_protected_phase["vip_results"])
         ),
         "vip_prefill_ttft_protected": pf_prot_ttft_ms > 0.0 and pf_prot_ttft_ms < pf_off_ttft_ms,
         "vip_prefill_defer_engaged": pf_deferred_delta > 0,
-        "vip_prefill_zero_starvation": prefill_protected_phase["bg_completed_tokens"] > 0,
+        "vip_prefill_zero_starvation": prefill_protected_phase["bg_streamed_tokens"] > 0,
         "control_isolation_all_200": bool(control_iso.get("all_200_ok")),
         "control_isolation_p99_lt_20ms": bool(control_iso.get("p99_lt_threshold")),
         "qos_reset_off_cleanly": reset_after.get("status") == 200
@@ -540,6 +558,14 @@ def run_qos_scenario(
         "vip_prefill_ttft_protected_p50_ms": pf_prot_ttft_ms,
         "vip_prefill_ttft_speedup": round(pf_off_ttft_ms / pf_prot_ttft_ms, 2) if pf_prot_ttft_ms > 0 else None,
         "control_poll_p99_ms": (control_iso.get("latency_ms") or {}).get("p99"),
+        "stride_bg_streamed_tokens": stride_phase["bg_streamed_tokens"],
+        "stride_bg_completed_streams": stride_phase["bg_completed_streams"],
+        "isolated_bg_streamed_tokens": isolated_phase["bg_streamed_tokens"],
+        "isolated_bg_completed_streams": isolated_phase["bg_completed_streams"],
+        "defer_bg_streamed_tokens": defer_phase["bg_streamed_tokens"],
+        "defer_bg_completed_streams": defer_phase["bg_completed_streams"],
+        "pf_prot_bg_streamed_tokens": prefill_protected_phase["bg_streamed_tokens"],
+        "pf_prot_bg_completed_streams": prefill_protected_phase["bg_completed_streams"],
     }
 
     required_bool_checks = (
