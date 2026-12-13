@@ -269,12 +269,37 @@ int main() {
         failures += expect_size(static_cast<std::size_t>(l1.key.nb[3]),
                                 rm_layout.row_slot_stride_bytes,
                                 "row-major key slot stride matches row_slot_stride_bytes");
-        failures += expect_size(static_cast<std::size_t>(l1.beta.nb[1]),
+        failures += expect_size(static_cast<std::size_t>(l1.value.nb[3]),
                                 rm_layout.row_slot_stride_bytes,
-                                "row-major beta slot stride matches row_slot_stride_bytes");
+                                "row-major value slot stride matches row_slot_stride_bytes");
+        failures += expect_size(static_cast<std::size_t>(l1.gate.nb[3]),
+                                rm_layout.row_slot_stride_bytes,
+                                "row-major gate slot stride matches row_slot_stride_bytes");
         const auto l1_single = compact.layer(1, 1);
         failures += expect(l1_single.conv.is_contiguous() && l1_single.key.is_contiguous(),
                            "row-major single-row view stays contiguous");
+
+        // Diagonal-gate row-major layout carries beta with nb[2] == row_slot_stride_bytes.
+        sinfer::LayoutBuilder diag_arena_builder;
+        sinfer::LayoutBuilder diag_row_builder;
+        auto diag_spec          = spec;
+        diag_spec.diagonal_gate = true;
+        diag_spec.pending_slots = 0;
+        const auto diag_layout  = sinfer::plan_row_major_gdn_replay_records(
+            diag_arena_builder, diag_row_builder, nullptr, diag_spec, 0U, 256, true, 0U, 256,
+            false);
+        const std::size_t diag_arena_bytes = diag_arena_builder.finish(256);
+        const std::size_t diag_row_bytes =
+            diag_layout.row_slot_stride_bytes * static_cast<std::size_t>(diag_spec.record_capacity);
+        auto diag_arena = make_backing(diag_arena_bytes);
+        auto diag_rows  = make_backing(diag_row_bytes);
+        const sinfer::GdnReplayRecords diag_records(
+            {diag_arena.get(), diag_arena_bytes}, {diag_rows.get(), diag_row_bytes},
+            {diag_arena.get(), diag_arena_bytes}, diag_layout);
+        const auto diag_l1 = diag_records.with_width(2).layer(1, 3);
+        failures += expect_size(static_cast<std::size_t>(diag_l1.beta.nb[2]),
+                                diag_layout.row_slot_stride_bytes,
+                                "row-major diagonal beta slot stride matches row_slot_stride_bytes");
     }
 
     return failures == 0 ? 0 : fail("GDN replay record storage test failed");

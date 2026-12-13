@@ -323,8 +323,11 @@ int main() {
     }
     try {
         // A shared-prefix capture cuts the second prefill of a prompt at the shared boundary, which
-        // changes its arithmetic; the comparisons below need every run of a prompt to be the same.
+        // changes its arithmetic; likewise SoloDraftPolicy adapts the DFlash verify batch width
+        // using live GPU timing across turns, changing GEMM M and BF16 reduction rounding. Hold
+        // both constant so bit-exact GPU vs host-restore comparisons are well-defined.
         ::setenv("LUMENFOLD_SHARED_PREFIX_SLOTS", "0", 1);
+        ::setenv("LUMENFOLD_DFLASH_SOLO_ADAPTIVE", "0", 1);
         const bool tier = std::getenv("LUMENFOLD_HOST_KV_TEST_LEGACY") == nullptr;
         const bool mtp  = std::getenv("LUMENFOLD_HOST_KV_TEST_MTP") != nullptr;
         sinfer::DeviceContext device(0);

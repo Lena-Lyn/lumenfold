@@ -108,6 +108,17 @@ bool dflash_sampled_drafts_enabled() {
     return value;
 }
 
+/// Online GPU-timing-driven solo verify window adaptation (`SoloDraftPolicy`).
+/// Enabled by default; `LUMENFOLD_DFLASH_SOLO_ADAPTIVE=0` holds the verify width fixed at `k + 1`
+/// for bit-exact repeatability across turns in equivalence tests.
+bool dflash_solo_adaptive_enabled() {
+    static const bool value = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_SOLO_ADAPTIVE");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return value;
+}
+
 struct DraftDistSlab {
     int device_id          = -1;
     const void* key        = nullptr;
@@ -2631,6 +2642,7 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
         !stage.features && !family::dspark_drafter<Variant>(state.execution.model.geometry) &&
         state.execution.model.dflash.has_value() &&
         state.execution.model.geometry.dflash.has_selector() && dflash_selector_enabled() &&
+        dflash_solo_adaptive_enabled() &&
         k >= 2 && k <= kDFlashDecodeMaximumDrafts && !state.mixed_target &&
         state.host_ingress.proposal_extents[0] >= 1 && solo_constraints_ok;
     if (use_solo_policy) {

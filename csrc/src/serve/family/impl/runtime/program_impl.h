@@ -3374,6 +3374,21 @@ void ProgramImplCore::prepare_graphs() {
             }
         }
     };
+    const auto ensure_capture_batch = [&](std::uint32_t batch_size, std::uint32_t spec_w) {
+        if (replay_records && !ensure_replay_rows(batch_size, /*shrink_excess=*/false)) {
+            throw std::bad_alloc();
+        }
+        if (!ensure_round_prefix_ranges(
+                io.ordinary ? batch_size : 0U,
+                io.mtp_decode ? batch_size : 0U,
+                io.dflash_decode ? batch_size : 0U,
+                spec_w,
+                speculative_token_bitmask_in_prefix_ ? batch_size : 0U,
+                spec_w,
+                /*shrink_excess=*/false)) {
+            throw std::bad_alloc();
+        }
+    };
     const auto execution_core = [&] {
         return schedule::ExecutionCore{device,
                                        model,
@@ -3485,6 +3500,7 @@ void ProgramImplCore::prepare_graphs() {
             DecodeGraphFamily& graphs = ordinary_graphs.of(base_round);
             graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
             for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
+                ensure_capture_batch(batch_size, 1U);
                 for (const GraphExecutionProfile planned : ordinary_profiles) {
                     graphs.profiles.emplace_back();
                     DecodeGraphProfile& profile    = graphs.profiles.back();
@@ -3515,6 +3531,7 @@ void ProgramImplCore::prepare_graphs() {
             DecodeGraphFamily& graphs = ordinary_chained_graphs.of(base_round);
             graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
             for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
+                ensure_capture_batch(batch_size, 1U);
                 for (const GraphExecutionProfile planned : ordinary_profiles) {
                     graphs.profiles.emplace_back();
                     DecodeGraphProfile& profile    = graphs.profiles.back();
@@ -3595,6 +3612,7 @@ void ProgramImplCore::prepare_graphs() {
             DecodeGraphFamily& graphs = mtp_graphs.of(base_round);
             graphs.profiles.reserve(planned_profiles.size() * batch_capacity);
             for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
+                ensure_capture_batch(batch_size, draft_window + 1U);
                 for (const GraphExecutionProfile planned : planned_profiles) {
                     graphs.profiles.emplace_back();
                     DecodeGraphProfile& profile    = graphs.profiles.back();
@@ -3613,6 +3631,7 @@ void ProgramImplCore::prepare_graphs() {
             DecodeGraphFamily& narrow_graphs = mtp_narrow_graphs.of(base_round);
             narrow_graphs.profiles.reserve(planned_profiles.size() * batch_capacity);
             for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
+                ensure_capture_batch(batch_size, draft_window + 1U);
                 for (const GraphExecutionProfile planned : planned_profiles) {
                     narrow_graphs.profiles.emplace_back();
                     DecodeGraphProfile& profile    = narrow_graphs.profiles.back();
@@ -3684,6 +3703,7 @@ void ProgramImplCore::prepare_graphs() {
                 graphs.profiles.reserve(batch_one_profiles.size() * window_max_batch);
                 for (std::uint32_t batch_size = 1; batch_size <= window_max_batch; ++batch_size) {
                     if (!dflash_pair_reachable(window, batch_size)) { continue; }
+                    ensure_capture_batch(batch_size, window + 1U);
                     const auto planned_profiles =
                         batch_size == 1 ? batch_one_profiles
                                         : dflash_graph_profiles(capacity, window, batch_size);
@@ -4721,6 +4741,10 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
                 return requests[lane].constraint != nullptr || requests[lane].reply.pending();
             })) { burst = 1; }
 
+        const std::uint32_t ordinary_rows = static_cast<std::uint32_t>(lanes.size());
+        if (!ensure_round_prefix_ranges(ordinary_rows, 0, 0, 0, 0, 0)) {
+            throw std::bad_alloc();
+        }
         DecodeGraphExecutable* executable = nullptr;
         DecodeGraphExecutable* chained    = nullptr;
         ops::GqaExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + burst};
@@ -6070,6 +6094,12 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
         // in place, so they land first.
         if (narrow) { settle_deferred_folds(lanes); }
         flush_deferred_fold_counts();
+        const std::uint32_t rows_u32 = static_cast<std::uint32_t>(lanes.size());
+        if (!ensure_replay_rows(rows_u32) ||
+            !ensure_round_prefix_ranges(0, rows_u32, 0, 0, narrow ? 0U : rows_u32,
+                                        narrow ? 0U : width)) {
+            throw std::bad_alloc();
+        }
         DecodeGraphExecutable* executable = nullptr;
         schedule::MtpGqaEnvelopes envelopes =
             mtp_gqa_envelopes(maximum_frontier, draft_window, capacity);
@@ -6084,12 +6114,6 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
             envelopes  = mtp_gqa_envelopes(profile.max_execution_frontier, draft_window, capacity);
         }
 
-        const std::uint32_t rows_u32 = static_cast<std::uint32_t>(lanes.size());
-        if (!ensure_replay_rows(rows_u32) ||
-            !ensure_round_prefix_ranges(0, rows_u32, 0, 0, narrow ? 0U : rows_u32,
-                                        narrow ? 0U : width)) {
-            throw std::bad_alloc();
-        }
         speculative_constraints->reset();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = sequences[lanes[row]];
@@ -6585,6 +6609,11 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         // the state in place, so they land first.
         if (active_dflash_window == 0) { settle_deferred_folds(lanes); }
         flush_deferred_fold_counts();
+        const std::uint32_t rows_u32 = static_cast<std::uint32_t>(lanes.size());
+        if (!ensure_replay_rows(rows_u32) ||
+            !ensure_round_prefix_ranges(0, 0, rows_u32, width, rows_u32, width)) {
+            throw std::bad_alloc();
+        }
         DecodeGraphExecutable* executable   = nullptr;
         schedule::DFlashEnvelopes envelopes =
             dflash_envelopes(0, maximum_frontier, active_dflash_window);
@@ -6603,11 +6632,6 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
                                      active_dflash_window + 1ULL))};
         }
 
-        const std::uint32_t rows_u32 = static_cast<std::uint32_t>(lanes.size());
-        if (!ensure_replay_rows(rows_u32) ||
-            !ensure_round_prefix_ranges(0, 0, rows_u32, width, rows_u32, width)) {
-            throw std::bad_alloc();
-        }
         dflash_measurement_started = Clock::now();
         dflash_measurement_mixed = !prefill_lanes.empty();
         bool any_constrained       = false;

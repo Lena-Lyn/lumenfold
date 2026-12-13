@@ -595,6 +595,21 @@ void run_http_integration_tests(const char* artifact_path) {
     assert(q_mid_res && q_mid_res->status == 499);
     auto q_low_res = q_low_fut.get();
     assert(q_low_res && q_low_res->status == 200);
+    // Strict Bitter-Lesson B3 contract: named session `q-low` stays retained in VRAM on the
+    // sole lane (`max_concurrency=1`) and is NEVER silently evicted by `q-high` until explicitly
+    // parked or deleted by the orchestrator.
+    {
+        const Json sessions = Json::parse(client->Get("/v1/control/sessions", auth)->body).at("sessions");
+        bool saw_q_low_retained = false;
+        for (const auto& s : sessions) {
+            if (s.at("session_id") == "q-low" && s.at("state") == "retained_vram") {
+                saw_q_low_retained = true;
+            }
+        }
+        assert(saw_q_low_retained);
+        auto del_low = client->Delete("/v1/control/sessions/q-low", auth);
+        assert(del_low && del_low->status == 200);
+    }
     auto q_high_res = q_high_fut.get();
     assert(q_high_res && q_high_res->status == 200);
 
@@ -758,8 +773,9 @@ void run_http_integration_tests(const char* artifact_path) {
 
         auto sres = control_client->Get("/v1/control/sessions", auth);
         assert(sres && sres->status == 200);
+        const Json sjson = Json::parse(sres->body);
         bool found_pinned = false;
-        for (const auto& s : Json::parse(sres->body).at("sessions")) {
+        for (const auto& s : sjson.at("sessions")) {
             if (s.at("session_id") == "pinned-vip") {
                 found_pinned = true;
                 assert(s.at("state") == "retained_vram");
@@ -788,7 +804,8 @@ void run_http_integration_tests(const char* artifact_path) {
         wait_until([&] {
             auto r = control_client->Get("/v1/control/requests", auth);
             if (!r || r->status != 200) { return false; }
-            for (const auto& item : Json::parse(r->body).at("requests")) {
+            const Json reqs_json = Json::parse(r->body);
+            for (const auto& item : reqs_json.at("requests")) {
                 if (item.at("session_id") == "jam-blocker" && item.at("state") == "running") {
                     return true;
                 }

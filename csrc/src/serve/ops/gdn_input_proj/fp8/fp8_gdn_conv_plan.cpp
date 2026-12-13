@@ -215,10 +215,15 @@ void launch_record_plan(const Tensor& x, const Weight& weight, const Tensor& con
                           stream);
         const std::size_t row_bytes = static_cast<std::size_t>(kChannels) *
                                       static_cast<std::size_t>(width) * sizeof(std::uint16_t);
-        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
-                                     scratch.projected.data, row_bytes, row_bytes,
-                                     static_cast<std::size_t>(batch), cudaMemcpyDeviceToDevice,
-                                     stream));
+        const std::size_t dst_stride = static_cast<std::size_t>(conv_record.nb[2]);
+        auto* dst_base = static_cast<unsigned char*>(conv_record.data);
+        const auto* src_base = static_cast<const unsigned char*>(scratch.projected.data);
+        for (std::int32_t r = 0; r < batch; ++r) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                dst_base + static_cast<std::size_t>(r) * dst_stride,
+                src_base + static_cast<std::size_t>(r) * row_bytes,
+                row_bytes, cudaMemcpyDeviceToDevice, stream));
+        }
         Tensor projected(scratch.projected.data, DType::BF16, {kChannels, width, batch});
         gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
                                          initial_slot, query, key, value, stream);

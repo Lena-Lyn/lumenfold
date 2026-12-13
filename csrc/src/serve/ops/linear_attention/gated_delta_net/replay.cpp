@@ -503,13 +503,40 @@ void validate_fold_states(const GdnReplayRecords& records,
         }
     }
 
-    for (std::int32_t layer = 0; layer < record.layers; ++layer) {
-        const MemoryRange conv = layer_range(states.conv_layer0, states.conv_layer_stride_bytes,
-                                             layer, 2, "gdn_replay_fold conv state");
-        for (std::int32_t rlayer = 0; rlayer < record.layers; ++rlayer) {
-            const MemoryRange rec =
-                layer_range(states.recurrent_layer0, states.recurrent_layer_stride_bytes, rlayer, 3,
-                            "gdn_replay_fold recurrent state");
+    const auto collect_state_ranges = [&](const Tensor& layer0, std::int64_t layer_stride_bytes,
+                                          int outer_dim, bool slot_major, const char* label) {
+        std::vector<MemoryRange> ranges;
+        if (slot_major) {
+            const std::size_t one_slot = layer0.slice(outer_dim, 0, 1).bytes();
+            const std::size_t span =
+                static_cast<std::size_t>(record.layers - 1) *
+                    static_cast<std::size_t>(layer_stride_bytes) +
+                one_slot;
+            const auto base   = reinterpret_cast<std::uintptr_t>(layer0.data);
+            const auto stride = static_cast<std::size_t>(layer0.nb[outer_dim]);
+            ranges.reserve(static_cast<std::size_t>(state.slot_count));
+            for (std::int32_t s = 0; s < state.slot_count; ++s) {
+                ranges.push_back(make_range(
+                    reinterpret_cast<const void*>(base + static_cast<std::size_t>(s) * stride),
+                    span, label));
+            }
+        } else {
+            ranges.reserve(static_cast<std::size_t>(record.layers));
+            for (std::int32_t layer = 0; layer < record.layers; ++layer) {
+                ranges.push_back(layer_range(layer0, layer_stride_bytes, layer, outer_dim, label));
+            }
+        }
+        return ranges;
+    };
+
+    const std::vector<MemoryRange> conv_ranges = collect_state_ranges(
+        states.conv_layer0, states.conv_layer_stride_bytes, 2, conv_slot_major,
+        "gdn_replay_fold conv state");
+    const std::vector<MemoryRange> rec_ranges = collect_state_ranges(
+        states.recurrent_layer0, states.recurrent_layer_stride_bytes, 3, rec_slot_major,
+        "gdn_replay_fold recurrent state");
+    for (const MemoryRange conv : conv_ranges) {
+        for (const MemoryRange rec : rec_ranges) {
             if (overlaps(conv, rec)) {
                 throw std::invalid_argument("gdn_replay_fold: state layer regions overlap");
             }
@@ -556,14 +583,53 @@ void require_records_disjoint_from_states(const GdnReplayRecords& records,
             record_ranges.push_back(tensor_range(records.beta, "gdn_replay_fold beta records"));
         }
     }
+    const std::size_t conv_one_slot = states.conv_layer0.slice(2, 0, 1).bytes();
+    const std::size_t rec_one_slot  = states.recurrent_layer0.slice(3, 0, 1).bytes();
+    const bool conv_slot_major =
+        states.spec.slot_count > 1 &&
+        static_cast<std::size_t>(states.conv_layer0.nb[2]) > conv_one_slot;
+    const bool rec_slot_major =
+        states.spec.slot_count > 1 &&
+        static_cast<std::size_t>(states.recurrent_layer0.nb[3]) > rec_one_slot;
+    const auto collect_state_ranges = [&](const Tensor& layer0, std::int64_t layer_stride_bytes,
+                                          int outer_dim, bool slot_major, const char* label) {
+        std::vector<MemoryRange> ranges;
+        if (slot_major) {
+            const std::size_t one_slot = layer0.slice(outer_dim, 0, 1).bytes();
+            const std::size_t span =
+                static_cast<std::size_t>(records.spec.layers - 1) *
+                    static_cast<std::size_t>(layer_stride_bytes) +
+                one_slot;
+            const auto base   = reinterpret_cast<std::uintptr_t>(layer0.data);
+            const auto stride = static_cast<std::size_t>(layer0.nb[outer_dim]);
+            ranges.reserve(static_cast<std::size_t>(states.spec.slot_count));
+            for (std::int32_t s = 0; s < states.spec.slot_count; ++s) {
+                ranges.push_back(make_range(
+                    reinterpret_cast<const void*>(base + static_cast<std::size_t>(s) * stride),
+                    span, label));
+            }
+        } else {
+            ranges.reserve(static_cast<std::size_t>(records.spec.layers));
+            for (std::int32_t layer = 0; layer < records.spec.layers; ++layer) {
+                ranges.push_back(layer_range(layer0, layer_stride_bytes, layer, outer_dim, label));
+            }
+        }
+        return ranges;
+    };
+    const std::vector<MemoryRange> conv_ranges = collect_state_ranges(
+        states.conv_layer0, states.conv_layer_stride_bytes, 2, conv_slot_major,
+        "gdn_replay_fold conv state");
+    const std::vector<MemoryRange> rec_ranges = collect_state_ranges(
+        states.recurrent_layer0, states.recurrent_layer_stride_bytes, 3, rec_slot_major,
+        "gdn_replay_fold recurrent state");
     for (const MemoryRange record : record_ranges) {
-        for (std::int32_t layer = 0; layer < records.spec.layers; ++layer) {
-            const MemoryRange conv = layer_range(states.conv_layer0, states.conv_layer_stride_bytes,
-                                                 layer, 2, "gdn_replay_fold conv state");
-            const MemoryRange recurrent =
-                layer_range(states.recurrent_layer0, states.recurrent_layer_stride_bytes, layer, 3,
-                            "gdn_replay_fold recurrent state");
-            if (overlaps(record, conv) || overlaps(record, recurrent)) {
+        for (const MemoryRange conv : conv_ranges) {
+            if (overlaps(record, conv)) {
+                throw std::invalid_argument("gdn_replay_fold: records overlap state storage");
+            }
+        }
+        for (const MemoryRange recurrent : rec_ranges) {
+            if (overlaps(record, recurrent)) {
                 throw std::invalid_argument("gdn_replay_fold: records overlap state storage");
             }
         }

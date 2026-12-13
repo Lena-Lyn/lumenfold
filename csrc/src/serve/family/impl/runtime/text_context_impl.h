@@ -2154,11 +2154,15 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
                         const std::size_t row_bytes =
                             static_cast<std::size_t>(cfg_.conv_dim) *
                             static_cast<std::size_t>(width) * sizeof(std::uint16_t);
-                        CUDA_CHECK(cudaMemcpy2DAsync(
-                            records.conv.data, static_cast<std::size_t>(records.conv.nb[2]),
-                            qkv_batch.data, row_bytes, row_bytes,
-                            static_cast<std::size_t>(active_sequence_batch_),
-                            cudaMemcpyDeviceToDevice, s));
+                        const std::size_t dst_stride = static_cast<std::size_t>(records.conv.nb[2]);
+                        auto* dst_base = static_cast<unsigned char*>(records.conv.data);
+                        const auto* src_base = static_cast<const unsigned char*>(qkv_batch.data);
+                        for (std::int32_t r = 0; r < active_sequence_batch_; ++r) {
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                dst_base + static_cast<std::size_t>(r) * dst_stride,
+                                src_base + static_cast<std::size_t>(r) * row_bytes,
+                                row_bytes, cudaMemcpyDeviceToDevice, s));
+                        }
                     }
                     ops::gdn_mid_chain_record(
                         qkv_batch, *w.conv1d, conv_states, g_batch, beta_batch, cfg_.gdn_scale,
