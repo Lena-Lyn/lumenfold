@@ -2,6 +2,7 @@
 #include "serve/decisions_system15.h"
 #include <api/targets/inkling2/decision.h>
 #include "serve/generation_service.h"
+#include "runtime/engine/control_plane.h"
 #include "api/ops/sparse_moe.h"
 #include "serve/vllm_max_tokens.h"
 #include "serve/vllm_qwen3_parser.h"
@@ -2838,6 +2839,7 @@ void GenerationService::warmup() {
             request.raw_prompt = "hi";
             PreparedRequest base = prepare(request);
             run(base, nullptr);
+            runtime::control::reclaim_idle_transient_vram(*engine_);
             return;
         }
         ChatTurn turn;
@@ -2852,6 +2854,7 @@ void GenerationService::warmup() {
         request.max_tokens_set   = true;
         PreparedRequest prepared = prepare(request);
         run(prepared, nullptr);
+        runtime::control::reclaim_idle_transient_vram(*engine_);
     } catch (const std::exception& exception) {
         write_console_log(ConsoleLogLevel::Warning,
                           std::string("warmup failed (continuing): ") + exception.what());

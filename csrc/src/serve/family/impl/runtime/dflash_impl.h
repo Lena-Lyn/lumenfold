@@ -409,6 +409,7 @@ struct DFlashCommitDevice {
     cudaEvent_t accept_done          = nullptr;
     cudaEvent_t commit_done          = nullptr;
     std::mutex pool_mu;
+    std::atomic<std::size_t> mapped_high_water{0};
     std::unique_ptr<ElasticPrefixPool> prefix_pool;
     std::unique_ptr<DeviceArena> arena;
 };
@@ -525,20 +526,30 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
             const std::int32_t clamped_b = std::clamp<std::int32_t>(batch_size, 1, max_b);
             const std::size_t need =
                 std::min(commit_bytes_for(clamped_b), dev->prefix_pool->bytes());
-            const std::lock_guard<std::mutex> pool_lock(dev->pool_mu);
-            if (!dev->prefix_pool->try_ensure_range(0, need)) {
-                dev->prefix_pool->flush_releases();
-                if (ElasticKvRegion* kv_region =
-                        const_cast<PagedKVPool&>(state.text_cache.pool()).elastic_region();
-                    kv_region != nullptr) {
-                    kv_region->flush_reserve_release();
+            if (need > dev->mapped_high_water.load(std::memory_order_acquire)) {
+                const std::lock_guard<std::mutex> pool_lock(dev->pool_mu);
+                if (need > dev->mapped_high_water.load(std::memory_order_relaxed)) {
+                    if (!dev->prefix_pool->try_ensure_range(0, need)) {
+                        dev->prefix_pool->flush_releases();
+                        if (ElasticKvRegion* kv_region =
+                                const_cast<PagedKVPool&>(state.text_cache.pool()).elastic_region();
+                            kv_region != nullptr) {
+                            kv_region->flush_reserve_release();
+                        }
+                        if (ElasticKvRegion* w_region =
+                                const_cast<PagedKVPool&>(state.text_cache.pool())
+                                    .window_elastic_region();
+                            w_region != nullptr) {
+                            w_region->flush_reserve_release();
+                        }
+                        if (!dev->prefix_pool->try_ensure_range(0, need)) {
+                            throw std::bad_alloc();
+                        }
+                    }
+                    const std::size_t mapped = dev->prefix_pool->mapped_bytes();
+                    const std::size_t prev   = dev->mapped_high_water.load(std::memory_order_relaxed);
+                    dev->mapped_high_water.store(std::max(prev, mapped), std::memory_order_release);
                 }
-                if (ElasticKvRegion* w_region =
-                        const_cast<PagedKVPool&>(state.text_cache.pool()).window_elastic_region();
-                    w_region != nullptr) {
-                    w_region->flush_reserve_release();
-                }
-                if (!dev->prefix_pool->try_ensure_range(0, need)) { throw std::bad_alloc(); }
             }
         }
         return dev;
@@ -2824,6 +2835,39 @@ void evict_dflash_graphs_under_pressure(int dev_id, std::size_t target_headroom_
     }
 }
 
+bool has_wide_dflash_graphs(int dev_id, std::uint32_t max_keep_batch) noexcept {
+    auto& reg = dflash_variant_graph_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (const auto& cand : reg.entries) {
+        if (cand && cand->device_id == dev_id &&
+            cand->batch_size > static_cast<std::int32_t>(max_keep_batch)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool evict_wide_dflash_graphs(int dev_id, std::uint32_t max_keep_batch) noexcept {
+    auto& reg = dflash_variant_graph_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    bool evicted = false;
+    auto& tls_var = dflash_tls_variant_cache();
+    for (auto it = reg.entries.begin(); it != reg.entries.end();) {
+        const auto& cand = *it;
+        if (cand && cand->device_id == dev_id &&
+            cand->batch_size > static_cast<std::int32_t>(max_keep_batch)) {
+            if (tls_var.item.get() == cand.get()) { tls_var = {}; }
+            cand->exec = DecodeGraphExecutable{};
+            it         = reg.entries.erase(it);
+            evicted    = true;
+        } else {
+            ++it;
+        }
+    }
+    if (evicted) { reg.epoch.fetch_add(1, std::memory_order_acq_rel); }
+    return evicted;
+}
+
 void dflash_pipeline_propose(DFlashBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                              DFlashEnvelopes envelopes, void* draft_export) {
     if constexpr (!family::dspark_capable<Variant>()) {
@@ -2898,6 +2942,7 @@ void release_dflash_commit_elastic_pool(const void* dflash_key) noexcept {
         if (entry && entry->key == dflash_key && entry->prefix_pool) {
             const std::lock_guard<std::mutex> pool_lock(entry->pool_mu);
             entry->prefix_pool->release_all();
+            entry->mapped_high_water.store(0, std::memory_order_release);
         }
     }
 }

@@ -581,21 +581,11 @@ void compose_record(const Tensor& x, const Tensor& conv_weight, const Tensor& co
         ProjectedWorkspace scratch =
             allocate_projected_workspace(workspace, channels, geometry.aggregate_columns);
         project(x_flat, scratch.projected, z_flat);
-        const std::size_t row_bytes = static_cast<std::size_t>(channels) *
-                                      static_cast<std::size_t>(geometry.width) *
-                                      sizeof(std::uint16_t);
-        const std::size_t dst_stride = static_cast<std::size_t>(conv_record.nb[2]);
-        auto* dst_base               = static_cast<unsigned char*>(conv_record.data);
-        const auto* src_base         = static_cast<const unsigned char*>(scratch.projected.data);
-        for (std::int32_t r = 0; r < geometry.batch; ++r) {
-            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(r) * dst_stride,
-                                       src_base + static_cast<std::size_t>(r) * row_bytes,
-                                       row_bytes, cudaMemcpyDeviceToDevice, stream));
-        }
         Tensor projected(scratch.projected.data, DType::BF16,
                          {channels, geometry.width, geometry.batch});
-        detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
-                                                 initial_state_slots, query, key, value, stream);
+        detail::gdn_projected_conv_record_scatter_launch(
+            projected, conv_record, conv_weight, conv_states, valid_columns, initial_state_slots,
+            query, key, value, stream);
         return;
     }
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
@@ -1487,21 +1477,11 @@ void gdn_input_proj_conv_record_pair(
             allocate_projected_workspace(workspace, kChannels, geometry.aggregate_columns);
         project_pair(x_flat, qk_weight, value_z_weight, scratch.projected, z_flat, first_policy,
                      second_policy, workspace, stream);
-        const std::size_t row_bytes = static_cast<std::size_t>(kChannels) *
-                                      static_cast<std::size_t>(geometry.width) *
-                                      sizeof(std::uint16_t);
-        const std::size_t dst_stride = static_cast<std::size_t>(conv_record.nb[2]);
-        auto* dst_base               = static_cast<unsigned char*>(conv_record.data);
-        const auto* src_base         = static_cast<const unsigned char*>(scratch.projected.data);
-        for (std::int32_t r = 0; r < geometry.batch; ++r) {
-            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(r) * dst_stride,
-                                       src_base + static_cast<std::size_t>(r) * row_bytes,
-                                       row_bytes, cudaMemcpyDeviceToDevice, stream));
-        }
         Tensor projected(scratch.projected.data, DType::BF16,
                          {kChannels, geometry.width, geometry.batch});
-        detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
-                                                 initial_state_slots, query, key, value, stream);
+        detail::gdn_projected_conv_record_scatter_launch(
+            projected, conv_record, conv_weight, conv_states, valid_columns, initial_state_slots,
+            query, key, value, stream);
         return;
     }
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
@@ -1576,21 +1556,11 @@ void gdn_input_proj_conv_record_split(
             allocate_projected_workspace(workspace, kChannels, geometry.aggregate_columns);
         project_split(x_flat, query_key_value_weight, z_weight, scratch.projected, z_flat,
                       first_policy, second_policy, workspace, stream);
-        const std::size_t row_bytes = static_cast<std::size_t>(kChannels) *
-                                      static_cast<std::size_t>(geometry.width) *
-                                      sizeof(std::uint16_t);
-        const std::size_t dst_stride = static_cast<std::size_t>(conv_record.nb[2]);
-        auto* dst_base               = static_cast<unsigned char*>(conv_record.data);
-        const auto* src_base         = static_cast<const unsigned char*>(scratch.projected.data);
-        for (std::int32_t r = 0; r < geometry.batch; ++r) {
-            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(r) * dst_stride,
-                                       src_base + static_cast<std::size_t>(r) * row_bytes,
-                                       row_bytes, cudaMemcpyDeviceToDevice, stream));
-        }
         Tensor projected(scratch.projected.data, DType::BF16,
                          {kChannels, geometry.width, geometry.batch});
-        detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states, valid_columns,
-                                                 initial_state_slots, query, key, value, stream);
+        detail::gdn_projected_conv_record_scatter_launch(
+            projected, conv_record, conv_weight, conv_states, valid_columns, initial_state_slots,
+            query, key, value, stream);
         return;
     }
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);

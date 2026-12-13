@@ -640,6 +640,19 @@ public:
         return out;
     }
 
+    void reclaim_idle_transient_vram() {
+        auto paused = pause_execution_promptly();
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (asleep_ || stopping_ || failed_) { return; }
+        }
+        if constexpr (requires { instance_.program->reclaim_idle_transient_vram(); }) {
+            instance_.program->reclaim_idle_transient_vram();
+        }
+        refresh_control_snapshots_locked();
+        control_snapshot_settled_idle_ = true;
+    }
+
     [[nodiscard]] control::PrefixCacheClearResult
     control_clear_prefix_cache(control::TierTarget tier) {
         if (tier != control::TierTarget::Vram && tier != control::TierTarget::Host &&
@@ -5014,8 +5027,17 @@ private:
         if (ops_context_ != nullptr) { ops::bind_ops_context(ops_context_); }
         bool previous_unit_was_decode    = false;
         bool idle_offload_done           = false;
+        bool idle_vram_reclaimed         = true;
         std::uint32_t idle_offload_polls = 0;
         std::uint64_t idle_offload_seen  = 0;
+        const auto idle_reclaim_cooldown = []() noexcept -> std::chrono::seconds {
+            const char* raw = std::getenv("LUMENFOLD_IDLE_RECLAIM_SECONDS");
+            if (raw != nullptr && *raw != '\0') {
+                const long v = std::strtol(raw, nullptr, 10);
+                return std::chrono::seconds(v > 0 ? v : 0);
+            }
+            return std::chrono::seconds(15);
+        }();
         const auto offload_progress_count = [&]() noexcept -> std::uint64_t {
             if constexpr (requires(const typename Package::Program& p) { p.host_kv_stats(); }) {
                 const auto stats = instance_.program->host_kv_stats();
@@ -5070,14 +5092,41 @@ private:
                             }
                             continue;
                         }
-                        queue_cv_.wait(lock, [&] {
+                        const auto wake_pred = [&] {
                             return stopping_ || !lane_ops_.empty() ||
                                    lane_file_busy_.load(std::memory_order_acquire) != 0 ||
                                    (!pending_.empty() && !asleep_) ||
                                    (!asleep_ &&
                                     (!control_snapshot_settled_idle_ ||
                                      control_snapshot_dirty_.load(std::memory_order_acquire)));
-                        });
+                        };
+                        if (!idle_vram_reclaimed && !asleep_ &&
+                            idle_reclaim_cooldown.count() > 0) {
+                            if (!queue_cv_.wait_for(lock, idle_reclaim_cooldown, wake_pred)) {
+                                if (!stopping_ && !asleep_ && pending_.empty() &&
+                                    lane_ops_.empty() &&
+                                    lane_file_busy_.load(std::memory_order_acquire) == 0) {
+                                    lock.unlock();
+                                    {
+                                        auto execution_lock = lock_awake_execution();
+                                        if (execution_lock.owns_lock()) {
+                                            if constexpr (requires {
+                                                              instance_.program
+                                                                  ->reclaim_idle_transient_vram();
+                                                          }) {
+                                                instance_.program->reclaim_idle_transient_vram();
+                                            }
+                                            refresh_control_snapshots_locked();
+                                            control_snapshot_settled_idle_ = true;
+                                            idle_vram_reclaimed            = true;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            queue_cv_.wait(lock, wake_pred);
+                        }
                     } else if (!working && lane_ops_.empty() && (file_busy || need_offload)) {
                         if (need_offload && !file_busy) {
                             const std::uint64_t cur = offload_progress_count();
@@ -5133,6 +5182,7 @@ private:
                 auto execution_lock = lock_awake_execution();
                 if (!execution_lock.owns_lock()) { continue; }
                 control_snapshot_settled_idle_ = false;
+                idle_vram_reclaimed            = false;
                 struct ControlSnapshotGuard {
                     ConcurrentExecutor& self;
                     std::unique_lock<std::mutex>& lock;
@@ -5747,7 +5797,7 @@ private:
     std::atomic<bool> control_snapshot_dirty_{true};
     Clock::time_point last_control_snapshot_at_{};
     bool control_snapshot_settled_idle_ = false;
-    static constexpr auto kControlSnapshotRefreshInterval = std::chrono::milliseconds(25);
+    static constexpr auto kControlSnapshotRefreshInterval = std::chrono::milliseconds(250);
 
     void mark_control_snapshots_dirty() noexcept {
         control_snapshot_dirty_.store(true, std::memory_order_release);

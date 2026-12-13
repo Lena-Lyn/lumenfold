@@ -375,6 +375,7 @@ struct PriorityArrivalKey {
 [[nodiscard]] TelemetrySnapshot get_telemetry(const Engine& engine);
 [[nodiscard]] PrefixCacheClearResult clear_prefix_cache(
     const Engine& engine, TierTarget tier = TierTarget::All);
+void reclaim_idle_transient_vram(const Engine& engine);
 [[nodiscard]] std::vector<SessionSnapshot> list_sessions(const Engine& engine);
 [[nodiscard]] std::vector<RequestSnapshot> list_requests(const Engine& engine);
 [[nodiscard]] PriorityUpdateResult set_request_priority(const Engine& engine,

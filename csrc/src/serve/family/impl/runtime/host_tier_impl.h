@@ -3020,8 +3020,15 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
         if (erased_any) { ++shared_prefix_revision; }
         shared_prefix_seen[0].clear();
         shared_prefix_seen[1].clear();
-        release_transient_elastic_pools_if_idle();
-        try { flush_lane_slot_releases(); } catch (...) {}
+        // Keep lane 0 and execution scratch warm during active traffic (startup and sustained
+        // idle cooldown reclaim them to 0 B); release any idle secondary lanes and settle KV.
+        for (std::uint32_t lane = 1; lane < max_concurrency; ++lane) {
+            if (requests[lane].lifecycle == Lifecycle::Empty && !has_retained_lane(lane) &&
+                !sequences[lane].kv) {
+                release_lane_slot_resources(
+                    LinearStateSlots::current_state_slot(lane, max_concurrency));
+            }
+        }
         kv_settle();
         const auto occ_after = decoder->text_kv.pool().occupancy().pages_in_use;
         res.cleared_vram_pages =

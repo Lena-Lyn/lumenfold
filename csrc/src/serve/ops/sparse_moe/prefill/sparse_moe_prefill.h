@@ -35,7 +35,7 @@ inline constexpr std::int32_t kSparseMoePrefillWideMin      = 768;
 /// 12.0 -> 13.6, Q2_0 16.2 -> 21.3. LUMENFOLD_MOE_I8_WIDE128_MIN names another width (0: off).
 inline constexpr std::int32_t kSparseMoePrefillI8Wide128Min = 4096;
 inline constexpr std::int32_t kSparseMoePrefillSliceMax       = 4096;
-inline constexpr std::int32_t kSparseMoeTrtllmPrefillSliceMax = 1024;
+inline constexpr std::int32_t kSparseMoeTrtllmPrefillSliceMax = 2048;
 [[nodiscard]] constexpr std::int32_t sparse_moe_prefill_slice_max(bool routed_trtllm) noexcept {
     return routed_trtllm ? kSparseMoeTrtllmPrefillSliceMax : kSparseMoePrefillSliceMax;
 }

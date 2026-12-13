@@ -17,4 +17,13 @@ void gdn_projected_conv_record_launch(const Tensor& conv_record, const Tensor& c
                                       const Tensor& initial_state_slots, Tensor& query, Tensor& key,
                                       Tensor& value, cudaStream_t stream);
 
+void gdn_projected_conv_record_scatter_launch(const Tensor& projected, Tensor& conv_record_dst,
+                                              const Tensor& conv_weight, const Tensor& conv_states,
+                                              const Tensor& valid_columns,
+                                              const Tensor& initial_state_slots, Tensor& query,
+                                              Tensor& key, Tensor& value, cudaStream_t stream);
+
+void gdn_scatter_conv_record_launch(const Tensor& src_contiguous, Tensor& dst_strided,
+                                    cudaStream_t stream);
+
 } // namespace sinfer::ops::detail

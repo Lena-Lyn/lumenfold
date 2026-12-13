@@ -259,6 +259,8 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                          DecodeGraphExecutable* executable);
 void invalidate_dflash_graphs_for_base_exec(const void* base_exec);
 void evict_dflash_graphs_under_pressure(int dev_id, std::size_t target_headroom_bytes);
+[[nodiscard]] bool has_wide_dflash_graphs(int dev_id, std::uint32_t max_keep_batch) noexcept;
+bool evict_wide_dflash_graphs(int dev_id, std::uint32_t max_keep_batch) noexcept;
 [[nodiscard]] std::size_t dflash_commit_mapped_bytes(const void* dflash_key) noexcept;
 void release_dflash_commit_elastic_pool(const void* dflash_key) noexcept;
 void flush_dflash_commit_elastic_pool(const void* dflash_key) noexcept;

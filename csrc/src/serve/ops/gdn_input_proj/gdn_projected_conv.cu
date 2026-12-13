@@ -5,6 +5,8 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
@@ -196,6 +198,113 @@ void gdn_projected_conv_record_launch(const Tensor& conv_record, const Tensor& c
                                       Tensor& value, cudaStream_t stream) {
     dispatch(conv_record, conv_weight, conv_states, valid_columns, initial_state_slots, query, key,
              value, NoHistoryPublish{}, stream);
+}
+
+namespace {
+
+struct ScatterRecordPublish {
+    __nv_bfloat16* record_dst = nullptr;
+    std::int32_t channels     = 0;
+    std::int64_t slot_stride  = 0;
+
+    __device__ __forceinline__ void publish(std::int32_t token, std::int32_t batch,
+                                            std::int32_t row, float, float, float p) const {
+        record_dst[static_cast<std::int64_t>(batch) * slot_stride +
+                   static_cast<std::int64_t>(token) * channels + row] = __float2bfloat16_rn(p);
+    }
+};
+
+} // namespace
+
+void gdn_projected_conv_record_scatter_launch(const Tensor& projected, Tensor& conv_record_dst,
+                                              const Tensor& conv_weight, const Tensor& conv_states,
+                                              const Tensor& valid_columns,
+                                              const Tensor& initial_state_slots, Tensor& query,
+                                              Tensor& key, Tensor& value, cudaStream_t stream) {
+    dispatch(projected, conv_weight, conv_states, valid_columns, initial_state_slots, query, key,
+             value,
+             ScatterRecordPublish{static_cast<__nv_bfloat16*>(conv_record_dst.data),
+                                  projected.ne[0],
+                                  conv_record_dst.nb[2] /
+                                      static_cast<std::int64_t>(sizeof(__nv_bfloat16))},
+             stream);
+}
+
+namespace {
+
+__global__ void gdn_scatter_conv_record_vec4_kernel(const uint4* __restrict__ src,
+                                                    unsigned char* __restrict__ dst_bytes,
+                                                    std::size_t row_vec4,
+                                                    std::size_t dst_row_stride_bytes) {
+    const std::size_t r = static_cast<std::size_t>(blockIdx.y);
+    const uint4* src_row = src + r * row_vec4;
+    auto* dst_row =
+        reinterpret_cast<uint4*>(dst_bytes + r * dst_row_stride_bytes);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < row_vec4; idx += stride) {
+        dst_row[idx] = src_row[idx];
+    }
+}
+
+__global__ void gdn_scatter_conv_record_u16_kernel(const std::uint16_t* __restrict__ src,
+                                                   unsigned char* __restrict__ dst_bytes,
+                                                   std::size_t row_u16,
+                                                   std::size_t dst_row_stride_bytes) {
+    const std::size_t r = static_cast<std::size_t>(blockIdx.y);
+    const std::uint16_t* src_row = src + r * row_u16;
+    auto* dst_row =
+        reinterpret_cast<std::uint16_t*>(dst_bytes + r * dst_row_stride_bytes);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < row_u16; idx += stride) {
+        dst_row[idx] = src_row[idx];
+    }
+}
+
+} // namespace
+
+void gdn_scatter_conv_record_launch(const Tensor& src_contiguous, Tensor& dst_strided,
+                                    cudaStream_t stream) {
+    const std::int32_t channels = src_contiguous.ne[0];
+    const std::int32_t width    = src_contiguous.ne[1];
+    const std::int32_t batch    = src_contiguous.ne[2];
+    if (batch <= 0 || channels <= 0 || width <= 0) { return; }
+    if (dst_strided.ne[0] != channels || dst_strided.ne[1] != width ||
+        dst_strided.ne[2] != batch || !src_contiguous.is_contiguous()) {
+        throw std::invalid_argument("gdn_scatter_conv_record_launch: mismatched or non-contiguous source");
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(channels) *
+                                  static_cast<std::size_t>(width) * sizeof(std::uint16_t);
+    if (dst_strided.is_contiguous() || batch == 1) {
+        CUDA_CHECK(cudaMemcpyAsync(dst_strided.data, src_contiguous.data,
+                                   row_bytes * static_cast<std::size_t>(batch),
+                                   cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    const std::size_t dst_stride = static_cast<std::size_t>(dst_strided.nb[2]);
+    const auto src_addr          = reinterpret_cast<std::uintptr_t>(src_contiguous.data);
+    const auto dst_addr          = reinterpret_cast<std::uintptr_t>(dst_strided.data);
+    constexpr unsigned kThreads  = 256U;
+    if ((row_bytes % sizeof(uint4)) == 0 && (dst_stride % sizeof(uint4)) == 0 &&
+        (src_addr % sizeof(uint4)) == 0 && (dst_addr % sizeof(uint4)) == 0) {
+        const std::size_t row_vec4 = row_bytes / sizeof(uint4);
+        const unsigned blocks_x = static_cast<unsigned>(
+            std::min<std::size_t>((row_vec4 + kThreads - 1U) / kThreads, 256U));
+        const dim3 grid(blocks_x, static_cast<unsigned>(batch));
+        gdn_scatter_conv_record_vec4_kernel<<<grid, kThreads, 0, stream>>>(
+            static_cast<const uint4*>(src_contiguous.data),
+            static_cast<unsigned char*>(dst_strided.data), row_vec4, dst_stride);
+    } else {
+        const std::size_t row_u16 = row_bytes / sizeof(std::uint16_t);
+        const unsigned blocks_x = static_cast<unsigned>(
+            std::min<std::size_t>((row_u16 + kThreads - 1U) / kThreads, 256U));
+        const dim3 grid(blocks_x, static_cast<unsigned>(batch));
+        gdn_scatter_conv_record_u16_kernel<<<grid, kThreads, 0, stream>>>(
+            static_cast<const std::uint16_t*>(src_contiguous.data),
+            static_cast<unsigned char*>(dst_strided.data), row_u16, dst_stride);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace sinfer::ops::detail

@@ -396,6 +396,12 @@ public:
             stages_[s]->program->release_anonymous_completed_lane(lane);
         }
     }
+    void reclaim_idle_transient_vram() noexcept {
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            select(s);
+            stages_[s]->program->reclaim_idle_transient_vram();
+        }
+    }
     void drop_shared_prefixes() noexcept {
         for (std::size_t s = 0; s < stages_.size(); ++s) {
             select(s);

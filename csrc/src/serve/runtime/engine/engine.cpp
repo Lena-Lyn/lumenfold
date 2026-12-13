@@ -204,6 +204,7 @@ public:
     virtual runtime::control::TelemetrySnapshot control_telemetry() = 0;
     virtual runtime::control::PrefixCacheClearResult
     control_clear_prefix_cache(runtime::control::TierTarget) = 0;
+    virtual void reclaim_idle_transient_vram() = 0;
     virtual std::vector<runtime::control::SessionSnapshot> control_sessions() = 0;
     virtual std::vector<runtime::control::RequestSnapshot> control_requests() = 0;
     virtual runtime::control::PriorityUpdateResult control_set_request_priority(std::uint64_t, std::int32_t) = 0;
@@ -398,6 +399,9 @@ public:
     runtime::control::PrefixCacheClearResult
     control_clear_prefix_cache(runtime::control::TierTarget tier) override {
         return with_exec([&](auto& exec) { return exec.control_clear_prefix_cache(tier); });
+    }
+    void reclaim_idle_transient_vram() override {
+        with_exec([&](auto& exec) { exec.reclaim_idle_transient_vram(); });
     }
     std::vector<runtime::control::SessionSnapshot> control_sessions() override {
         return with_exec([&](auto& exec) { return exec.control_sessions(); });
@@ -1151,6 +1155,10 @@ TelemetrySnapshot get_telemetry(const Engine& engine) {
 
 PrefixCacheClearResult clear_prefix_cache(const Engine& engine, TierTarget tier) {
     return require_engine_control_proxy(engine)->control_clear_prefix_cache(tier);
+}
+
+void reclaim_idle_transient_vram(const Engine& engine) {
+    require_engine_control_proxy(engine)->reclaim_idle_transient_vram();
 }
 
 std::vector<SessionSnapshot> list_sessions(const Engine& engine) {

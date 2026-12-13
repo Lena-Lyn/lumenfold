@@ -628,6 +628,7 @@ public:
     [[nodiscard]] std::span<const TokenId> retained_prefix_tokens(std::uint32_t lane) const noexcept;
     void evict_retained_lane(std::uint32_t lane) noexcept;
     void release_anonymous_completed_lane(std::uint32_t lane) noexcept;
+    void reclaim_idle_transient_vram() noexcept;
     /// The KV pool needs a retained lane's pages back. With the host tier its conversation goes
     /// to host memory first (when it fits) and the other snapshots stay; without it this is
     /// `evict_retained_lane`. Counted either way (HostKvStats::spills / dropped_lanes).
@@ -1169,6 +1170,8 @@ float* host_token_logprob = nullptr;
     std::size_t workspace_mapped_high_water_ = 0;
     std::uint64_t graph_topology_use_seq_    = 0;
     std::uint32_t eager_decode_graph_batch_limit_ = 1U;
+    std::uint32_t proactive_headroom_probe_counter_ = 0U;
+    bool proactive_wide_trim_done_ = false;
     struct LazyGraphWarmKey {
         const DecodeGraphFamily* family = nullptr;
         std::uint32_t batch_size        = 0;
@@ -1182,6 +1185,8 @@ private:
                                   std::size_t target_avail_bytes,
                                   std::uint64_t min_idle_rounds = 0) noexcept;
     void reclaim_graph_memory_under_pressure() noexcept;
+    bool reclaim_wide_graphs_and_excess_pools(std::uint32_t max_keep_batch,
+                                              bool evict_prefill = true) noexcept;
     void reclaim_light_headroom_for_admission() noexcept;
     [[nodiscard]] std::uint32_t count_held_slot_lanes() const noexcept;
     [[nodiscard]] std::size_t unmapped_replay_bytes_for(std::uint32_t target_rows) const noexcept;
@@ -1216,10 +1221,12 @@ private:
         std::uint32_t dflash_width, std::uint32_t spec_bitmask_batch,
         std::uint32_t spec_bitmask_width, bool shrink_excess = false);
     [[nodiscard]] bool ensure_replay_rows(std::uint32_t rows, bool shrink_excess = false);
-    void release_transient_elastic_pools_if_idle() noexcept;
+    [[nodiscard]] bool release_empty_unretained_lane_slots() noexcept;
+    void release_transient_elastic_pools_if_idle(bool release_empty_lanes = false) noexcept;
     [[nodiscard]] bool evict_oldest_retained_lane() noexcept;
     void release_prefill_scratch_if_idle() noexcept;
-    void clear_lane(SequenceState& sequence, RequestControl& request) noexcept;
+    void clear_lane(SequenceState& sequence, RequestControl& request,
+                    bool keep_warm_slot = false) noexcept;
     void release_ended_sequence(SequenceState& sequence) noexcept;
     void finish_terminal_sequence(SequenceState& sequence, RequestControl& request);
     void ordered_reset(SequenceState& sequence);

@@ -279,6 +279,11 @@ void Program<Variant>::release_anonymous_completed_lane(std::uint32_t lane) noex
 }
 
 template <>
+void Program<Variant>::reclaim_idle_transient_vram() noexcept {
+    impl_->reclaim_idle_transient_vram();
+}
+
+template <>
 void Program<Variant>::drop_shared_prefixes() noexcept {
     impl_->drop_shared_prefixes();
 }

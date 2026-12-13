@@ -590,16 +590,9 @@ void Variant::gdn_input_projection_record(
                                            {conv_record.ne[0], hidden.ne[1], hidden.ne[2]});
         Tensor flat_rec  = projected.view({conv_record.ne[0], columns});
         gdn_input_projection(flat_hidden, weights, flat_rec, output_gate, phase, workspace, stream);
-        const std::size_t row_bytes = static_cast<std::size_t>(conv_record.ne[0]) *
-                                      static_cast<std::size_t>(hidden.ne[1]) *
-                                      sizeof(std::uint16_t);
-        CUDA_CHECK(cudaMemcpy2DAsync(conv_record.data, static_cast<std::size_t>(conv_record.nb[2]),
-                                     projected.data, row_bytes, row_bytes,
-                                     static_cast<std::size_t>(hidden.ne[2]),
-                                     cudaMemcpyDeviceToDevice, stream));
-        ops::detail::gdn_projected_conv_record_launch(projected, conv_weight, conv_states,
-                                                      valid_columns, initial_slots, query, key,
-                                                      value, stream);
+        ops::detail::gdn_projected_conv_record_scatter_launch(
+            projected, conv_record, conv_weight, conv_states, valid_columns, initial_slots, query,
+            key, value, stream);
         return;
     }
     Tensor flat_record         = conv_record.view({conv_record.ne[0], columns});

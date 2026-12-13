@@ -300,6 +300,7 @@ public:
     [[nodiscard]] std::span<const TokenId> retained_prefix_tokens(std::uint32_t lane) const noexcept;
     void evict_retained_lane(std::uint32_t lane) noexcept;
     void release_anonymous_completed_lane(std::uint32_t lane) noexcept;
+    void reclaim_idle_transient_vram() noexcept;
     /// The KV pool needs this retained lane's pages: keep its conversation in the host prefix
     /// tier when there is one (--prefix-cache-host-gb), else evict it as above.
     void spill_retained_lane(std::uint32_t lane) noexcept;
