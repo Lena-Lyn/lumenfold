@@ -1,8 +1,13 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
+include_directories(SYSTEM ${CUDAToolkit_INCLUDE_DIRS})
 
 set(_SINFER_TEST_RPATH
   "$ORIGIN:$ORIGIN/..:$ORIGIN/../../cu13/lib:$ORIGIN/../../sysroot/usr/lib/x86_64-linux-gnu:$ORIGIN/../lib")
+set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+set(CMAKE_INSTALL_RPATH "${_SINFER_TEST_RPATH}")
+add_link_options("LINKER:--as-needed" "LINKER:--disable-new-dtags")
 
 add_executable(sinfer_adaptive_dflash_test test_adaptive_dflash.cpp)
 target_include_directories(sinfer_adaptive_dflash_test PRIVATE ${SERVE_ROOT})

@@ -32,17 +32,18 @@ int main() {
     const auto cached_sequence_bytes = cached.memory_summary().sequence.capacity_bytes;
     const auto cold_sequence_bytes = cold.memory_summary().sequence.capacity_bytes;
     const auto run = [&](GenerationService& service, const GenerationRequest& request) {
-        std::optional<runtime::control::ScopedSubmitControl> scoped_session;
+        std::optional<sinfer::runtime::control::ScopedSubmitControl> scoped_session;
         if (&service == &cached) {
-            scoped_session.emplace(runtime::control::SubmitControlOptions{
+            scoped_session.emplace(sinfer::runtime::control::SubmitControlOptions{
                 .priority = 0, .session_id = "burst-prefix-test"});
         }
         auto prepared = service.prepare(request);
         return service.run(prepared, nullptr);
     };
     const auto reset_cached = [&]() {
-        (void)cached.evict_session("burst-prefix-test", runtime::control::TierTarget::All,
-                                   /*force=*/true);
+        (void)cached.evict_control_session("burst-prefix-test",
+                                           sinfer::runtime::control::TierTarget::All,
+                                           /*force=*/true);
         cached.shrink_kv();
     };
     GenerationRequest initial;

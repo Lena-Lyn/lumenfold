@@ -242,7 +242,7 @@ int main() {
         const auto rm_layout = sinfer::plan_row_major_gdn_replay_records(
             arena_builder, row_builder, &pending_builder, rm_spec,
             0U, 256, true, 0U, 256, true);
-        failures += expect(rm_layout.row_is_slot_major(), "row-major layout must be slot-major");
+        failures += expect(rm_layout.row_slot_stride_bytes != 0, "row-major layout must be slot-major");
         failures += expect_size(rm_layout.row_reservation_bytes(), 0,
                                 "zero-floor row-major reservation");
         failures += expect_size(rm_layout.pending_reservation_bytes(), 0,
