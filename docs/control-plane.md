@@ -6,7 +6,7 @@ Lumenfold exposes an OS-style orchestration control plane over HTTP (`/v1/contro
 
 The serving engine provides **deterministic low-level mechanisms and exact ground-truth physical telemetry**, never hidden scheduling heuristics:
 
-- **Engine responsibility (Mechanisms & Telemetry)**: Exact VRAM/KV/DDR5/NVMe accounting (`kv_page_bytes = 399360`, `yarn_enabled`, `mapped_slot_vram_bytes`), deterministic `(priority DESC, arrival_seq ASC)` admission, request cancellation, explicit synchronous tier migration (`VRAM <-> DDR5 <-> NVMe <-> Evicted`), and zero implicit eviction of named `session_id` states.
+- **Engine responsibility (Mechanisms & Telemetry)**: Exact VRAM/KV/DDR5/NVMe accounting (`kv_page_size = 64` in `/v1/control/telemetry`, `page_bytes = 399360` on main-port `GET /kv_stats`, `yarn_enabled`, `mapped_slot_vram_bytes`), deterministic `(priority DESC, arrival_seq ASC)` admission, request cancellation, explicit synchronous tier migration (`VRAM <-> DDR5 <-> NVMe <-> Evicted`), and zero implicit eviction of named `session_id` states.
 - **Orchestrator responsibility (Policy)**: Humans or external SOTA orchestrator agents decide which sessions run first, when QoS isolation engages, when idle/low-priority sessions should be parked to DDR5/NVMe or dropped for fast cold recompute, and when cold sessions should be pre-warmed back into RAM or VRAM.
 - **Zero-floor elastic concurrency (`--max-num-seqs auto`) & no per-lane context slicing**: Every session retains the model's full native logical `max_model_len` (`1,048,576`, `YaRN=OFF`) while drawing physical 64-token KV pages and `floor_slots = 0` CUDA VMM state slots elastically from the shared pool (`virtual_slot_capacity = 128`).
 
@@ -81,7 +81,6 @@ curl -sS http://127.0.0.1:5095/v1/control/telemetry | jq .
   "kv_used_tokens": 0,
   "kv_free_tokens": 1368064,
   "kv_page_size": 64,
-  "kv_page_bytes": 399360,
   "vram_free_bytes": 8892973056,
   "vram_total_bytes": 34162343936,
   "host_enabled": true,
@@ -107,6 +106,8 @@ curl -sS http://127.0.0.1:5095/v1/control/telemetry | jq .
   "rope_scaling_factor": 1.0
 }
 ```
+
+> **Note:** `GET /v1/control/telemetry` returns the 27 control-plane fields shown above (including `"kv_page_size": 64`). Per-page byte size (`"page_bytes": 399360`, i.e., `390 KiB` per 64-token page across 10 full-attention layers) is exposed by `GET /kv_stats` on the main inference port.
 
 ### `GET /v1/control/sessions`
 

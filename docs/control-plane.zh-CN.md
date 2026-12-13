@@ -6,7 +6,7 @@ Lumenfold 在 `/v1/control/*`（基于 commit `f2ef0c1` 实测）提供类似操
 
 推理引擎内部**绝不内置任何自作聪明的调度或隐式驱逐启发式规则**，仅提供确定性机制与精确物理遥测：
 
-- **引擎职责（机制与物理事实）**：精确报告 VRAM / Paged KV（`kv_page_bytes = 399360`）/ VMM 槽位映射 / RoPE-YaRN 状态 / DDR5 主机内存 / NVMe 磁盘容量与占用，按 `(priority DESC, arrival_seq ASC)` 严格排队，执行显式取消与跨层迁移（`VRAM <-> DDR5 <-> NVMe <-> 释放`），并对具名 `session_id` 会话保证**零隐式驱逐**。
+- **引擎职责（机制与物理事实）**：精确报告 VRAM / Paged KV（`/v1/control/telemetry` 返回 `kv_page_size = 64`，主端口 `GET /kv_stats` 返回 `page_bytes = 399360`）/ VMM 槽位映射 / RoPE-YaRN 状态 / DDR5 主机内存 / NVMe 磁盘容量与占用，按 `(priority DESC, arrival_seq ASC)` 严格排队，执行显式取消与跨层迁移（`VRAM <-> DDR5 <-> NVMe <-> 释放`），并对具名 `session_id` 会话保证**零隐式驱逐**。
 - **编排器职责（策略）**：由人类或外部 SOTA 云端编排器决定优先级顺序、何时启用批内 QoS 隔离、何时将闲置会话挂起到 DDR5/NVMe、何时预热（`thaw`）回显存，以及何时直接销毁状态改用冷重算（`DELETE`）。
 - **零保底弹性并发（`--max-num-seqs auto`）与零每路上限切分**：每个会话始终保有完整原生逻辑上下文上限（`1,048,576`，`YaRN=OFF`），按需从共享弹性 `PagedKvCache` 与 `floor_slots = 0` CUDA VMM 池申请物理资源（`virtual_slot_capacity = 128`）。
 
@@ -81,7 +81,6 @@ curl -sS http://127.0.0.1:5095/v1/control/telemetry | jq .
   "kv_used_tokens": 0,
   "kv_free_tokens": 1368064,
   "kv_page_size": 64,
-  "kv_page_bytes": 399360,
   "vram_free_bytes": 8892973056,
   "vram_total_bytes": 34162343936,
   "host_enabled": true,
@@ -107,6 +106,8 @@ curl -sS http://127.0.0.1:5095/v1/control/telemetry | jq .
   "rope_scaling_factor": 1.0
 }
 ```
+
+> **说明**：`GET /v1/control/telemetry` 返回上述 27 个字段（含 `"kv_page_size": 64`）；单页物理字节数（`"page_bytes": 399360`，即 10 层全注意力每 64-token 页 `390 KiB`）由主推理端口 `GET /kv_stats` 返回。
 
 ### `GET /v1/control/sessions`
 

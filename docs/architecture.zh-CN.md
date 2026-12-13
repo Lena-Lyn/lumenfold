@@ -20,7 +20,7 @@
   - 逐轮 / 逐批动态缓冲——`gdn_replay_pool_`、`round_prefix_pool_`（`RoundState` logits/hidden/bitmask）、`workspace_prefix_pool_`（`workspace_storage`）与 `DFlashCommitDevice`（`ensure_draft_dist_buffers`、`ensure_dflash_shortlist`、`ensure_dflash_commit_device`，并共享 `.engine_scope = kv_region->engine_scope()` 以避免 `--vision` 下重复计入 `text_kv` 未映射池）均按活跃批宽 `B` 动态映射 `2 MiB` 前缀颗粒；在完全闲置（`pages_in_use == 0`）时，`release_transient_elastic_pools_if_idle()` 顺带归还 KV 预留页（`reclaim_kv_reserves_for(*decoder)`）、清理大于 `eager_decode_graph_batch_limit_` 的冷多批图并执行 `trim_default_cuda_mem_pool()`，将显存彻底回落至初始基线。
   - 准入判定通过 `required_admission_headroom_bytes()` 提前把未映射工作区/回放/轮次缓冲与 `192 MiB` 裕量计入门槛，借助基于 `elastic_release_epoch_` 节流的一次性回收与 `O(1)` 空白槽位选择（`find_admission_lane`、`slot_headroom_exhausted` 早退）消除 128 路突发排队抖动，并在极端压力下抛出可恢复的 `DeviceOutOfMemory` 退让而非进程崩溃。
   - 在 `--elastic-kv` 下，`prepare_graphs()` 将预捕获上限设为 `eager_decode_graph_batch_limit_ = 1`，移除按最大并发数静态预扣的多批图显存；`batch_size >= 2` 在运行中首次遇到时预热（`lazy_warmed_batches_`）并由 `prepare_decode_graph_for_round()` 懒捕获实例化，在 `192 MiB` 显存保护线（`kLazyDecodeGraphHardFloorBytes`）之上按 LRU 动态淘汰冷图。
-  - **实测结果（commit `f2ef0c1`）**：`--max-num-seqs auto` 提供 **`128` 个虚拟槽位**（`kMaximumBatchColumns = 128`），在 `--max-num-seqs 1`（`8,489 MiB`）、`32`（`8,487 MiB`）与 `auto`（`8,481 MiB`）之间空闲物理显存最大差值仅 **`8.0 MiB`**，空闲时 `mapped_slot_vram_bytes = 0.0 MiB`。
+  - **实测结果（commit `f2ef0c1`）**：`--max-num-seqs auto` 提供 **`128` 个虚拟槽位**（`kMaximumBatchColumns = 128`），在 `--max-num-seqs 1`（剩余 `8,489 MiB`）、`32`（剩余 `8,487 MiB`）与 `auto`（剩余 `8,481 MiB`）之间空闲剩余显存（free VRAM）最大差值仅 **`8.0 MiB`**，空闲时 `mapped_slot_vram_bytes = 0.0 MiB`。
 - **原生 1M 零 YaRN 与前后端一致 Headroom**：
   - 在 `--max-model-len auto` 下，`targets/registry.cpp` 严格将单路 `max_context` 钳位至模型原生上限 **`1,048,576`（1M，`yarn_enabled = false`，`rope_scaling_factor = 1.0`）**，绝不在弹性 KV 池（`1,368,064` tokens）大于 1M 时自动开启虚假静态 YaRN 拉伸——富余 KV 池留给并发共享。
   - 规划期与运行时 `PagedKVPool` 保护阈值统一至同一标准（`512 MiB`）；在统一 `--max-num-seqs auto + 视觉常开` 进程上实跑真实 **`1,048,576`-token 纯显存请求**，冷预填充 **`14,858 tok/s`**、解码 **`262.4 tok/s`**，跑完仍余 **`1,194 MiB` 物理显存**（严格高于运行时保护阈值）。
@@ -29,7 +29,7 @@
 Lumenfold 严格克制“在 C++ 引擎内部写智能调度/隐式驱逐启发式”的诱惑：
 - **具名会话零隐式驱逐**：凡携带显式 `session_id` 的持久会话进入 `retained_vram` 后，引擎**绝对禁止**通过内置 LRU 或 `(priority, last_active)` 启发式暗中驱逐；显存或槽位不足时，新请求按 `(priority DESC, arrival_seq ASC)` 排队，`POST /v1/control/sessions/{id}/thaw` 直接返回 `409 Conflict`，交由外部编排器显式 `park` 或 `DELETE`。无 `session_id` 的一次性无状态请求结束后立即释放独占槽位回 VMM，共享前缀则支持通过 `POST /v1/control/prefix-cache/clear` 显式清零。
 - **引擎内部只提供确定性机制与物理真相**：
-  - 精确上报 `kv_capacity_tokens / kv_used_tokens / kv_free_tokens`、`kv_page_bytes = 399360`、`yarn_enabled`、`rope_scaling_factor`、`max_num_seqs_auto`、`virtual_slot_capacity`、`mapped_slot_vram_bytes`、VRAM / DDR5 / NVMe 字节数、会话状态及请求队列。
+  - 精确上报 `kv_capacity_tokens / kv_used_tokens / kv_free_tokens`、`kv_page_size = 64`（每页字节 `page_bytes = 399360` 由主端口 `GET /kv_stats` 返回）、`yarn_enabled`、`rope_scaling_factor`、`max_num_seqs_auto`、`virtual_slot_capacity`、`mapped_slot_vram_bytes`、VRAM / DDR5 / NVMe 字节数、会话状态及请求队列。
   - 控制面原语支持通过 `--control-port 5095`（`127.0.0.1:5095` 独立 16 线程池）与推理端口物理隔离，主端口同时保留 `+32` 预留线程；在 Station 代理层对 `/v1/control/*` 强制启用 **`loopbackOnly`**（局域网访问直接拒绝 `403 Forbidden`）。
 - **全生命周期批内 VIP QoS 隔离（`GET/POST /v1/control/qos`）**：默认关闭（零开销）。开启后（`isolate_vip_batch: true` 默认开启）：
   1. 只要存在任何处于 **decoding、prefilling、KV 等待或排队** 状态的 VIP 请求（`vip_prefill_lanes`、`queued_vip_requests`），`vip_active` 即为 `true`；

@@ -15,7 +15,7 @@ The biggest bottleneck in local LLM serving is rarely raw GPU FLOPS — it is **
 
 **Lumenfold is built on two simple engineering principles:**
 
-1. **One Unified Zero-Floor Elastic Pool (No Hard-Coded Concurrency Cap, No Mode Split)**: Never slice VRAM statically per lane, never lock VRAM for idle concurrency slots, and never choose between concurrency and 1M context. Using slot-major and row-major CUDA VMM (`ElasticSlotPool`, `floor_slots=0`) across `LinearAttentionStatePool` + packed `NgramPleStatePool`, `qsa_tail_pool_`, `gdn_replay_pool_`, `round_prefix_pool_`, `workspace_prefix_pool_`, draft commit pools, and checkpoint stores — paired with lazy runtime `batch >= 2` CUDA Graph capture — **a single unified `--vision --offload-vision --max-num-seqs auto` server retains full native `1,048,576` (1M) pure-VRAM NVFP4 context (`1,368,064`-token shared KV pool, `YaRN=OFF`)** while scaling seamlessly without restart from 1-lane 1M up to `64+` concurrent lanes (peak aggregate throughput **`9,272.6 tok/s` at `C=32`**). Idle VRAM differs by only **`8.0 MiB`** across `--max-num-seqs 1`, `32`, and `auto` (`128` virtual slots, `mapped_slot_vram_bytes = 0.0 MiB`).
+1. **One Unified Zero-Floor Elastic Pool (No Hard-Coded Concurrency Cap, No Mode Split)**: Never slice VRAM statically per lane, never lock VRAM for idle concurrency slots, and never choose between concurrency and 1M context. Using slot-major and row-major CUDA VMM (`ElasticSlotPool`, `floor_slots=0`) across `LinearAttentionStatePool` + packed `NgramPleStatePool`, `qsa_tail_pool_`, `gdn_replay_pool_`, `round_prefix_pool_`, `workspace_prefix_pool_`, draft commit pools, and checkpoint stores — paired with lazy runtime `batch >= 2` CUDA Graph capture — **a single unified `--vision --offload-vision --max-num-seqs auto` server retains full native `1,048,576` (1M) pure-VRAM NVFP4 context (`1,368,064`-token shared KV pool, `YaRN=OFF`)** while scaling seamlessly without restart from 1-lane 1M up to `64+` concurrent lanes (peak aggregate throughput **`9,272.6 tok/s` at `C=32`**). Idle free VRAM differs by only **`8.0 MiB`** across `--max-num-seqs 1`, `32`, and `auto` (`128` virtual slots, `mapped_slot_vram_bytes = 0.0 MiB`).
 2. **The Bitter Lesson — Mechanisms & Truth Inside, Strategy Outside**: Lumenfold contains **zero hidden self-orchestration heuristics** and **zero implicit eviction of named sessions**. Named `session_id` states in `retained_vram` are never silently evicted by LRU heuristics; when VRAM or slots are full, incoming requests wait in strict `(priority DESC, arrival_seq ASC)` order and `thaw` returns `409 Conflict`. The engine squeezes maximum SM120 throughput out of RTX 5090 and exposes exact physical telemetry plus deterministic control primitives (`park`/`thaw`/`DELETE`, `POST /v1/control/prefix-cache/clear`, and deterministic in-batch VIP QoS isolation `/v1/control/qos`) over HTTP on a physically isolated control port (`--control-port 5095`) — leaving **100% of orchestration policy to humans or Cloud SOTA orchestrators**.
 
 ![Lumenfold Architecture: Turning One RTX 5090 into a Controlled Elastic Inference OS](docs/assets/distributed-worker-pool.svg)
@@ -43,7 +43,7 @@ All figures below were measured live from **a single unified `--max-num-seqs aut
 
 ### 2. No-Restart Elastic Concurrency Scaling (Same `--max-num-seqs auto` Process, `struct`, `cache=0`)
 
-Idle VRAM comparison across `--max-num-seqs 1` (`8,489 MiB`), `32` (`8,487 MiB`), and `auto` (`8,481 MiB`): max delta **`8.0 MiB`** (`mapped_slot_vram_bytes = 0.0 MiB` at idle).
+Idle free VRAM comparison across `--max-num-seqs 1` (`8,489 MiB` free), `32` (`8,487 MiB` free), and `auto` (`8,481 MiB` free): max delta **`8.0 MiB`** (`mapped_slot_vram_bytes = 0.0 MiB` at idle).
 
 | Concurrency | Steady Overlap Decode | E2E Output (incl. prefill) | Execution Profile |
 |---|---:|---:|---|
@@ -107,7 +107,7 @@ All `/v1/control/*` endpoints **bypass the generation admission semaphore** and 
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/control/telemetry` | Live physical ground truth: elastic KV total/used/free tokens, `kv_page_bytes` (`399360`), `yarn_enabled`, `rope_scaling_factor`, `max_num_seqs_auto`, `virtual_slot_capacity`, `mapped_slot_vram_bytes`, VRAM/DDR5/NVMe bytes, active/queued counts |
+| `GET /v1/control/telemetry` | Live physical ground truth: elastic KV total/used/free tokens, `kv_page_size` (`64`; physical `page_bytes = 399360` on main-port `GET /kv_stats`), `yarn_enabled`, `rope_scaling_factor`, `max_num_seqs_auto`, `virtual_slot_capacity`, `mapped_slot_vram_bytes`, VRAM/DDR5/NVMe bytes, active/queued counts |
 | `GET /v1/control/sessions` | Inspect all sessions (`running \| retained_vram \| parked_host \| parked_disk`) with exact per-tier byte footprints |
 | `POST /v1/control/sessions/{id}/park` | Explicitly migrate a session to `host` (DDR5) or `disk` (NVMe); returns `409` if running unless `"preempt": true` |
 | `POST /v1/control/sessions/{id}/thaw` | Explicitly promote a parked session back to `host` or `vram` (`409` if no room — never silently evicts named peers) |

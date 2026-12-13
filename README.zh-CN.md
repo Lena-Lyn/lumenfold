@@ -15,7 +15,7 @@
 
 **Lumenfold 的核心理念只有两条：**
 
-1. **单一零保底弹性资源池（不写死并发、不切模式、闲置不锁显存）**：绝不静态切分每路上下文，也无需在“单路 1M”和“多路并发”之间重启切换。借助 `floor_slots = 0` 的槽位级与行级 CUDA VMM（覆盖 `LinearAttentionStatePool` 线性循环/卷积态与同槽打包的 `NgramPleStatePool`、`qsa_tail_pool_`、`gdn_replay_pool_`、`round_prefix_pool_`、`workspace_prefix_pool_`、草稿提交缓冲池及检查点存储）配合 `batch >= 2` 懒加载运行时 CUDA Graph，**唯一统一配置 `--vision --offload-vision --max-num-seqs auto` 即可同时保留原生 `1,048,576`（1M）纯显存 NVFP4 KV 上限（总池 `1,368,064` tokens，`YaRN=OFF`）**，免重启从 1 路 1M 平滑伸缩至 `64+` 路并发（`C=32` 达到总吞吐峰值 **`9,272.6 tok/s`**）；`--max-num-seqs 1`、`32` 与 `auto`（`128` 虚槽）之间空闲显存差值仅 **`8.0 MiB`**，空闲时 `mapped_slot_vram_bytes = 0.0 MiB`。
+1. **单一零保底弹性资源池（不写死并发、不切模式、闲置不锁显存）**：绝不静态切分每路上下文，也无需在“单路 1M”和“多路并发”之间重启切换。借助 `floor_slots = 0` 的槽位级与行级 CUDA VMM（覆盖 `LinearAttentionStatePool` 线性循环/卷积态与同槽打包的 `NgramPleStatePool`、`qsa_tail_pool_`、`gdn_replay_pool_`、`round_prefix_pool_`、`workspace_prefix_pool_`、草稿提交缓冲池及检查点存储）配合 `batch >= 2` 懒加载运行时 CUDA Graph，**唯一统一配置 `--vision --offload-vision --max-num-seqs auto` 即可同时保留原生 `1,048,576`（1M）纯显存 NVFP4 KV 上限（总池 `1,368,064` tokens，`YaRN=OFF`）**，免重启从 1 路 1M 平滑伸缩至 `64+` 路并发（`C=32` 达到总吞吐峰值 **`9,272.6 tok/s`**）；`--max-num-seqs 1`、`32` 与 `auto`（`128` 虚槽）之间空闲剩余显存差值仅 **`8.0 MiB`**，空闲时 `mapped_slot_vram_bytes = 0.0 MiB`。
 2. **严格遵守《苦涩的教训》——引擎只做物理机制，不做自以为是的黑盒编排**：Lumenfold **不在内部写任何自作聪明的“自动调度/隐式驱逐启发式”**。带 `session_id` 的具名会话驻留 VRAM 后，引擎**绝不暗中驱逐**；显存或槽位紧张时严格按 `(priority DESC, arrival_seq ASC)` 排队、`thaw` 直接返回 `409 Conflict`。所有控制面原语（`park`/`thaw`/`DELETE`、`POST /v1/control/prefix-cache/clear`、确定性批内 VIP QoS 隔离 `/v1/control/qos`）均通过独立物理隔离端口（`--control-port 5095`）暴露，**策略权 100% 交给人类运维或云端 SOTA 编排器**。
 
 ![Lumenfold 架构理念：把单张 5090 变成受控的弹性推理操作系统](docs/assets/distributed-worker-pool.zh-CN.svg)
@@ -43,7 +43,7 @@
 
 ### 2. 免重启弹性高并发扩展（同一 `--max-num-seqs auto` 进程，`struct` 负载，`cache=0`）
 
-空闲显存实测对比：`--max-num-seqs 1`（`8,489 MiB`）vs `32`（`8,487 MiB`）vs `auto`（`8,481 MiB`），最大差值仅 **`8.0 MiB`**（空闲时槽位物理显存映射 `mapped_slot_vram_bytes = 0.0 MiB`）。
+空闲剩余显存实测对比（free VRAM）：`--max-num-seqs 1`（剩余 `8,489 MiB`）vs `32`（剩余 `8,487 MiB`）vs `auto`（剩余 `8,481 MiB`），最大差值仅 **`8.0 MiB`**（空闲时槽位物理显存映射 `mapped_slot_vram_bytes = 0.0 MiB`）。
 
 | 并发路数 | 稳态重叠解码（Steady） | 端到端输出（E2E，含预填充） | 实测特点 |
 |---|---:|---:|---|
@@ -110,7 +110,7 @@
 
 | 接口 | 用途 |
 |---|---|
-| `GET /v1/control/telemetry` | 实时物理真相：弹性 KV 总/已用/剩余 token、`kv_page_bytes`（`399360`）、`yarn_enabled`、`rope_scaling_factor`、`max_num_seqs_auto`、`virtual_slot_capacity`、`mapped_slot_vram_bytes`、VRAM/DDR5/NVMe 字节与活跃/排队路数 |
+| `GET /v1/control/telemetry` | 实时物理真相：弹性 KV 总/已用/剩余 token、`kv_page_size`（`64`；每页物理字节 `page_bytes = 399360` 由主端口 `GET /kv_stats` 返回）、`yarn_enabled`、`rope_scaling_factor`、`max_num_seqs_auto`、`virtual_slot_capacity`、`mapped_slot_vram_bytes`、VRAM/DDR5/NVMe 字节与活跃/排队路数 |
 | `GET /v1/control/sessions` | 列出所有会话状态（`running \| retained_vram \| parked_host \| parked_disk`）及各层精确字节占用 |
 | `POST /v1/control/sessions/{id}/park` | 显式将指定会话迁移到 `host`（DDR5）或 `disk`（NVMe）；运行中未传 `"preempt": true` 返回 `409` |
 | `POST /v1/control/sessions/{id}/thaw` | 显式将冷会话预热回 `host` 或 `vram`（显存/槽位不足直接返回 `409`，绝不暗中驱逐具名会话） |
