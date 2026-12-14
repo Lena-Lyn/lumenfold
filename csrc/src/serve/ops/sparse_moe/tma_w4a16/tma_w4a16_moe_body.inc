@@ -318,6 +318,219 @@ __global__ void router_gemv_small_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// Fused T = 2..8 Router GEMV (+ optional BF16->FP16 conversion) + Shared W8G32_F16S GateUp.
+// Blocks [0, kRtrCtas) run router_gemv_small; remaining blocks compute 4 shared intermediate rows
+// per CTA (2 warps per row), writing activation directly to [kSharedIntermediate, tokens].
+template <int MaxT>
+__global__ void router_and_shared_gu_small_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ rx,
+    const __nv_bfloat16* __restrict__ router, const std::int8_t* __restrict__ shared_gu_codes,
+    const __half* __restrict__ shared_gu_scales, float* __restrict__ scores,
+    __nv_bfloat16* __restrict__ shared_act, int tokens, const __nv_bfloat16* __restrict__ x_conv,
+    __half* __restrict__ x_f16) {
+    static_assert(MaxT <= 8);
+    constexpr int kWarps      = 8;
+    constexpr int kRtrRowsPer = (kRouterRows > 170) ? 2 : 1;
+    constexpr int kRtrCtas    = (kRouterRows + kRtrRowsPer - 1) / kRtrRowsPer;
+
+    const int bid  = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (bid < kRtrCtas) {
+        __shared__ float warp_sum[kRtrRowsPer][MaxT][kWarps];
+        constexpr int kCols = (kHidden + 2047) / 2048;
+        const int row0      = bid * kRtrRowsPer;
+        const bool has_r1   = (kRtrRowsPer == 2) && ((row0 + 1) < kRouterRows);
+        const auto* w_row0  = router + static_cast<std::int64_t>(row0) * kHidden;
+        const auto* w_row1  = has_r1 ? (w_row0 + kHidden) : w_row0;
+        uint4 wv0[kCols];
+        uint4 wv1[kCols];
+#pragma unroll
+        for (int i = 0; i < kCols; ++i) {
+            const int col = i * 2048 + tid * 8;
+            if ((kHidden % 2048 == 0) || (col < kHidden)) {
+                wv0[i] = load_vec<uint4>(w_row0 + col);
+                if (has_r1) { wv1[i] = load_vec<uint4>(w_row1 + col); }
+            }
+        }
+        pdl::wait_for_dependencies();
+
+        float acc0[MaxT] = {};
+        float acc1[MaxT] = {};
+#pragma unroll
+        for (int i = 0; i < kCols; ++i) {
+            const int col = i * 2048 + tid * 8;
+            if ((kHidden % 2048 == 0) || (col < kHidden)) {
+                const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&wv0[i]);
+                const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&wv1[i]);
+                float2 wf0[4], wf1[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    wf0[k] = __bfloat1622float2(wp0[k]);
+                    if (has_r1) { wf1[k] = __bfloat1622float2(wp1[k]); }
+                }
+#pragma unroll
+                for (int tb = 0; tb < MaxT; tb += 4) {
+                    uint4 xv[4];
+#pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const int t = tb + dt;
+                        if (t < MaxT && t < tokens) {
+                            xv[dt] = load_ldg<uint4>(rx + static_cast<std::int64_t>(t) * kHidden + col);
+                        }
+                    }
+#pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const int t = tb + dt;
+                        if (t < MaxT && t < tokens) {
+                            const auto* xp = reinterpret_cast<const __nv_bfloat162*>(&xv[dt]);
+#pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                const float2 xf = __bfloat1622float2(xp[k]);
+                                acc0[t]         = fmaf(wf0[k].x, xf.x, acc0[t]);
+                                acc0[t]         = fmaf(wf0[k].y, xf.y, acc0[t]);
+                                if (has_r1) {
+                                    acc1[t] = fmaf(wf1[k].x, xf.x, acc1[t]);
+                                    acc1[t] = fmaf(wf1[k].y, xf.y, acc1[t]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) {
+            if (t < tokens) {
+                const float s0 = warp_reduce_sum(acc0[t]);
+                const float s1 = has_r1 ? warp_reduce_sum(acc1[t]) : 0.0f;
+                if (lane == 0) {
+                    warp_sum[0][t][warp] = s0;
+                    if (has_r1) { warp_sum[1][t][warp] = s1; }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int n_out = tokens * (has_r1 ? 2 : 1);
+            for (int idx = lane; idx < n_out; idx += 32) {
+                const int r = has_r1 ? (idx & 1) : 0;
+                const int t = has_r1 ? (idx >> 1) : idx;
+                float total = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w) { total += warp_sum[r][t][w]; }
+                scores[static_cast<std::int64_t>(t) * kRouterRows + (row0 + r)] = total;
+            }
+        } else if (x_conv != nullptr && x_f16 != nullptr && warp == 1) {
+            constexpr int kConvCtas = kRtrCtas < 64 ? kRtrCtas : 64;
+            if (bid < kConvCtas) {
+                const int total_u4 = (tokens * kHidden) / 8;
+                for (int idx = bid * 32 + lane; idx < total_u4; idx += kConvCtas * 32) {
+                    convert_bf16x8_to_f16x8(x_conv, x_f16, idx);
+                }
+            }
+        }
+        return;
+    }
+
+    if constexpr (!kHasShared) {
+        (void)x;
+        (void)shared_gu_codes;
+        (void)shared_gu_scales;
+        (void)shared_act;
+        return;
+    } else {
+        const int sh_bid  = bid - kRtrCtas;
+        const int local_r = warp >> 1; // 0..3 rows per CTA
+        const int sub_w   = warp & 1;  // 0..1 (2 warps = 64 lanes per row)
+        const int lane64  = (sub_w << 5) + lane;
+        const int row     = sh_bid * 4 + local_r;
+        constexpr int kStoredHidden       = ((kHidden + 127) / 128) * 128;
+        constexpr int kStoredHiddenGroups = kStoredHidden / 32;
+        constexpr int kNumU4              = kHidden / 16;
+        constexpr int kMaxPass            = (kNumU4 + 63) / 64;
+        const std::int64_t g_row          = row;
+        const std::int64_t u_row          = row + kSharedIntermediate;
+
+        int4 gw[kMaxPass];
+        int4 uw[kMaxPass];
+        __half gs[kMaxPass];
+        __half us[kMaxPass];
+        if (row < kSharedIntermediate) {
+#pragma unroll
+            for (int it = 0; it < kMaxPass; ++it) {
+                const int c = it * 64 + lane64;
+                if (c < kNumU4) {
+                    gw[it] = __ldg(reinterpret_cast<const int4*>(shared_gu_codes +
+                                                                 g_row * kStoredHidden) +
+                                   c);
+                    uw[it] = __ldg(reinterpret_cast<const int4*>(shared_gu_codes +
+                                                                 u_row * kStoredHidden) +
+                                   c);
+                    gs[it] = __ldg(shared_gu_scales + g_row * kStoredHiddenGroups + (c >> 1));
+                    us[it] = __ldg(shared_gu_scales + u_row * kStoredHiddenGroups + (c >> 1));
+                }
+            }
+        }
+        pdl::wait_for_dependencies();
+
+        float acc_g[MaxT] = {};
+        float acc_u[MaxT] = {};
+        if (row < kSharedIntermediate) {
+#pragma unroll
+            for (int it = 0; it < kMaxPass; ++it) {
+                const int c = it * 64 + lane64;
+                if (c < kNumU4) {
+                    const float g_sc = __half2float(gs[it]);
+                    const float u_sc = __half2float(us[it]);
+#pragma unroll
+                    for (int t = 0; t < MaxT; ++t) {
+                        if (t < tokens) {
+                            const std::int64_t xb = static_cast<std::int64_t>(t) * kHidden + c * 16;
+                            const uint4 x0        = __ldg(reinterpret_cast<const uint4*>(x + xb));
+                            const uint4 x1        = __ldg(reinterpret_cast<const uint4*>(x + xb + 8));
+                            acc_g[t] = w8g32_dot8(gw[it].x, gw[it].y, g_sc, x0, acc_g[t]);
+                            acc_g[t] = w8g32_dot8(gw[it].z, gw[it].w, g_sc, x1, acc_g[t]);
+                            acc_u[t] = w8g32_dot8(uw[it].x, uw[it].y, u_sc, x0, acc_u[t]);
+                            acc_u[t] = w8g32_dot8(uw[it].z, uw[it].w, u_sc, x1, acc_u[t]);
+                        }
+                    }
+                }
+            }
+        }
+
+        __shared__ float sg_sum[4][2][MaxT];
+        __shared__ float su_sum[4][2][MaxT];
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) {
+            if (t < tokens) {
+                const float gs_w = warp_reduce_sum(acc_g[t]);
+                const float us_w = warp_reduce_sum(acc_u[t]);
+                if (lane == 0) {
+                    sg_sum[local_r][sub_w][t] = gs_w;
+                    su_sum[local_r][sub_w][t] = us_w;
+                }
+            }
+        }
+        __syncthreads();
+
+        const int total_out = tokens * 4;
+        if (tid < total_out) {
+            const int t     = tid >> 2;
+            const int r     = tid & 3;
+            const int r_out = sh_bid * 4 + r;
+            if (r_out < kSharedIntermediate) {
+                const float g_tot = sg_sum[r][0][t] + sg_sum[r][1][t];
+                const float u_tot = su_sum[r][0][t] + su_sum[r][1][t];
+                shared_act[static_cast<std::int64_t>(t) * kSharedIntermediate + r_out] =
+                    __float2bfloat16_rn(gated_clamped(g_tot, u_tot, kSwigluLimit, kActivation));
+            }
+        }
+    }
+}
+
 // --- Router MMA (T = 17..256): BM=16, BN=16, BK=64, 4 warps (2N x 2K) -------------------------
 
 __global__ void router_mma_kernel(const __nv_bfloat16* __restrict__ x,
@@ -1754,6 +1967,103 @@ __global__ void combine_w4a16_kernel(const float* __restrict__ partials,
     *reinterpret_cast<__nv_bfloat162*>(destination + tok_off) = __floats2bfloat162_rn(sum0, sum1);
 }
 
+// Fused T = 2..8 Combine + Inline W8G32_F16S Shared Down (`32` hidden cols/CTA, 8 warps = 4 rows/warp).
+// Eliminates the separate W8 shared_down launch, side-stream join barrier, and [hidden, T] HBM roundtrip.
+template <bool Overwrite>
+__global__ void combine_w4a16_fused_shared_kernel(
+    const float* __restrict__ partials, const int* __restrict__ ids,
+    const int* __restrict__ slot_of_expert, const float* __restrict__ shared_scale,
+    const std::int8_t* __restrict__ shared_down_codes,
+    const __half* __restrict__ shared_down_scales, const __nv_bfloat16* __restrict__ shared_act,
+    __nv_bfloat16* __restrict__ destination, int tokens) {
+    if constexpr (!kHasShared || (kHidden % 32) != 0 || (kSharedIntermediate % 16) != 0) {
+        (void)partials;
+        (void)ids;
+        (void)slot_of_expert;
+        (void)shared_scale;
+        (void)shared_down_codes;
+        (void)shared_down_scales;
+        (void)shared_act;
+        (void)destination;
+        (void)tokens;
+        return;
+    } else {
+        static_assert(kTopK <= 32);
+        constexpr int kCombRows           = 32;
+        constexpr int kSNumU4             = kSharedIntermediate / 16;
+        constexpr int kStoredSharedInter  = ((kSharedIntermediate + 127) / 128) * 128;
+        constexpr int kStoredSharedGroups = kStoredSharedInter / 32;
+
+        const int token    = static_cast<int>(blockIdx.y);
+        const int col_base = static_cast<int>(blockIdx.x) * kCombRows;
+        if (token >= tokens) { return; }
+
+        const int tid  = static_cast<int>(threadIdx.x); // 0..255
+        const int warp = tid >> 5;                      // 0..7
+        const int lane = tid & 31;
+
+        __shared__ __align__(16) __nv_bfloat16 s_act[kSharedIntermediate];
+        __shared__ float s_shared[kCombRows];
+
+        pdl::wait_for_dependencies();
+
+        const __nv_bfloat16* tok_act =
+            shared_act + static_cast<std::int64_t>(token) * kSharedIntermediate;
+        for (int i = tid; i < kSharedIntermediate / 8; i += 256) {
+            *reinterpret_cast<uint4*>(&s_act[i * 8]) =
+                __ldg(reinterpret_cast<const uint4*>(tok_act) + i);
+        }
+        __syncthreads();
+
+        const int row_base = col_base + warp * 4;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row     = row_base + r;
+            float s_acc       = 0.0f;
+            const std::int64_t row64 = static_cast<std::int64_t>(row);
+            for (int c = lane; c < kSNumU4; c += 32) {
+                const int4 dw = __ldg(
+                    reinterpret_cast<const int4*>(shared_down_codes + row64 * kStoredSharedInter) +
+                    c);
+                const float ds =
+                    __half2float(__ldg(shared_down_scales + row64 * kStoredSharedGroups + (c >> 1)));
+                const std::int64_t ab = static_cast<std::int64_t>(c) * 16;
+                const uint4 a0        = *reinterpret_cast<const uint4*>(&s_act[ab]);
+                const uint4 a1        = *reinterpret_cast<const uint4*>(&s_act[ab + 8]);
+                s_acc                 = w8g32_dot8(dw.x, dw.y, ds, a0, s_acc);
+                s_acc                 = w8g32_dot8(dw.z, dw.w, ds, a1, s_acc);
+            }
+            s_acc = warp_reduce_sum(s_acc);
+            if (lane == 0) { s_shared[warp * 4 + r] = s_acc; }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            bool ok_k = false;
+            if (lane < kTopK) {
+                const int e = __ldg(ids + token * kTopK + lane);
+                ok_k        = (e >= 0 && e < kExperts) &&
+                              ((slot_of_expert == nullptr) || (__ldg(slot_of_expert + e) >= 0));
+            }
+            const unsigned res_mask    = __ballot_sync(kFullWarpMask, ok_k);
+            const float shared_sc      = __ldg(shared_scale + token);
+            const int out_col          = col_base + lane;
+            const std::int64_t tok_off = static_cast<std::int64_t>(token) * kHidden + out_col;
+            float val = Overwrite ? 0.0f : __bfloat162float(__ldg(destination + tok_off));
+#pragma unroll
+            for (int k = 0; k < kTopK; ++k) {
+                if ((res_mask & (1u << k)) != 0u) {
+                    const std::int64_t base =
+                        (static_cast<std::int64_t>(token) * kTopK + k) * kHidden + out_col;
+                    val += __ldg(partials + base);
+                }
+            }
+            val = fmaf(shared_sc, __bfloat162float(__float2bfloat16_rn(s_shared[lane])), val);
+            destination[tok_off] = __float2bfloat16_rn(val);
+        }
+    }
+}
+
 // --- Concurrent Side-Stream W8G32_F16S Shared GateUp (Supports swiglu_limit & GeluTanh) --------
 
 template <int MaxT>
@@ -2223,7 +2533,9 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
                                    int* group_expert, int* group_start, int* dst_slot, int* tok_of,
                                    int2* tile_meta, __half* h_act, float* partials,
                                    bool need_plan_only, bool convert_x, SparseMoeEpilogue epilogue,
-                                   const SparseMoeSharedJoin* shared_join, cudaStream_t stream) {
+                                   const SparseMoeSharedJoin* shared_join, cudaStream_t stream,
+                                   const std::int8_t* fused_shared_down_codes  = nullptr,
+                                   const __half* fused_shared_down_scales      = nullptr) {
     if (need_plan_only) {
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(1), dim3(512), 0, stream}, plan_only_kernel<TT>, ids, slot_of_expert, tokens,
@@ -2280,6 +2592,24 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
 
     if (shared_join != nullptr) { shared_join->wait_on(stream); }
 
+    if (kHasShared && fused_shared_down_codes != nullptr && fused_shared_down_scales != nullptr &&
+        shared_output != nullptr && tokens <= 8 && (kHidden % 32) == 0 &&
+        (kSharedIntermediate % 16) == 0) {
+        const dim3 comb_grid(kHidden / 32, tokens);
+        if (epilogue == SparseMoeEpilogue::Overwrite) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {comb_grid, dim3(256), 0, stream}, combine_w4a16_fused_shared_kernel<true>,
+                partials, ids, slot_of_expert, shared_scale, fused_shared_down_codes,
+                fused_shared_down_scales, shared_output, destination, tokens));
+        } else {
+            CUDA_CHECK(pdl::launch_dependent(
+                {comb_grid, dim3(256), 0, stream}, combine_w4a16_fused_shared_kernel<false>,
+                partials, ids, slot_of_expert, shared_scale, fused_shared_down_codes,
+                fused_shared_down_scales, shared_output, destination, tokens));
+        }
+        return;
+    }
+
     auto launch_combine = [&]<int CombThreads>() {
         const dim3 comb_grid(kHidden / (CombThreads * 2), tokens);
         if (epilogue == SparseMoeEpilogue::Overwrite) {
@@ -2329,7 +2659,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         Tensor dst_slice          = destination.slice(1, offset, tokens);
         const __nv_bfloat16* shared_out_slice =
             kHasShared ? (static_cast<const __nv_bfloat16*>(weights.shared_output.data) +
-                          static_cast<std::int64_t>(offset) * kHidden)
+                          static_cast<std::int64_t>(offset) * weights.shared_output.ne[0])
                        : nullptr;
 
         Tensor scores_t = workspace.alloc(DType::FP32, {kRouterRows, tokens});
@@ -2358,11 +2688,16 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             kHasShared && (kSharedIntermediate < kHidden) && (tokens == 1) &&
             (total_tokens == 1) && (weights.shared_output.data != nullptr) &&
             (weights.shared_output.ne[0] == kSharedIntermediate);
+        const bool fused_shared_t8 =
+            kHasShared && (kSharedIntermediate < kHidden) && (tokens >= 2 && tokens <= 8) &&
+            (total_tokens <= 8) && !hook_resolves && (kHidden % 32) == 0 &&
+            (kSharedIntermediate % 16) == 0 && (weights.shared_output.data != nullptr) &&
+            (weights.shared_output.ne[0] == kSharedIntermediate);
         const bool rtr_conv_x  = !hook_resolves && (tokens >= 2) && (tokens <= 16);
         const auto* rtr_x_conv = rtr_conv_x ? x_ptr : nullptr;
         __half* rtr_x_f16      = rtr_conv_x ? x_f16 : nullptr;
 
-        // 1. Router logits (+ fused shared W8 GateUp on T == 1)
+        // 1. Router logits (+ fused shared W8 GateUp on T == 1 and T == 2..8)
         if (tokens == 1) {
             if constexpr (kHasShared) {
                 if (fused_shared_t1) {
@@ -2383,8 +2718,25 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             }
         } else if (tokens <= 16) {
             constexpr int kRtrRowsPerCta = (kRouterRows > 170) ? 2 : 1;
-            const dim3 rtr_grid((kRouterRows + kRtrRowsPerCta - 1) / kRtrRowsPerCta);
-            if (tokens <= 4) {
+            constexpr int kRtrCtas       = (kRouterRows + kRtrRowsPerCta - 1) / kRtrRowsPerCta;
+            const dim3 rtr_grid(kRtrCtas);
+            if (fused_shared_t8) {
+                auto* shared_act_t8 = static_cast<__nv_bfloat16*>(weights.shared_output.data);
+                const dim3 fused_grid(kRtrCtas + (kSharedIntermediate + 3) / 4);
+                const auto* gu_codes  = static_cast<const std::int8_t*>(weights.shared_gate_up.qdata);
+                const auto* gu_scales = static_cast<const __half*>(weights.shared_gate_up.scales);
+                if (tokens <= 4) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {fused_grid, dim3(256), 0, stream}, router_and_shared_gu_small_kernel<4>,
+                        x_ptr, rx_ptr, router, gu_codes, gu_scales, scores, shared_act_t8, tokens,
+                        rtr_x_conv, rtr_x_f16));
+                } else {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {fused_grid, dim3(256), 0, stream}, router_and_shared_gu_small_kernel<8>,
+                        x_ptr, rx_ptr, router, gu_codes, gu_scales, scores, shared_act_t8, tokens,
+                        rtr_x_conv, rtr_x_f16));
+                }
+            } else if (tokens <= 4) {
                 CUDA_CHECK(pdl::launch_dependent({rtr_grid, dim3(256), 0, stream},
                                                  router_gemv_small_kernel<4>, rx_ptr, router,
                                                  scores, tokens, rtr_x_conv, rtr_x_f16));
@@ -2537,18 +2889,26 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         }
 
         const SparseMoeSharedJoin* slice_join = (offset == 0) ? shared_join : nullptr;
+        const auto* t8_dn_codes =
+            (kHasShared && fused_shared_t8)
+                ? static_cast<const std::int8_t*>(weights.shared_down.qdata)
+                : nullptr;
+        const auto* t8_dn_scales =
+            (kHasShared && fused_shared_t8)
+                ? static_cast<const __half*>(weights.shared_down.scales)
+                : nullptr;
         if (use_tt4) {
             launch_w4a16_persistent_slice<4, true>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
                 tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
-                slice_join, stream);
+                slice_join, stream, t8_dn_codes, t8_dn_scales);
         } else if (small_t) {
             launch_w4a16_persistent_slice<8, true>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
                 tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
-                slice_join, stream);
+                slice_join, stream, t8_dn_codes, t8_dn_scales);
         } else if (use_tt8) {
             launch_w4a16_persistent_slice<8, false>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,

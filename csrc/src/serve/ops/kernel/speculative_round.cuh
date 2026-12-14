@@ -99,6 +99,11 @@ speculative_workspace_row(SamplingWorkspace workspace, std::size_t row_stride, s
 // collapses to `u < p_i(drafts[i])`. Launch with a single block of kSamplerBlock
 // threads; only thread 0 performs the sequential accept/commit while the whole
 // block cooperates on the per-column truncated-distribution build.
+__device__ __forceinline__ bool speculative_has_penalties(const SamplingConfig& cfg) {
+    return cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f ||
+           cfg.repetition_penalty != 1.0f;
+}
+
 __device__ __forceinline__ float speculative_draft_q_prob(
     const std::int32_t* q_ids, const float* q_probs, int q_top_k, int token) {
     float q = 0.0f;
@@ -762,7 +767,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t physical_rows,
     std::int32_t k, const std::int32_t* draft_dist_ids = nullptr,
     const float* draft_dist_probs = nullptr, const float* draft_chosen_prob = nullptr,
-    std::int32_t draft_top_k = 0) {
+    std::int32_t draft_top_k = 0, const std::int32_t* prepared_targets = nullptr) {
     const int tid                   = threadIdx.x;
     const int row                   = static_cast<int>(blockIdx.x);
     const int cols                  = k + 1;
@@ -778,9 +783,12 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
 
     if (!(cfg.temperature > 0.0f)) {
         if (tid == 0) {
+            const bool has_pen = speculative_has_penalties(cfg);
+            const std::int32_t* row_src =
+                (has_pen && prepared_targets != nullptr) ? (prepared_targets + row * cols) : row_targets;
             int a = 0;
-            while (a < extent && row_targets[a] == row_drafts[a]) { ++a; }
-            const int t_star = row_targets[a];
+            while (a < extent && row_src[a] == row_drafts[a]) { ++a; }
+            const int t_star = row_src[a];
 
             for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
             for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
@@ -791,6 +799,11 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
             accepted[row]        = a;
             anchors[row]         = t_star;
             lengths[row] += produced;
+            if (cfg.token_counts != nullptr && has_pen) {
+                for (int i = 0; i < produced; ++i) {
+                    if (row_tokens[i] >= 0) { atomicAdd(&cfg.token_counts[row_tokens[i]], 1); }
+                }
+            }
         }
         return;
     }
@@ -1221,6 +1234,116 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_build
 
 // Per-row sequential speculative accept + residual resample + bonus walk over prebuilt top-K
 // distributions (and greedy fallback for mixed batches).
+template <typename LogitT>
+__launch_bounds__(kSamplerBlock) __global__ void speculative_prepare_greedy_penalty_targets_kernel(
+    const LogitT* __restrict__ logits, const std::int32_t* __restrict__ drafts,
+    const std::int32_t* __restrict__ current_extents, std::int32_t* __restrict__ out_targets,
+    const SamplingConfig* configs, std::int32_t token_domain, std::int32_t physical_rows,
+    std::int32_t k) {
+    const int col = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const SamplingConfig cfg = configs[row];
+    if (cfg.temperature > 0.0f || !speculative_has_penalties(cfg)) { return; }
+    const int cols   = k + 1;
+    int extent       = current_extents[row];
+    extent           = extent < 0 ? 0 : (extent > k ? k : extent);
+    if (col > extent) { return; }
+    const std::int32_t* row_drafts = drafts + row * k;
+    const LogitT* column = logits + (static_cast<std::int64_t>(row) * cols + col) * physical_rows;
+    __shared__ unsigned long long warp_keys[kSamplerBlock / 32];
+    unsigned long long best = 0ull;
+    for (int v = static_cast<int>(threadIdx.x); v < token_domain; v += blockDim.x) {
+        const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, row_drafts, col);
+        const unsigned long long key = isfinite(x) ? sampling_sort_key(x, v) : 0ull;
+        if (key > best) { best = key; }
+    }
+    best = sampling_block_max_key(best, warp_keys);
+    if (threadIdx.x == 0) {
+        const int picked = best != 0ull ? sampling_key_index(best) : 0;
+        out_targets[row * cols + col] = picked;
+    }
+}
+
+__device__ __forceinline__ int speculative_warp_pick_support(
+    const int* dist_idx, const float* dist_prob, int n, bool use_residual,
+    int q_id_lane, float q_pr_lane, const std::int32_t* col_q_ids, const float* col_q_probs,
+    int draft_top_k, int excluded, float ur) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const auto compute_q = [&](int tok) -> float {
+        if (!use_residual) { return 0.0f; }
+        float q = 0.0f;
+        const int fast_k = draft_top_k <= 32 ? draft_top_k : 32;
+        for (int t = 0; t < fast_k; ++t) {
+            const int qid   = __shfl_sync(0xffffffffu, q_id_lane, t);
+            const float qpr = __shfl_sync(0xffffffffu, q_pr_lane, t);
+            if (qid == tok) { q += qpr; }
+        }
+        if (draft_top_k > 32) {
+            for (int t = 32; t < draft_top_k; ++t) {
+                if (col_q_ids[t] == tok) { q += col_q_probs[t]; }
+            }
+        }
+        return q;
+    };
+    if (n <= 64) {
+        const int j0   = tid;
+        const int j1   = tid + 32;
+        const int id0  = j0 < n ? dist_idx[j0] : 0;
+        const int id1  = j1 < n ? dist_idx[j1] : 0;
+        const float p0 = j0 < n ? dist_prob[j0] : 0.0f;
+        const float p1 = j1 < n ? dist_prob[j1] : 0.0f;
+        auto run_scan  = [&](float w0, float w1, float& out_total) -> int {
+            float s0 = w0;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const float up = __shfl_up_sync(0xffffffffu, s0, d);
+                if (tid >= d) { s0 += up; }
+            }
+            const float tot0 = __shfl_sync(0xffffffffu, s0, 31);
+            float s1 = w1;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const float up = __shfl_up_sync(0xffffffffu, s1, d);
+                if (tid >= d) { s1 += up; }
+            }
+            const float tot1 = __shfl_sync(0xffffffffu, s1, 31);
+            out_total        = tot0 + tot1;
+            if (!(out_total > 0.0f)) { return -1; }
+            const float goal    = ur * out_total;
+            const float acc0    = s0;
+            const float acc1    = tot0 + s1;
+            const unsigned m0   = __ballot_sync(0xffffffffu, j0 < n && w0 > 0.0f && goal < acc0);
+            if (m0 != 0u) { return __shfl_sync(0xffffffffu, id0, __ffs(m0) - 1); }
+            const unsigned m1 = __ballot_sync(0xffffffffu, j1 < n && w1 > 0.0f && goal < acc1);
+            if (m1 != 0u) { return __shfl_sync(0xffffffffu, id1, __ffs(m1) - 1); }
+            const unsigned nz1 = __ballot_sync(0xffffffffu, j1 < n && w1 > 0.0f);
+            if (nz1 != 0u) { return __shfl_sync(0xffffffffu, id1, 31 - __clz(nz1)); }
+            const unsigned nz0 = __ballot_sync(0xffffffffu, j0 < n && w0 > 0.0f);
+            if (nz0 != 0u) { return __shfl_sync(0xffffffffu, id0, 31 - __clz(nz0)); }
+            return -1;
+        };
+        if (use_residual) {
+            const float w0 = j0 < n ? fmaxf(0.0f, p0 - compute_q(id0)) : 0.0f;
+            const float w1 = j1 < n ? fmaxf(0.0f, p1 - compute_q(id1)) : 0.0f;
+            float res_mass = 0.0f;
+            const int res  = run_scan(w0, w1, res_mass);
+            if (res_mass > 0.0f && res >= 0) { return res; }
+        }
+        const float mw0 = (j0 < n && id0 != excluded) ? p0 : 0.0f;
+        const float mw1 = (j1 < n && id1 != excluded) ? p1 : 0.0f;
+        float norm_mass = 0.0f;
+        const int pick  = run_scan(mw0, mw1, norm_mass);
+        return (norm_mass > 0.0f && pick >= 0) ? pick : dist_idx[0];
+    }
+    if (tid == 0) {
+        return use_residual
+                   ? speculative_sample_residual_support(dist_idx, dist_prob, n, col_q_ids,
+                                                         col_q_probs, draft_top_k, excluded, ur)
+                   : sampling_pick_from_support(dist_idx, dist_prob, n, excluded, ur);
+    }
+    return dist_idx[0];
+}
+
 __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
     const std::int32_t* target_tokens, const std::int32_t* drafts,
     const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
@@ -1228,12 +1351,13 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t cols,
     SamplingWorkspace workspace, std::size_t workspace_row_stride,
     const std::int32_t* draft_dist_ids = nullptr, const float* draft_dist_probs = nullptr,
-    const float* draft_chosen_prob = nullptr, std::int32_t draft_top_k = 0) {
-    if (threadIdx.x != 0) { return; }
-    const int row   = static_cast<int>(blockIdx.x);
-    const int k     = cols - 1;
-    int extent      = current_extents[row];
-    extent          = extent < 0 ? 0 : (extent > k ? k : extent);
+    const float* draft_chosen_prob = nullptr, std::int32_t draft_top_k = 0,
+    const std::int32_t* prepared_targets = nullptr) {
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int row            = static_cast<int>(blockIdx.x);
+    const int k              = cols - 1;
+    int extent               = current_extents[row];
+    extent                   = extent < 0 ? 0 : (extent > k ? k : extent);
     const SamplingConfig cfg = configs[row];
     if (sampling_wide(cfg) || token_domain <= kSamplerTileItems) { return; }
     const std::int32_t* row_targets = target_tokens + row * cols;
@@ -1241,17 +1365,37 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
 
     if (!(cfg.temperature > 0.0f)) {
-        int a = 0;
-        while (a < extent && row_targets[a] == row_drafts[a]) { ++a; }
-        const int t_star = row_targets[a];
-        for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
-        for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
-        row_tokens[a]        = t_star;
-        const int produced   = a + 1;
-        licensed_counts[row] = produced;
-        accepted[row]        = a;
-        anchors[row]         = t_star;
-        lengths[row] += produced;
+        const bool has_pen = speculative_has_penalties(cfg);
+        const std::int32_t* row_src =
+            (has_pen && prepared_targets != nullptr) ? (prepared_targets + row * cols) : row_targets;
+        int a = extent;
+        for (int base = 0; base < extent; base += 32) {
+            const int idx       = base + tid;
+            const bool mismatch = (idx < extent) && (row_src[idx] != row_drafts[idx]);
+            const unsigned mask = __ballot_sync(0xffffffffu, mismatch);
+            if (mask != 0u) {
+                a = base + (__ffs(mask) - 1);
+                break;
+            }
+        }
+        const int t_star = row_src[a];
+        __syncwarp();
+        for (int i = tid; i <= k; i += 32) {
+            row_tokens[i] = (i < a) ? row_drafts[i] : (i == a ? t_star : 0);
+        }
+        const int produced = a + 1;
+        if (tid == 0) {
+            licensed_counts[row] = produced;
+            accepted[row]        = a;
+            anchors[row]         = t_star;
+            lengths[row] += produced;
+        }
+        if (cfg.token_counts != nullptr && has_pen) {
+            __syncwarp();
+            for (int i = tid; i < produced; i += 32) {
+                if (row_tokens[i] >= 0) { atomicAdd(&cfg.token_counts[row_tokens[i]], 1); }
+            }
+        }
         return;
     }
 
@@ -1265,13 +1409,15 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
         const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
         if (i < extent) {
             const int d = row_drafts[i];
-            float pd    = 0.0f;
-            for (int j = 0; j < n; ++j) {
-                if (dist_idx[j] == d) {
-                    pd = dist_prob[j];
-                    break;
-                }
+            float pd_lane = 0.0f;
+            for (int j = tid; j < n; j += 32) {
+                if (dist_idx[j] == d) { pd_lane += dist_prob[j]; }
             }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                pd_lane += __shfl_xor_sync(0xffffffffu, pd_lane, off);
+            }
+            const float pd   = pd_lane;
             const bool has_q = draft_chosen_prob != nullptr && draft_dist_ids != nullptr &&
                                draft_dist_probs != nullptr && draft_top_k > 0 &&
                                draft_chosen_prob[row * k + i] > 0.0f;
@@ -1281,8 +1427,22 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
             const float* col_q_probs =
                 has_q ? draft_dist_probs + (static_cast<std::int64_t>(row) * k + i) * draft_top_k
                       : nullptr;
-            const float qd =
-                has_q ? speculative_draft_q_prob(col_q_ids, col_q_probs, draft_top_k, d) : 0.0f;
+            const int q_id_lane = (has_q && tid < draft_top_k) ? col_q_ids[tid] : -1;
+            const float q_pr_lane = (has_q && tid < draft_top_k) ? col_q_probs[tid] : 0.0f;
+            float qd = 0.0f;
+            if (has_q) {
+                float q_hit = (q_id_lane == d) ? q_pr_lane : 0.0f;
+                if (draft_top_k > 32) {
+                    for (int t = 32 + tid; t < draft_top_k; t += 32) {
+                        if (col_q_ids[t] == d) { q_hit += col_q_probs[t]; }
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    q_hit += __shfl_xor_sync(0xffffffffu, q_hit, off);
+                }
+                qd = q_hit;
+            }
             const float accept_p = (has_q && qd > 0.0f) ? (pd >= qd ? 1.0f : (pd / qd)) : pd;
             const float u =
                 sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeAccept, 0u);
@@ -1292,26 +1452,33 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
             }
             const float ur =
                 sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeCorrection, 0u);
-            tstar = (has_q && qd > 0.0f)
-                        ? speculative_sample_residual_support(
-                              dist_idx, dist_prob, n, col_q_ids, col_q_probs, draft_top_k, d, ur)
-                        : sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
+            tstar = speculative_warp_pick_support(
+                dist_idx, dist_prob, n, has_q && qd > 0.0f, q_id_lane, q_pr_lane, col_q_ids,
+                col_q_probs, draft_top_k, d, ur);
+            tstar = __shfl_sync(0xffffffffu, tstar, 0);
             break;
         }
         const float u =
             sampling_uniform(cfg.seed, L + extent + 1, kSamplePurposeSpeculativeBonus, 0u);
-        tstar = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
+        tstar = speculative_warp_pick_support(dist_idx, dist_prob, n, false, -1, 0.0f, nullptr,
+                                              nullptr, 0, -1, u);
+        tstar = __shfl_sync(0xffffffffu, tstar, 0);
     }
-    for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
-    for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
-    row_tokens[a]        = tstar;
-    const int produced   = a + 1;
-    licensed_counts[row] = produced;
-    accepted[row]        = a;
-    anchors[row]         = tstar;
-    lengths[row]         = L + produced;
+    for (int i = tid; i <= k; i += 32) {
+        row_tokens[i] = (i < a) ? row_drafts[i] : (i == a ? tstar : 0);
+    }
+    const int produced = a + 1;
+    if (tid == 0) {
+        licensed_counts[row] = produced;
+        accepted[row]        = a;
+        anchors[row]         = tstar;
+        lengths[row]         = L + produced;
+    }
     if (cfg.token_counts != nullptr) {
-        for (int i = 0; i < produced; ++i) { atomicAdd(&cfg.token_counts[row_tokens[i]], 1); }
+        __syncwarp();
+        for (int i = tid; i < produced; i += 32) {
+            if (row_tokens[i] >= 0) { atomicAdd(&cfg.token_counts[row_tokens[i]], 1); }
+        }
     }
 }
 
@@ -1320,16 +1487,21 @@ __global__ void speculative_accept_greedy_only_kernel(
     const std::int32_t* __restrict__ current_extents, std::int32_t* __restrict__ lengths,
     std::int32_t* __restrict__ anchors, std::int32_t* __restrict__ licensed_tokens,
     std::int32_t* __restrict__ licensed_counts, std::int32_t* __restrict__ accepted,
-    std::int32_t k, std::int32_t batch, const SamplingConfig* configs = nullptr) {
+    std::int32_t k, std::int32_t batch, const SamplingConfig* configs = nullptr,
+    const std::int32_t* prepared_targets = nullptr) {
     const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= batch) { return; }
-    if (configs != nullptr && configs[row].temperature > 0.0f) { return; }
+    const bool has_cfg = (configs != nullptr);
+    if (has_cfg && configs[row].temperature > 0.0f) { return; }
     const int cols                  = k + 1;
     int extent                      = current_extents[row];
     extent                          = extent < 0 ? 0 : (extent > k ? k : extent);
-    const std::int32_t* row_targets = target_tokens + row * cols;
-    const std::int32_t* row_drafts  = drafts + row * k;
-    std::int32_t* row_tokens        = licensed_tokens + row * cols;
+    const bool has_pen              = has_cfg && speculative_has_penalties(configs[row]);
+    const std::int32_t* row_targets =
+        (has_pen && prepared_targets != nullptr) ? (prepared_targets + row * cols)
+                                                 : (target_tokens + row * cols);
+    const std::int32_t* row_drafts = drafts + row * k;
+    std::int32_t* row_tokens       = licensed_tokens + row * cols;
     int a = 0;
     while (a < extent && row_targets[a] == row_drafts[a]) { ++a; }
     const int t_star = row_targets[a];
@@ -1341,6 +1513,655 @@ __global__ void speculative_accept_greedy_only_kernel(
     accepted[row]        = a;
     anchors[row]         = t_star;
     lengths[row] += produced;
+    if (has_cfg && configs[row].token_counts != nullptr && has_pen) {
+        for (int i = 0; i < produced; ++i) {
+            if (row_tokens[i] >= 0) { atomicAdd(&configs[row].token_counts[row_tokens[i]], 1); }
+        }
+    }
+}
+
+// ---- Multi-CTA parallel filtered-wide (tier 0: top_k==0 && top_p<1 or top_k>64) ----
+inline constexpr int kSpecFilteredHistBins = 64;
+
+struct alignas(16) SpecFilteredColHeader {
+    int cand_cnt;
+    int b_cut;
+    int need_fallback;
+    int empty_col;
+    float top;
+    float floor_val;
+    double total;
+    unsigned int hist_cnt[kSpecFilteredHistBins];
+    float hist_sum[kSpecFilteredHistBins];
+    unsigned long long cand_keys[kSamplerGroupTileItems];
+};
+
+__host__ __device__ inline std::size_t speculative_filtered_col_bytes(int chunks) {
+    if (chunks <= 0) { return 0; }
+    const std::size_t hdr  = (sizeof(SpecFilteredColHeader) + 7u) & ~std::size_t(7);
+    const std::size_t cmax = (static_cast<std::size_t>(chunks) * sizeof(float) + 7u) & ~std::size_t(7);
+    const std::size_t csum = static_cast<std::size_t>(chunks) * sizeof(double);
+    return (hdr + cmax + csum + 255u) & ~std::size_t(255);
+}
+
+__device__ __forceinline__ SpecFilteredColHeader* speculative_filtered_col_ptr(
+    unsigned char* base, std::size_t col_bytes, int row, int width, int col) {
+    return reinterpret_cast<SpecFilteredColHeader*>(
+        base + (static_cast<std::size_t>(row) * static_cast<std::size_t>(width) +
+                static_cast<std::size_t>(col)) *
+                   col_bytes);
+}
+
+__device__ __forceinline__ float* speculative_filtered_chunk_max(SpecFilteredColHeader* hdr) {
+    const std::size_t off = (sizeof(SpecFilteredColHeader) + 7u) & ~std::size_t(7);
+    return reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(hdr) + off);
+}
+
+__device__ __forceinline__ double* speculative_filtered_chunk_sum(SpecFilteredColHeader* hdr,
+                                                                  int chunks) {
+    const std::size_t hdr_sz = (sizeof(SpecFilteredColHeader) + 7u) & ~std::size_t(7);
+    const std::size_t cmax_sz =
+        (static_cast<std::size_t>(chunks) * sizeof(float) + 7u) & ~std::size_t(7);
+    return reinterpret_cast<double*>(reinterpret_cast<unsigned char*>(hdr) + hdr_sz + cmax_sz);
+}
+
+__device__ __forceinline__ int speculative_filtered_bin(float x, float top, float inv_t) {
+    const float g = (top - x) * inv_t;
+    int b         = (g <= 0.0f) ? 0 : (g >= 15.75f ? 63 : static_cast<int>(g * 4.0f));
+    if (b < 0) { b = 0; }
+    if (b > 63) { b = 63; }
+    return b;
+}
+
+template <typename LogitT>
+__launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_max_kernel(
+    const LogitT* logits, const std::int32_t* drafts, const std::int32_t* extents,
+    const SamplingConfig* configs, int domain, int physical_rows, int k, int batch,
+    unsigned char* hist_base, std::size_t col_bytes, int chunks) {
+    __shared__ SamplingRowAdmission rows;
+    __shared__ ExactSamplingScratch scratch;
+    const int width = k + 1;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const auto take = [&](int row) { return sampling_filtered_wide(configs[row]); };
+    sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
+        const SamplingConfig cfg    = configs[row];
+        const std::int32_t* overlay = drafts + row * k;
+        const LogitT* column = logits + (static_cast<std::int64_t>(row) * width + col) * physical_rows;
+        SpecFilteredColHeader* hdr  = speculative_filtered_col_ptr(hist_base, col_bytes, row, width, col);
+        if (chunk == 0) {
+            if (tid < kSpecFilteredHistBins) {
+                hdr->hist_cnt[tid] = 0u;
+                hdr->hist_sum[tid] = 0.0f;
+            }
+            if (tid == 0) {
+                hdr->cand_cnt      = 0;
+                hdr->b_cut         = -1;
+                hdr->need_fallback = 0;
+                hdr->empty_col     = 0;
+                hdr->top           = -CUDART_INF_F;
+                hdr->floor_val     = -CUDART_INF_F;
+                hdr->total         = 0.0;
+            }
+        }
+        const int begin = chunk * kSamplerFullVocabChunkItems;
+        const int end   = min(domain, begin + kSamplerFullVocabChunkItems);
+        float m         = -CUDART_INF_F;
+        for (int v = begin + tid; v < end; v += blockDim.x) {
+            m = fmaxf(m, sampling_adjusted_logit(logit_value(column[v]), v, cfg, overlay, col));
+        }
+        m = exact_max(m, scratch);
+        if (tid == 0) { speculative_filtered_chunk_max(hdr)[chunk] = m; }
+    });
+}
+
+template <typename LogitT>
+__launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_hist_kernel(
+    const LogitT* logits, const std::int32_t* drafts, const std::int32_t* extents,
+    const SamplingConfig* configs, int domain, int physical_rows, int k, int batch,
+    unsigned char* hist_base, std::size_t col_bytes, int chunks) {
+    __shared__ SamplingRowAdmission rows;
+    __shared__ ExactSamplingScratch scratch;
+    __shared__ unsigned int sh_cnt[kSpecFilteredHistBins];
+    __shared__ unsigned long long sh_sum_u64[kSpecFilteredHistBins];
+    const int width = k + 1;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const auto take = [&](int row) { return sampling_filtered_wide(configs[row]); };
+    sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
+        const SamplingConfig cfg    = configs[row];
+        const std::int32_t* overlay = drafts + row * k;
+        const LogitT* column = logits + (static_cast<std::int64_t>(row) * width + col) * physical_rows;
+        SpecFilteredColHeader* hdr = speculative_filtered_col_ptr(hist_base, col_bytes, row, width, col);
+        const float* cmax          = speculative_filtered_chunk_max(hdr);
+        double* csum               = speculative_filtered_chunk_sum(hdr, chunks);
+        float m = -CUDART_INF_F;
+        for (int c = tid; c < chunks; c += blockDim.x) { m = fmaxf(m, cmax[c]); }
+        const float top = exact_max(m, scratch);
+        if (!isfinite(top)) {
+            if (tid == 0) { csum[chunk] = 0.0; }
+            return;
+        }
+        if (tid < kSpecFilteredHistBins) {
+            sh_cnt[tid]     = 0u;
+            sh_sum_u64[tid] = 0ull;
+        }
+        __syncthreads();
+        const float floor_val = cfg.min_p > 0.0f ? top + cfg.temperature * logf(cfg.min_p) : -CUDART_INF_F;
+        const float inv_t     = 1.0f / cfg.temperature;
+        const int begin       = chunk * kSamplerFullVocabChunkItems;
+        const int end         = min(domain, begin + kSamplerFullVocabChunkItems);
+        double total          = 0.0;
+        for (int v = begin + tid; v < end; v += blockDim.x) {
+            const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, overlay, col);
+            if (!isfinite(x) || x < floor_val) { continue; }
+            const double w = exp((double(x) - top) / cfg.temperature);
+            total += w;
+            const int b = speculative_filtered_bin(x, top, inv_t);
+            atomicAdd(&sh_cnt[b], 1u);
+            const unsigned long long w_fp = static_cast<unsigned long long>(
+                llround(fmax(0.0, fmin(1.0, w)) * 1099511627776.0));
+            if (w_fp > 0ull) { atomicAdd(&sh_sum_u64[b], w_fp); }
+        }
+        total = exact_sum(total, scratch);
+        __syncthreads();
+        if (tid == 0) { csum[chunk] = total; }
+        if (tid < kSpecFilteredHistBins) {
+            if (sh_cnt[tid] > 0u) { atomicAdd(&hdr->hist_cnt[tid], sh_cnt[tid]); }
+            if (sh_sum_u64[tid] > 0ull) {
+                const float fsum =
+                    static_cast<float>(static_cast<double>(sh_sum_u64[tid]) * (1.0 / 1099511627776.0));
+                atomicAdd(&hdr->hist_sum[tid], fsum);
+            }
+        }
+        __syncthreads();
+    });
+}
+
+__launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_cutoff_kernel(
+    const std::int32_t* extents, const SamplingConfig* configs, int k, int batch,
+    unsigned char* hist_base, std::size_t col_bytes, int chunks) {
+    __shared__ SamplingRowAdmission rows;
+    __shared__ ExactSamplingScratch scratch;
+    const int width = k + 1;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const auto take = [&](int row) { return sampling_filtered_wide(configs[row]); };
+    sampling_for_each_unit(rows, batch, width, 1, extents, take, [&](int row, int col, int /*u*/) {
+        const SamplingConfig cfg   = configs[row];
+        SpecFilteredColHeader* hdr = speculative_filtered_col_ptr(hist_base, col_bytes, row, width, col);
+        const float* cmax          = speculative_filtered_chunk_max(hdr);
+        const double* csum         = speculative_filtered_chunk_sum(hdr, chunks);
+        float m = -CUDART_INF_F;
+        double s = 0.0;
+        for (int c = tid; c < chunks; c += blockDim.x) {
+            m = fmaxf(m, cmax[c]);
+            s += csum[c];
+        }
+        const float top    = exact_max(m, scratch);
+        const double total = exact_sum(s, scratch);
+        if (tid == 0) {
+            if (!isfinite(top)) {
+                hdr->empty_col     = 1;
+                hdr->b_cut         = -1;
+                hdr->need_fallback = 0;
+                hdr->top           = top;
+                hdr->floor_val     = -CUDART_INF_F;
+                hdr->total         = 0.0;
+                return;
+            }
+            hdr->top       = top;
+            hdr->floor_val = cfg.min_p > 0.0f ? top + cfg.temperature * logf(cfg.min_p) : -CUDART_INF_F;
+            hdr->total     = total;
+            unsigned int pref_cnt = 0u;
+            double pref_sum       = 0.0;
+            int b_cut             = -1;
+            int need_fb           = 1;
+            if (cfg.top_k > 0) {
+                for (int b = 0; b < kSpecFilteredHistBins - 1; ++b) {
+                    pref_cnt += hdr->hist_cnt[b];
+                    if (pref_cnt >= static_cast<unsigned int>(cfg.top_k)) {
+                        if (pref_cnt <= static_cast<unsigned int>(kSamplerGroupTileItems)) {
+                            b_cut   = b;
+                            need_fb = 0;
+                        }
+                        break;
+                    }
+                }
+                if (need_fb && hdr->hist_cnt[kSpecFilteredHistBins - 1] == 0u &&
+                    pref_cnt > 0u && pref_cnt <= static_cast<unsigned int>(kSamplerGroupTileItems)) {
+                    b_cut   = kSpecFilteredHistBins - 2;
+                    need_fb = 0;
+                }
+            } else {
+                const double target = fmax(double(cfg.top_p) * total, 1e-300);
+                const double safe   = target * 1.005 + 1e-6;
+                for (int b = 0; b < kSpecFilteredHistBins - 1; ++b) {
+                    pref_cnt += hdr->hist_cnt[b];
+                    pref_sum += static_cast<double>(hdr->hist_sum[b]);
+                    if (pref_cnt > 0u &&
+                        (pref_sum >= safe ||
+                         (b == kSpecFilteredHistBins - 2 &&
+                          hdr->hist_cnt[kSpecFilteredHistBins - 1] == 0u))) {
+                        if (pref_cnt <= static_cast<unsigned int>(kSamplerGroupTileItems)) {
+                            b_cut   = b;
+                            need_fb = 0;
+                        }
+                        break;
+                    }
+                }
+            }
+            hdr->b_cut         = b_cut;
+            hdr->need_fallback = need_fb;
+        }
+    });
+}
+
+template <typename LogitT>
+__launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_gather_kernel(
+    const LogitT* logits, const std::int32_t* drafts, const std::int32_t* extents,
+    const SamplingConfig* configs, int domain, int physical_rows, int k, int batch,
+    unsigned char* hist_base, std::size_t col_bytes, int chunks) {
+    __shared__ SamplingRowAdmission rows;
+    const int width = k + 1;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const auto take = [&](int row) { return sampling_filtered_wide(configs[row]); };
+    sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
+        SpecFilteredColHeader* hdr = speculative_filtered_col_ptr(hist_base, col_bytes, row, width, col);
+        if (hdr->empty_col != 0 || hdr->need_fallback != 0 || hdr->b_cut < 0) { return; }
+        const SamplingConfig cfg    = configs[row];
+        const std::int32_t* overlay = drafts + row * k;
+        const LogitT* column = logits + (static_cast<std::int64_t>(row) * width + col) * physical_rows;
+        const float top       = hdr->top;
+        const float floor_val = hdr->floor_val;
+        const float inv_t     = 1.0f / cfg.temperature;
+        const int b_cut       = hdr->b_cut;
+        const int begin       = chunk * kSamplerFullVocabChunkItems;
+        const int end         = min(domain, begin + kSamplerFullVocabChunkItems);
+        for (int v = begin + tid; v < end; v += blockDim.x) {
+            const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, overlay, col);
+            if (!isfinite(x) || x < floor_val) { continue; }
+            if (speculative_filtered_bin(x, top, inv_t) <= b_cut) {
+                const int pos = atomicAdd(&hdr->cand_cnt, 1);
+                if (pos < kSamplerGroupTileItems) {
+                    hdr->cand_keys[pos] = sampling_sort_key(x, v);
+                } else {
+                    atomicExch(&hdr->need_fallback, 1);
+                }
+            }
+        }
+    });
+}
+
+template <typename LogitT>
+__launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_accept_kernel(
+    const LogitT* logits, const std::int32_t* drafts, const std::int32_t* extents,
+    std::int32_t* lengths, std::int32_t* anchors, std::int32_t* tokens, std::int32_t* counts,
+    std::int32_t* accepted, const SamplingConfig* configs, int domain, int physical_rows, int k,
+    unsigned char* hist_base, std::size_t col_bytes, const std::int32_t* draft_dist_ids = nullptr,
+    const float* draft_dist_probs = nullptr, const float* draft_chosen_prob = nullptr,
+    int draft_top_k = 0) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const SamplingConfig cfg = configs[row];
+    if (!sampling_filtered_wide(cfg)) { return; }
+
+    const int width               = k + 1;
+    const int extent              = min(k, max(0, extents[row]));
+    const int length              = lengths[row];
+    const std::int32_t* row_drafts = drafts + row * k;
+
+    __shared__ union {
+        typename SamplingGroupSort::TempStorage sort;
+        unsigned long long cand_keys[kSamplerGroupTileItems];
+        ExactSamplingScratch exact;
+        struct {
+            unsigned int cnt[256];
+            unsigned long long sum_u64[256];
+        } radix;
+    } sh;
+    __shared__ double sh_mass[kSamplerBlock];
+    __shared__ unsigned long long sh_warp_keys[kSamplerBlock / 32];
+    __shared__ int sh_q_ids[32];
+    __shared__ float sh_q_probs[32];
+    __shared__ int sh_support;
+    __shared__ double sh_normalizer;
+    __shared__ int sh_stop;
+    __shared__ int sh_produced;
+    __shared__ int sh_fell_short;
+    __shared__ unsigned long long sh_prefix;
+    __shared__ unsigned int sh_rem;
+    __shared__ double sh_acc_sum;
+
+    for (int col = 0; col <= extent; ++col) {
+        const int draft     = col < extent ? row_drafts[col] : -1;
+        const int purpose   = col < extent ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus;
+        const int position  = length + col + 1;
+        const LogitT* column = logits + (static_cast<std::int64_t>(row) * width + col) * physical_rows;
+        const bool has_q    = col < extent && draft_chosen_prob != nullptr && draft_dist_ids != nullptr &&
+                              draft_dist_probs != nullptr && draft_top_k > 0 &&
+                              draft_chosen_prob[row * k + col] > 0.0f;
+        const std::int32_t* col_q_ids =
+            has_q ? draft_dist_ids + (static_cast<std::int64_t>(row) * k + col) * draft_top_k : nullptr;
+        const float* col_q_probs =
+            has_q ? draft_dist_probs + (static_cast<std::int64_t>(row) * k + col) * draft_top_k : nullptr;
+        if (has_q && tid < draft_top_k && tid < 32) {
+            sh_q_ids[tid]   = col_q_ids[tid];
+            sh_q_probs[tid] = col_q_probs[tid];
+        }
+        const SpecFilteredColHeader* hdr =
+            speculative_filtered_col_ptr(hist_base, col_bytes, row, width, col);
+        const float top       = hdr->top;
+        const float floor_val = hdr->floor_val;
+
+        const float cand_x = (draft >= 0 && draft < domain)
+                                 ? sampling_adjusted_logit(logit_value(column[draft]), draft, cfg, row_drafts, col)
+                                 : -CUDART_INF_F;
+        const unsigned long long candidate_key = isfinite(cand_x) ? sampling_sort_key(cand_x, draft) : 0ull;
+
+        int picked_token = 0;
+        float accept_prob = 0.0f;
+
+        if (hdr->empty_col != 0) {
+            picked_token = (draft >= 0) ? draft : 0;
+            accept_prob  = 0.0f;
+        } else {
+            bool use_fallback = (hdr->need_fallback != 0 || hdr->cand_cnt <= 0 ||
+                                 hdr->cand_cnt > kSamplerGroupTileItems);
+            if (!use_fallback) {
+                const int n_gath = hdr->cand_cnt;
+                unsigned long long keys[kSamplerGroupItemsPerThread];
+#pragma unroll
+                for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+                    const int idx = tid * kSamplerGroupItemsPerThread + item;
+                    keys[item]    = (idx < n_gath) ? hdr->cand_keys[idx] : 0ull;
+                }
+                __syncthreads();
+                SamplingGroupSort(sh.sort).Sort(keys, SamplingKeyGreater{});
+                __syncthreads();
+#pragma unroll
+                for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
+                    sh.cand_keys[tid * kSamplerGroupItemsPerThread + item] = keys[item];
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    const int max_cand = (cfg.top_k > 0) ? min(domain, cfg.top_k) : domain;
+                    sh_support         = min(n_gath, max_cand);
+                    sh_normalizer      = 1.0;
+                    sh_fell_short      = 0;
+                }
+                __syncthreads();
+                const int segment = div_up(sh_support, kSamplerBlock);
+                const int begin   = tid * segment;
+                const int end     = min(begin + segment, sh_support);
+                double mass       = 0.0;
+                for (int i = begin; i < end; ++i) {
+                    mass += exp((double(sampling_key_float(sh.cand_keys[i])) - top) / cfg.temperature);
+                }
+                sh_mass[tid] = mass;
+                __syncthreads();
+                for (int step = 1; step < kSamplerBlock; step *= 2) {
+                    const double add = tid >= step ? sh_mass[tid - step] : 0.0;
+                    __syncthreads();
+                    sh_mass[tid] += add;
+                    __syncthreads();
+                }
+                const double gath_total = sh_mass[kSamplerBlock - 1];
+                const double prefix     = tid > 0 ? sh_mass[tid - 1] : 0.0;
+                const double norm_ref   = (cfg.top_k > 0) ? gath_total : hdr->total;
+                const double target     = fmax(double(cfg.top_p) * norm_ref, 1e-300);
+                if (cfg.top_p < 1.0f && cfg.top_k <= 0 && gath_total < target) {
+                    if (tid == 0) { sh_fell_short = 1; }
+                } else {
+                    if (cfg.top_p < 1.0f) {
+                        if (prefix < target && sh_mass[tid] >= target) {
+                            double cumulative = prefix;
+                            for (int i = begin; i < end; ++i) {
+                                cumulative += exp((double(sampling_key_float(sh.cand_keys[i])) - top) / cfg.temperature);
+                                if (cumulative >= target || i + 1 == end) {
+                                    sh_support    = i + 1;
+                                    sh_normalizer = cumulative;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (tid == 0) {
+                        sh_normalizer = gath_total;
+                    }
+                }
+                __syncthreads();
+                use_fallback = (sh_fell_short != 0);
+                if (!use_fallback) {
+                    const double norm         = sh_normalizer;
+                    unsigned long long best_r = 0ull;
+                    for (int i = tid; i < sh_support; i += kSamplerBlock) {
+                        const auto ky   = sh.cand_keys[i];
+                        const int token = sampling_key_index(ky);
+                        if (has_q) {
+                            const double p_v =
+                                norm > 0.0 ? (exp((double(sampling_key_float(ky)) - top) / cfg.temperature) / norm) : 0.0;
+                            const double q_v = static_cast<double>(speculative_draft_q_prob(
+                                draft_top_k <= 32 ? sh_q_ids : col_q_ids,
+                                draft_top_k <= 32 ? sh_q_probs : col_q_probs, draft_top_k, token));
+                            const double r_v = p_v - q_v;
+                            if (r_v > 0.0) {
+                                const auto draw = sampling_sort_key(
+                                    static_cast<float>(log(r_v)) + sampling_gumbel(cfg.seed, position, purpose, token),
+                                    token);
+                                if (draw > best_r) { best_r = draw; }
+                            }
+                        } else if (token != draft) {
+                            const auto draw = sampling_sort_key(
+                                (sampling_key_float(ky) - top) / cfg.temperature +
+                                    sampling_gumbel(cfg.seed, position, purpose, token),
+                                token);
+                            if (draw > best_r) { best_r = draw; }
+                        }
+                    }
+                    best_r = sampling_block_max_key(best_r, sh_warp_keys);
+                    if (tid == 0) {
+                        float pd = 0.0f;
+                        if (candidate_key != 0ull && sh_support > 0 &&
+                            candidate_key >= sh.cand_keys[sh_support - 1] && norm > 0.0) {
+                            pd = static_cast<float>(
+                                exp((double(cand_x) - top) / cfg.temperature) / norm);
+                        }
+                        const float qd = (has_q && draft >= 0)
+                                             ? speculative_draft_q_prob(
+                                                   draft_top_k <= 32 ? sh_q_ids : col_q_ids,
+                                                   draft_top_k <= 32 ? sh_q_probs : col_q_probs,
+                                                   draft_top_k, draft)
+                                             : 0.0f;
+                        accept_prob  = (has_q && qd > 0.0f) ? (pd >= qd ? 1.0f : (pd / qd)) : pd;
+                        picked_token = best_r != 0ull
+                                           ? sampling_key_index(best_r)
+                                           : (draft >= 0 ? draft : sampling_key_index(sh.cand_keys[0]));
+                    }
+                }
+            }
+
+            if (use_fallback) {
+                unsigned long long topk_cut = 0ull;
+                double total_topk           = hdr->total;
+                if (cfg.top_k > 0) {
+                    if (tid == 0) { sh_rem = 0u; }
+                    __syncthreads();
+                    unsigned int local_valid = 0u;
+                    for (int v = tid; v < domain; v += blockDim.x) {
+                        const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, row_drafts, col);
+                        if (isfinite(x) && x >= floor_val) { ++local_valid; }
+                    }
+                    if (local_valid > 0u) { atomicAdd(&sh_rem, local_valid); }
+                    __syncthreads();
+                    if (tid == 0) {
+                        sh_prefix = 0ull;
+                        sh_rem    = min(sh_rem, static_cast<unsigned int>(min(domain, cfg.top_k)));
+                    }
+                    __syncthreads();
+                    if (sh_rem > 0u) {
+                        for (int shift = 56; shift >= 0; shift -= 8) {
+                            sh.radix.cnt[tid] = 0u;
+                            __syncthreads();
+                            const unsigned long long mask = (shift == 56) ? 0ull : (~0ull << (shift + 8));
+                            const unsigned long long pref = sh_prefix;
+                            for (int v = tid; v < domain; v += blockDim.x) {
+                                const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, row_drafts, col);
+                                if (!isfinite(x) || x < floor_val) { continue; }
+                                const unsigned long long ky = sampling_sort_key(x, v);
+                                if ((ky & mask) == pref) {
+                                    atomicAdd(&sh.radix.cnt[255 - static_cast<int>((ky >> shift) & 255ull)], 1u);
+                                }
+                            }
+                            __syncthreads();
+                            if (tid == 0) {
+                                unsigned int running = 0u;
+                                unsigned int rem     = sh_rem;
+                                int chosen           = 255;
+                                for (int b = 0; b < 256; ++b) {
+                                    const unsigned int c = sh.radix.cnt[b];
+                                    if (running + c >= rem) {
+                                        chosen = b;
+                                        break;
+                                    }
+                                    running += c;
+                                }
+                                sh_prefix = pref | (static_cast<unsigned long long>(255 - chosen) << shift);
+                                sh_rem    = (rem > running) ? (rem - running) : 1u;
+                            }
+                            __syncthreads();
+                        }
+                        topk_cut = sh_prefix;
+                    }
+                    double tsum = 0.0;
+                    for (int v = tid; v < domain; v += blockDim.x) {
+                        const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, row_drafts, col);
+                        if (!isfinite(x) || x < floor_val) { continue; }
+                        if (sampling_sort_key(x, v) >= topk_cut) {
+                            tsum += exp((double(x) - top) / cfg.temperature);
+                        }
+                    }
+                    total_topk = exact_sum(tsum, sh.exact);
+                }
+
+                unsigned long long key_cut = topk_cut;
+                if (cfg.top_p < 1.0f) {
+                    const double target = fmax(double(cfg.top_p) * total_topk, 1e-300);
+                    if (tid == 0) {
+                        sh_prefix  = 0ull;
+                        sh_acc_sum = 0.0;
+                    }
+                    __syncthreads();
+                    for (int shift = 56; shift >= 0; shift -= 8) {
+                        sh.radix.sum_u64[tid] = 0ull;
+                        __syncthreads();
+                        const unsigned long long mask = (shift == 56) ? 0ull : (~0ull << (shift + 8));
+                        const unsigned long long pref = sh_prefix;
+                        for (int v = tid; v < domain; v += blockDim.x) {
+                            const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, row_drafts, col);
+                            if (!isfinite(x) || x < floor_val) { continue; }
+                            const unsigned long long ky = sampling_sort_key(x, v);
+                            if (ky < topk_cut || (ky & mask) != pref) { continue; }
+                            const double w = exp((double(x) - top) / cfg.temperature);
+                            const unsigned long long w_fp = static_cast<unsigned long long>(
+                                llround(fmax(0.0, fmin(1.0, w)) * 1099511627776.0));
+                            if (w_fp > 0ull) {
+                                atomicAdd(&sh.radix.sum_u64[255 - static_cast<int>((ky >> shift) & 255ull)], w_fp);
+                            }
+                        }
+                        __syncthreads();
+                        if (tid == 0) {
+                            double running = sh_acc_sum;
+                            int chosen     = 255;
+                            for (int b = 0; b < 256; ++b) {
+                                const double bs = static_cast<double>(sh.radix.sum_u64[b]) * (1.0 / 1099511627776.0);
+                                if (running + bs >= target) {
+                                    chosen = b;
+                                    break;
+                                }
+                                running += bs;
+                            }
+                            sh_prefix  = pref | (static_cast<unsigned long long>(255 - chosen) << shift);
+                            sh_acc_sum = running;
+                        }
+                        __syncthreads();
+                    }
+                    if (sh_prefix > key_cut) { key_cut = sh_prefix; }
+                }
+
+                double norm_part = 0.0;
+                for (int v = tid; v < domain; v += blockDim.x) {
+                    const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, row_drafts, col);
+                    if (!isfinite(x) || x < floor_val) { continue; }
+                    if (sampling_sort_key(x, v) >= key_cut) {
+                        norm_part += exp((double(x) - top) / cfg.temperature);
+                    }
+                }
+                const double norm = exact_sum(norm_part, sh.exact);
+
+                unsigned long long best_r = 0ull;
+                for (int v = tid; v < domain; v += blockDim.x) {
+                    const float x = sampling_adjusted_logit(logit_value(column[v]), v, cfg, row_drafts, col);
+                    if (!isfinite(x) || x < floor_val) { continue; }
+                    if (sampling_sort_key(x, v) < key_cut) { continue; }
+                    if (has_q) {
+                        const double p_v =
+                            norm > 0.0 ? (exp((double(x) - top) / cfg.temperature) / norm) : 0.0;
+                        const double q_v = static_cast<double>(speculative_draft_q_prob(
+                            draft_top_k <= 32 ? sh_q_ids : col_q_ids,
+                            draft_top_k <= 32 ? sh_q_probs : col_q_probs, draft_top_k, v));
+                        const double r_v = p_v - q_v;
+                        if (r_v > 0.0) {
+                            const auto draw = sampling_sort_key(
+                                static_cast<float>(log(r_v)) + sampling_gumbel(cfg.seed, position, purpose, v), v);
+                            if (draw > best_r) { best_r = draw; }
+                        }
+                    } else if (v != draft) {
+                        const auto draw = sampling_sort_key(
+                            (x - top) / cfg.temperature + sampling_gumbel(cfg.seed, position, purpose, v), v);
+                        if (draw > best_r) { best_r = draw; }
+                    }
+                }
+                best_r = sampling_block_max_key(best_r, sh_warp_keys);
+                if (tid == 0) {
+                    float pd = 0.0f;
+                    if (candidate_key != 0ull && isfinite(cand_x) && cand_x >= floor_val &&
+                        candidate_key >= key_cut && norm > 0.0) {
+                        pd = static_cast<float>(exp((double(cand_x) - top) / cfg.temperature) / norm);
+                    }
+                    const float qd = (has_q && draft >= 0)
+                                         ? speculative_draft_q_prob(
+                                               draft_top_k <= 32 ? sh_q_ids : col_q_ids,
+                                               draft_top_k <= 32 ? sh_q_probs : col_q_probs,
+                                               draft_top_k, draft)
+                                         : 0.0f;
+                    accept_prob  = (has_q && qd > 0.0f) ? (pd >= qd ? 1.0f : (pd / qd)) : pd;
+                    picked_token = best_r != 0ull ? sampling_key_index(best_r) : (draft >= 0 ? draft : 0);
+                }
+            }
+        }
+
+        if (tid == 0) {
+            const bool keep = col < extent && sampling_uniform(cfg.seed, position,
+                                                               kSamplePurposeSpeculativeAccept, 0u) < accept_prob;
+            tokens[row * width + col] = keep ? draft : picked_token;
+            sh_stop                   = !keep;
+            sh_produced               = col + 1;
+        }
+        __syncthreads();
+        if (sh_stop != 0) { break; }
+    }
+
+    if (tid == 0) {
+        const int prod  = sh_produced;
+        counts[row]     = prod;
+        accepted[row]   = prod - 1;
+        anchors[row]    = tokens[row * width + prod - 1];
+        lengths[row]    = length + prod;
+        for (int i = prod; i < width; ++i) { tokens[row * width + i] = 0; }
+        if (cfg.token_counts != nullptr) {
+            for (int i = 0; i < prod; ++i) {
+                const int token = tokens[row * width + i];
+                if (token >= 0 && token < domain) { atomicAdd(&cfg.token_counts[token], 1); }
+            }
+        }
+    }
 }
 
 __global__ void speculative_select_accepted_hidden_kernel(const __nv_bfloat16* hidden,

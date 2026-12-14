@@ -47,7 +47,18 @@ void dflash_fused_head_top_k_prepare_attrs() noexcept;
 
 void dflash_fused_head_top_k_launch(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                                     std::int32_t domain, Tensor& ids, Tensor& values,
-                                    const Tensor& scratch, cudaStream_t stream);
+                                    const Tensor& scratch, cudaStream_t stream,
+                                    const void* q4_base_codes       = nullptr,
+                                    const void* q4_base_scales      = nullptr,
+                                    std::int32_t q4_base_rows       = 0,
+                                    std::int32_t q4_base_padded_k   = 0);
+
+void dflash_quantize_shortlist_q4_launch(const Weight& w8_head, const std::int32_t* row_ids,
+                                         std::int32_t n_rows, void* q4_codes, void* q4_scales,
+                                         std::int32_t padded_k, cudaStream_t stream);
+
+void dflash_shortlist_register_q4_head(const Weight& output_head, const Tensor* base_token_ids,
+                                       const Weight& q4_head) noexcept;
 
 void dflash_shortlist_append_launch(const std::int32_t* tokens, const std::int32_t* counts,
                                     std::int32_t row_stride, std::int32_t batch_or_count,
@@ -61,5 +72,25 @@ void dflash_shortlist_record_decode(const Weight& output_head, const Tensor* bas
                                     cudaStream_t stream);
 
 void dflash_shortlist_release(const Weight& output_head) noexcept;
+
+inline constexpr int kDFlashSoloCondMaxArms = 5;
+inline constexpr int kDFlashSoloPolicyBins  = 9;
+
+struct DFlashSoloPolicyParams {
+    std::int32_t orig_extent = 1;
+    std::int32_t k_max       = 1;
+    std::int32_t num_arms    = 0;
+    std::int32_t force_arm   = -1;
+    std::int32_t arm_k[kDFlashSoloCondMaxArms]{};
+    float arm_cost_ms[kDFlashSoloCondMaxArms]{};
+    float c_ok[kDFlashSoloPolicyBins]{};
+    float c_n[kDFlashSoloPolicyBins]{};
+    unsigned long long cond_handles[kDFlashSoloCondMaxArms]{};
+};
+
+void dflash_solo_policy_select_launch(const DFlashSoloPolicyParams* d_policy, const float* d_conf,
+                                      std::int32_t* d_proposal_extents,
+                                      std::int32_t* d_target_valid_columns,
+                                      std::int32_t* d_chosen_t, cudaStream_t stream);
 
 } // namespace sinfer::ops::detail

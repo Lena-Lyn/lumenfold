@@ -4,6 +4,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/kernel/sampling_device.cuh"
+#include "ops/linear/w8/w8_rowsplit_storage.cuh"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
 
 #include <cub/block/block_merge_sort.cuh>
@@ -860,12 +861,65 @@ struct alignas(16) MmaShared {
     } payload;
 };
 
+// Q4G64_F16S two's-complement nibble pair decode (matches q4_small_t_mma.cuh: low nibble even,
+// high nibble odd, xor-8 minus-8 -> int4 [-8, 7]) scaled into packed BF16x2 for mma_bf16.
+__device__ __forceinline__ unsigned q4_pair_to_bf16x2(std::uint8_t packed, float scale) {
+    const int q0 = (static_cast<int>(packed & 0x0FU) ^ 0x08) - 0x08;
+    const int q1 = (static_cast<int>(packed >> 4) ^ 0x08) - 0x08;
+    const __nv_bfloat162 p =
+        __floats2bfloat162_rn(static_cast<float>(q0) * scale, static_cast<float>(q1) * scale);
+    return *reinterpret_cast<const unsigned*>(&p);
+}
+
+// Quantizes `n_rows` sparse W8G32_F16S head rows indexed by `row_ids` into contiguous Q4G64_F16S.
+__global__ __launch_bounds__(128) void quantize_w8_rows_to_q4g64_kernel(
+    const std::int8_t* __restrict__ w8_codes, const __half* __restrict__ w8_scales,
+    const std::int32_t* __restrict__ row_ids, std::int32_t n_rows, std::int32_t padded_k,
+    std::uint8_t* __restrict__ q4_codes, __half* __restrict__ q4_scales) {
+    const int g64_count = padded_k >> 6;
+    const int w         = (static_cast<int>(blockIdx.x) * 4) + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    const int row       = w / g64_count;
+    if (row >= n_rows) { return; }
+    const int g64     = w - row * g64_count;
+    const int src_row = row_ids[row];
+    if (src_row < 0) {
+        if (lane == 0) { q4_scales[static_cast<std::int64_t>(row) * g64_count + g64] = __float2half(0.0F); }
+        q4_codes[static_cast<std::int64_t>(row) * (padded_k >> 1) + g64 * 32 + lane] = 0U;
+        return;
+    }
+    const int w8_g        = (g64 << 1) + (lane >> 4);
+    const float w8_sc     = __half2float(__ldg(&w8_scales[static_cast<std::int64_t>(src_row) * (padded_k >> 5) + w8_g]));
+    const std::int64_t k0 = static_cast<std::int64_t>(src_row) * padded_k + g64 * 64 + lane * 2;
+    const float v0        = detail::w8_a16_weight(w8_codes[k0], w8_sc);
+    const float v1        = detail::w8_a16_weight(w8_codes[k0 + 1], w8_sc);
+    float amax            = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, off));
+    }
+    const __half h_sc = __float2half(amax > 0.0F ? (amax / 7.0F) : 0.0F);
+    const float sc    = __half2float(h_sc);
+    int q0            = 0;
+    int q1            = 0;
+    if (sc > 0.0F) {
+        q0 = static_cast<int>(rintf(fminf(7.0F, fmaxf(-8.0F, v0 / sc))));
+        q1 = static_cast<int>(rintf(fminf(7.0F, fmaxf(-8.0F, v1 / sc))));
+    }
+    q4_codes[static_cast<std::int64_t>(row) * (padded_k >> 1) + g64 * 32 + lane] =
+        static_cast<std::uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+    if (lane == 0) { q4_scales[static_cast<std::int64_t>(row) * g64_count + g64] = h_sc; }
+}
+
 template <int TileColumns, int kBlockK, int MaxK>
 __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void dflash_head_topk_mma_kernel(
     const __nv_bfloat16* __restrict__ hidden, int first_col, int hidden_dim,
     const std::uint8_t* __restrict__ weight_codes, const __half* __restrict__ scales, int padded_k,
     const std::int32_t* __restrict__ row_ids, int valid_rows, int req_k,
-    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
+    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns,
+    bool head_is_q4 = false, const std::uint8_t* __restrict__ q4_base_codes = nullptr,
+    const __half* __restrict__ q4_base_scales = nullptr, int q4_base_rows = 0,
+    int q4_base_padded_k = 0) {
     const int kKTiles                  = hidden_dim / kBlockK;
     constexpr int kBlockRows           = kRowsPerProducer;
     constexpr int kSortItems           = 2;
@@ -894,7 +948,14 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
     const int b_row      = lane & 7;
     const int b_coloff   = ((lane >> 3) & 1) << 3;
     const int row_begin  = producer * kBlockRows;
-    const int n_scale_groups = padded_k >> 5;
+    const bool use_q4_base = !head_is_q4 && q4_base_codes != nullptr && q4_base_scales != nullptr &&
+                             (row_begin + kBlockRows) <= q4_base_rows;
+    const bool cta_q4                 = head_is_q4 || use_q4_base;
+    const std::uint8_t* active_codes  = use_q4_base ? q4_base_codes : weight_codes;
+    const __half* active_scales       = use_q4_base ? q4_base_scales : scales;
+    const int active_padded_k         = use_q4_base ? q4_base_padded_k : padded_k;
+    const int active_code_stride      = cta_q4 ? (active_padded_k >> 1) : active_padded_k;
+    const int n_scale_groups          = cta_q4 ? (active_padded_k >> 6) : (active_padded_k >> 5);
 
     if (tid < kBlockRows) {
         shared.row_ids_cache[tid] = head_row(row_ids, row_begin + tid, valid_rows);
@@ -919,38 +980,71 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
             }
         };
         const auto stage_codes = [&](int k_tile) {
-            const int k_begin     = k_tile * kBlockK;
-            constexpr int kChunks = kBlockRows * (kBlockK / 16);
-            for (int item = tid; item < kChunks; item += kThreads) {
-                const int local_row = item / (kBlockK / 16);
-                const int chunk     = item - local_row * (kBlockK / 16);
-                const int row       = max(shared.row_ids_cache[local_row], 0);
-                cp_async<16, Cache::cg>(&mainloop.codes[local_row][chunk * 16],
-                                        weight_codes + static_cast<std::int64_t>(row) * padded_k +
-                                            k_begin + chunk * 16);
+            const int k_begin = k_tile * kBlockK;
+            if (cta_q4) {
+                constexpr int kQ4Chunks = kBlockRows * (kBlockK / 32);
+                for (int item = tid; item < kQ4Chunks; item += kThreads) {
+                    const int local_row = item / (kBlockK / 32);
+                    const int chunk     = item - local_row * (kBlockK / 32);
+                    const int cache_row = shared.row_ids_cache[local_row];
+                    const int wrow      = use_q4_base ? (cache_row >= 0 ? (row_begin + local_row) : 0)
+                                                      : max(cache_row, 0);
+                    cp_async<16, Cache::cg>(
+                        &mainloop.codes[local_row][chunk * 16],
+                        active_codes + static_cast<std::int64_t>(wrow) * active_code_stride +
+                            (k_begin >> 1) + chunk * 16);
+                }
+            } else {
+                constexpr int kChunks = kBlockRows * (kBlockK / 16);
+                for (int item = tid; item < kChunks; item += kThreads) {
+                    const int local_row = item / (kBlockK / 16);
+                    const int chunk     = item - local_row * (kBlockK / 16);
+                    const int row       = max(shared.row_ids_cache[local_row], 0);
+                    cp_async<16, Cache::cg>(
+                        &mainloop.codes[local_row][chunk * 16],
+                        active_codes + static_cast<std::int64_t>(row) * active_code_stride +
+                            k_begin + chunk * 16);
+                }
             }
         };
         const auto decode_codes = [&](int k_tile) {
-            const int k_begin         = k_tile * kBlockK;
-            constexpr int kChunksRow  = kBlockK / 8;
+            const int k_begin        = k_tile * kBlockK;
+            constexpr int kChunksRow = kBlockK / 8;
             for (int item = tid; item < kBlockRows * kChunksRow; item += kThreads) {
                 const int local_row = item / kChunksRow;
                 const int chunk     = item - local_row * kChunksRow;
                 const int col       = chunk * 8;
                 const int row       = shared.row_ids_cache[local_row];
-                const uint2 packed  = *reinterpret_cast<const uint2*>(&mainloop.codes[local_row][col]);
+                const int wrow      = use_q4_base ? (row_begin + local_row) : row;
                 uint4 decoded{0U, 0U, 0U, 0U};
                 if (row >= 0) {
-                    const int g = (k_begin + col) >> 5;
-                    const float sc = __half2float(
-                        __ldg(&scales[static_cast<std::int64_t>(row) * n_scale_groups + g]));
-                    decoded.x = detail::w8_small_t_bf16_pair_from_s8(packed.x & 0xffffU, sc);
-                    decoded.y = detail::w8_small_t_bf16_pair_from_s8(packed.x >> 16, sc);
-                    decoded.z = detail::w8_small_t_bf16_pair_from_s8(packed.y & 0xffffU, sc);
-                    decoded.w = detail::w8_small_t_bf16_pair_from_s8(packed.y >> 16, sc);
+                    if (cta_q4) {
+                        const int g = (k_begin + col) >> 6;
+                        const float sc = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow) * n_scale_groups + g]));
+                        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
+                            &mainloop.codes[local_row][col >> 1]);
+                        decoded.x = q4_pair_to_bf16x2(static_cast<std::uint8_t>(packed & 0xffU), sc);
+                        decoded.y = q4_pair_to_bf16x2(
+                            static_cast<std::uint8_t>((packed >> 8) & 0xffU), sc);
+                        decoded.z = q4_pair_to_bf16x2(
+                            static_cast<std::uint8_t>((packed >> 16) & 0xffU), sc);
+                        decoded.w = q4_pair_to_bf16x2(
+                            static_cast<std::uint8_t>((packed >> 24) & 0xffU), sc);
+                    } else {
+                        const uint2 packed =
+                            *reinterpret_cast<const uint2*>(&mainloop.codes[local_row][col]);
+                        const int g    = (k_begin + col) >> 5;
+                        const float sc = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(row) * n_scale_groups + g]));
+                        decoded.x = detail::w8_small_t_bf16_pair_from_s8(packed.x & 0xffffU, sc);
+                        decoded.y = detail::w8_small_t_bf16_pair_from_s8(packed.x >> 16, sc);
+                        decoded.z = detail::w8_small_t_bf16_pair_from_s8(packed.y & 0xffffU, sc);
+                        decoded.w = detail::w8_small_t_bf16_pair_from_s8(packed.y >> 16, sc);
+                    }
                 }
-                *reinterpret_cast<uint4*>(&mainloop.weights[local_row][swizzle_xor_64(local_row, col)]) =
-                    decoded;
+                *reinterpret_cast<uint4*>(
+                    &mainloop.weights[local_row][swizzle_xor_64(local_row, col)]) = decoded;
             }
         };
 
@@ -1066,7 +1160,10 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
     const __nv_bfloat16* __restrict__ hidden, int first_col, int hidden_dim,
     const std::uint8_t* __restrict__ weight_codes, const __half* __restrict__ scales, int padded_k,
     const std::int32_t* __restrict__ row_ids, int valid_rows, int req_k,
-    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
+    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns,
+    bool head_is_q4 = false, const std::uint8_t* __restrict__ q4_base_codes = nullptr,
+    const __half* __restrict__ q4_base_scales = nullptr, int q4_base_rows = 0,
+    int q4_base_padded_k = 0) {
     constexpr int kTileK           = kSlicedTileK;
     constexpr int kWarps           = kSlicedWarps;
     constexpr int kRows            = kSlicedTileRows;
@@ -1078,7 +1175,16 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
     constexpr int kCodeStages      = (Capacity <= 16 || MaxK <= 16) ? 2 : 1;
     constexpr int kActStages       = (Capacity <= 8 && kCodeStages == 2) ? 2 : 1;
     const int kGroups              = hidden_dim / kBlockK;
-    const int n_scale_groups       = padded_k >> 5;
+    const int block_row_begin      = static_cast<int>(blockIdx.x) * kSlicedRows;
+    const bool use_q4_base         = !head_is_q4 && q4_base_codes != nullptr &&
+                                     q4_base_scales != nullptr &&
+                                     (block_row_begin + kSlicedRows) <= q4_base_rows;
+    const bool cta_q4              = head_is_q4 || use_q4_base;
+    const std::uint8_t* active_codes = use_q4_base ? q4_base_codes : weight_codes;
+    const __half* active_scales      = use_q4_base ? q4_base_scales : scales;
+    const int active_padded_k        = use_q4_base ? q4_base_padded_k : padded_k;
+    const int active_code_stride     = cta_q4 ? (active_padded_k >> 1) : active_padded_k;
+    const int n_scale_groups         = cta_q4 ? (active_padded_k >> 6) : (active_padded_k >> 5);
     static_assert((Capacity % 8) == 0);
     using PairSort = cub::WarpMergeSort<std::uint64_t, MaxK <= 16 ? 1 : 2, 32>;
 
@@ -1132,13 +1238,26 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
 #pragma unroll
             for (int row_item = 0; row_item < kRowsPerLoader; ++row_item) {
                 const int local_row = warp * kRowsPerLoader + row_item;
-                const int row       = max(topk.row_ids_cache[local_row], 0);
-                for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
-                    const int swizzled_chunk = chunk ^ (local_row & 7);
-                    cp_async<16, Cache::cg>(
-                        &code_shared[stage][local_row][swizzled_chunk * 16],
-                        weight_codes + static_cast<std::int64_t>(row) * padded_k + group_k0 +
-                            chunk * 16);
+                const int cache_row = topk.row_ids_cache[local_row];
+                const int wrow      = use_q4_base ? (cache_row >= 0 ? (row_begin + local_row) : 0)
+                                                  : max(cache_row, 0);
+                if (cta_q4) {
+                    constexpr int kQ4Chunks = (kBlockK / 2) / 16;
+                    if (lane < kQ4Chunks) {
+                        const int swizzled_chunk = lane ^ (local_row & 7);
+                        cp_async<16, Cache::cg>(
+                            &code_shared[stage][local_row][swizzled_chunk * 16],
+                            active_codes + static_cast<std::int64_t>(wrow) * active_code_stride +
+                                (group_k0 >> 1) + lane * 16);
+                    }
+                } else {
+                    for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
+                        const int swizzled_chunk = chunk ^ (local_row & 7);
+                        cp_async<16, Cache::cg>(
+                            &code_shared[stage][local_row][swizzled_chunk * 16],
+                            active_codes + static_cast<std::int64_t>(wrow) * active_code_stride +
+                                group_k0 + chunk * 16);
+                    }
                 }
             }
         };
@@ -1163,7 +1282,10 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
 
         const int row_top       = topk.row_ids_cache[gid];
         const int row_bot       = topk.row_ids_cache[gid + 8];
-        const bool packed_scale = ((reinterpret_cast<std::uintptr_t>(scales) & 3U) == 0U) &&
+        const int wrow_top      = use_q4_base ? (row_begin + gid) : row_top;
+        const int wrow_bot      = use_q4_base ? (row_begin + gid + 8) : row_bot;
+        const bool packed_scale = !cta_q4 &&
+                                  ((reinterpret_cast<std::uintptr_t>(active_scales) & 3U) == 0U) &&
                                   ((n_scale_groups & 1) == 0);
 #pragma unroll 1
         for (int group_index = 0; group_index < kGroups; ++group_index) {
@@ -1175,53 +1297,86 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
                     cp_commit();
                 }
             }
-            const int g_base = (group_index * kBlockK + warp_k0) >> 5;
             float sc_top_0 = 0.0F, sc_top_1 = 0.0F;
             float sc_bot_0 = 0.0F, sc_bot_1 = 0.0F;
-            if (packed_scale) {
-                if (row_top >= 0) {
-                    const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
-                        &scales[static_cast<std::int64_t>(row_top) * n_scale_groups + g_base]));
-                    sc_top_0 = __half2float(__ushort_as_half(raw & 0xffffU));
-                    sc_top_1 = __half2float(__ushort_as_half(raw >> 16));
-                }
-                if (row_bot >= 0) {
-                    const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
-                        &scales[static_cast<std::int64_t>(row_bot) * n_scale_groups + g_base]));
-                    sc_bot_0 = __half2float(__ushort_as_half(raw & 0xffffU));
-                    sc_bot_1 = __half2float(__ushort_as_half(raw >> 16));
-                }
-            } else {
+            if (cta_q4) {
+                const int q4_g = (group_index * kBlockK + warp_k0) >> 6;
                 if (row_top >= 0) {
                     sc_top_0 = __half2float(__ldg(
-                        &scales[static_cast<std::int64_t>(row_top) * n_scale_groups + g_base]));
-                    sc_top_1 = __half2float(__ldg(&scales[static_cast<std::int64_t>(row_top) *
-                                                              n_scale_groups +
-                                                          g_base + 1]));
+                        &active_scales[static_cast<std::int64_t>(wrow_top) * n_scale_groups + q4_g]));
+                    sc_top_1 = sc_top_0;
                 }
                 if (row_bot >= 0) {
                     sc_bot_0 = __half2float(__ldg(
-                        &scales[static_cast<std::int64_t>(row_bot) * n_scale_groups + g_base]));
-                    sc_bot_1 = __half2float(__ldg(&scales[static_cast<std::int64_t>(row_bot) *
-                                                              n_scale_groups +
-                                                          g_base + 1]));
+                        &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups + q4_g]));
+                    sc_bot_1 = sc_bot_0;
+                }
+            } else {
+                const int g_base = (group_index * kBlockK + warp_k0) >> 5;
+                if (packed_scale) {
+                    if (row_top >= 0) {
+                        const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
+                            &active_scales[static_cast<std::int64_t>(wrow_top) * n_scale_groups +
+                                           g_base]));
+                        sc_top_0 = __half2float(__ushort_as_half(raw & 0xffffU));
+                        sc_top_1 = __half2float(__ushort_as_half(raw >> 16));
+                    }
+                    if (row_bot >= 0) {
+                        const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
+                            &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups +
+                                           g_base]));
+                        sc_bot_0 = __half2float(__ushort_as_half(raw & 0xffffU));
+                        sc_bot_1 = __half2float(__ushort_as_half(raw >> 16));
+                    }
+                } else {
+                    if (row_top >= 0) {
+                        sc_top_0 = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow_top) * n_scale_groups +
+                                           g_base]));
+                        sc_top_1 = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow_top) * n_scale_groups +
+                                           g_base + 1]));
+                    }
+                    if (row_bot >= 0) {
+                        sc_bot_0 = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups +
+                                           g_base]));
+                        sc_bot_1 = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups +
+                                           g_base + 1]));
+                    }
                 }
             }
 #pragma unroll
             for (int k_step = 0; k_step < kTileK / 16; ++k_step) {
-                const int code_col   = k_step * 16 + lid * 2;
-                const auto load_pair = [&](int local_row, int col) {
-                    const int chunk  = (warp_k0 + col) >> 4;
-                    const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
-                    return static_cast<unsigned>(
-                        *reinterpret_cast<const std::uint16_t*>(&code_shared[buf][local_row][offset]));
-                };
+                const int code_col = k_step * 16 + lid * 2;
                 const float sc_top = (k_step < 2) ? sc_top_0 : sc_top_1;
                 const float sc_bot = (k_step < 2) ? sc_bot_0 : sc_bot_1;
-                const unsigned a0  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col), sc_top);
-                const unsigned a1  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col), sc_bot);
-                const unsigned a2  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col + 8), sc_top);
-                const unsigned a3  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col + 8), sc_bot);
+                unsigned a0, a1, a2, a3;
+                if (cta_q4) {
+                    const auto load_q4 = [&](int local_row, int col) {
+                        const int bidx   = (warp_k0 + col) >> 1;
+                        const int chunk  = bidx >> 4;
+                        const int offset = (chunk ^ (local_row & 7)) * 16 + (bidx & 15);
+                        return code_shared[buf][local_row][offset];
+                    };
+                    a0 = q4_pair_to_bf16x2(load_q4(gid, code_col), sc_top);
+                    a1 = q4_pair_to_bf16x2(load_q4(gid + 8, code_col), sc_bot);
+                    a2 = q4_pair_to_bf16x2(load_q4(gid, code_col + 8), sc_top);
+                    a3 = q4_pair_to_bf16x2(load_q4(gid + 8, code_col + 8), sc_bot);
+                } else {
+                    const auto load_pair = [&](int local_row, int col) {
+                        const int chunk  = (warp_k0 + col) >> 4;
+                        const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
+                        return static_cast<unsigned>(*reinterpret_cast<const std::uint16_t*>(
+                            &code_shared[buf][local_row][offset]));
+                    };
+                    a0 = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col), sc_top);
+                    a1 = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col), sc_bot);
+                    a2 = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col + 8), sc_top);
+                    a3 = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col + 8),
+                                                              sc_bot);
+                }
 #pragma unroll
                 for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                     unsigned b0, b1;
@@ -1406,5 +1561,71 @@ __global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_final_kerne
 }
 
 } // namespace head_topk
+
+__device__ __forceinline__ int dflash_solo_policy_bin(float conf) {
+    static constexpr float kEdges[8] = {0.30F, 0.50F, 0.70F, 0.80F, 0.90F, 0.95F, 0.98F, 0.995F};
+    if (!isfinite(conf) || conf <= 0.0F) { return 0; }
+    for (int b = 0; b < 8; ++b) {
+        if (conf < kEdges[b]) { return b; }
+    }
+    return 8;
+}
+
+__global__ __launch_bounds__(1) void dflash_solo_policy_select_kernel(
+    const ops::detail::DFlashSoloPolicyParams* __restrict__ d_policy,
+    const float* __restrict__ d_conf, std::int32_t* __restrict__ d_proposal_extents,
+    std::int32_t* __restrict__ d_target_valid_columns, std::int32_t* __restrict__ d_chosen_t) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) { return; }
+    const ops::detail::DFlashSoloPolicyParams p = *d_policy;
+    const int k_cap =
+        p.orig_extent < 1 ? 1 : (p.orig_extent > p.k_max ? p.k_max : p.orig_extent);
+    int max_t = k_cap + 1;
+    if (max_t < 2) { max_t = 2; }
+    if (max_t > 16) { max_t = 16; }
+
+    double expected[17];
+    expected[1]    = 1.0;
+    double survive = 1.0;
+    for (int t = 2; t <= max_t; ++t) {
+        const float raw_c = (d_conf != nullptr) ? d_conf[t - 2] : 1.0F;
+        const float c     = isfinite(raw_c) ? fminf(1.0F, fmaxf(0.0F, raw_c)) : 0.0F;
+        const int b       = dflash_solo_policy_bin(c);
+        const float rate  = fminf(1.0F, fmaxf(0.0F, (p.c_ok[b] + 4.0F * c) / (p.c_n[b] + 4.0F)));
+        survive *= static_cast<double>(rate);
+        expected[t] = expected[t - 1] + survive;
+    }
+
+    int chosen_a      = 0;
+    double best_score = -1.0;
+    for (int a = 0; a < p.num_arms; ++a) {
+        const int ak = p.arm_k[a];
+        if (a > 0 && ak > k_cap) { continue; }
+        const int eff_k  = ak < k_cap ? (ak > 1 ? ak : 1) : k_cap;
+        const int t_a    = (eff_k + 1) <= max_t ? (eff_k + 1) : max_t;
+        const float cost = p.arm_cost_ms[a] > 0.0F ? p.arm_cost_ms[a] : 1.0F;
+        const double sc  = expected[t_a] / static_cast<double>(cost);
+        if (sc > best_score) {
+            best_score = sc;
+            chosen_a   = a;
+        }
+    }
+    if (p.force_arm >= 0 && p.force_arm < p.num_arms &&
+        (p.force_arm == 0 || p.arm_k[p.force_arm] <= k_cap)) {
+        chosen_a = p.force_arm;
+    }
+    const int chosen_k =
+        p.arm_k[chosen_a] < k_cap ? (p.arm_k[chosen_a] > 1 ? p.arm_k[chosen_a] : 1) : k_cap;
+    *d_proposal_extents     = chosen_k;
+    *d_target_valid_columns = chosen_k + 1;
+    *d_chosen_t             = chosen_k + 1;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    for (int a = 0; a < p.num_arms; ++a) {
+        if (p.cond_handles[a] != 0ULL) {
+            cudaGraphSetConditional((cudaGraphConditionalHandle)p.cond_handles[a],
+                                    (a == chosen_a) ? 1U : 0U);
+        }
+    }
+#endif
+}
 
 } // namespace sinfer::ops

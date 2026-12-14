@@ -1086,12 +1086,12 @@ void Variant::gdn_norm_control_projection(const Tensor& residual, const Tensor&,
     if (!family::lora_bound(weights.a_b_projection, family::kGdnAPort) &&
         !family::lora_bound(weights.a_b_projection, family::kGdnBPort) &&
         !ops::lora_active() && residual_dump().dir.empty()) {
-        // BF16_CTRL uses the hand-tuned split-K Tensor Core MMA `gdn_gating_proj` dispatch;
-        // W8G32_F16S uses the fused W8 `gdn_control_gating` kernel (LUMENFOLD_GDN_CTRL_FUSED=1
-        // forces the fused kernel for BF16_CTRL).
+        // BF16_CTRL uses the fused `gdn_control_gating` kernel by default for decode/verify
+        // (`hidden.ne[1] <= 127`) to eliminate 30 tiny launches per layer; `LUMENFOLD_GDN_CTRL_FUSED=0`
+        // restores the unfused split-K `gdn_gating_proj` dispatch.
         static const bool force_fused_ctrl = [] {
             const char* raw = std::getenv("LUMENFOLD_GDN_CTRL_FUSED");
-            return raw != nullptr && std::atoi(raw) == 1;
+            return raw == nullptr || *raw == '\0' || std::atoi(raw) != 0;
         }();
         if (weights.a_b_projection.qtype == QType::W8G32_F16S ||
             (force_fused_ctrl && hidden.ne[1] <= 127)) {

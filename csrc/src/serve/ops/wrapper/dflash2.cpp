@@ -97,9 +97,10 @@ void dflash_select_top_k_fused(const Tensor& hidden, const Weight& head, const T
     require(columns > 0 && matrix(hidden, DType::BF16, head.k, columns), op,
             "hidden must be a contiguous BF16 [K, columns] matrix");
     require(head.qdata != nullptr && head.scales != nullptr &&
-                head.qtype == QType::W8G32_F16S && head.layout == QuantLayout::RowSplit &&
-                head.padded_shape[1] == head.k && head.k > 0 && (head.k % 512) == 0,
-            op, "head must be a W8G32_F16S RowSplit weight with K divisible by 512");
+                (head.qtype == QType::W8G32_F16S || head.qtype == QType::Q4G64_F16S) &&
+                head.layout == QuantLayout::RowSplit && head.padded_shape[1] == head.k &&
+                head.k > 0 && (head.k % 512) == 0,
+            op, "head must be a W8G32_F16S or Q4G64_F16S RowSplit weight with K divisible by 512");
     require(domain >= 1 && (row_ids != nullptr || domain <= head.n), op,
             "domain is out of range");
     if (row_ids != nullptr) {
@@ -112,10 +113,18 @@ void dflash_select_top_k_fused(const Tensor& hidden, const Weight& head, const T
             "values must be a contiguous F32 [K, columns] matrix");
     require(!overlaps(ids, values) && !overlaps(hidden, ids) && !overlaps(hidden, values), op,
             "outputs must not overlap");
-    require(aligned16(hidden.data) && aligned16(head.qdata), op,
+    require(aligned16(hidden.data) && aligned16(head.qdata) && aligned16(head.scales), op,
             "operands must be 16-byte aligned");
+    const void* q4_codes     = nullptr;
+    const void* q4_scales    = nullptr;
+    std::int32_t q4_rows     = 0;
+    std::int32_t q4_padded_k = 0;
+    if (head.qtype == QType::W8G32_F16S && row_ids != nullptr &&
+        detail::dflash_shortlist_q4_lookup(head, row_ids, domain, q4_codes, q4_scales, q4_rows,
+                                           q4_padded_k)) {
+    }
     detail::dflash_fused_head_top_k_launch(hidden, head, row_ids, domain, ids, values, scratch,
-                                           stream);
+                                           stream, q4_codes, q4_scales, q4_rows, q4_padded_k);
 }
 
 namespace detail {
@@ -240,6 +249,14 @@ struct ShortlistEntry {
     void* d_prompt_stage        = nullptr;
     void* scratch_dev           = nullptr;
     Tensor scratch_tensor;
+    const void* q4_base_codes   = nullptr;
+    const void* q4_base_scales  = nullptr;
+    std::int32_t q4_base_rows     = 0;
+    std::int32_t q4_base_padded_k = 0;
+    bool q4_base_owned          = false;
+    bool prefix_identity        = false;
+    std::int32_t k_head           = 0;
+    std::int32_t padded_k_head    = 0;
     std::vector<void*> retired_scratch;
     std::int32_t* h_stage[2]    = {nullptr, nullptr};
     cudaEvent_t stage_done[2]   = {nullptr, nullptr};
@@ -274,6 +291,14 @@ void free_shortlist_entry(ShortlistEntry& entry) noexcept {
     if (entry.d_ring_cursor != nullptr) { (void)cudaFree(entry.d_ring_cursor); }
     if (entry.d_prompt_stage != nullptr) { (void)cudaFree(entry.d_prompt_stage); }
     if (entry.scratch_dev != nullptr) { (void)cudaFree(entry.scratch_dev); }
+    if (entry.q4_base_owned) {
+        if (entry.q4_base_codes != nullptr) {
+            (void)cudaFree(const_cast<void*>(entry.q4_base_codes));
+        }
+        if (entry.q4_base_scales != nullptr) {
+            (void)cudaFree(const_cast<void*>(entry.q4_base_scales));
+        }
+    }
     for (void* old_scratch : entry.retired_scratch) {
         if (old_scratch != nullptr) { (void)cudaFree(old_scratch); }
     }
@@ -296,6 +321,106 @@ ShortlistRegistry& shortlist_registry() {
     return *r;
 }
 
+struct RegisteredQ4Head {
+    int device_id           = -1;
+    const void* output_key  = nullptr;
+    const void* base_key    = nullptr;
+    Weight q4_head{};
+};
+
+std::mutex& q4_head_reg_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::vector<RegisteredQ4Head>& q4_head_reg() {
+    static std::vector<RegisteredQ4Head>* v = new std::vector<RegisteredQ4Head>();
+    return *v;
+}
+
+bool lookup_registered_q4_head(int dev_id, const void* output_key, const void* base_key,
+                               Weight& out) noexcept {
+    const std::lock_guard<std::mutex> lock(q4_head_reg_mutex());
+    for (const auto& r : q4_head_reg()) {
+        if (r.device_id == dev_id && r.output_key == output_key && r.base_key == base_key) {
+            out = r.q4_head;
+            return true;
+        }
+    }
+    return false;
+}
+
+void attach_shortlist_q4(ShortlistEntry& entry, const Weight& output_head) {
+    if (entry.q4_base_codes != nullptr || entry.n_base < 128 || entry.row_ids_dev == nullptr ||
+        output_head.qtype != QType::W8G32_F16S) {
+        return;
+    }
+    const std::int32_t q4_rows = (entry.n_base / 128) * 128;
+    const std::int32_t pk      = output_head.padded_shape[1];
+    Weight reg_q4{};
+    if (entry.prefix_identity &&
+        lookup_registered_q4_head(entry.device_id, entry.output_head_key, entry.base_ids_key,
+                                  reg_q4) &&
+        reg_q4.qdata != nullptr && reg_q4.scales != nullptr &&
+        reg_q4.qtype == QType::Q4G64_F16S && reg_q4.layout == QuantLayout::RowSplit &&
+        reg_q4.k == output_head.k && reg_q4.padded_shape[1] == pk && q4_rows <= reg_q4.n &&
+        ((reinterpret_cast<std::uintptr_t>(reg_q4.qdata) |
+          reinterpret_cast<std::uintptr_t>(reg_q4.scales)) &
+         15U) == 0U) {
+        entry.q4_base_codes    = reg_q4.qdata;
+        entry.q4_base_scales   = reg_q4.scales;
+        entry.q4_base_rows     = q4_rows;
+        entry.q4_base_padded_k = pk;
+        entry.q4_base_owned    = false;
+        return;
+    }
+    const std::size_t code_bytes =
+        static_cast<std::size_t>(q4_rows) * static_cast<std::size_t>(pk >> 1);
+    const std::size_t scale_bytes =
+        static_cast<std::size_t>(q4_rows) * static_cast<std::size_t>(pk >> 6) * 2U;
+    void* d_codes  = nullptr;
+    void* d_scales = nullptr;
+    if (cudaMalloc(&d_codes, code_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (cudaMalloc(&d_scales, scale_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFree(d_codes);
+        return;
+    }
+    dflash_quantize_shortlist_q4_launch(output_head, static_cast<const std::int32_t*>(entry.row_ids_dev),
+                                        q4_rows, d_codes, d_scales, pk, nullptr);
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    entry.q4_base_codes    = d_codes;
+    entry.q4_base_scales   = d_scales;
+    entry.q4_base_rows     = q4_rows;
+    entry.q4_base_padded_k = pk;
+    entry.q4_base_owned    = true;
+}
+
+bool dflash_shortlist_q4_lookup(const Weight& head, const Tensor* row_ids, std::int32_t domain,
+                                const void*& out_codes, const void*& out_scales,
+                                std::int32_t& out_rows, std::int32_t& out_padded_k) noexcept {
+    if (head.qdata == nullptr || row_ids == nullptr || row_ids->data == nullptr) { return false; }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) { return false; }
+    auto& reg = shortlist_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (const auto& entry : reg.entries) {
+        if (entry && entry->device_id == dev_id && entry->output_head_key == head.qdata &&
+            entry->row_ids_dev == row_ids->data && entry->n_rows == domain &&
+            entry->q4_base_codes != nullptr && entry->q4_base_rows > 0) {
+            out_codes    = entry->q4_base_codes;
+            out_scales   = entry->q4_base_scales;
+            out_rows     = entry->q4_base_rows;
+            out_padded_k = entry->q4_base_padded_k;
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool dflash_fused_head_supported(const Weight& head, std::int32_t k,
@@ -305,14 +430,33 @@ bool dflash_fused_head_supported(const Weight& head, std::int32_t k,
         return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
     }();
     if (!enabled || head.qdata == nullptr || head.scales == nullptr ||
-        head.qtype != QType::W8G32_F16S || head.layout != QuantLayout::RowSplit ||
-        head.n <= 0 || head.k <= 0 || head.padded_shape[1] != head.k || (head.k % 512) != 0 ||
-        k < 1 || k > 32 || columns < 1) {
+        (head.qtype != QType::W8G32_F16S && head.qtype != QType::Q4G64_F16S) ||
+        head.layout != QuantLayout::RowSplit || head.n <= 0 || head.k <= 0 ||
+        head.padded_shape[1] != head.k || (head.k % 512) != 0 || k < 1 || k > 32 || columns < 1) {
         return false;
     }
     return ((reinterpret_cast<std::uintptr_t>(head.qdata) |
              reinterpret_cast<std::uintptr_t>(head.scales)) &
             15U) == 0U;
+}
+
+void dflash_shortlist_register_q4_head(const Weight& output_head, const Tensor* base_token_ids,
+                                       const Weight& q4_head) noexcept {
+    if (output_head.qdata == nullptr || q4_head.qdata == nullptr) { return; }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    const void* base_key = base_token_ids != nullptr ? base_token_ids->data : nullptr;
+    const std::lock_guard<std::mutex> lock(q4_head_reg_mutex());
+    for (auto& r : q4_head_reg()) {
+        if (r.device_id == dev_id && r.output_key == output_head.qdata && r.base_key == base_key) {
+            r.q4_head = q4_head;
+            return;
+        }
+    }
+    q4_head_reg().push_back(RegisteredQ4Head{dev_id, output_head.qdata, base_key, q4_head});
 }
 
 bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_token_ids,
@@ -368,6 +512,7 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
 
     if (entry != nullptr && entry->max_k >= norm_k && entry->max_columns >= cols_cap &&
         entry->scratch_dev != nullptr) {
+        attach_shortlist_q4(*entry, output_head);
         tls_prep = {cur_epoch, dev_id, output_head.qdata, base_key, entry->max_k,
                     entry->max_columns};
         return true;
@@ -379,6 +524,8 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
         built->output_head_key = output_head.qdata;
         built->base_ids_key   = base_key;
         built->token_domain   = token_domain;
+        built->k_head         = output_head.k;
+        built->padded_k_head  = output_head.padded_shape[1];
         if (base_token_ids != nullptr) {
             const std::int32_t raw_count = base_token_ids->ne[0];
             std::vector<std::int32_t> raw_ids(static_cast<std::size_t>(raw_count));
@@ -388,8 +535,13 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
             std::vector<std::uint8_t> seen(static_cast<std::size_t>(token_domain), 0U);
             std::vector<std::int32_t> unique_base;
             unique_base.reserve(static_cast<std::size_t>(raw_count));
-            for (const std::int32_t id : raw_ids) {
+            bool prefix_identity = true;
+            for (std::int32_t idx = 0; idx < raw_count; ++idx) {
+                const std::int32_t id = raw_ids[static_cast<std::size_t>(idx)];
                 if (id >= 0 && id < token_domain && seen[static_cast<std::size_t>(id)] == 0U) {
+                    if (static_cast<std::int32_t>(unique_base.size()) != idx) {
+                        prefix_identity = false;
+                    }
                     seen[static_cast<std::size_t>(id)] = 1U;
                     unique_base.push_back(id);
                 }
@@ -397,12 +549,14 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
             if (unique_base.empty()) { return false; }
             static const std::int32_t max_base_rows = [] {
                 const char* raw = std::getenv("LUMENFOLD_DFLASH_BASE_ROWS");
-                return (raw != nullptr && *raw != '\0') ? std::atoi(raw) : 0;
+                if (raw == nullptr || *raw == '\0') { return 32768; }
+                return std::atoi(raw);
             }();
             if (max_base_rows > 0 &&
                 unique_base.size() > static_cast<std::size_t>(max_base_rows)) {
                 unique_base.resize(static_cast<std::size_t>(max_base_rows));
             }
+            built->prefix_identity = prefix_identity;
             const std::int64_t n_base = static_cast<std::int64_t>(unique_base.size());
             const std::int64_t n_rows =
                 ((n_base + ShortlistCtxRing::kRows + 127) / 128) * 128;
@@ -442,6 +596,7 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
                     cudaEventCreateWithFlags(&built->stage_done[i], cudaEventDisableTiming));
             }
             built->ctx.reset(token_domain, unique_base.data(), n_base);
+            attach_shortlist_q4(*built, output_head);
         } else {
             built->n_rows = token_domain;
         }
@@ -657,6 +812,16 @@ void dflash_shortlist_release(const Weight& output_head) noexcept {
             }
         }
         g_shortlist_epoch.fetch_add(1, std::memory_order_release);
+    }
+    {
+        const std::lock_guard<std::mutex> lock(q4_head_reg_mutex());
+        auto& q4r = q4_head_reg();
+        q4r.erase(std::remove_if(q4r.begin(), q4r.end(),
+                                 [&](const RegisteredQ4Head& r) {
+                                     return r.device_id == dev_id &&
+                                            r.output_key == output_head.qdata;
+                                 }),
+                  q4r.end());
     }
     for (const auto& entry : doomed) {
         if (!entry) { continue; }
