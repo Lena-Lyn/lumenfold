@@ -290,8 +290,8 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const unsigned word = q4::word_of(codes, s);
-            const unsigned lo   = q4::scale_pair((slo >> (8 * s)) & 0xffU, ebias_cur);
-            const unsigned hi   = q4::scale_pair((shi >> (8 * s)) & 0xffU, ebias_cur);
+            const unsigned lo   = q4::scale_pair((slo >> (8 * s)) & 0xffU, ebias);
+            const unsigned hi   = q4::scale_pair((shi >> (8 * s)) & 0xffU, ebias);
             const unsigned a0   = q4::decode_pair(word, 0, lo);
             const unsigned a1   = q4::decode_pair(word, 1, hi);
             const unsigned a2   = q4::decode_pair(word, 2, lo);

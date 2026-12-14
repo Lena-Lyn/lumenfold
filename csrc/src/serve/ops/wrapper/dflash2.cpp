@@ -87,6 +87,12 @@ void dflash_select_top_k(const Tensor& logits, std::int32_t domain, Tensor& ids,
     detail::dflash_select_top_k_launch(logits, domain, ids, values, stream);
 }
 
+namespace detail {
+bool dflash_shortlist_q4_lookup(const Weight& head, const Tensor* row_ids, std::int32_t domain,
+                                const void*& out_codes, const void*& out_scales,
+                                std::int32_t& out_rows, std::int32_t& out_padded_k) noexcept;
+} // namespace detail
+
 void dflash_select_top_k_fused(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                                std::int32_t domain, Tensor& ids, Tensor& values,
                                const Tensor& scratch, cudaStream_t stream) {
@@ -399,6 +405,8 @@ void attach_shortlist_q4(ShortlistEntry& entry, const Weight& output_head) {
     entry.q4_base_owned    = true;
 }
 
+} // namespace
+
 bool dflash_shortlist_q4_lookup(const Weight& head, const Tensor* row_ids, std::int32_t domain,
                                 const void*& out_codes, const void*& out_scales,
                                 std::int32_t& out_rows, std::int32_t& out_padded_k) noexcept {
@@ -420,8 +428,6 @@ bool dflash_shortlist_q4_lookup(const Weight& head, const Tensor* row_ids, std::
     }
     return false;
 }
-
-} // namespace
 
 bool dflash_fused_head_supported(const Weight& head, std::int32_t k,
                                  std::int32_t columns) noexcept {
