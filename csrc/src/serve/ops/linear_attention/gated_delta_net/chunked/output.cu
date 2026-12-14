@@ -1,5 +1,6 @@
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/chunked/output.cuh"
+#include "ops/kernel/func_attribute.cuh"
 #include "core/device.h"
 #include "core/pdl.cuh"
 
@@ -14,8 +15,8 @@ template <bool MULTI_JOB>
 cudaError_t launch_fixed(const chunk_output_config& cfg, dim3 grid, head_map qk_map, int chunks) {
     constexpr int smem_bytes = kernel::kernel_dims::SMEM_BYTES;
 
-    cudaError_t err = cudaFuncSetAttribute(kernel::output_kernel<MULTI_JOB>,
-                                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    cudaError_t err = set_func_attribute_per_device(
+        kernel::output_kernel<MULTI_JOB>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     if (err != cudaSuccess) { return err; }
 
     const dim3 block(kernel::THREADS, 1, 1);

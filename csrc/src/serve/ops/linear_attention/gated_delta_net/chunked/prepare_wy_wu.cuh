@@ -16,7 +16,6 @@
 
 namespace sinfer::ops::detail::gated_delta_net::chunked::prepare_wy_wu {
 
-using sinfer::ops::mma_tf32;
 using sinfer::ops::Cache;
 using sinfer::ops::cp_async;
 using sinfer::ops::cp_commit;
@@ -123,21 +122,25 @@ __device__ __forceinline__ void mma16_raw_x_swiz(float D[8], int lane,
                                                  int M_col_off) {
     const int lane_g = lane >> 2;
     const int lane_t = lane & 3;
+    const int c0     = lane_t << 1;
+    const int c8     = c0 + 8;
+    const unsigned a0 =
+        pack_bf16x2_bits(A_buf[lane_g * SCR_STRIDE + c0], A_buf[lane_g * SCR_STRIDE + c0 + 1]);
+    const unsigned a1 = pack_bf16x2_bits(A_buf[(lane_g + 8) * SCR_STRIDE + c0],
+                                         A_buf[(lane_g + 8) * SCR_STRIDE + c0 + 1]);
+    const unsigned a2 =
+        pack_bf16x2_bits(A_buf[lane_g * SCR_STRIDE + c8], A_buf[lane_g * SCR_STRIDE + c8 + 1]);
+    const unsigned a3 = pack_bf16x2_bits(A_buf[(lane_g + 8) * SCR_STRIDE + c8],
+                                         A_buf[(lane_g + 8) * SCR_STRIDE + c8 + 1]);
 #pragma unroll
-    for (int kt = 0; kt < 2; ++kt) {
-        const int k_off = kt * MMA_K;
-        const float a0  = A_buf[lane_g * SCR_STRIDE + (k_off + lane_t)];
-        const float a1  = A_buf[(lane_g + 8) * SCR_STRIDE + (k_off + lane_t)];
-        const float a2  = A_buf[lane_g * SCR_STRIDE + (k_off + lane_t + 4)];
-        const float a3  = A_buf[(lane_g + 8) * SCR_STRIDE + (k_off + lane_t + 4)];
-#pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            const int n_off = nt * MMA_N;
-            const float b0  = M_view.at(M_row_off + k_off + lane_t, M_col_off + n_off + lane_g);
-            const float b1  = M_view.at(M_row_off + k_off + lane_t + 4, M_col_off + n_off + lane_g);
-            mma_tf32(D[nt * 4 + 0], D[nt * 4 + 1], D[nt * 4 + 2], D[nt * 4 + 3], a0, a1, a2, a3, b0,
-                     b1);
-        }
+    for (int nt = 0; nt < 2; ++nt) {
+        const int col     = M_col_off + nt * MMA_N + lane_g;
+        const unsigned b0 = pack_bf16x2_bits(M_view.at(M_row_off + c0, col),
+                                             M_view.at(M_row_off + c0 + 1, col));
+        const unsigned b1 = pack_bf16x2_bits(M_view.at(M_row_off + c8, col),
+                                             M_view.at(M_row_off + c8 + 1, col));
+        mma_bf16(D[nt * 4 + 0], D[nt * 4 + 1], D[nt * 4 + 2], D[nt * 4 + 3], a0, a1, a2, a3, b0,
+                 b1);
     }
 }
 
@@ -147,21 +150,29 @@ __device__ __forceinline__ void mma16_swiz_x_raw(float D[8], int lane, SmemTile<
                                                  const float* __restrict__ B_buf) {
     const int lane_g = lane >> 2;
     const int lane_t = lane & 3;
+    const int c0     = lane_t << 1;
+    const int c8     = c0 + 8;
+    const unsigned a0 =
+        pack_bf16x2_bits(M_view.at(M_row_off + lane_g, M_col_off + c0),
+                         M_view.at(M_row_off + lane_g, M_col_off + c0 + 1));
+    const unsigned a1 =
+        pack_bf16x2_bits(M_view.at(M_row_off + lane_g + 8, M_col_off + c0),
+                         M_view.at(M_row_off + lane_g + 8, M_col_off + c0 + 1));
+    const unsigned a2 =
+        pack_bf16x2_bits(M_view.at(M_row_off + lane_g, M_col_off + c8),
+                         M_view.at(M_row_off + lane_g, M_col_off + c8 + 1));
+    const unsigned a3 =
+        pack_bf16x2_bits(M_view.at(M_row_off + lane_g + 8, M_col_off + c8),
+                         M_view.at(M_row_off + lane_g + 8, M_col_off + c8 + 1));
 #pragma unroll
-    for (int kt = 0; kt < 2; ++kt) {
-        const int k_off = kt * MMA_K;
-        const float a0  = M_view.at(M_row_off + lane_g, M_col_off + k_off + lane_t);
-        const float a1  = M_view.at(M_row_off + lane_g + 8, M_col_off + k_off + lane_t);
-        const float a2  = M_view.at(M_row_off + lane_g, M_col_off + k_off + lane_t + 4);
-        const float a3  = M_view.at(M_row_off + lane_g + 8, M_col_off + k_off + lane_t + 4);
-#pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            const int n_off = nt * MMA_N;
-            const float b0  = B_buf[(k_off + lane_t) * SCR_STRIDE + (n_off + lane_g)];
-            const float b1  = B_buf[(k_off + lane_t + 4) * SCR_STRIDE + (n_off + lane_g)];
-            mma_tf32(D[nt * 4 + 0], D[nt * 4 + 1], D[nt * 4 + 2], D[nt * 4 + 3], a0, a1, a2, a3, b0,
-                     b1);
-        }
+    for (int nt = 0; nt < 2; ++nt) {
+        const int n_off   = nt * MMA_N;
+        const unsigned b0 = pack_bf16x2_bits(B_buf[c0 * SCR_STRIDE + (n_off + lane_g)],
+                                             B_buf[(c0 + 1) * SCR_STRIDE + (n_off + lane_g)]);
+        const unsigned b1 = pack_bf16x2_bits(B_buf[c8 * SCR_STRIDE + (n_off + lane_g)],
+                                             B_buf[(c8 + 1) * SCR_STRIDE + (n_off + lane_g)]);
+        mma_bf16(D[nt * 4 + 0], D[nt * 4 + 1], D[nt * 4 + 2], D[nt * 4 + 3], a0, a1, a2, a3, b0,
+                 b1);
     }
 }
 
@@ -290,24 +301,25 @@ compute_store_wu_panel(SmemTile<BT> T_view, SmemTile<WU_PANEL_COLS> panel,
     const int col_pair       = lane_t << 1;
 
     float D[WU_N_TILES][4] = {};
+    static_assert(N_K_TILES % 2 == 0, "BF16 m16n8k16 pairing requires even N_K_TILES");
 #pragma unroll
-    for (int k_tile = 0; k_tile < N_K_TILES; ++k_tile) {
-        const int k_off  = k_tile * MMA_K;
-        const int col_t0 = k_off + lane_t;
-        const int col_t1 = col_t0 + 4;
-        const float a0   = T_view.at(row_g0, col_t0);
-        const float a1   = T_view.at(row_g1, col_t0);
-        const float a2   = T_view.at(row_g0, col_t1);
-        const float a3   = T_view.at(row_g1, col_t1);
+    for (int k_tile = 0; k_tile < N_K_TILES; k_tile += 2) {
+        const int k_off     = k_tile * MMA_K;
+        const int col_t0    = k_off + (lane_t << 1);
+        const int col_t8    = col_t0 + 8;
+        const unsigned a0   = pack_bf16x2_bits(T_view.at(row_g0, col_t0), T_view.at(row_g0, col_t0 + 1));
+        const unsigned a1   = pack_bf16x2_bits(T_view.at(row_g1, col_t0), T_view.at(row_g1, col_t0 + 1));
+        const unsigned a2   = pack_bf16x2_bits(T_view.at(row_g0, col_t8), T_view.at(row_g0, col_t8 + 1));
+        const unsigned a3   = pack_bf16x2_bits(T_view.at(row_g1, col_t8), T_view.at(row_g1, col_t8 + 1));
 
-        const int row_t0 = k_off + lane_t;
-        const int row_t1 = row_t0 + 4;
+        const int row_t0 = col_t0;
+        const int row_t8 = col_t8;
 #pragma unroll
         for (int n = 0; n < WU_N_TILES; ++n) {
-            const int col  = warp_panel_col + n * MMA_N + lane_g;
-            const float b0 = panel.at(row_t0, col);
-            const float b1 = panel.at(row_t1, col);
-            mma_tf32(D[n][0], D[n][1], D[n][2], D[n][3], a0, a1, a2, a3, b0, b1);
+            const int col     = warp_panel_col + n * MMA_N + lane_g;
+            const unsigned b0 = pack_bf16x2_bits(panel.at(row_t0, col), panel.at(row_t0 + 1, col));
+            const unsigned b1 = pack_bf16x2_bits(panel.at(row_t8, col), panel.at(row_t8 + 1, col));
+            mma_bf16(D[n][0], D[n][1], D[n][2], D[n][3], a0, a1, a2, a3, b0, b1);
         }
     }
 
@@ -719,7 +731,7 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16
         load_scaled_wu_panel<WU_PANEL_COLS, BLOCK_THREADS>(WU_view, k_in + k_wu_base, k_stride_t,
                                                            bg_smem, panel_col, tid);
         __syncthreads();
-        compute_store_wu_panel<true, WU_PANEL_COLS, BLOCK_WARPS>(
+        compute_store_wu_panel<false, WU_PANEL_COLS, BLOCK_WARPS>(
             T_view, WU_view, output_smem, W + out_base, out_row_stride, panel_col, warp, lane);
     }
     __threadfence();

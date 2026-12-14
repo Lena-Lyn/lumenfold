@@ -13,9 +13,10 @@
 
 namespace sinfer::ops::detail::gated_delta_net::chunked::state_passing {
 
-using sinfer::ops::mma_tf32_bits;
 using sinfer::ops::ldmatrix_x2;
-using sinfer::ops::ldmatrix_x2_t;
+using sinfer::ops::ldmatrix_x4;
+using sinfer::ops::ldmatrix_x4_t;
+using sinfer::ops::mma_bf16;
 using sinfer::ops::smem_addr;
 using sinfer::ops::exp2_approx;
 
@@ -123,28 +124,16 @@ __device__ __forceinline__ void issue_load_w_bf16(Bf16WView view,
     }
 }
 
-// K is staged in native BF16 because it is already representable exactly as
-// a TF32 operand. Within each group of eight token rows, physical rows are
-// ordered {0,4,1,5,2,6,3,7}. ldmatrix.x2.trans then packs token columns
-// {t,t+4} into the two halves of each register, matching the TF32 A fragment.
+// W and K are staged in native BF16 logical column/row order {0..7} so
+// ldmatrix.x4 and ldmatrix.x4.trans feed BF16 m16n8k16 MMA directly.
 struct Bf16KView {
     __nv_bfloat16* __restrict__ base;
 
-    __device__ __forceinline__ int physical_row(int logical_row) const {
-        const int row8 = logical_row & 7;
-        return (logical_row & ~7) + ((row8 & 3) << 1) + (row8 >> 2);
+    __device__ __forceinline__ int swizzled_col(int row, int col) const {
+        return (col & ~63) + ((((col & 63) >> 3) ^ (row & 7)) << 3) + (col & 7);
     }
 
-    __device__ __forceinline__ int swizzled_col(int physical_row_, int col) const {
-        return (col & ~63) + ((((col & 63) >> 3) ^ (physical_row_ & 7)) << 3) + (col & 7);
-    }
-
-    __device__ __forceinline__ __nv_bfloat16* logical_ptr(int row, int col) const {
-        const int row_phys = physical_row(row);
-        return &base[row_phys * kStateDim + swizzled_col(row_phys, col)];
-    }
-
-    __device__ __forceinline__ __nv_bfloat16* physical_ptr(int row, int col) const {
+    __device__ __forceinline__ __nv_bfloat16* ptr(int row, int col) const {
         return &base[row * kStateDim + swizzled_col(row, col)];
     }
 };
@@ -160,15 +149,9 @@ __device__ __forceinline__ void issue_load_k_bf16(Bf16KView view,
     for (int copy = tid; copy < COPIES; copy += THREADS) {
         const int row = copy / COPIES_PER_ROW;
         const int col = (copy - row * COPIES_PER_ROW) * ELEMS_PER_COPY;
-        cp_async<16>(view.logical_ptr(row, col),
+        cp_async<16>(view.ptr(row, col),
                      gmem_base_row0 + static_cast<int64_t>(row) * gmem_row_stride + col);
     }
-}
-
-__device__ __forceinline__ void unpack_bf16x2_to_fp32_bits(unsigned packed, unsigned& low,
-                                                           unsigned& high) {
-    low  = packed << 16;
-    high = packed & 0xffff0000U;
 }
 
 // The narrow geometry targets two 128-register CTAs per SM. The wide geometry
@@ -330,11 +313,10 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         if (tid < BT) { g_smem[tid] = g_cumsum[g_thread_base + g_cs_offset]; }
 
         {
-            SnapView snap        = snap_views[s_idx];
-            const int k_phys_in8 = ((lane_g & 3) << 1) | (lane_g >> 2);
+            SnapView snap = snap_views[s_idx];
 #pragma unroll
             for (int m = 0; m < M_TILES_H_PW; ++m) {
-                const int k_p0    = m * MMA_M + k_phys_in8;
+                const int k_p0    = m * MMA_M + lane_g;
                 const int k_p1    = k_p0 + 8;
                 const int d0      = warp_d_local + 2 * lane_t;
                 const int d1      = d0 + 1;
@@ -377,13 +359,8 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
                     const int d_local  = v / K_VEC_PER_D;
                     const int kvec     = v - d_local * K_VEC_PER_D;
                     const int k_off    = kvec * 8;
-                    const uint4 phys   = snap.vec8_at(d_local, k_off);
-                    uint4 logical;
-                    logical.x          = __byte_perm(phys.x, phys.y, 0x5410u);
-                    logical.y          = __byte_perm(phys.z, phys.w, 0x5410u);
-                    logical.z          = __byte_perm(phys.x, phys.y, 0x7632u);
-                    logical.w          = __byte_perm(phys.z, phys.w, 0x7632u);
-                    const int d_global = d_off + d_local;
+                    const uint4 logical = snap.vec8_at(d_local, k_off);
+                    const int d_global  = d_off + d_local;
                     __nv_bfloat16* out =
                         &h_chunk[hc_base + (int64_t)d_global * kStateDim + k_row_off + k_off];
                     if (h_chunk_aligned16) {
@@ -397,43 +374,32 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
                 }
             }
 
-            // Both W and SnapView store BF16 in {0,4,1,5,2,6,3,7} order;
-            // ldmatrix.x2 on SnapView loads two consecutive k-tiles at once
-            // (matrix 0 = kt, matrix 1 = kt + 1), halving ldmatrix issue count.
+            // Both W and SnapView store BF16 in natural logical order; ldmatrix loads
+            // m16n8k16 fragments directly for mma_bf16 with FP32 accumulation.
             static_assert(K_TILES_PER_SNAP_ITER % 2 == 0,
-                          "paired ldmatrix_x2 requires an even K_TILES_PER_SNAP_ITER");
+                          "paired ldmatrix requires an even K_TILES_PER_SNAP_ITER");
             const int lane_in_8   = lane & 7;
             const int matrix_half = (lane >> 3) & 1;
+            const int a_col_half  = (lane >> 4) << 3;
 #pragma unroll
             for (int kt_pair = 0; kt_pair < K_TILES_PER_SNAP_ITER; kt_pair += 2) {
                 const int b_row       = warp_d_local + lane_in_8;
                 const int b_col       = kt_pair * MMA_K + matrix_half * MMA_K;
                 const unsigned b_addr = smem_addr(&snap.at(b_row, b_col));
-                unsigned b_packed0, b_packed1;
-                ldmatrix_x2(b_packed0, b_packed1, b_addr);
+                unsigned b0, b1;
+                ldmatrix_x2(b0, b1, b_addr);
+                const int W_k_base = k_row_off + kt_pair * MMA_K;
 
 #pragma unroll
-                for (int kt_sub = 0; kt_sub < 2; ++kt_sub) {
-                    const int kt        = kt_pair + kt_sub;
-                    const int W_k_local = k_row_off + kt * MMA_K;
-                    unsigned ub0, ub1;
-                    unpack_bf16x2_to_fp32_bits(kt_sub == 0 ? b_packed0 : b_packed1, ub0, ub1);
-
-#pragma unroll
-                    for (int m_mm1 = 0; m_mm1 < M_TILES_MM1_PW; ++m_mm1) {
-                        const int row_base    = s_idx * BT_PER_WARP + m_mm1 * MMA_M;
-                        const int a_row       = row_base + matrix_half * 8 + lane_in_8;
-                        const unsigned a_addr = smem_addr(W_view.ptr(a_row, W_k_local));
-                        unsigned packed0, packed1;
-                        ldmatrix_x2(packed0, packed1, a_addr);
-                        unsigned ua0, ua1, ua2, ua3;
-                        unpack_bf16x2_to_fp32_bits(packed0, ua0, ua2);
-                        unpack_bf16x2_to_fp32_bits(packed1, ua1, ua3);
-
-                        mma_tf32_bits(vnew_frag[m_mm1][0], vnew_frag[m_mm1][1],
-                                      vnew_frag[m_mm1][2], vnew_frag[m_mm1][3], ua0, ua1, ua2, ua3,
-                                      ub0, ub1);
-                    }
+                for (int m_mm1 = 0; m_mm1 < M_TILES_MM1_PW; ++m_mm1) {
+                    const int row_base    = s_idx * BT_PER_WARP + m_mm1 * MMA_M;
+                    const int a_row       = row_base + matrix_half * 8 + lane_in_8;
+                    const unsigned a_addr = smem_addr(W_view.ptr(a_row, W_k_base + a_col_half));
+                    unsigned a0, a1, a2, a3;
+                    ldmatrix_x4(a0, a1, a2, a3, a_addr);
+                    mma_bf16(vnew_frag[m_mm1][0], vnew_frag[m_mm1][1],
+                             vnew_frag[m_mm1][2], vnew_frag[m_mm1][3],
+                             a0, a1, a2, a3, b0, b1);
                 }
             }
         }
@@ -501,30 +467,28 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         cp_wait<0>();
         __syncthreads();
 
-        // === Phase E: matmul2 over the full chunk of k ===
+        // === Phase E: matmul2 over the full chunk of k (m16n8k16 BF16 Tensor Core) ===
+        static_assert(K_TILES_MM2 % 2 == 0);
 #pragma unroll
-        for (int kt = 0; kt < K_TILES_MM2; ++kt) {
+        for (int kt = 0; kt < K_TILES_MM2; kt += 2) {
             const int k_off_local = kt * MMA_K;
-
-            const int row_t0 = k_off_local + lane_t;
-            const int row_t1 = row_t0 + 4;
-            const int col_g  = warp_d_local + lane_g;
-            const float b0   = vd_view.at(row_t0, col_g);
-            const float b1   = vd_view.at(row_t1, col_g);
+            const int row_t0      = k_off_local + (lane_t << 1);
+            const int row_t8      = row_t0 + 8;
+            const int col_g       = warp_d_local + lane_g;
+            const unsigned b0     = pack_bf16x2_bits(vd_view.at(row_t0, col_g),
+                                                     vd_view.at(row_t0 + 1, col_g));
+            const unsigned b1     = pack_bf16x2_bits(vd_view.at(row_t8, col_g),
+                                                     vd_view.at(row_t8 + 1, col_g));
+            const int k_row       = k_off_local + (lane & 7) + ((lane >> 4) << 3);
+            const int k_col_half  = ((lane >> 3) & 1) << 3;
 
 #pragma unroll
             for (int m = 0; m < M_TILES_H_PW; ++m) {
                 const int col_a_base = s_idx * S_PER_WARP + m * MMA_M;
-                const int a_row      = k_off_local + (lane & 7);
-                const int a_col      = col_a_base + ((lane >> 3) & 1) * 8;
-                unsigned packed0, packed1;
-                ldmatrix_x2_t(packed0, packed1, smem_addr(k_view.physical_ptr(a_row, a_col)));
-                unsigned ua0, ua1, ua2, ua3;
-                unpack_bf16x2_to_fp32_bits(packed0, ua0, ua2);
-                unpack_bf16x2_to_fp32_bits(packed1, ua1, ua3);
-
-                mma_tf32_bits(h_frag[m][0], h_frag[m][1], h_frag[m][2], h_frag[m][3], ua0, ua1, ua2,
-                              ua3, __float_as_uint(b0), __float_as_uint(b1));
+                unsigned a0, a1, a2, a3;
+                ldmatrix_x4_t(a0, a1, a2, a3, smem_addr(k_view.ptr(k_row, col_a_base + k_col_half)));
+                mma_bf16(h_frag[m][0], h_frag[m][1], h_frag[m][2], h_frag[m][3], a0, a1, a2, a3,
+                         b0, b1);
             }
         }
 

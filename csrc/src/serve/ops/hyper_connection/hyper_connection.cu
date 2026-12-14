@@ -73,7 +73,8 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
 // fixes the stream count at compile time (0: up to kMaxStreams at run time), which keeps the
 // inject rows in flight within two blocks' worth of registers per SM.
 template <bool kInject, int kStreams = 0, bool kSingleChunk = false, bool kTriggerDownstream = true,
-          bool kCombine = false, int kBlockThreads = kThreads, bool kWriteNorm = true>
+          bool kCombine = false, int kBlockThreads = kThreads, bool kWriteNorm = true,
+          bool kWriteNormI8 = false>
 __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
     stream_norm_kernel(const __nv_bfloat16* residual, const float* __restrict__ gamma,
                        const __nv_bfloat16* __restrict__ inject_weight, int hidden, int streams,
@@ -82,7 +83,9 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
                        const __nv_bfloat16* __restrict__ combine_block_output = nullptr,
                        const float* __restrict__ combine_extra = nullptr,
                        const float* __restrict__ combine_inject = nullptr,
-                       __nv_bfloat16* residual_out = nullptr) {
+                       __nv_bfloat16* residual_out = nullptr,
+                       std::int8_t* __restrict__ norm_i8 = nullptr,
+                       __half* __restrict__ norm_scales = nullptr) {
     __shared__ float scratch[kBlockThreads / 32];
     constexpr int kRows = kStreams > 0 ? kStreams : kMaxStreams;
     __shared__ float warp_shares[kRows][kBlockThreads / 32];
@@ -200,6 +203,8 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
 
     float dots[kRows] = {};
     if constexpr (kSingleChunk) {
+        float v_i8[kWriteNormI8 ? kNormVec : 1] = {};
+        float group_max                         = 0.0F;
         if (tid < chunks) {
             const int d = tid * kNormVec;
             const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&single_packed);
@@ -216,6 +221,11 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
                 if constexpr (kWriteNorm) {
                     out_pairs[i]  = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
                 }
+                if constexpr (kWriteNormI8) {
+                    v_i8[2 * i]     = v[2 * i];
+                    v_i8[2 * i + 1] = v[2 * i + 1];
+                    group_max = fmaxf(group_max, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+                }
             }
             if constexpr (kWriteNorm) { *reinterpret_cast<uint4*>(normalized + base + d) = out; }
             if constexpr (kInject) {
@@ -230,6 +240,28 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
                             dots[r]        = fmaf(w.y, v[2 * i + 1], dots[r]);
                         }
                     }
+                }
+            }
+        }
+        if constexpr (kWriteNormI8) {
+            group_max = fmaxf(group_max, __shfl_xor_sync(0xffffffffU, group_max, 1));
+            group_max = fmaxf(group_max, __shfl_xor_sync(0xffffffffU, group_max, 2));
+            if (tid < chunks) {
+                const int d       = tid * kNormVec;
+                const float inv_q = group_max > 0.0F ? 127.0F / group_max : 0.0F;
+                std::int8_t q[kNormVec];
+#pragma unroll
+                for (int j = 0; j < kNormVec; ++j) {
+                    q[j] = static_cast<std::int8_t>(
+                        __float2int_rn(fminf(fmaxf(v_i8[j] * inv_q, -127.0F), 127.0F)));
+                }
+                uint2 qvec{};
+                __builtin_memcpy(&qvec, q, sizeof(qvec));
+                *reinterpret_cast<uint2*>(norm_i8 + base + d) = qvec;
+                if ((tid & 3) == 0) {
+                    const std::int64_t grp = (static_cast<std::int64_t>(stream) * hidden + d) >> 5;
+                    norm_scales[static_cast<std::int64_t>(token) * (width >> 5) + grp] =
+                        __float2half(group_max > 0.0F ? group_max * (1.0F / 127.0F) : 1.0F);
                 }
             }
         }
@@ -258,6 +290,8 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
                     }
                 }
             }
+            float v_i8[kWriteNormI8 ? kNormChunks : 1][kWriteNormI8 ? kNormVec : 1] = {};
+            float group_max[kWriteNormI8 ? kNormChunks : 1]                        = {};
 #pragma unroll
             for (int c = 0; c < kNormChunks; ++c) {
                 const int chunk = first + c * kBlockThreads + tid;
@@ -276,6 +310,12 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
                     if constexpr (kWriteNorm) {
                         out_pairs[i]  = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
                     }
+                    if constexpr (kWriteNormI8) {
+                        v_i8[c][2 * i]     = v[2 * i];
+                        v_i8[c][2 * i + 1] = v[2 * i + 1];
+                        group_max[c] =
+                            fmaxf(group_max[c], fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+                    }
                 }
                 if constexpr (kWriteNorm) {
                     *reinterpret_cast<uint4*>(normalized + base + chunk * kNormVec) = out;
@@ -291,6 +331,34 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
                                 dots[r]        = fmaf(w.x, v[2 * i], dots[r]);
                                 dots[r]        = fmaf(w.y, v[2 * i + 1], dots[r]);
                             }
+                        }
+                    }
+                }
+            }
+            if constexpr (kWriteNormI8) {
+#pragma unroll
+                for (int c = 0; c < kNormChunks; ++c) {
+                    float gmax = group_max[c];
+                    gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffU, gmax, 1));
+                    gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffU, gmax, 2));
+                    const int chunk = first + c * kBlockThreads + tid;
+                    if (chunk < chunks) {
+                        const int d       = chunk * kNormVec;
+                        const float inv_q = gmax > 0.0F ? 127.0F / gmax : 0.0F;
+                        std::int8_t q[kNormVec];
+#pragma unroll
+                        for (int j = 0; j < kNormVec; ++j) {
+                            q[j] = static_cast<std::int8_t>(
+                                __float2int_rn(fminf(fmaxf(v_i8[c][j] * inv_q, -127.0F), 127.0F)));
+                        }
+                        uint2 qvec{};
+                        __builtin_memcpy(&qvec, q, sizeof(qvec));
+                        *reinterpret_cast<uint2*>(norm_i8 + base + d) = qvec;
+                        if ((tid & 3) == 0) {
+                            const std::int64_t grp =
+                                (static_cast<std::int64_t>(stream) * hidden + d) >> 5;
+                            norm_scales[static_cast<std::int64_t>(token) * (width >> 5) + grp] =
+                                __float2half(gmax > 0.0F ? gmax * (1.0F / 127.0F) : 1.0F);
                         }
                     }
                 }
@@ -994,6 +1062,170 @@ w8_down_silu_mma_prefill_kernel(
         const float dot = __bfloat162float(__float2bfloat16_rn(sh.u.ep[tl][row_loc]));
         low[static_cast<std::int64_t>(t0 + tl) * low_rank + row0 + row_loc] =
             __float2bfloat16_rn(silu(dot * silu_scale));
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+// High-throughput W8A8 IMMA (`m16n8k32 s8*s8->s32`) prefill down-projection + silu(bf16(dot) / streams)
+// for `tokens > 256`, reading W8G32_F16S weights directly (zero BF16 weight expansion, zero cuBLASLt
+// fallback) and per-32-group INT8 activations from `stream_norm_kernel<..., kWriteNormI8=true>`.
+template <int BM, int BN, int WARPS_M, int WARPS_N>
+__global__ __launch_bounds__(WARPS_M * WARPS_N * 32, 2) void
+w8a8_imma_down_silu_kernel(const std::int8_t* __restrict__ codes,
+                           const std::uint8_t* __restrict__ w_scales,
+                           const std::int8_t* __restrict__ x_codes,
+                           const __half* __restrict__ x_scales, int rows, int width,
+                           int padded_width, int tokens, float silu_scale,
+                           __nv_bfloat16* __restrict__ low) {
+    static_assert(BM == 16 || BM == 32);
+    static_assert(BN == 32 || BN == 64);
+    static_assert(BM / WARPS_M == 16);
+    constexpr int BK       = 64;
+    constexpr int BK_PAD   = 80;
+    constexpr int kThreads = WARPS_M * WARPS_N * 32;
+    constexpr int kWarpN   = BN / WARPS_N;
+    constexpr int kNi      = kWarpN / 8;
+    static_assert(kNi == 1 || kNi == 2);
+
+    union SharedStorage {
+        struct {
+            std::int8_t Ws[2][BM * BK_PAD];
+            std::int8_t Xs[2][BN * BK_PAD];
+            __half Sws[2][BM * 2];
+            __half Sxs[2][BN * 2];
+        } st;
+        float ep[BN][BM + 1];
+    };
+    __shared__ __align__(16) SharedStorage sh;
+
+    const int m0   = static_cast<int>(blockIdx.x) * BM;
+    const int n0   = static_cast<int>(blockIdx.y) * BN;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm   = (warp % WARPS_M) * 16;
+    const int wn   = (warp / WARPS_M) * kWarpN;
+    const int kg_w = padded_width >> 5;
+    const int kg_x = width >> 5;
+    const auto* w_scale_plane = reinterpret_cast<const __half*>(w_scales);
+
+    const auto stage_weights = [&](int kt, int slot) {
+        const int kbase = kt * BK;
+        for (int i = tid; i < BM * 4; i += kThreads) {
+            const int local  = i >> 2;
+            const int col    = (i & 3) << 4;
+            const bool valid = (m0 + local) < rows;
+            cp_async_zfill<16, Cache::cg>(
+                &sh.st.Ws[slot][local * BK_PAD + col],
+                codes + (valid ? static_cast<std::int64_t>(m0 + local) * padded_width + kbase + col
+                               : 0),
+                valid ? 16 : 0);
+        }
+        for (int i = tid; i < BM * 2; i += kThreads) {
+            const int local = i >> 1;
+            const int grp   = i & 1;
+            sh.st.Sws[slot][i] =
+                (m0 + local < rows)
+                    ? __ldg(w_scale_plane + static_cast<std::int64_t>(m0 + local) * kg_w + kt * 2 +
+                            grp)
+                    : __float2half(0.0F);
+        }
+    };
+    const auto stage_acts = [&](int kt, int slot) {
+        const int kbase = kt * BK;
+        for (int i = tid; i < BN * 4; i += kThreads) {
+            const int tok    = i >> 2;
+            const int col    = (i & 3) << 4;
+            const bool valid = (n0 + tok) < tokens;
+            cp_async_zfill<16, Cache::cg>(
+                &sh.st.Xs[slot][tok * BK_PAD + col],
+                x_codes + (valid ? static_cast<std::int64_t>(n0 + tok) * width + kbase + col : 0),
+                valid ? 16 : 0);
+        }
+        for (int i = tid; i < BN * 2; i += kThreads) {
+            const int tok = i >> 1;
+            const int grp = i & 1;
+            sh.st.Sxs[slot][i] =
+                (n0 + tok < tokens)
+                    ? __ldg(x_scales + static_cast<std::int64_t>(n0 + tok) * kg_x + kt * 2 + grp)
+                    : __float2half(0.0F);
+        }
+    };
+
+    float acc[kNi][4] = {};
+    const int nkt     = width / BK;
+    stage_weights(0, 0);
+    pdl::wait_for_dependencies();
+    stage_acts(0, 0);
+    cp_commit();
+
+    const int gid = lane >> 2;
+    const int lid = lane & 3;
+    for (int kt = 0; kt < nkt; ++kt) {
+        const int slot = kt & 1;
+        cp_wait<0>();
+        __syncthreads();
+        if (kt + 1 < nkt) {
+            stage_weights(kt + 1, slot ^ 1);
+            stage_acts(kt + 1, slot ^ 1);
+            cp_commit();
+        }
+#pragma unroll
+        for (int group = 0; group < 2; ++group) {
+            const int kb = group * 32;
+            unsigned a[4];
+            {
+                const int local = wm + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int cofs  = kb + (lane >> 4) * 16;
+                ldmatrix_x4(a[0], a[1], a[2], a[3],
+                            smem_addr(&sh.st.Ws[slot][local * BK_PAD + cofs]));
+            }
+            const float ws0 = __half2float(sh.st.Sws[slot][(wm + gid) * 2 + group]);
+            const float ws8 = __half2float(sh.st.Sws[slot][(wm + gid + 8) * 2 + group]);
+#pragma unroll
+            for (int ni = 0; ni < kNi; ++ni) {
+                const int token0 = wn + ni * 8;
+                unsigned b[2];
+                {
+                    const int tok  = token0 + (lane & 7);
+                    const int cofs = kb + ((lane >> 3) & 1) * 16;
+                    ldmatrix_x2(b[0], b[1], smem_addr(&sh.st.Xs[slot][tok * BK_PAD + cofs]));
+                }
+                int d[4] = {};
+                mma_s8(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1]);
+                const float as0 = __half2float(sh.st.Sxs[slot][(token0 + lid * 2) * 2 + group]);
+                const float as1 = __half2float(sh.st.Sxs[slot][(token0 + lid * 2 + 1) * 2 + group]);
+                acc[ni][0] += static_cast<float>(d[0]) * (ws0 * as0);
+                acc[ni][1] += static_cast<float>(d[1]) * (ws0 * as1);
+                acc[ni][2] += static_cast<float>(d[2]) * (ws8 * as0);
+                acc[ni][3] += static_cast<float>(d[3]) * (ws8 * as1);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int ni = 0; ni < kNi; ++ni) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int row_loc   = wm + gid + (q >= 2 ? 8 : 0);
+            const int tl        = wn + ni * 8 + lid * 2 + (q & 1);
+            sh.ep[tl][row_loc]  = acc[ni][q];
+        }
+    }
+    __syncthreads();
+    const int active       = tokens - n0 < BN ? tokens - n0 : BN;
+    const int row_loc      = tid & (BM - 1);
+    const int t_step       = tid / BM;
+    constexpr int kTStride = kThreads / BM;
+    if (m0 + row_loc < rows) {
+        for (int tl = t_step; tl < active; tl += kTStride) {
+            const float dot = __bfloat162float(__float2bfloat16_rn(sh.ep[tl][row_loc]));
+            low[static_cast<std::int64_t>(n0 + tl) * rows + m0 + row_loc] =
+                __float2bfloat16_rn(silu(dot * silu_scale));
+        }
     }
     __threadfence();
     __syncthreads();
@@ -4077,7 +4309,7 @@ void launch_hyper_connection_mix_impl(
     static const std::int32_t down_mma_max = [] {
         const char* raw = std::getenv("LUMENFOLD_HC_DOWN_MMA_MAX");
         if (raw != nullptr && *raw != '\0') { return std::atoi(raw); }
-        return 256;
+        return std::numeric_limits<std::int32_t>::max();
     }();
     const bool decode_mix_eligible =
         streams == 4 && tokens > 0 && tokens <= kW8DirectTokens && is_w8(weights.down) &&
@@ -4121,23 +4353,37 @@ void launch_hyper_connection_mix_impl(
         }
     }
 
-    const bool norm_aligned =
-        streams == 4 && (hidden % 32) == 0 &&
+    const bool norm_ptr_aligned =
+        (hidden % 32) == 0 &&
         ((reinterpret_cast<std::uintptr_t>(residual.data) & 15u) == 0) &&
         ((reinterpret_cast<std::uintptr_t>(weights.norm.data) & 15u) == 0);
+    const bool norm_aligned = streams == 4 && norm_ptr_aligned;
+    static const bool w8a8_imma_allowed = [] {
+        const char* raw = std::getenv("LUMENFOLD_HC_DOWN_W8A8");
+        return raw == nullptr || *raw == '\0' || std::atoi(raw) != 0;
+    }();
+    const bool use_down_w8a8_imma =
+        w8a8_imma_allowed && tokens > 256 && tokens <= down_mma_max && down_splitk_shape &&
+        (width % 64) == 0 && (weights.down.padded_shape[1] % 64) == 0 && norm_ptr_aligned;
     const bool use_down_mma =
-        tokens > kW8DirectTokens && tokens <= down_mma_max && down_splitk_shape && norm_aligned;
+        !use_down_w8a8_imma && tokens > kW8DirectTokens && tokens <= down_mma_max &&
+        down_splitk_shape && norm_aligned;
     const bool splitk_fuse_norm = down_k_splits > 0 && norm_aligned;
     const bool fuse_norm_down =
-        norm_aligned &&
+        !use_down_w8a8_imma && norm_aligned &&
         (splitk_fuse_norm ||
          (use_down_mma && !(prefill_splitk_eligible && down_k_splits > 0)));
     const bool pdl_downstream =
-        decode_mix_eligible || (prefill_splitk_eligible && down_k_splits > 0) || use_down_mma;
+        decode_mix_eligible || (prefill_splitk_eligible && down_k_splits > 0) || use_down_mma ||
+        use_down_w8a8_imma;
 
-    auto scope        = workspace.scope();
+    auto scope = workspace.scope();
     Tensor normalized =
-        fuse_norm_down ? Tensor{} : workspace.alloc(DType::BF16, {width, tokens});
+        (fuse_norm_down || use_down_w8a8_imma) ? Tensor{} : workspace.alloc(DType::BF16, {width, tokens});
+    Tensor norm_i8 =
+        use_down_w8a8_imma ? workspace.alloc(DType::I8, {width, tokens}) : Tensor{};
+    Tensor norm_scales =
+        use_down_w8a8_imma ? workspace.alloc(DType::FP16, {width / 32, tokens}) : Tensor{};
     Tensor low        = workspace.alloc(DType::BF16, {low_rank, tokens});
     Tensor inv        = workspace.alloc(DType::FP32, {streams, tokens});
     Tensor shares{};
@@ -4151,42 +4397,50 @@ void launch_hyper_connection_mix_impl(
         const auto run = [&]<bool kSingle, int kNormThreads, bool kDoCombine>() {
             const auto* inject_rows =
                 kInject ? static_cast<const __nv_bfloat16*>(weights.inject.qdata) : nullptr;
-            auto* norm_out  = fuse_norm_down ? nullptr : static_cast<__nv_bfloat16*>(normalized.data);
-            auto* inv_out   = static_cast<float*>(inv.data);
+            auto* norm_out = (fuse_norm_down || use_down_w8a8_imma)
+                                 ? nullptr
+                                 : static_cast<__nv_bfloat16*>(normalized.data);
+            auto* i8_out   = use_down_w8a8_imma ? static_cast<std::int8_t*>(norm_i8.data) : nullptr;
+            auto* i8_sc    = use_down_w8a8_imma ? static_cast<__half*>(norm_scales.data) : nullptr;
+            auto* inv_out  = static_cast<float*>(inv.data);
             auto* share_out = kInject ? static_cast<float*>(shares.data) : nullptr;
             const pdl::LaunchConfig norm_launch{dim3(norm_blocks), dim3(kNormThreads), 0, stream};
-            const auto launch_norm = [&]<bool kWriteNorm, bool kTrigger>() {
-                if (try_launch_stream_norm_split<kInject, kStreams, kTrigger, kDoCombine,
-                                                 kWriteNorm>(
-                        residual_data, gamma, inject_rows, hidden, streams, tokens, eps, norm_out,
-                        inv_out, share_out, combine_block_output, combine_extra, combine_inject,
-                        residual_out, stream)) {
-                    return;
+            const auto launch_norm = [&]<bool kWriteNorm, bool kWriteNormI8, bool kTrigger>() {
+                if constexpr (!kWriteNormI8) {
+                    if (try_launch_stream_norm_split<kInject, kStreams, kTrigger, kDoCombine,
+                                                     kWriteNorm>(
+                            residual_data, gamma, inject_rows, hidden, streams, tokens, eps,
+                            norm_out, inv_out, share_out, combine_block_output, combine_extra,
+                            combine_inject, residual_out, stream)) {
+                        return;
+                    }
                 }
                 if constexpr (kTrigger) {
                     CUDA_CHECK(pdl::launch_dependent(
                         norm_launch,
                         stream_norm_kernel<kInject, kStreams, kSingle, true, kDoCombine,
-                                           kNormThreads, kWriteNorm>,
+                                           kNormThreads, kWriteNorm, kWriteNormI8>,
                         residual_data, gamma, inject_rows, hidden, streams, eps, norm_out, inv_out,
                         share_out, combine_block_output, combine_extra, combine_inject,
-                        residual_out));
+                        residual_out, i8_out, i8_sc));
                 } else {
                     stream_norm_kernel<kInject, kStreams, kSingle, false, kDoCombine,
-                                       kNormThreads, kWriteNorm>
+                                       kNormThreads, kWriteNorm, kWriteNormI8>
                         <<<norm_blocks, kNormThreads, 0, stream>>>(
                             residual_data, gamma, inject_rows, hidden, streams, eps, norm_out,
                             inv_out, share_out, combine_block_output, combine_extra, combine_inject,
-                            residual_out);
+                            residual_out, i8_out, i8_sc);
                     CUDA_CHECK(cudaGetLastError());
                 }
             };
-            if (fuse_norm_down) {
-                if (pdl_downstream) { launch_norm.template operator()<false, true>(); }
-                else { launch_norm.template operator()<false, false>(); }
+            if (use_down_w8a8_imma) {
+                launch_norm.template operator()<false, true, true>();
+            } else if (fuse_norm_down) {
+                if (pdl_downstream) { launch_norm.template operator()<false, false, true>(); }
+                else { launch_norm.template operator()<false, false, false>(); }
             } else {
-                if (pdl_downstream) { launch_norm.template operator()<true, true>(); }
-                else { launch_norm.template operator()<true, false>(); }
+                if (pdl_downstream) { launch_norm.template operator()<true, false, true>(); }
+                else { launch_norm.template operator()<true, false, false>(); }
             }
         };
         const auto dispatch_combine = [&]<bool kSingle, int kNormThreads>() {
@@ -4275,6 +4529,28 @@ void launch_hyper_connection_mix_impl(
             static_cast<const float*>(dots.data), slices, low_count, low_scale,
             static_cast<__nv_bfloat16*>(low.data));
         CUDA_CHECK(cudaGetLastError());
+    } else if (use_down_w8a8_imma) {
+        const auto launch_down_imma = [&]<int BM, int BN, int WM, int WN>() {
+            const dim3 grid(static_cast<unsigned>((low_rank + BM - 1) / BM),
+                            static_cast<unsigned>((tokens + BN - 1) / BN));
+            constexpr int kBlock = WM * WN * 32;
+            CUDA_CHECK(pdl::launch_dependent(
+                {grid, dim3(kBlock), 0, stream},
+                w8a8_imma_down_silu_kernel<BM, BN, WM, WN>,
+                static_cast<const std::int8_t*>(weights.down.qdata),
+                static_cast<const std::uint8_t*>(weights.down.scales),
+                static_cast<const std::int8_t*>(norm_i8.data),
+                static_cast<const __half*>(norm_scales.data), low_rank, width,
+                weights.down.padded_shape[1], tokens, low_scale,
+                static_cast<__nv_bfloat16*>(low.data)));
+        };
+        if ((low_rank % 32) != 0 || low_rank <= 64) {
+            launch_down_imma.template operator()<16, 32, 1, 4>();
+        } else if (tokens > 1024) {
+            launch_down_imma.template operator()<32, 64, 2, 4>();
+        } else {
+            launch_down_imma.template operator()<32, 32, 2, 2>();
+        }
     } else if (use_down_mma) {
         const auto launch_down_mma = [&]<int kDownM, int kDownN, bool kFuse>() {
             const dim3 grid(static_cast<unsigned>(low_rank / kDownM),
