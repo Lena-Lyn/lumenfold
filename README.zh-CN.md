@@ -1,136 +1,91 @@
 # Lumenfold
 
-*把一台消费级 RTX 5090 PC 变成受控的弹性推理操作系统：零保底 CUDA VMM 无上限并发（`--max-num-seqs auto`）+ 视觉常开 + 原生 1M 纯显存池（`YaRN=OFF`）、单路极速、高并发高扩展，显存/内存/NVMe 与批内 QoS 全部听命于外部编排器。*
+*专为 NVIDIA RTX 5090（`sm_120a`）打造的弹性 CUDA 推理引擎：单一进程同时支持视觉常开、原生 `1M` 纯显存上下文（`YaRN=OFF`）、零保底动态并发（`--max-num-seqs auto`）、无损采样 DFlash2 投机解码，以及物理隔离的 HTTP 控制面。*
 
 [English](README.md) | 简体中文
 
 ---
 
-## 为什么做 Lumenfold？
+## 核心设计理念
 
-本地跑大模型最常见的浪费，不是卡不够强，而是**资源根本没用起来**：
+1. **Blackwell 原生算子与满血推理保真**：针对 `sm_120a`（CUDA 13.0+）原生实现 `NVFP4` 权重、`NVFP4` KV 缓存（在线 FWHT-256 正交离群值打散）及 FP8 QSA 稀疏索引。严格保留思考模式（Thinking ON）与标准默认采样，支持 OpenAI / Anthropic / Responses 接口的 `reasoning_effort`（含 `xhigh`），并与随机草稿 DFlash2 投机验证无缝协同。
+2. **单一零保底弹性资源池（不切模式、不写死并发）**：通过按需映射的 CUDA VMM（`--elastic-kv --max-num-seqs auto`），告别静态槽位切片和“单路长文 / 多路短文”来回重启的割裂架构。单卡单进程即可保持视觉常开（`--vision --offload-vision`）与原生 `1,048,576`（1M）纯显存 KV 容量，并在 1 路深推理至 `32+` 路并发之间平滑伸缩。
+3. **机制内聚，策略外置（Mechanisms Inside, Policy Outside）**：引擎内部不做任何隐式驱逐或黑盒自动决策；具名会话驻留显存绝不被暗中清理，严格按 `(priority DESC, arrival_seq ASC)` 排队准入。所有物理遥测、`VRAM <-> DDR5 <-> NVMe` 分级 `park`/`thaw`/`DELETE` 与批内 VIP QoS 隔离（`/v1/control/qos`）均通过独立控制端口（`--control-port 5095`）交给外部编排器或运维。
 
-- 很多本地推理用法要么把 32 GB 显存静态切成固定并发槽位（开多路并发，每路上下文就被拦腰斩断），要么为并发槽位提前锁死几百 MiB 到数 GiB 的空闲显存，或者被迫在“单路长文模式”和“多路短文模式”之间反复重启切换，96 GB DDR5 内存和 4 TB NVMe 全年吃灰。
-- 实际干活（尤其是多 Agent 后台协作或团队共享一台本地工作站）时，负载从来不是均匀的：人类突然发来一条紧急问答且绝不能被后台大 Batch 拖成龟速、8 个写代码的 Agent 共享同一份代码库前缀、10 个后台批处理任务慢慢跑、偶尔插进来两个要读 50K–100K 源码甚至 1M 上下文的重型分析任务——有的任务在等工具回调，有的干完就该立刻销毁腾显存，有的长对话该先压到内存或 NVMe 等会儿再唤醒。
+![Lumenfold 架构总览](docs/assets/distributed-worker-pool.zh-CN.svg)
 
-**Lumenfold 的核心理念只有两条：**
-
-1. **单一零保底弹性资源池（不写死并发、不切模式、闲置不锁显存）**：绝不静态切分每路上下文，也无需在“单路 1M”和“多路并发”之间重启切换。借助 `floor_slots = 0` 的槽位级与行级 CUDA VMM（覆盖 `LinearAttentionStatePool` 线性循环/卷积态与同槽打包的 `NgramPleStatePool`、`qsa_tail_pool_`、`gdn_replay_pool_`、`round_prefix_pool_`、`workspace_prefix_pool_`、草稿提交缓冲池及检查点存储）配合 `batch >= 2` 懒加载运行时 CUDA Graph，**唯一统一配置 `--vision --offload-vision --max-num-seqs auto` 即可同时保留原生 `1,048,576`（1M）纯显存 NVFP4 KV 上限（总池 `1,343,488` tokens，`YaRN=OFF`）**，免重启从 1 路 1M 平滑伸缩至 `64+` 路并发（`C=32` 达到总吞吐峰值 **`9,884.4 tok/s`**）；`--max-num-seqs 1`、`32` 与 `auto`（`128` 虚槽）之间空闲剩余显存差值仅 **`8.0 MiB`**，空闲时 `mapped_slot_vram_bytes = 0.0 MiB`。
-2. **严格遵守《苦涩的教训》——引擎只做物理机制，不做自以为是的黑盒编排**：Lumenfold **不在内部写任何自作聪明的“自动调度/隐式驱逐启发式”**。带 `session_id` 的具名会话驻留 VRAM 后，引擎**绝不暗中驱逐**；显存或槽位紧张时严格按 `(priority DESC, arrival_seq ASC)` 排队、`thaw` 直接返回 `409 Conflict`。所有控制面原语（`park`/`thaw`/`DELETE`、`POST /v1/control/prefix-cache/clear`、确定性批内 VIP QoS 隔离 `/v1/control/qos`）均通过独立物理隔离端口（`--control-port 5095`）暴露，**策略权 100% 交给人类运维或云端 SOTA 编排器**。
-
-![Lumenfold 架构理念：把单张 5090 变成受控的弹性推理操作系统](docs/assets/distributed-worker-pool.zh-CN.svg)
-
-- **深入阅读：** [架构与设计哲学（中文）](docs/architecture.zh-CN.md) · [Architecture & Design Philosophy (EN)](docs/architecture.md) · [控制面 API 完整手册（中文）](docs/control-plane.zh-CN.md) · [Control Plane API Reference (EN)](docs/control-plane.md)
+- **深入文档：** [架构与设计哲学（中文）](docs/architecture.zh-CN.md) · [Architecture Overview (EN)](docs/architecture.md) · [控制面 API 手册（中文）](docs/control-plane.zh-CN.md) · [Control Plane API (EN)](docs/control-plane.md)
 
 ---
 
-## 它到底有多快？RTX 5090 单卡实测全景（Commit `b652922`）
+## RTX 5090 单卡性能概览（统一单进程）
 
-以下全部为同一提交（`b652922`）下**唯一统一进程（`--max-num-seqs auto --vision --offload-vision`）**在**单张 NVIDIA GeForce RTX 5090**（WSL2 Ubuntu 24.04，CUDA `13.0+`，Ryzen 9 9950X，96 GB DDR5，Samsung 9100 PRO 4 TB NVMe）上运行 **`RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2`** 的实机原始数据（每项均为 3 轮独立运行中位数，默认开启 `LUMENFOLD_QWEN4_DENSE_W4=1`，无缓存项均注入唯一 nonce 确保 `cached_tokens = 0`）：
+以下数据均采集自单张 **NVIDIA GeForce RTX 5090**（`sm_120a`，WSL2 Ubuntu 24.04，CUDA 13.0+），同一进程开启 `--vision --offload-vision --max-num-seqs auto --max-model-len auto --kv-cache-dtype nvfp4 --spec dflash --draft-tokens 7 --spec-adaptive`，运行 `Qwen4-35B-A3B-UNCENSORED-NVFP4` + `DFlash2`。
 
-![Lumenfold RTX 5090 单卡实测性能全景](docs/assets/concurrency-scaling.zh-CN.svg)
+### 1. 单路解码（Thinking ON + 标准默认采样 vs. 非思考参考）
 
-### 1. 单路解码与视觉端到端验证（统一 `--max-num-seqs auto + 视觉常开`，`YaRN=OFF`）
+| 工作负载 | 推理策略 | 首字延迟 TTFT | 解码速度 TG |
+|---|---|---:|---:|
+| 中文日常对话（`top_k=20`） | Thinking ON + 默认采样 | 25.5 ms | **341.6 tok/s** |
+| 中文日常对话（`top_k=0` OpenAI 默认） | Thinking ON + 默认采样 | 30.4 ms | **336.0 tok/s** |
+| 英文对话（默认） | Thinking ON + 默认采样 | 27.1 ms | **383.4 tok/s** |
+| 复杂 Py/C++ 编程（默认） | Thinking ON + 默认采样 | 35.4 ms | **413.2 tok/s** |
+| 对话参考基线（`--also-readme-ref`） | Thinking OFF（`T=0.6`） | 26.6 ms | **415.7 tok/s** |
+| 结构化 JSON/代码参考（`--also-readme-ref`） | Thinking OFF（`T=0.0`） | 28.6 ms | **1,047.9 tok/s** |
 
-| 测试场景 | 实测速度 | 关键指标 | 说明 |
-|---|---:|---:|---|
-| **纯无投机基线 `raw-k0`（默认 `DENSE_W4=1`）** | **`314.2 tok/s`** | `3.18 ms/tok` | 默认配置，仅主干稠密层 W4FP4 |
-| **散文生成 `prose`（DFlash2 动态窗口）** | **`385.3 tok/s`** | `TTFT 24.8 ms`（`rep=0.000`） | `SoloDraftPolicy` 自动收窄验证窗 |
-| **多轮对话 `conv`（DFlash2 动态窗口）** | **`439.8 tok/s`** | `TTFT 25.9 ms`（`rep=0.017`） | 多轮对话动态投机验证 |
-| **代码与结构化 `struct`（DFlash2）** | **`961.3 tok/s`** | `TTFT 27.3 ms`（`rep=0.000`） | 连续全接收自动锁死零同步融合 Graph |
-| **严格 `T=0.0` 无界 JSON Schema `grammar`** | **`299.0 tok/s`** | **`schema=3/3`（`rep=0.000`）** | 精确 `hc-fused` 归一化，shortlist 与 full-head 逐 token 一致 |
-| **多模态视觉端到端 `vision`** | **实测 `PASS`（`3/3`）** | **`TTFT 358.6 ms`**，图像描述 `379.0 tok/s` | 视觉塔常开（`--vision --offload-vision`）真实端到端推理通过 |
+### 2. 原生纯显存长上下文（`cached_tokens = 0`，`YaRN=OFF`，VMM 预热后）
 
-### 2. 免重启弹性高并发扩展（同一 `--max-num-seqs auto` 进程，`struct` 负载，`cache=0`）
+| 上下文深度 | 冷预填充 Prefill 吞吐 | 深上下文解码（DeepTG） |
+|---|---:|---:|
+| `16K` | **23.7K–24.5K tok/s** | **385–568 tok/s** |
+| `64K` | **23.9K tok/s** | **418–555 tok/s** |
+| `131K` | **23.4K tok/s** | **464–534 tok/s** |
+| `500K` | **18.8K–19.0K tok/s** | **363–389 tok/s** |
 
-空闲剩余显存实测对比（free VRAM）：`--max-num-seqs 1`（剩余 `8,501 MiB`）vs `32`（剩余 `8,499 MiB`）vs `auto`（剩余 `8,493 MiB`），最大差值仅 **`8.0 MiB`**（空闲时槽位物理显存映射 `mapped_slot_vram_bytes = 0.0 MiB`）。
+> **VMM 物理说明：** 在启用 `--elastic-kv` 刚启动后的**首次**冷预填充会触发一次 CUDA VMM 物理页懒分配，后续请求即达到上述稳定的预热页表预填充吞吐。
 
-| 并发路数 | 稳态重叠解码（Steady） | 端到端输出（E2E，含预填充） | 实测特点 |
-|---|---:|---:|---|
-| **`C = 1`** | **`1,013.4 tok/s`** | **`1,006.7 tok/s`** | 纯 GPU 无约束 DFlash2 CUDA Graph + 弹性 VMM（零保底弹性 VMM） |
-| **`C = 4`** | **`2,315.7 tok/s`** | **`2,280.5 tok/s`** | 纯 GPU 无约束 DFlash2 CUDA Graph + 弹性 VMM（零保底弹性 VMM） |
-| **`C = 8`** | **`4,209.4 tok/s`** | **`4,148.1 tok/s`** | 纯 GPU 无约束 DFlash2 CUDA Graph + 弹性 VMM（零保底弹性 VMM） |
-| **`C = 16`** | **`7,045.5 tok/s`** | **`6,883.7 tok/s`** | 纯 GPU 无约束 DFlash2 CUDA Graph + 弹性 VMM（零保底弹性 VMM） |
-| **`C = 32`** | **`9,884.4 tok/s`** | **`9,407.1 tok/s`** | 同一进程实测总吞吐峰值（零保底弹性 VMM） |
-| **`C = 64`** | **`3,285.9 tok/s`** | **`3,242.2 tok/s`** | 同一进程免重启平滑扩批（零保底弹性 VMM） |
+### 3. 弹性高并发与批内 VIP QoS（Thinking ON + 默认采样）
 
-### 3. 原生纯显存长上下文（同一统一进程，`cache=0`，`YaRN=OFF`，零 CPU 卸载）
+| 场景 | 实测吞吐 / 加速比 | 说明 |
+|---|---|---|
+| `C = 1` | **346.1** E2E / **352.5** Steady tok/s | 单路实时交互 |
+| `C = 8` | **982.2** E2E / **1,166.6** Steady tok/s | 多 Agent 并发协作 |
+| `C = 32` | **2,311.2** E2E / **3,147.8** Steady tok/s | `auto` 弹性池 `32/32` 路并发 |
+| VIP QoS（`/v1/control/qos`） | VIP 解码 **3.1×** 加速（`63.5 → 197.1 tok/s`） | TTFT 快 **2.48×**（`138.8 → 56.0 ms`），后台零饿死 |
 
-| 上下文深度 | 冷预填充速度 | 深上下文解码（DeepTG） | 实测说明与剩余显存 |
-|---|---:|---:|---|
-| **`16K`** | **`28,299 tok/s`** | **`323.8 tok/s`** | `YaRN=OFF`，纯显存驻留（余 `5,458 MiB`） |
-| **`131K`** | **`26,340 tok/s`** | **`335.8 tok/s`** | `YaRN=OFF`，纯显存驻留（余 `5,430 MiB`） |
-| **`500K`** | **`21,714 tok/s`** | **`268.2 tok/s`** | `YaRN=OFF`，纯显存驻留（余 `4,058 MiB`） |
-| **`1M (1,048,576)`** | **`15,730 tok/s`** | **`279.9 tok/s`** | 同一 `--max-num-seqs auto + 视觉常开` 进程（`YaRN=OFF`），跑完余 **`1,274 MiB`**（高于 `512 MiB` 保护阈值） |
+一键复现 KLD 数值保真、Thinking ON 全维速度（含 `--also-readme-ref`）与智力评测矩阵：
 
-### 4. 共享前缀缓存与跨层恢复（`host=16 GiB, disk=16 GiB`）
-- **2-Hit 热前缀复用（`bench/benchmark.py --suite prefix`）**：冷 TTFT **`577.1 ms`** → 热复用 TTFT **`25.7 ms`**（**`22.49×` TTFT 加速**）。
-- **生产压测共享前缀实况（`bench/dogfood_suite.py`）**：8 路编码 Agent 共享 4K 代码库前缀平均 **`86.6%` 命中**（第 1–7 路直接复用 `4,096 / 4,137` tokens）；107K C++ 精读第 2/3 轮直接复用 **`107,058` / `107,634` tokens**（TTFT 降至 `56.1 / 65.3 ms`）。
-
----
-
-## 别只看跑分：真实生产自用 + 全链路 VIP QoS 隔离 + 200 轮混沌浸泡
-
-在同一提交（`b652922`）与同一台 5090 进程上，两套开源压测套件完整验证了高并发多租户生产行为：
-
-![真实生产压测实录：24 租户混跑 + 显式控制面全周期](docs/assets/multi-tenant-dogfood.zh-CN.svg)
-
-### 实战 A：单用户真实干活 + 24 租户混跑（[`bench/dogfood_suite.py`](bench/dogfood_suite.py)，86.2 秒，5/5 场景通过，24 租户全 17/17 项检查全过，峰值 75.4°C）
-1. **10.29 秒生成 LSM-Tree 存储引擎产物（1A）**：让本地 `Qwen4-35B-A3B-NVFP4` 一次性写出完整的 Python LSM-Tree 存储引擎（含 MemTable、WAL 崩溃恢复、SSTable 合并压缩、范围查询和 500+ 轮差分模糊测试）。实测 **TTFT `1296.0 ms`**，解码 **`681.13 tok/s`**，产出 **585 行（20.2 KB / 5,398 tokens）** 代码；本地 `python3` 直接真机执行通过（**`exit=0`，`syntax_ok=True`，耗时 `1.06 秒`**）。
-2. **生吞 107K 真实 C++ 代码库做精准问答（1B）**：把 Lumenfold 自己真实的 **5 个核心 C++ 源码文件（`106,931` tokens）** 整包塞进单个会话提问：
-   - 第 1 轮冷读 107K 源码：**TTFT `4.132 秒`（`25,881 tok/s`）**，解码 **`568.4 tok/s`**；
-   - 第 2 轮（复用 `107,058` cached tokens）：**TTFT 降至 `56.1 ms`**，解码 **`465.4 tok/s`**；第 3 轮（复用 `107,634` tokens）**TTFT `65.3 ms`**，**3/3 跨文件技术问答全部精确命中**。
-3. **5 组真实业务 JSON Schema 结构化抽取（1C）**：事故复盘报告、SQL 查询 AST、GPU 压测矩阵、发票台账核算与 K8s 灰度发布计划，**`2.04 秒` 全部跑完，`5/5` 通过（`491.1–673.0 tok/s`）**，账目算术零误差。
-4. **24 个异构租户同台竞争 + 显式控制面闭环**：4 VIP 人类工程师（`priority=100`）+ 8 共享 4K 前缀编程 Agent（`priority=10`，**`86.6%` 缓存命中**）+ 10 后台批处理（`priority=-10`）+ 2 路 48K 重分析（`priority=50`）：
-   - 在线 `POST /priority` 改优仅 **`2.66 ms`**；在线取消精确返回 **`499`**；运行中无 `preempt:true` 严格拒绝返回 **`409`**；`16/16` 路 `park→DDR5` 全 200，`preempt:true` 停流落盘 NVMe（`91.5 MiB`）耗时 **`63.6 ms`**；2 路 48K 重分析借池合并预填充 **`16.7K tok/s`**，跑完 `DELETE` 瞬时归还 **`96,384` KV tokens**；`8,352`-token 会话（`133.1 MiB`）从 NVMe 唤醒全链路 **`96.15 ms`**（`NVMe→DDR5 56.57 ms` + `DDR5→VRAM 8.33 ms` + `TTFT 31.25 ms`），对比冷重算 `329.04 ms`（**TTFT 快 `10.53×`，从 NVMe 净快 `3.42×`，从 DDR5 净快 `8.31×`**）（独立 3 轮 `park_thaw` 清缓存中位数，8,420 tokens：NVMe→VRAM 热 TTFT `20.1 ms` vs 冷重算 `315.6 ms` = **`15.55×` TTFT**，计入冷搬运 `93.8 ms` = **`3.38×` 全链路**；DDR5 层 **`14.85×` TTFT / `9.36×` 全链路**）。
-
-### 实战 B：全链路批内 VIP QoS 隔离 + 200 轮严格混沌浸泡（[`bench/soak_suite.py`](bench/soak_suite.py)）
-- **全生命周期批内 VIP QoS 隔离（`POST /v1/control/qos`，`isolate_vip_batch: true`）**：覆盖 **decoding、prefilling、KV 等待与排队** 全周期，自动拆分纯 VIP 轮次与纯后台轮次，强制 `>= 64` token 后台预填充切片与到达重检（配合 `defer_background_prefill` 彻底避免后台预填充拖累 VIP 步长），多 VIP 按 `(priority DESC, arrival_seq ASC)` 排序；控制面独占 `--control-port 5095`（200 并发压满推理端口下 **P99 `8.7 ms`**、`100.0%` 200 OK）。
-  - 在后台满载压测下，VIP 解码从 **`60.8 tok/s`**（关闭）提升至 **`124.9 tok/s`**（单开 `isolate_vip_batch`，`2.05×`）、**`158.5 tok/s`**（`stride+cap`，`2.61×`）、**`360.6 tok/s`**（`isolate+defer+cap` 全保护，**`5.93×`**）且后台零饿死（`zero_starvation=True`）；在后台 Prefill 洪流中 VIP Prefill TTFT 从 **`120.5 ms`** 受保护降至 **`79.8 ms`**。
-- **200 轮零放水混沌浸泡（`8.41 秒`）**：基线采样前与清理后显式调用 `POST /v1/control/prefix-cache/clear`，高频交替混跑 `park(host/disk)`、`preempt=true`、`thaw`、`DELETE`、在线取消/提权及具名会话压力测试；严格验证 **`kv_delta_tokens == 0`**（零正泄漏、零负漂移）、**`0` 次具名会话隐式驱逐**、**`0` 记账违约**、**`0` 残留会话、`0` NVMe 孤儿文件与 `0` `.tmp` 半成品文件**。
-- **CTest 实测真实报告（`b652922`）**：**`223` 通过 / `36` 跳过 / `9` 失败**（总计 `268` 项；跳过原因：36 项缺少可选硬件或外部模型权重的跳过项（多卡、SM90、LoRA、Inkling/Qwen3.5/Gemma 等）；非引擎源码失败（`engine_code_failures=0`）：8 项依赖未随仓附带外部解析/前端语料夹的测试、1 项 WSL2 WDDM 下 `cudaMallocAsync` 填满 0 KiB 后无粘滞 CUDA 报错的特性差异（`sinfer_sampled_logprob_oom_test`））。 核心实测通过项含 `sinfer_control_plane_test`, `sinfer_file_kv_store_test`, `sinfer_host_kv_tier_test`, `sinfer_bounded_expert_cache_test`, `sinfer_gdn_input_proj_conv_record_test`, `sinfer_derived_plane_lifetime_test`, `sinfer_gqa_attention_test`, `sinfer_sigmoid_mul_test` 等 9 项核心测试。
-
----
-
-## 实事求是：已知短板、物理限制与不适合的场景
-
-我们**不夸大、不美化、不隐瞒任何边界**：
-
-1. **硬件与模型高度绑定**：仅面向 **RTX 5090（`sm_120a`）+ CUDA 13.0+ + Linux / WSL2 + Qwen4（`qwen4exp`）**。老架构 GPU（`sm_80`/`sm_89`）、CUDA 12.x（`ptxas` 12.8 在 `sm_120a` 上静态共享内存上限为 48 KB）和原生 Windows 构建均不支持。
-2. **Windows `gaming` 模式占用桌面显存会导致无法跑满纯显存 1M**：在 Windows 11 + WSL2 共用工作站上，专用 `ai` 模式下跑完原生 1M 纯显存也仅余 `1,274 MiB` 显存余量；若将 GPU 切回 Windows `gaming` 模式，桌面与 DWM 会吃掉 1–2+ GiB 显存，**可用 KV 上限随剩余显存等比例下降，无法跑满纯显存 1M（需要纯显存 1M 必须处于 `ai` 模式）**。
-3. **SSD / DDR5 是会话级冷 `park`/`thaw`，且带有 `~50 MB`+ GDN 状态物理下限（非推理内核直读 SSD）**：计算内核只能直接读取 GPU 显存中的 KV 与状态；DDR5 与 NVMe 用于暂停会话的冷迁移（`park`）与预热回填（`thaw`）。Qwen4-35B-A3B 含 30 层 GDN 线性循环层，每个会话无论长短都带有一份 **`~50 MB` BF16 GDN 状态 + 序列化对齐与块打包固定体积下限**（NVMe 实测：`1,191` tokens 占 **`91.5 MiB`**，`8,352` tokens 占 **`133.1 MiB`**）。由于 5090 冷预填充峰值达 **`~28.3K tok/s`**（`2K` 纯计算约 `~72 ms`），**`<2K` 短会话请直接 `DELETE` 冷重算，`≥8K–100K+` 长会话做 `park`/`thaw` 才有明显净收益**。
-4. **加速混沌浸泡 ≠ 72 小时真实挂机**：`bench/soak_suite.py` 在高密度 200 轮压测下证明了状态机、VMM 弹性池与 NVMe 目录零泄漏、零孤儿文件，但它仍不能替代连续多日（如 72 小时）不规律多 Agent 混跑的自然时间稳定性检验。
-5. **WSL2 延迟税与宿主机内存规划**：当前全部数据均测自 WSL2（WDDM 虚拟化给同步与小图提交带来少量额外开销）。96 GB 内存的共享桌面 PC 建议将 `--prefix-cache-host-gb` 设为 **`8–16 GB`**，为 Windows 宿主机留足余量。
+```bash
+python3 bench/qa_full_matrix.py --mode all --also-readme-ref
+```
 
 ---
 
 ## 控制面 API 速览
 
-所有 `/v1/control/*` 接口**绕过生成并发闸门**，并支持通过 `--control-port 5095`（`127.0.0.1:5095` 独立 16 线程池）与推理端口物理隔离；在 Station 代理层强制开启 **`loopbackOnly`**（局域网非本机访问 `/v1/control/*` 直接返回 `403 Forbidden`）。完整 Schema 见 [docs/control-plane.zh-CN.md](docs/control-plane.zh-CN.md)。
+所有 `/v1/control/*` 接口在独立 `--control-port 5095` 上运行并绕过推理排队闸门（代理部署时默认仅限本机回环访问）。完整 Schema 请见 [docs/control-plane.zh-CN.md](docs/control-plane.zh-CN.md)。
 
 | 接口 | 用途 |
 |---|---|
-| `GET /v1/control/telemetry` | 实时物理真相：弹性 KV 总/已用/剩余 token、`kv_page_size`（`64`；每页物理字节 `page_bytes = 399360` 由主端口 `GET /kv_stats` 返回）、`yarn_enabled`、`rope_scaling_factor`、`max_num_seqs_auto`、`virtual_slot_capacity`、`mapped_slot_vram_bytes`、VRAM/DDR5/NVMe 字节与活跃/排队路数 |
-| `GET /v1/control/sessions` | 列出所有会话状态（`running \| retained_vram \| parked_host \| parked_disk`）及各层精确字节占用 |
-| `POST /v1/control/sessions/{id}/park` | 显式将指定会话迁移到 `host`（DDR5）或 `disk`（NVMe）；运行中未传 `"preempt": true` 返回 `409` |
-| `POST /v1/control/sessions/{id}/thaw` | 显式将冷会话预热回 `host` 或 `vram`（显存/槽位不足直接返回 `409`，绝不暗中驱逐具名会话） |
-| `DELETE /v1/control/sessions/{id}` | 彻底销毁会话并瞬时释放显存/内存/无共享 NVMe 块 |
-| `POST /v1/control/prefix-cache/clear` | 显式清理未借用的匿名共享前缀页/对象（支持 `?tier=vram\|host\|disk\|all`），绝不驱逐具名会话 |
-| `GET /v1/control/requests` | 查看全部运行中与排队中请求（含 `priority`、`session_id`、已生成 token 数） |
-| `POST /v1/control/requests/{id}/priority` | 在线修改排队请求优先级（严格按 `(priority DESC, arrival_seq ASC)` 准入） |
-| `DELETE /v1/control/requests/{id}` | 在线取消排队或运行中请求（可选 `?park=host\|disk\|none`，精确返回 `499` / `finish_reason="cancelled"`） |
-| `GET/POST /v1/control/qos` | **确定性批内 VIP QoS 隔离**（默认关闭）：按需设置 `vip_priority_threshold`、`isolate_vip_batch`、`background_decode_stride`、`background_prefill_chunk_cap`（`>= 64`）、`defer_background_prefill` |
+| `GET /v1/control/telemetry` | 查询 KV 池总/已用/可用容量、`max_num_seqs_auto`、VMM 映射字节、DDR5/NVMe 占用与活跃/排队路数 |
+| `GET /v1/control/sessions` | 查看所有会话在 `running` / `retained_vram` / `parked_host` / `parked_disk` 各层状态与字节数 |
+| `POST /v1/control/sessions/{id}/park` | 将指定会话迁移到 DDR5（`host`）或 NVMe（`disk`）；运行中未传 `"preempt": true` 返回 `409` |
+| `POST /v1/control/sessions/{id}/thaw` | 将休眠会话恢复回 `host` 或 `vram`（容量不足直接返回 `409`，绝不隐式挤掉其他具名会话） |
+| `DELETE /v1/control/sessions/{id}` | 彻底销毁会话并瞬时回收 VRAM、DDR5 及非共享 NVMe 块 |
+| `POST /v1/control/prefix-cache/clear` | 清理未借用的匿名共享前缀缓存（`tier`: `vram` / `host` / `disk` / `all`） |
+| `GET /v1/control/requests` | 列出运行中与排队中请求（含 `priority`、`session_id`、已生成 token 数） |
+| `POST /v1/control/requests/{id}/priority` | 动态调整排队请求优先级（严格按 `priority DESC, arrival_seq ASC` 调度） |
+| `DELETE /v1/control/requests/{id}` | 精确取消运行中或排队请求（返回 `499` / `finish_reason="cancelled"`） |
+| `GET/POST /v1/control/qos` | 配置批内 VIP 隔离策略（`vip_priority_threshold`、`isolate_vip_batch`、`background_decode_stride`、`background_prefill_chunk_cap`、`defer_background_prefill`） |
 
 ---
 
-## 构建、转换与启动
+## 快速开始
 
-### 1. 环境依赖
-- **NVIDIA RTX 5090（`sm_120a`）** + **CUDA 13.0+** 驱动与工具链（Ubuntu 24.04 / WSL2）
-- 系统包：`build-essential cmake ninja-build git pkg-config libcurl4-openssl-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`，以及 Rust/Cargo（用于构建锁定的 `llguidance`）与 Python `>= 3.11`。
-- 模型权重：[`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)。
+### 1. 环境依赖与编译
+- **硬件与系统**：NVIDIA RTX 5090（`sm_120a`），CUDA `13.0+` 驱动与工具链，Ubuntu 24.04 / WSL2。
+- **构建工具**：`build-essential cmake ninja-build git pkg-config libcurl4-openssl-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`，Rust/Cargo，Python `>= 3.11`。
 
-### 2. 编译 `lumenfold-engine`（独立 `liblumenfold.so` + `$ORIGIN` RPATH）
 ```bash
 cmake -S csrc -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -138,41 +93,55 @@ cmake -S csrc -B build -G Ninja \
 
 cmake --build build --target sinfer-serve sinfer_shared -j8
 # 产出 build/lumenfold-engine 与 build/liblumenfold.so（带 $ORIGIN RPATH）。
-# 提示：SM120 CUTLASS 模板并发编译较吃内存与散热，建议控制在 -j8..-j12。
 ```
 
-### 3. 转换权重（`.lumenfold`，同时向后兼容 `.sinfer`）
+### 2. 转换模型权重
+支持 `RadixArk/Qwen4-35B-A3B-NVFP4` 以及无审查微调 NVFP4 权重（如 `dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4`），配合 `RadixArk/Qwen4-35B-A3B-Dflash2`：
+
 ```bash
 pip install -r requirements-convert.txt
 
 PYTHONPATH=. python3 -m lumenfold.serve.convert.qwen4exp.checkpoint \
-  --model /path/to/Qwen4-35B-A3B-NVFP4 \
+  --model /path/to/Qwen4-35B-A3B-UNCENSORED-NVFP4 \
   --out /path/to/qwen4-35b-dflash2.lumenfold \
   --dflash-model /path/to/Qwen4-35B-A3B-Dflash2
 ```
 
-### 4. 启动统一生产服务（无固定并发上限 + 视觉常开 + 原生 1M + 隔离控制口）
+### 3. 启动统一生产服务并验证 `xhigh`
+
 ```bash
+LUMENFOLD_QWEN4_DFLASH_TAP=next LUMENFOLD_DFLASH_SAMPLED_DRAFTS=1 \
 ./build/lumenfold-engine /path/to/qwen4-35b-dflash2.lumenfold \
-  --served-model-name Qwen4-35B-A3B-NVFP4 \
-  --host 127.0.0.1 --port 5094 \
-  --control-port 5095 \
+  --served-model-name Qwen4-35B-A3B-UNCENSORED-NVFP4 \
+  --host 127.0.0.1 --port 5094 --control-port 5095 \
   --vision --offload-vision \
-  --kv-cache-dtype nvfp4 \
-  --kv-capacity auto \
-  --elastic-kv \
-  --kv-admission ondemand \
-  --max-model-len auto \
-  --max-num-seqs auto \
+  --kv-cache-dtype nvfp4 --kv-capacity auto --elastic-kv --kv-admission ondemand \
+  --max-model-len auto --max-num-seqs auto \
   --spec dflash --draft-tokens 7 --spec-adaptive \
-  --enable-prefix-caching \
-  --prefix-cache-host-gb 16 \
-  --prefix-cache-disk-gb 16 \
+  --enable-prefix-caching --prefix-cache-host-gb 16 --prefix-cache-disk-gb 16 \
   --prefix-cache-disk-dir /tmp/lumenfold_kv_disk \
-  --max-pending-requests 128 \
-  --enable-auto-tool-choice \
-  --thinking-retention all
+  --max-pending-requests 128 --enable-auto-tool-choice --thinking-retention all
 ```
+
+```bash
+curl -sS http://127.0.0.1:5094/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen4-35B-A3B-UNCENSORED-NVFP4",
+    "reasoning_effort": "xhigh",
+    "max_tokens": 4096,
+    "messages": [{"role": "user", "content": "基于本地 5090 稳定 350+ tok/s 且支持原生 1M 上下文的前提，给出工作站调度与缓存建议。"}]
+  }'
+```
+
+---
+
+## 物理边界与架构取舍
+
+- **硬件与平台范围**：专攻 RTX 5090（`sm_120a`）+ CUDA 13.0+ + Linux / WSL2，不支持老架构 GPU（`sm_80`/`sm_89`）、CUDA 12.x 及原生 Windows 构建。
+- **桌面显存占用与 1M 容量**：原生 `1,048,576` token 纯显存驻留要求专用计算显存余量；若在 Windows 共享桌面（如 `gaming` 模式）下运行，桌面合成器会占用 1–2+ GiB 显存，可用 KV 上限随之等比例收缩。
+- **分级落盘 vs. 短会话重算**：DDR5 与 NVMe 用于会话级冷 `park`/`thaw`（计算核心始终直读 VRAM）。Qwen4-35B-A3B 含 30 层 GDN 线性状态，单个会话存在 `~50 MB+` 固定序列化下限，因此 `<2K` 短会话建议直接 `DELETE` 冷重算，`8K–100K+` 长会话再使用 `park`/`thaw`。
+- **NVFP4 原生 1M + 视觉常开 vs. FP8 极速 Prefill**：本引擎以适度取舍峰值 FP8 prefill 算力为代价，换取在单卡 32 GB 上同时保住视觉常开、原生 1M 纯显存池与全动态多路弹性。
 
 ---
 

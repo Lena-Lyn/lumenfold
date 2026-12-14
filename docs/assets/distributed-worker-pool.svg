@@ -26,7 +26,7 @@
   <rect x="0" y="0" width="960" height="540" rx="12" fill="#ffffff"/>
 
   <text x="480" y="32" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Architecture: Turning One RTX 5090 into a Controlled Elastic Inference OS</text>
-  <text x="480" y="50" font-size="10.5" fill="#475569" text-anchor="middle">The Bitter Lesson: Engine owns SM120 physics &amp; exact telemetry (commit b652922); External orchestrators own 100% of policy</text>
+  <text x="480" y="50" font-size="10.5" fill="#475569" text-anchor="middle">The Bitter Lesson: Engine owns SM120 physics &amp; exact telemetry; External orchestrators own 100% of policy</text>
 
   <!-- 1. Background Dashed Containers -->
   <rect x="20" y="64" width="920" height="84" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
@@ -77,42 +77,42 @@
   <rect x="36" y="232" width="280" height="70" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
   <text x="176" y="253" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Priority Queue &amp; VIP QoS</text>
   <text x="176" y="272" font-size="9.5" fill="#1e40af" text-anchor="middle">Strict (priority DESC, seq ASC) + isolate_vip_batch</text>
-  <text x="176" y="289" font-size="9.5" fill="#475569" text-anchor="middle">VIP 5.93× · prefill shield · ctrl P99 8.7ms</text>
+  <text x="176" y="289" font-size="9.5" fill="#475569" text-anchor="middle">VIP batch isolation · prefill chunk cap · dedicated port</text>
 
   <rect x="340" y="232" width="280" height="70" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
   <text x="480" y="253" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">SM120 Kernels &amp; Dynamic Spec</text>
-  <text x="480" y="272" font-size="9.5" fill="#b45309" text-anchor="middle">SoloDraftPolicy · exact norm · SmallT MoE</text>
-  <text x="480" y="289" font-size="9.5" fill="#78350f" text-anchor="middle">0 HostFunc · k0 314.2 / C=32 9,884/s</text>
+  <text x="480" y="272" font-size="9.5" fill="#b45309" text-anchor="middle">SoloDraftPolicy · sampled drafts · SmallT MoE</text>
+  <text x="480" y="289" font-size="9.5" fill="#78350f" text-anchor="middle">Zero-sync CUDA Graphs · NVFP4 KV + FWHT-256</text>
 
   <rect x="644" y="232" width="280" height="70" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
   <text x="784" y="253" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">Zero-Floor VMM &amp; Explicit Tiers</text>
-  <text x="784" y="272" font-size="9.5" fill="#6b21a8" text-anchor="middle">floor=0 across 128 virtual slots (idle Δ 8.0 MiB)</text>
+  <text x="784" y="272" font-size="9.5" fill="#6b21a8" text-anchor="middle">On-demand VMM pages across virtual slots</text>
   <text x="784" y="289" font-size="9.5" fill="#475569" text-anchor="middle">Native 1M YaRN=OFF · 0 named evict · prefix/clear</text>
 
   <!-- Bottom Layer Boxes (w=199, gap=30 => x=38, 267, 495, 724) -->
   <rect x="38" y="376" width="199" height="100" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
   <text x="137" y="398" font-size="12" font-weight="700" fill="#14532d" text-anchor="middle">L1 Elastic VRAM</text>
-  <text x="137" y="417" font-size="10.5" font-weight="600" fill="#166534" text-anchor="middle">RTX 5090 32GB · 1,343K Pool</text>
-  <text x="137" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">10-layer NVFP4 · 390 KiB/page</text>
-  <text x="137" y="458" font-size="9.5" fill="#166534" text-anchor="middle">1M leaves 1,274 MiB · 131K 26.3K/s</text>
+  <text x="137" y="417" font-size="10.5" font-weight="600" fill="#166534" text-anchor="middle">RTX 5090 32GB · Native 1M NVFP4 Pool</text>
+  <text x="137" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">10 QSA layers NVFP4 + FWHT-256</text>
+  <text x="137" y="458" font-size="9.5" fill="#166534" text-anchor="middle">YaRN=OFF · Vision live · FP8 indexer</text>
 
   <rect x="267" y="376" width="199" height="100" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
   <text x="366" y="398" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">L2 Pinned RAM</text>
-  <text x="366" y="417" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="middle">96 GB DDR5 (HostKvPool)</text>
-  <text x="366" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">DDR5 → VRAM thaw in 8.3 ms</text>
-  <text x="366" y="458" font-size="9.5" fill="#1e40af" text-anchor="middle">Hot prefix TTFT 22.5× (26 vs 577ms)</text>
+  <text x="366" y="417" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="middle">Host DDR5 (HostKvPool)</text>
+  <text x="366" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">Pinned HostKvPool H2D fast restore</text>
+  <text x="366" y="458" font-size="9.5" fill="#1e40af" text-anchor="middle">Cross-turn &amp; multi-agent prefix reuse</text>
 
   <rect x="495" y="376" width="199" height="100" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
   <text x="594" y="398" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">L3 Verified NVMe</text>
-  <text x="594" y="417" font-size="10.5" font-weight="600" fill="#b45309" text-anchor="middle">4 TB NVMe (xxHash64)</text>
-  <text x="594" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">8.4K = 133MiB · read 56.6ms</text>
-  <text x="594" y="458" font-size="9.5" fill="#b45309" text-anchor="middle">Turn2: 10.53× TTFT / 3.42× net</text>
+  <text x="594" y="417" font-size="10.5" font-weight="600" fill="#b45309" text-anchor="middle">NVMe Spill Pool (xxHash64)</text>
+  <text x="594" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">Direct O_DIRECT block persistence</text>
+  <text x="594" y="458" font-size="9.5" fill="#b45309" text-anchor="middle">Explicit park/thaw for long contexts</text>
 
   <rect x="724" y="376" width="199" height="100" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
   <text x="823" y="398" font-size="12" font-weight="700" fill="#831843" text-anchor="middle">L4 Evict + Recompute</text>
   <text x="823" y="417" font-size="10.5" font-weight="600" fill="#9d174d" text-anchor="middle">Short &lt;2K jobs skip disk</text>
-  <text x="823" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">DELETE frees 96,384 KV (delta=0)</text>
-  <text x="823" y="458" font-size="9.5" fill="#9d174d" text-anchor="middle">Cold prefill 2K = ~72 ms</text>
+  <text x="823" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">Instant VRAM &amp; tier reclaim via DELETE</text>
+  <text x="823" y="458" font-size="9.5" fill="#9d174d" text-anchor="middle">Cheaper to recompute &lt;2K cold prompts</text>
 
   <text x="480" y="518" font-size="10" fill="#475569" text-anchor="middle">Physical reality check: DDR5/NVMe are cold session park/thaw (~50+ MB BF16 GDN floor); full pure-VRAM 1M requires AI mode (Windows gaming mode uses VRAM).</text>
 </svg>
