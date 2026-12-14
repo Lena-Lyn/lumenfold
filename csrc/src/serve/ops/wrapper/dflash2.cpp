@@ -357,7 +357,7 @@ bool lookup_registered_q4_head(int dev_id, const void* output_key, const void* b
 }
 
 void attach_shortlist_q4(ShortlistEntry& entry, const Weight& output_head) {
-    if (entry.q4_base_codes != nullptr || entry.n_base < 128 || entry.row_ids_dev == nullptr ||
+    if (entry.q4_base_codes != nullptr || entry.n_base < 4096 || entry.row_ids_dev == nullptr ||
         output_head.qtype != QType::W8G32_F16S) {
         return;
     }

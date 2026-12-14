@@ -136,7 +136,8 @@ std::int64_t w4fp4_sf_atom_offset(int m, int kg, int kg_total) {
            ((m / 32) & 3) * 4 + (kg & 3);
 }
 
-int verify_w4fp4_u4_decode_precision() {
+int verify_w4fp4_u4_decode_precision(
+    std::vector<std::unique_ptr<DeviceBuffer>>& held_weights) {
     if (!fp4_tensor_cores(ops::detail::w8_device_compute_capability())) { return 0; }
     struct ScopedDerivedPlane {
         bool prev_en   = ops::detail::w8fp8_plane_enabled();
@@ -150,7 +151,6 @@ int verify_w4fp4_u4_decode_precision() {
     ops::detail::w8fp8_plane_set_enabled(true);
 
     int failures = 0;
-    std::vector<std::unique_ptr<DeviceBuffer>> held_weights;
     constexpr ReductionCriterion kW4A16Criterion{0.22, 1.0 / 256.0, 0.28};
     for (const auto& shape : {std::pair{2560, 2560}, std::pair{2560, 6144}, std::pair{2560, 9216},
                               std::pair{512, 2560}, std::pair{6144, 2560}}) {
@@ -469,7 +469,7 @@ int main() {
     // early scale rounding and missing per-weight rounding before the GEMM.
     std::vector<std::unique_ptr<DeviceBuffer>> weights;
     int failures = verify_batch_invariance() + verify_gdn_batch_invariance() +
-                   verify_w4fp4_u4_decode_precision() + verify_w4fp4_act_quant_edge_cases() +
+                   verify_w4fp4_u4_decode_precision(weights) + verify_w4fp4_act_quant_edge_cases() +
                    verify_w4fp4_small_magnitude_and_a16_policy(weights);
     ops::detail::marlin_set_fixed_m(64);
     for (const auto [n, k, padding] : {std::array{1024, 2560, 0}, std::array{768, 1152, 0},

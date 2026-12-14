@@ -136,12 +136,7 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t, 
         // kernel (310MB vs the 620MB W8 read; the T=14..16 gap previously
         // fell onto the runtime MMA tile at ~1.76ms per round).
         if (n == 248320 || n == 131072) {
-            if (t == 1 || (allow_w4 && t <= 16 &&
-                           w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
-                           w4fp4_dense_decode_enabled())) {
-                return launch_w8_simt_r8_c4;
-            }
-            if (t <= 16 && !allow_w4 && n == 131072) { return launch_w8_simt_r8_c4; }
+            if (t <= 16) { return launch_w8_simt_r8_c4; }
             if (n == 248320 && t <= 32) { return launch_w8_small_t; } // PATCHES.md #29
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
@@ -227,12 +222,7 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t, 
         // lumenfold vendor patch (PATCHES.md #13/#29): qwen3.5-0.8b heads
         // (lm head 248320, draft head 131072; hidden 1024).
         if (n == 248320 || n == 131072) {
-            if (t == 1 || (allow_w4 && t <= 16 &&
-                           w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
-                           w4fp4_dense_decode_enabled())) {
-                return launch_w8_simt_r8_c4;
-            }
-            if (t <= 16 && !allow_w4 && n == 131072) { return launch_w8_simt_r8_c4; }
+            if (t <= 16) { return launch_w8_simt_r8_c4; }
             if (n == 248320 && t <= 32) { return launch_w8_small_t; } // PATCHES.md #29
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;

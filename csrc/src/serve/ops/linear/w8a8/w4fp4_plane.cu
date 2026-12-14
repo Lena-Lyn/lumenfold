@@ -333,6 +333,8 @@ struct PlaneEntry : PlaneStorage {
     std::uint8_t* sf_atom   = nullptr;
     float* row_scales       = nullptr;
     std::size_t code_bytes  = 0;
+    std::int32_t n          = 0;
+    std::int32_t k          = 0;
 };
 
 struct DeviceState {
@@ -416,16 +418,24 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     std::unique_lock<std::mutex> lock(g_mutex);
     auto found = g_planes.find(weight.qdata);
     if (found != g_planes.end()) {
-        const W4Fp4Plane cached{found->second.codes, found->second.sf,
-                                found->second.row_scales, found->second.sf_atom};
-        if (!capturing && found->second.ready != nullptr) {
-            cudaStreamWaitEvent(stream, found->second.ready, 0);
+        if (found->second.n == weight.n && found->second.k == weight.k) {
+            const W4Fp4Plane cached{found->second.codes, found->second.sf,
+                                    found->second.row_scales, found->second.sf_atom};
+            if (!capturing && found->second.ready != nullptr) {
+                cudaStreamWaitEvent(stream, found->second.ready, 0);
+            }
+            lock.unlock();
+            if (!capturing && cached.codes != nullptr) {
+                (void)w4fp4_alpha_one();
+            }
+            return cached;
         }
-        lock.unlock();
-        if (!capturing && cached.codes != nullptr) {
-            (void)w4fp4_alpha_one();
+        if (capturing) { return {nullptr, nullptr, nullptr, nullptr}; }
+        if (found->second.storage) {
+            const auto old_bytes = plane_storage_bytes(found->second.storage.get());
+            g_allocated_bytes    = g_allocated_bytes >= old_bytes ? (g_allocated_bytes - old_bytes) : 0;
         }
-        return cached;
+        g_planes.erase(found);
     }
 
     if (capturing) { return {nullptr, nullptr, nullptr, nullptr}; }
@@ -440,13 +450,18 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     std::size_t free_bytes = 0, total_bytes = 0;
     const auto fail = [&] {
         (void)cudaStreamSynchronize(stream);
-        g_planes.emplace(weight.qdata, PlaneEntry{});
+        PlaneEntry empty{};
+        empty.n = weight.n;
+        empty.k = weight.k;
+        g_planes.emplace(weight.qdata, std::move(empty));
         return W4Fp4Plane{nullptr, nullptr, nullptr, nullptr};
     };
     if (!budgeted_mem_get_info(free_bytes, total_bytes) || free_bytes < 2 * total) { return fail(); }
     PlaneEntry entry;
     entry.storage = try_plane_storage(footprint);
     if (!entry.storage) { return fail(); }
+    entry.n          = weight.n;
+    entry.k          = weight.k;
     entry.code_bytes = code_bytes;
     entry.codes = static_cast<std::uint8_t*>(entry.storage->alloc_bytes(code_bytes).data);
     entry.sf = static_cast<std::uint8_t*>(entry.storage->alloc_bytes(sf_bytes).data);

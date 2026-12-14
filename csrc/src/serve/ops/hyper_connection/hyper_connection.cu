@@ -48,6 +48,12 @@ __device__ __forceinline__ unsigned hc_ld_acquire_u32(const unsigned* p) {
     return v;
 }
 
+__device__ __forceinline__ float hc_ld_acquire_f32(const float* p) {
+    float v;
+    asm volatile("ld.acquire.gpu.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+    return v;
+}
+
 template <int kBlockThreads = kThreads>
 __device__ __forceinline__ float block_sum(float value, float* scratch) {
     // scratch holds one float per warp; the result is broadcast to every thread.
@@ -553,7 +559,7 @@ __global__ void __launch_bounds__(32) stream_norm_split_kernel(
     }
     __syncwarp();
 
-    const float my_sq = (lane < k_splits) ? slot->partial_sq[lane] : 0.0F;
+    const float my_sq = (lane < k_splits) ? hc_ld_acquire_f32(&slot->partial_sq[lane]) : 0.0F;
     const float total = warp_reduce_sum(my_sq);
     const float inv   = rsqrtf(total / static_cast<float>(hidden) + eps);
     if (inv_out != nullptr && split == 0 && lane == 0) { inv_out[ts] = inv; }
@@ -617,7 +623,7 @@ __global__ void __launch_bounds__(32) stream_norm_split_kernel(
             if (lane < streams) {
                 float tot = 0.0F;
                 for (int s = 0; s < k_splits; ++s) {
-                    tot += slot->partial_inj[s * streams + lane];
+                    tot += hc_ld_acquire_f32(&slot->partial_inj[s * streams + lane]);
                 }
                 inject_partial[static_cast<std::int64_t>(ts) * streams + lane] = tot;
             }
@@ -658,20 +664,12 @@ bool try_launch_stream_norm_split(
     HcNormSlot* slots = nullptr;
     if (!ensure_hc_norm_device(stream, &slots, true)) { return false; }
     const dim3 grid(static_cast<unsigned>(k_splits), static_cast<unsigned>(ts));
-    if constexpr (kTriggerDownstream) {
-        CUDA_CHECK(pdl::launch_dependent(
-            {grid, dim3(32), 0, stream},
-            stream_norm_split_kernel<kInject, kStreams, true, kCombine, kWriteNorm>, residual,
-            gamma, inject_weight, hidden, streams, eps, k_splits, slots, normalized, inv_out,
-            inject_partial, combine_block_output, combine_extra, combine_inject, residual_out));
-    } else {
-        stream_norm_split_kernel<kInject, kStreams, false, kCombine, kWriteNorm>
-            <<<grid, 32, 0, stream>>>(
-                residual, gamma, inject_weight, hidden, streams, eps, k_splits, slots, normalized,
-                inv_out, inject_partial, combine_block_output, combine_extra, combine_inject,
-                residual_out);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    stream_norm_split_kernel<kInject, kStreams, false, kCombine, kWriteNorm>
+        <<<grid, 32, 0, stream>>>(
+            residual, gamma, inject_weight, hidden, streams, eps, k_splits, slots, normalized,
+            inv_out, inject_partial, combine_block_output, combine_extra, combine_inject,
+            residual_out);
+    CUDA_CHECK(cudaGetLastError());
     return true;
 }
 

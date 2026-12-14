@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 
@@ -14,15 +15,20 @@ namespace sinfer::ops::detail {
 namespace {
 
 // Temperature scale for stochastic top-K draft walk when LUMENFOLD_DFLASH_SAMPLED_DRAFTS=1.
-// Default 1.0F matches target temperature (preserving Thinking ON stochastic drafts);
-// LUMENFOLD_DFLASH_DRAW_TEMP_SCALE overrides (0.0F reverts to greedy; 0.7/0.85/1.0 for tuning).
+// Honors explicit LUMENFOLD_DFLASH_DRAW_TEMP_SCALE; if unset, returns 1.0F when
+// LUMENFOLD_DFLASH_SAMPLED_DRAFTS is explicitly enabled (!="0") and 0.0F otherwise so
+// standalone ops::dflash_select_walk() callers keep deterministic greedy defaults.
 float dflash_draw_temp_scale() noexcept {
     static const float scale = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_DRAW_TEMP_SCALE");
-        if (raw == nullptr || raw[0] == '\0') { return 1.0F; }
+        const char* raw     = std::getenv("LUMENFOLD_DFLASH_DRAW_TEMP_SCALE");
+        const char* sampled = std::getenv("LUMENFOLD_DFLASH_SAMPLED_DRAFTS");
+        const float def =
+            (sampled != nullptr && sampled[0] != '\0' && std::strcmp(sampled, "0") != 0) ? 1.0F
+                                                                                         : 0.0F;
+        if (raw == nullptr || raw[0] == '\0') { return def; }
         char* end          = nullptr;
         const float parsed = std::strtof(raw, &end);
-        if (end == raw || !std::isfinite(parsed) || parsed < 0.0F) { return 1.0F; }
+        if (end == raw || !std::isfinite(parsed) || parsed < 0.0F) { return def; }
         return parsed;
     }();
     return scale;
