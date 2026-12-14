@@ -1043,16 +1043,18 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
     auto scope = workspace.scope();
     detail::PreparedSparseMoeWeights prepared(weights);
     SharedForkJoinGuard shared_guard;
-    const bool t1_fused_shared =
-        w8_shared_external && use_tma_w4a16 && tokens == 1 && round_hook == nullptr &&
+    const bool tma_fused_shared =
+        w8_shared_external && use_tma_w4a16 && tokens <= 8 &&
+        tokens <= detail::kSparseMoeTmaW4A16SliceMax && round_hook == nullptr &&
+        (geometry.hidden % 32) == 0 && (geometry.shared_intermediate % 16) == 0 &&
         weights.shared_gate_up.qtype == QType::W8G32_F16S &&
         weights.shared_down.qtype == QType::W8G32_F16S &&
         geometry.shared_intermediate < geometry.hidden && t1_fused_enabled();
-    if (t1_fused_shared) {
-        // Stash the 1-token shared activation (`ne[0] == shared_intermediate != hidden`) so the
-        // T=1 TMA-W4A16 pipeline fuses shared GateUp into the router kernel and shared Down into
-        // the combine kernel with zero side-stream fork/join events or shared_output HBM trip.
-        prepared.shared_output = workspace.alloc(DType::BF16, {geometry.shared_intermediate, 1});
+    if (tma_fused_shared) {
+        // Stash the shared activation (`ne[0] == shared_intermediate != hidden`) so the T <= 8
+        // TMA-W4A16 pipeline fuses shared GateUp into the router kernel and shared Down into the
+        // combine kernel with zero side-stream fork/join events or shared_output HBM trip.
+        prepared.shared_output = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
     } else if (w8_shared_external) {
         prepared.shared_output = workspace.alloc(DType::BF16, {geometry.hidden, tokens});
         Tensor activation      = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});

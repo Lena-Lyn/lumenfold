@@ -61,6 +61,14 @@ bool& speculative_exact_split() {
 
 namespace {
 
+bool speculative_hist_filter_enabled() {
+    static bool on = [] {
+        const char* raw = std::getenv("LUMENFOLD_SPEC_HIST_FILTER");
+        return raw == nullptr || raw[0] == '\0' || std::atoi(raw) != 0;
+    }();
+    return on;
+}
+
 thread_local int g_speculative_round_tier_hint = 0;
 
 // One verification round for logits of element type LogitT (BF16 or FP32). The routes,
@@ -81,7 +89,19 @@ void speculative_accept_greedy_drafts_launch_typed(
     const std::int32_t cols              = draft_count + 1;
     const std::int32_t batch             = drafts.ne[1];
     const int tier                       = g_speculative_round_tier_hint;
+    const auto launch_greedy_penalty_prepare = [&]() {
+        speculative_prepare_greedy_penalty_targets_kernel<LogitT>
+            <<<dim3(static_cast<unsigned int>(cols), static_cast<unsigned int>(batch)),
+               kSamplerBlock, 0, stream>>>(
+                static_cast<const LogitT*>(logits.data),
+                static_cast<const std::int32_t*>(drafts.data),
+                static_cast<const std::int32_t*>(current_extents.data),
+                static_cast<std::int32_t*>(licensed_tokens.data), configs, token_domain,
+                physical_rows, draft_count);
+        CUDA_CHECK(cudaGetLastError());
+    };
     if (tier == 1 && target_tokens.data != nullptr) {
+        launch_greedy_penalty_prepare();
         constexpr int kGreedyBlock = 128;
         const int greedy_grid      = std::max(1, div_up(batch, kGreedyBlock));
         speculative_accept_greedy_only_kernel<<<greedy_grid, kGreedyBlock, 0, stream>>>(
@@ -92,7 +112,8 @@ void speculative_accept_greedy_drafts_launch_typed(
             static_cast<std::int32_t*>(anchors.data),
             static_cast<std::int32_t*>(licensed_tokens.data),
             static_cast<std::int32_t*>(licensed_counts.data),
-            static_cast<std::int32_t*>(accepted.data), draft_count, batch, configs);
+            static_cast<std::int32_t*>(accepted.data), draft_count, batch, configs,
+            static_cast<const std::int32_t*>(licensed_tokens.data));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -101,22 +122,78 @@ void speculative_accept_greedy_drafts_launch_typed(
     const SamplingWorkspace scratch = layout.bind(workspace);
     const SpeculativeSortRowLayout sort_layout =
         make_speculative_sort_row_layout(token_domain, cols);
-    const bool need_sort            = (tier == 0);
-    // Untruncated stochastic rows of a target that opts in (split_routes): the split routes (exact split / coupled)
-    // unless switched off; the wide kernel then skips them. Every other target launches exactly M7's kernels. Always
-    // the same launches for a shape, so a captured graph keeps one node set. The chunk partials sit after the batch's
-    // sampling layouts (speculative_split_partial_row_bytes per row).
     const std::size_t partial_row_bytes = speculative_split_partial_row_bytes(token_domain, cols);
-    const bool exact_split = (tier == 0 || tier == 3) && split_routes &&
-                             partial_row_bytes != 0 && speculative_exact_split();
-    auto* const partials   = exact_split ? reinterpret_cast<unsigned long long*>(
-                                             static_cast<unsigned char*>(workspace.data) + layout.bytes * batch)
-                                         : nullptr;
-    const std::size_t sort_offset =
-        layout.bytes * static_cast<std::size_t>(batch) +
-        (exact_split ? partial_row_bytes * static_cast<std::size_t>(batch) : 0);
-    const bool need_wide = (tier == 0) || (tier == 3 && !exact_split);
-    if (need_sort && sort_layout.bytes != 0) {
+    const std::size_t base_bytes = layout.bytes * static_cast<std::size_t>(batch);
+    const std::size_t split_bytes = partial_row_bytes * static_cast<std::size_t>(batch);
+    const bool split_mem_ok =
+        partial_row_bytes != 0 && workspace.bytes >= base_bytes + split_bytes;
+    const std::int32_t chunks = div_up(token_domain, kSamplerFullVocabChunkItems);
+    const std::size_t hist_col_bytes = speculative_filtered_col_bytes(chunks);
+    const std::size_t hist_total_bytes =
+        hist_col_bytes * static_cast<std::size_t>(cols) * static_cast<std::size_t>(batch);
+    const bool try_hist = (tier == 0) && (token_domain > kSamplerSortTile) &&
+                          hist_col_bytes != 0 && speculative_hist_filter_enabled() &&
+                          speculative_exact_split();
+    const std::size_t split_plus_hist =
+        base_bytes + (split_mem_ok ? split_bytes : 0) + hist_total_bytes;
+    const bool use_hist_wide = try_hist && workspace.bytes >= split_plus_hist;
+    // Untruncated rows in tier 3 (OpenAI default top_k==0, top_p>=1) and tier 0 (when split buffers fit)
+    // ALWAYS run on the multi-CTA exact_split / coupled kernels rather than 1-CTA wide fallback.
+    const bool exact_split =
+        speculative_exact_split() && split_mem_ok &&
+        (tier == 3 || (tier == 0 && (split_routes || use_hist_wide)));
+    auto* const partials =
+        exact_split ? reinterpret_cast<unsigned long long*>(
+                          static_cast<unsigned char*>(workspace.data) + base_bytes)
+                    : nullptr;
+    const std::size_t sort_offset = base_bytes + (exact_split ? split_bytes : 0);
+    auto* const hist_base =
+        use_hist_wide ? (static_cast<unsigned char*>(workspace.data) + sort_offset) : nullptr;
+    const bool need_sort = (tier == 0) && !use_hist_wide;
+    const bool need_wide = (tier == 0 && !use_hist_wide) || (tier == 3 && !exact_split);
+    if (use_hist_wide) {
+        const std::int64_t units = static_cast<std::int64_t>(chunks) * cols * batch;
+        const std::int64_t col_units = static_cast<std::int64_t>(cols) * batch;
+        speculative_filtered_max_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_filtered_max_kernel<LogitT>, units),
+               kSamplerBlock, 0, stream>>>(
+                static_cast<const LogitT*>(logits.data),
+                static_cast<const std::int32_t*>(drafts.data),
+                static_cast<const std::int32_t*>(current_extents.data), configs, token_domain,
+                physical_rows, draft_count, batch, hist_base, hist_col_bytes, chunks);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_filtered_hist_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_filtered_hist_kernel<LogitT>, units),
+               kSamplerBlock, 0, stream>>>(
+                static_cast<const LogitT*>(logits.data),
+                static_cast<const std::int32_t*>(drafts.data),
+                static_cast<const std::int32_t*>(current_extents.data), configs, token_domain,
+                physical_rows, draft_count, batch, hist_base, hist_col_bytes, chunks);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_filtered_cutoff_kernel
+            <<<sampling_resident_grid(speculative_filtered_cutoff_kernel, col_units),
+               kSamplerBlock, 0, stream>>>(
+                static_cast<const std::int32_t*>(current_extents.data), configs, draft_count, batch,
+                hist_base, hist_col_bytes, chunks);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_filtered_gather_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_filtered_gather_kernel<LogitT>, units),
+               kSamplerBlock, 0, stream>>>(
+                static_cast<const LogitT*>(logits.data),
+                static_cast<const std::int32_t*>(drafts.data),
+                static_cast<const std::int32_t*>(current_extents.data), configs, token_domain,
+                physical_rows, draft_count, batch, hist_base, hist_col_bytes, chunks);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_filtered_accept_kernel<LogitT><<<batch, kSamplerBlock, 0, stream>>>(
+            static_cast<const LogitT*>(logits.data), static_cast<const std::int32_t*>(drafts.data),
+            static_cast<const std::int32_t*>(current_extents.data),
+            static_cast<std::int32_t*>(lengths.data), static_cast<std::int32_t*>(anchors.data),
+            static_cast<std::int32_t*>(licensed_tokens.data),
+            static_cast<std::int32_t*>(licensed_counts.data),
+            static_cast<std::int32_t*>(accepted.data), configs, token_domain, physical_rows,
+            draft_count, hist_base, hist_col_bytes, d_ids, d_probs, d_chosen, d_top_k);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (need_sort && sort_layout.bytes != 0) {
         DeviceSpan sort_backing{
             static_cast<unsigned char*>(workspace.data) + sort_offset,
             workspace.bytes > sort_offset ? workspace.bytes - sort_offset : 0};
@@ -147,17 +224,16 @@ void speculative_accept_greedy_drafts_launch_typed(
             CUDA_CHECK(cudaGetLastError());
         }
     } else if (need_wide) {
-    speculative_accept_wide_kernel<LogitT><<<batch, kSamplerBlock, 0, stream>>>(
-        static_cast<const LogitT*>(logits.data), static_cast<const int32_t*>(drafts.data),
-        static_cast<const int32_t*>(current_extents.data), static_cast<int32_t*>(lengths.data),
-        static_cast<int32_t*>(anchors.data), static_cast<int32_t*>(licensed_tokens.data),
-        static_cast<int32_t*>(licensed_counts.data), static_cast<int32_t*>(accepted.data), configs,
-        token_domain, physical_rows, draft_count, nullptr, 0, exact_split ? 1 : 0,
-        d_ids, d_probs, d_chosen, d_top_k);
-    CUDA_CHECK(cudaGetLastError());
+        speculative_accept_wide_kernel<LogitT><<<batch, kSamplerBlock, 0, stream>>>(
+            static_cast<const LogitT*>(logits.data), static_cast<const std::int32_t*>(drafts.data),
+            static_cast<const std::int32_t*>(current_extents.data), static_cast<int32_t*>(lengths.data),
+            static_cast<int32_t*>(anchors.data), static_cast<int32_t*>(licensed_tokens.data),
+            static_cast<int32_t*>(licensed_counts.data), static_cast<int32_t*>(accepted.data), configs,
+            token_domain, physical_rows, draft_count, nullptr, 0, exact_split ? 1 : 0,
+            d_ids, d_probs, d_chosen, d_top_k);
+        CUDA_CHECK(cudaGetLastError());
     }
     if (exact_split) {
-        const std::int32_t chunks = div_up(token_domain, kSamplerFullVocabChunkItems);
         const std::int64_t units  = static_cast<std::int64_t>(chunks) * cols * batch;
         speculative_exact_max_kernel<LogitT>
             <<<sampling_resident_grid(speculative_exact_max_kernel<LogitT>, units), kSamplerBlock, 0, stream>>>(
@@ -197,6 +273,7 @@ void speculative_accept_greedy_drafts_launch_typed(
         CUDA_CHECK(cudaGetLastError());
     }
     if (tier == 3 && target_tokens.data != nullptr) {
+        launch_greedy_penalty_prepare();
         constexpr int kGreedyBlock = 128;
         const int greedy_grid      = std::max(1, div_up(batch, kGreedyBlock));
         speculative_accept_greedy_only_kernel<<<greedy_grid, kGreedyBlock, 0, stream>>>(
@@ -207,11 +284,13 @@ void speculative_accept_greedy_drafts_launch_typed(
             static_cast<std::int32_t*>(anchors.data),
             static_cast<std::int32_t*>(licensed_tokens.data),
             static_cast<std::int32_t*>(licensed_counts.data),
-            static_cast<std::int32_t*>(accepted.data), draft_count, batch, configs);
+            static_cast<std::int32_t*>(accepted.data), draft_count, batch, configs,
+            static_cast<const std::int32_t*>(licensed_tokens.data));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (!layout.multiblock) {
+        launch_greedy_penalty_prepare();
         speculative_accept_greedy_drafts_kernel<LogitT><<<batch, kSamplerBlock, 0, stream>>>(
             static_cast<const std::int32_t*>(target_tokens.data),
             static_cast<const LogitT*>(logits.data),
@@ -221,7 +300,8 @@ void speculative_accept_greedy_drafts_launch_typed(
             static_cast<std::int32_t*>(licensed_tokens.data),
             static_cast<std::int32_t*>(licensed_counts.data),
             static_cast<std::int32_t*>(accepted.data), configs, token_domain, physical_rows,
-            draft_count, d_ids, d_probs, d_chosen, d_top_k);
+            draft_count, d_ids, d_probs, d_chosen, d_top_k,
+            static_cast<const std::int32_t*>(licensed_tokens.data));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -243,6 +323,7 @@ void speculative_accept_greedy_drafts_launch_typed(
         static_cast<const std::int32_t*>(current_extents.data), configs, token_domain, cols,
         spec_chunks, spec_groups, scratch, layout.bytes);
     CUDA_CHECK(cudaGetLastError());
+    launch_greedy_penalty_prepare();
     speculative_sampling_accept_topk_kernel<<<static_cast<unsigned int>(batch), 32, 0, stream>>>(
         static_cast<const std::int32_t*>(target_tokens.data),
         static_cast<const std::int32_t*>(drafts.data),
@@ -250,7 +331,8 @@ void speculative_accept_greedy_drafts_launch_typed(
         static_cast<std::int32_t*>(lengths.data), static_cast<std::int32_t*>(anchors.data),
         static_cast<std::int32_t*>(licensed_tokens.data),
         static_cast<std::int32_t*>(licensed_counts.data), static_cast<std::int32_t*>(accepted.data),
-        configs, token_domain, cols, scratch, layout.bytes, d_ids, d_probs, d_chosen, d_top_k);
+        configs, token_domain, cols, scratch, layout.bytes, d_ids, d_probs, d_chosen, d_top_k,
+        static_cast<const std::int32_t*>(licensed_tokens.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

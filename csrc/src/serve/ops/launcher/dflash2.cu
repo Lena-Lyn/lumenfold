@@ -13,13 +13,16 @@
 namespace sinfer::ops::detail {
 namespace {
 
+// Temperature scale for stochastic top-K draft walk when LUMENFOLD_DFLASH_SAMPLED_DRAFTS=1.
+// Default 1.0F matches target temperature (preserving Thinking ON stochastic drafts);
+// LUMENFOLD_DFLASH_DRAW_TEMP_SCALE overrides (0.0F reverts to greedy; 0.7/0.85/1.0 for tuning).
 float dflash_draw_temp_scale() noexcept {
     static const float scale = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_DRAW_TEMP_SCALE");
-        if (raw == nullptr || raw[0] == '\0') { return 0.0F; }
+        if (raw == nullptr || raw[0] == '\0') { return 1.0F; }
         char* end          = nullptr;
         const float parsed = std::strtof(raw, &end);
-        if (end == raw || !std::isfinite(parsed) || parsed < 0.0F) { return 0.0F; }
+        if (end == raw || !std::isfinite(parsed) || parsed < 0.0F) { return 1.0F; }
         return parsed;
     }();
     return scale;
@@ -253,39 +256,49 @@ template <int TileColumns, int kBlockK, int MaxK>
 void launch_topk_mma(const __nv_bfloat16* x, int first_col, int hidden_dim,
                      const std::uint8_t* codes, const __half* scales, int padded_k,
                      const std::int32_t* row_ids, int valid_rows, int req_k, int cols,
-                     std::uint64_t* partial, int producers, cudaStream_t s) {
+                     std::uint64_t* partial, int producers, bool head_is_q4,
+                     const std::uint8_t* q4_base_codes, const __half* q4_base_scales,
+                     int q4_base_rows, int q4_base_padded_k, cudaStream_t s) {
     constexpr int smem = static_cast<int>(sizeof(head_topk::MmaShared<TileColumns, kBlockK>));
     const dim3 grid(static_cast<unsigned>(producers),
                     static_cast<unsigned>((cols + TileColumns - 1) / TileColumns));
     CUDA_CHECK(pdl::launch_dependent(
         {grid, dim3(head_topk::Schedule<TileColumns, kBlockK>::kThreads), smem, s},
         head_topk::dflash_head_topk_mma_kernel<TileColumns, kBlockK, MaxK>, x, first_col,
-        hidden_dim, codes, scales, padded_k, row_ids, valid_rows, req_k, partial, producers,
-        cols));
+        hidden_dim, codes, scales, padded_k, row_ids, valid_rows, req_k, partial, producers, cols,
+        head_is_q4, q4_base_codes, q4_base_scales, q4_base_rows, q4_base_padded_k));
 }
 
 template <int Capacity, int MaxK>
 void launch_topk_sliced(const __nv_bfloat16* x, int first_col, int hidden_dim,
                         const std::uint8_t* codes, const __half* scales, int padded_k,
                         const std::int32_t* row_ids, int valid_rows, int req_k, int cols,
-                        std::uint64_t* partial, int producers, cudaStream_t s) {
+                        std::uint64_t* partial, int producers, bool head_is_q4,
+                        const std::uint8_t* q4_base_codes, const __half* q4_base_scales,
+                        int q4_base_rows, int q4_base_padded_k, cudaStream_t s) {
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(static_cast<unsigned>(producers)), dim3(head_topk::kSlicedWarps * 32), 0, s},
         head_topk::dflash_head_topk_sliced_kernel<Capacity, MaxK>, x, first_col, hidden_dim, codes,
-        scales, padded_k, row_ids, valid_rows, req_k, partial, producers, cols));
+        scales, padded_k, row_ids, valid_rows, req_k, partial, producers, cols, head_is_q4,
+        q4_base_codes, q4_base_scales, q4_base_rows, q4_base_padded_k));
 }
 
 template <int MaxK>
 void launch_fused_topk_impl(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                             std::int32_t domain, Tensor& ids, Tensor& values,
-                            const Tensor& scratch, cudaStream_t stream) {
+                            const Tensor& scratch, const void* q4_base_codes,
+                            const void* q4_base_scales, std::int32_t q4_base_rows,
+                            std::int32_t q4_base_padded_k, cudaStream_t stream) {
     const std::int32_t req_k      = ids.ne[0];
     const std::int32_t columns    = ids.ne[1];
     const std::int32_t hidden_dim = hidden.ne[0];
     const std::int32_t padded_k   = head.padded_shape[1];
+    const bool head_is_q4         = (head.qtype == QType::Q4G64_F16S);
     const auto* x                 = static_cast<const __nv_bfloat16*>(hidden.data);
     const auto* codes             = static_cast<const std::uint8_t*>(head.qdata);
     const auto* scales            = static_cast<const __half*>(head.scales);
+    const auto* q4_codes_ptr      = static_cast<const std::uint8_t*>(q4_base_codes);
+    const auto* q4_scales_ptr     = static_cast<const __half*>(q4_base_scales);
     const std::int32_t* rids =
         row_ids != nullptr ? static_cast<const std::int32_t*>(row_ids->data) : nullptr;
     auto* id_out    = static_cast<std::int32_t*>(ids.data);
@@ -303,29 +316,45 @@ void launch_fused_topk_impl(const Tensor& hidden, const Weight& head, const Tens
         if (use_sliced) {
             if (n <= 8) {
                 launch_topk_sliced<8, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                            domain, req_k, n, partial, g.producer, stream);
+                                            domain, req_k, n, partial, g.producer, head_is_q4,
+                                            q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                            q4_base_padded_k, stream);
             } else if (n <= 16) {
                 launch_topk_sliced<16, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                             domain, req_k, n, partial, g.producer, stream);
+                                             domain, req_k, n, partial, g.producer, head_is_q4,
+                                             q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                             q4_base_padded_k, stream);
             } else {
                 launch_topk_sliced<24, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                             domain, req_k, n, partial, g.producer, stream);
+                                             domain, req_k, n, partial, g.producer, head_is_q4,
+                                             q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                             q4_base_padded_k, stream);
             }
         } else if (n <= 32) {
             launch_topk_mma<32, 128, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                           domain, req_k, n, partial, g.producer, stream);
+                                           domain, req_k, n, partial, g.producer, head_is_q4,
+                                           q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                           q4_base_padded_k, stream);
         } else if (n <= 64) {
             launch_topk_mma<64, 128, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                           domain, req_k, n, partial, g.producer, stream);
+                                           domain, req_k, n, partial, g.producer, head_is_q4,
+                                           q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                           q4_base_padded_k, stream);
         } else if (n <= 96) {
             launch_topk_mma<96, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                          domain, req_k, n, partial, g.producer, stream);
+                                          domain, req_k, n, partial, g.producer, head_is_q4,
+                                          q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                          q4_base_padded_k, stream);
         } else if (n <= 112) {
             launch_topk_mma<112, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                           domain, req_k, n, partial, g.producer, stream);
+                                           domain, req_k, n, partial, g.producer, head_is_q4,
+                                           q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                           q4_base_padded_k, stream);
         } else {
             launch_topk_mma<128, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                           domain, req_k, n, partial, g.producer, stream);
+                                           domain, req_k, n, partial, g.producer, head_is_q4,
+                                           q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                           q4_base_padded_k, stream);
         }
 
         const std::uint64_t* final_in = partial;
@@ -382,17 +411,54 @@ std::size_t dflash_fused_head_top_k_scratch_bytes(std::int64_t rows, std::int32_
 
 void dflash_fused_head_top_k_launch(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                                     std::int32_t domain, Tensor& ids, Tensor& values,
-                                    const Tensor& scratch, cudaStream_t stream) {
+                                    const Tensor& scratch, cudaStream_t stream,
+                                    const void* q4_base_codes, const void* q4_base_scales,
+                                    std::int32_t q4_base_rows, std::int32_t q4_base_padded_k) {
     dflash_fused_head_top_k_prepare_attrs();
     const std::size_t need = dflash_fused_head_top_k_scratch_bytes(domain, ids.ne[1], ids.ne[0]);
     if (scratch.data == nullptr || scratch.bytes() < need) {
         throw std::invalid_argument("dflash_fused_head_top_k: insufficient scratch capacity");
     }
     if (ids.ne[0] <= 16) {
-        launch_fused_topk_impl<16>(hidden, head, row_ids, domain, ids, values, scratch, stream);
+        launch_fused_topk_impl<16>(hidden, head, row_ids, domain, ids, values, scratch,
+                                   q4_base_codes, q4_base_scales, q4_base_rows, q4_base_padded_k,
+                                   stream);
     } else {
-        launch_fused_topk_impl<32>(hidden, head, row_ids, domain, ids, values, scratch, stream);
+        launch_fused_topk_impl<32>(hidden, head, row_ids, domain, ids, values, scratch,
+                                   q4_base_codes, q4_base_scales, q4_base_rows, q4_base_padded_k,
+                                   stream);
     }
+}
+
+void dflash_quantize_shortlist_q4_launch(const Weight& w8_head, const std::int32_t* row_ids,
+                                         std::int32_t n_rows, void* q4_codes, void* q4_scales,
+                                         std::int32_t padded_k, cudaStream_t stream) {
+    if (n_rows <= 0 || padded_k <= 0 || (padded_k % 64) != 0 || w8_head.qdata == nullptr ||
+        w8_head.scales == nullptr || row_ids == nullptr || q4_codes == nullptr ||
+        q4_scales == nullptr) {
+        return;
+    }
+    const std::int64_t total_warps =
+        static_cast<std::int64_t>(n_rows) * static_cast<std::int64_t>(padded_k >> 6);
+    const unsigned blocks = static_cast<unsigned>((total_warps + 3) / 4);
+    head_topk::quantize_w8_rows_to_q4g64_kernel<<<blocks, 128, 0, stream>>>(
+        static_cast<const std::int8_t*>(w8_head.qdata),
+        static_cast<const __half*>(w8_head.scales), row_ids, n_rows, padded_k,
+        static_cast<std::uint8_t*>(q4_codes), static_cast<__half*>(q4_scales));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_solo_policy_select_launch(const DFlashSoloPolicyParams* d_policy, const float* d_conf,
+                                      std::int32_t* d_proposal_extents,
+                                      std::int32_t* d_target_valid_columns,
+                                      std::int32_t* d_chosen_t, cudaStream_t stream) {
+    if (d_policy == nullptr || d_proposal_extents == nullptr ||
+        d_target_valid_columns == nullptr || d_chosen_t == nullptr) {
+        return;
+    }
+    dflash_solo_policy_select_kernel<<<1, 1, 0, stream>>>(
+        d_policy, d_conf, d_proposal_extents, d_target_valid_columns, d_chosen_t);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace sinfer::ops::detail
