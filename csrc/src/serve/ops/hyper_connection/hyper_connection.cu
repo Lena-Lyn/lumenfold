@@ -48,12 +48,6 @@ __device__ __forceinline__ unsigned hc_ld_acquire_u32(const unsigned* p) {
     return v;
 }
 
-__device__ __forceinline__ float hc_ld_acquire_f32(const float* p) {
-    float v;
-    asm volatile("ld.acquire.gpu.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
-    return v;
-}
-
 template <int kBlockThreads = kThreads>
 __device__ __forceinline__ float block_sum(float value, float* scratch) {
     // scratch holds one float per warp; the result is broadcast to every thread.
@@ -395,282 +389,6 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == 256 ? 2 : 1)
         __syncthreads();
         pdl::trigger_dependents();
     }
-}
-
-constexpr int kHcNormRingSlots  = 16;
-constexpr int kHcNormMaxEntries = 64;
-constexpr int kHcNormMaxSplits  = 32;
-
-struct alignas(128) HcNormSlot {
-    unsigned arrive;
-    unsigned exit;
-    float partial_sq[kHcNormMaxSplits];
-    float partial_inj[kHcNormMaxSplits * kMaxStreams];
-};
-
-struct HcNormDevState {
-    std::atomic<bool> ready{false};
-    bool ok = false;
-    HcNormSlot* ring = nullptr;
-    std::atomic<std::uint32_t> slot{0};
-};
-HcNormDevState g_hc_norm_dev[16];
-std::mutex g_hc_norm_mu;
-
-bool ensure_hc_norm_device(cudaStream_t stream, HcNormSlot** base_out = nullptr,
-                           bool allow_init = true) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    HcNormDevState& d = g_hc_norm_dev[dev];
-    if (!d.ready.load(std::memory_order_acquire)) {
-        if (!allow_init) { return false; }
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (stream != nullptr && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return false;
-        }
-        std::lock_guard<std::mutex> lock(g_hc_norm_mu);
-        if (!d.ready.load(std::memory_order_relaxed)) {
-            HcNormSlot* ptr = nullptr;
-            const std::size_t bytes =
-                static_cast<std::size_t>(kHcNormRingSlots) * kHcNormMaxEntries * sizeof(HcNormSlot);
-            const bool ok =
-                cudaMalloc(reinterpret_cast<void**>(&ptr), bytes) == cudaSuccess &&
-                cudaMemset(ptr, 0, bytes) == cudaSuccess;
-            if (!ok && ptr != nullptr) {
-                (void)cudaFree(ptr);
-                ptr = nullptr;
-            }
-            (void)cudaGetLastError();
-            d.ring = ptr;
-            d.ok   = ok;
-            d.ready.store(true, std::memory_order_release);
-        }
-    }
-    if (!d.ok) { return false; }
-    if (base_out != nullptr) {
-        const std::uint32_t idx =
-            d.slot.fetch_add(1u, std::memory_order_relaxed) % kHcNormRingSlots;
-        *base_out = d.ring + static_cast<std::size_t>(idx) * kHcNormMaxEntries;
-    }
-    return true;
-}
-
-// Multi-CTA warp-split RMSNorm + inject dot for small token counts (`tokens * streams < 64`),
-// raising T=1 stream_norm occupancy from 4 CTAs (2.3% GPU) to 64..128 CTAs with 1 warp/CTA.
-template <bool kInject, int kStreams, bool kTriggerDownstream, bool kCombine, bool kWriteNorm>
-__global__ void __launch_bounds__(32) stream_norm_split_kernel(
-    const __nv_bfloat16* residual, const float* __restrict__ gamma,
-    const __nv_bfloat16* __restrict__ inject_weight, int hidden, int streams, float eps,
-    int k_splits, HcNormSlot* __restrict__ slots, __nv_bfloat16* __restrict__ normalized,
-    float* __restrict__ inv_out, float* __restrict__ inject_partial,
-    const __nv_bfloat16* __restrict__ combine_block_output = nullptr,
-    const float* __restrict__ combine_extra = nullptr,
-    const float* __restrict__ combine_inject = nullptr,
-    __nv_bfloat16* residual_out = nullptr) {
-    constexpr int kRows = kStreams > 0 ? kStreams : kMaxStreams;
-    const int split     = static_cast<int>(blockIdx.x);
-    const int ts        = static_cast<int>(blockIdx.y);
-    const int token     = ts / streams;
-    const int stream    = ts - token * streams;
-    const int lane      = static_cast<int>(threadIdx.x) & 31;
-    const int width     = hidden * streams;
-    const int chunks    = hidden / kNormVec;
-    const int split_ch  = chunks / k_splits; // exact divisor, <= 32
-    const int chunk0    = split * split_ch;
-    const std::int64_t base =
-        static_cast<std::int64_t>(token) * width + static_cast<std::int64_t>(stream) * hidden;
-    const __nv_bfloat16* x    = residual + base;
-    const float* stream_gamma = gamma + static_cast<std::int64_t>(stream) * hidden;
-    HcNormSlot* slot          = slots + ts;
-
-    float4 g0{}, g1{};
-    uint4 inj_rows[kInject ? kRows : 1];
-    const bool active = lane < split_ch;
-    const int d       = (chunk0 + lane) * kNormVec;
-    if (active) {
-        g0 = __ldg(reinterpret_cast<const float4*>(stream_gamma + d));
-        g1 = __ldg(reinterpret_cast<const float4*>(stream_gamma + d + 4));
-        if constexpr (kInject) {
-            const __nv_bfloat16* col = inject_weight + static_cast<std::int64_t>(stream) * hidden + d;
-#pragma unroll
-            for (int r = 0; r < kRows; ++r) {
-                if (kStreams > 0 || r < streams) {
-                    inj_rows[r] =
-                        __ldg(reinterpret_cast<const uint4*>(col + static_cast<std::int64_t>(r) * width));
-                }
-            }
-        }
-    }
-    pdl::wait_for_dependencies();
-
-    float combine_weight = 0.0F;
-    if constexpr (kCombine) {
-        combine_weight = combine_inject[static_cast<std::int64_t>(token) * streams + stream];
-    }
-
-    uint4 packed = make_uint4(0U, 0U, 0U, 0U);
-    float sum_sq = 0.0F;
-    if (active) {
-        packed = *reinterpret_cast<const uint4*>(x + d);
-        if constexpr (kCombine) {
-            const std::int64_t blk_idx = static_cast<std::int64_t>(token) * hidden + d;
-            const uint4 blk_vec =
-                *reinterpret_cast<const uint4*>(combine_block_output + blk_idx);
-            float4 e0{}, e1{};
-            if (combine_extra != nullptr) {
-                e0 = *reinterpret_cast<const float4*>(combine_extra + blk_idx);
-                e1 = *reinterpret_cast<const float4*>(combine_extra + blk_idx + 4);
-            }
-            const auto* rp    = reinterpret_cast<const __nv_bfloat162*>(&packed);
-            const auto* bp    = reinterpret_cast<const __nv_bfloat162*>(&blk_vec);
-            const float ex[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
-            uint4 out_vec;
-            auto* op = reinterpret_cast<__nv_bfloat162*>(&out_vec);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float2 rv = __bfloat1622float2(rp[j]);
-                const float2 bv = __bfloat1622float2(bp[j]);
-                const float b0  = combine_extra != nullptr ? bv.x + ex[2 * j] : bv.x;
-                const float b1  = combine_extra != nullptr ? bv.y + ex[2 * j + 1] : bv.y;
-                op[j] = __floats2bfloat162_rn(rv.x + combine_weight * b0,
-                                              rv.y + combine_weight * b1);
-            }
-            *reinterpret_cast<uint4*>(residual_out + base + d) = out_vec;
-            packed                                             = out_vec;
-        }
-        const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
-#pragma unroll
-        for (int i = 0; i < kNormVec / 2; ++i) {
-            const float2 v = __bfloat1622float2(pairs[i]);
-            sum_sq         = fmaf(v.x, v.x, sum_sq);
-            sum_sq         = fmaf(v.y, v.y, sum_sq);
-        }
-    }
-    sum_sq = warp_reduce_sum(sum_sq);
-    if (lane == 0) {
-        slot->partial_sq[split] = sum_sq;
-        __threadfence();
-        asm volatile("red.release.gpu.global.add.u32 [%0], 1;" : : "l"(&slot->arrive) : "memory");
-        while (hc_ld_acquire_u32(&slot->arrive) < static_cast<unsigned>(k_splits)) {}
-    }
-    __syncwarp();
-
-    const float my_sq = (lane < k_splits) ? hc_ld_acquire_f32(&slot->partial_sq[lane]) : 0.0F;
-    const float total = warp_reduce_sum(my_sq);
-    const float inv   = rsqrtf(total / static_cast<float>(hidden) + eps);
-    if (inv_out != nullptr && split == 0 && lane == 0) { inv_out[ts] = inv; }
-
-    float dots[kRows] = {};
-    if (active) {
-        const auto* pairs     = reinterpret_cast<const __nv_bfloat162*>(&packed);
-        const float gv[8]     = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
-        float v[kNormVec];
-        uint4 out;
-        auto* out_pairs = reinterpret_cast<__nv_bfloat162*>(&out);
-#pragma unroll
-        for (int i = 0; i < kNormVec / 2; ++i) {
-            const float2 pair = __bfloat1622float2(pairs[i]);
-            v[2 * i]          = pair.x * inv * gv[2 * i];
-            v[2 * i + 1]      = pair.y * inv * gv[2 * i + 1];
-            if constexpr (kWriteNorm) {
-                out_pairs[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
-            }
-        }
-        if constexpr (kWriteNorm) { *reinterpret_cast<uint4*>(normalized + base + d) = out; }
-        if constexpr (kInject) {
-#pragma unroll
-            for (int r = 0; r < kRows; ++r) {
-                if (kStreams > 0 || r < streams) {
-                    const auto* weight = reinterpret_cast<const __nv_bfloat162*>(&inj_rows[r]);
-#pragma unroll
-                    for (int i = 0; i < kNormVec / 2; ++i) {
-                        const float2 w = __bfloat1622float2(weight[i]);
-                        dots[r]        = fmaf(w.x, v[2 * i], dots[r]);
-                        dots[r]        = fmaf(w.y, v[2 * i + 1], dots[r]);
-                    }
-                }
-            }
-        }
-    }
-    if constexpr (kInject) {
-#pragma unroll
-        for (int r = 0; r < kRows; ++r) {
-            if (kStreams > 0 || r < streams) {
-                const float share = warp_reduce_sum(dots[r]);
-                if (lane == 0) { slot->partial_inj[split * streams + r] = share; }
-            }
-        }
-    }
-    __threadfence();
-    __syncwarp();
-
-    bool is_last = false;
-    if (lane == 0) {
-        unsigned prev = 0;
-        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
-                     : "=r"(prev)
-                     : "l"(&slot->exit)
-                     : "memory");
-        is_last = (prev == static_cast<unsigned>(k_splits - 1));
-    }
-    is_last = __shfl_sync(0xffffffffU, is_last ? 1 : 0, 0) != 0;
-    if (is_last) {
-        if constexpr (kInject) {
-            if (lane < streams) {
-                float tot = 0.0F;
-                for (int s = 0; s < k_splits; ++s) {
-                    tot += hc_ld_acquire_f32(&slot->partial_inj[s * streams + lane]);
-                }
-                inject_partial[static_cast<std::int64_t>(ts) * streams + lane] = tot;
-            }
-        }
-        __syncwarp();
-        if (lane == 0) {
-            slot->arrive = 0u;
-            slot->exit   = 0u;
-            __threadfence();
-        }
-    }
-    __syncwarp();
-    if constexpr (kTriggerDownstream) { pdl::trigger_dependents(); }
-}
-
-template <bool kInject, int kStreams, bool kTriggerDownstream, bool kCombine, bool kWriteNorm>
-bool try_launch_stream_norm_split(
-    const __nv_bfloat16* residual, const float* gamma, const __nv_bfloat16* inject_weight,
-    std::int32_t hidden, std::int32_t streams, std::int32_t tokens, float eps,
-    __nv_bfloat16* normalized, float* inv_out, float* inject_partial,
-    const __nv_bfloat16* combine_block_output, const float* combine_extra,
-    const float* combine_inject, __nv_bfloat16* residual_out, cudaStream_t stream) {
-    const std::int32_t ts = tokens * streams;
-    if (tokens > 16 || ts <= 0 || ts >= 64 || streams > kMaxStreams || (hidden % kNormVec) != 0 ||
-        ((reinterpret_cast<std::uintptr_t>(residual) & 15u) != 0) ||
-        ((reinterpret_cast<std::uintptr_t>(gamma) & 15u) != 0)) {
-        return false;
-    }
-    const std::int32_t chunks = hidden / kNormVec;
-    int k_splits              = 0;
-    for (const int cand : {32, 16, 8, 4, 2}) {
-        if (ts * cand <= 128 && (chunks % cand) == 0 && (chunks / cand) <= 32) {
-            k_splits = cand;
-            break;
-        }
-    }
-    if (k_splits < 2) { return false; }
-    HcNormSlot* slots = nullptr;
-    if (!ensure_hc_norm_device(stream, &slots, true)) { return false; }
-    const dim3 grid(static_cast<unsigned>(k_splits), static_cast<unsigned>(ts));
-    stream_norm_split_kernel<kInject, kStreams, false, kCombine, kWriteNorm>
-        <<<grid, 32, 0, stream>>>(
-            residual, gamma, inject_weight, hidden, streams, eps, k_splits, slots, normalized,
-            inv_out, inject_partial, combine_block_output, combine_extra, combine_inject,
-            residual_out);
-    CUDA_CHECK(cudaGetLastError());
-    return true;
 }
 
 // lo = silu(lo / streams), in place.
@@ -2048,9 +1766,6 @@ std::size_t hyper_connection_mix_workspace_capacity_bytes(std::int32_t streams,
     if (max_tokens > kW8DirectTokens || low_rank > 2 * kW8SliceK) {
         bytes += round_256(width * static_cast<std::size_t>(low_rank) * 2) + 256;
     }
-    if (min_tokens <= 16) {
-        (void)ensure_hc_norm_device(nullptr, nullptr, true);
-    }
     if (streams == 4 &&
         ((hidden == 2048 && low_rank == 256) || (hidden == 2560 && low_rank == 320)) &&
         min_tokens <= 16 && max_tokens >= 2) {
@@ -2080,13 +1795,6 @@ void hyper_connection_norm(const Tensor& residual, const Tensor& norm, std::int3
     }
     const std::int32_t stream_hidden = width / streams;
     const unsigned norm_blocks       = static_cast<unsigned>(tokens) * streams;
-    if (try_launch_stream_norm_split<false, 0, false, false, true>(
-            static_cast<const __nv_bfloat16*>(residual.data),
-            static_cast<const float*>(norm.data), nullptr, stream_hidden, streams, tokens, eps,
-            static_cast<__nv_bfloat16*>(normalized.data), nullptr, nullptr, nullptr, nullptr,
-            nullptr, nullptr, stream)) {
-        return;
-    }
     if (stream_hidden <= kThreads * kNormVec) {
         stream_norm_kernel<false, 0, true, false, false, kThreads><<<norm_blocks, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(residual.data), static_cast<const float*>(norm.data),
@@ -4405,15 +4113,6 @@ void launch_hyper_connection_mix_impl(
             auto* share_out = kInject ? static_cast<float*>(shares.data) : nullptr;
             const pdl::LaunchConfig norm_launch{dim3(norm_blocks), dim3(kNormThreads), 0, stream};
             const auto launch_norm = [&]<bool kWriteNorm, bool kWriteNormI8, bool kTrigger>() {
-                if constexpr (!kWriteNormI8) {
-                    if (try_launch_stream_norm_split<kInject, kStreams, kTrigger, kDoCombine,
-                                                     kWriteNorm>(
-                            residual_data, gamma, inject_rows, hidden, streams, tokens, eps,
-                            norm_out, inv_out, share_out, combine_block_output, combine_extra,
-                            combine_inject, residual_out, stream)) {
-                        return;
-                    }
-                }
                 if constexpr (kTrigger) {
                     CUDA_CHECK(pdl::launch_dependent(
                         norm_launch,

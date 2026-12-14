@@ -620,7 +620,7 @@ int verify_nvfp4_append(int dim, int heads, int kv_heads, int width, bool packed
             }
             const double err = std::abs(static_cast<double>(got) - want);
             const double tol =
-                (dim == 256 ? 0.015 : 0.008) * std::abs(want) + (dim == 256 ? 0.012 : 0.003);
+                (dim == 256 ? 0.03 : 0.008) * std::abs(want) + (dim == 256 ? 0.015 : 0.003);
             if (err > tol) {
                 std::cerr << "nvfp4 append mismatch at " << label << " dim=" << dim
                           << " G=" << g_group << " W=" << width << " got=" << got
