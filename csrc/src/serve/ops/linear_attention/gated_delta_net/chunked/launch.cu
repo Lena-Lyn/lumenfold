@@ -15,12 +15,10 @@ namespace {
 
 int g_fused_forced = -1;
 
-// The one-kernel prefill (fused.cuh) walks each value head's prompt in one CTA, so it suits a GPU
-// that one CTA a head at least half fills: on a DGX Spark (48 SMs) it runs 4-5x the three staged
-// kernels for the 35B's 32 value heads and the 27B's 48, whose workspace round trips the Spark's
-// memory cannot hide. On RTX 5090 (sm_count=170) the chunk-parallel staged pipeline measured 2.5x
-// faster (13.4 vs 33.3 ms/chunk) because 8-stripe fused recomputes KKT/solve_tril/W/U 8x per head.
-// LUMENFOLD_GDN_PREFILL=fused or =staged overrides.
+// The one-kernel prefill (fused.cuh) walks each value head's prompt with `kFusedStripes = 8`
+// value-column stripes per head (H_v * 8 CTAs, zero HBM spill of W/U/v_new/h_chunk). Enable it
+// whenever the striped grid (`8 * value_heads`) reaches the device SM count (256 >= 170 on RTX 5090
+// as well as 32*8 on smaller GPUs). LUMENFOLD_GDN_PREFILL=fused or =staged overrides.
 bool fused_prefill(std::int32_t value_heads) {
     if (g_fused_forced >= 0) { return g_fused_forced == 1; }
     static const int env_forced = [] {
@@ -30,7 +28,8 @@ bool fused_prefill(std::int32_t value_heads) {
         return mode == "fused" ? 1 : mode == "staged" ? 0 : -1;
     }();
     if (env_forced >= 0) { return env_forced == 1; }
-    return 2 * value_heads >= current_device_sm_count(170);
+    constexpr std::int32_t kFusedStripes = 8;
+    return kFusedStripes * value_heads >= current_device_sm_count(170);
 }
 
 } // namespace

@@ -400,14 +400,24 @@ void w8a8_gemm_split2(const Tensor& x, const Weight& weight, Tensor& first, Tens
             first.is_contiguous() && second.is_contiguous() &&
             (reinterpret_cast<std::uintptr_t>(first.data) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(second.data) & 15u) == 0;
-        const bool direct_slices  = aligned_splits && x.ne[1] > 256;
+        // Prefer a single fused N GEMM + vectorized split epilogue whenever any slice falls below
+        // 1024 columns (avoiding narrow N=512 split slices), while keeping large balanced slices
+        // direct without staging when tokens > 256.
+        const bool direct_slices  = aligned_splits && x.ne[1] > 256 &&
+                                    first.ne[0] >= 1024 && second.ne[0] >= 1024;
         const bool vec_split      = (first.ne[0] % 8 == 0) && (second.ne[0] % 8 == 0) &&
                                     first.is_contiguous() && second.is_contiguous() &&
                                     (reinterpret_cast<std::uintptr_t>(first.data) & 15u) == 0 &&
                                     (reinterpret_cast<std::uintptr_t>(second.data) & 15u) == 0;
-        if (plane.codes != nullptr &&
-            w4fp4_cutlass_begin(x, plane, !direct_slices, weight.n, workspace, stream, entry)) {
-            if (direct_slices) {
+        if (plane.codes != nullptr) {
+            bool run_direct = direct_slices;
+            bool begun      = w4fp4_cutlass_begin(x, plane, !run_direct, weight.n, workspace,
+                                                   stream, entry);
+            if (!begun && !run_direct && aligned_splits && x.ne[1] > 256) {
+                run_direct = true;
+                begun      = w4fp4_cutlass_begin(x, plane, false, weight.n, workspace, stream, entry);
+            }
+            if (begun && run_direct) {
                 if (w4fp4_cutlass_gemm_store_slice(entry.acts.codes, entry.acts.sf_atom,
                                                    plane.codes, plane.sf_atom, entry.alpha_one,
                                                    first.data, x.ne[1], 0, first.ne[0], x.ne[0],
@@ -418,7 +428,8 @@ void w8a8_gemm_split2(const Tensor& x, const Weight& weight, Tensor& first, Tens
                                                    x.ne[0], stream)) {
                     return;
                 }
-            } else if (w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
+            } else if (begun &&
+                       w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
                                                 plane.sf_atom, entry.alpha_one, entry.stage,
                                                 x.ne[1], weight.n, x.ne[0], stream)) {
                 if (vec_split) {
@@ -466,7 +477,11 @@ void w8a8_gemm_split4(const Tensor& x, const Weight& weight, Tensor& query, Tens
             (reinterpret_cast<std::uintptr_t>(key.data) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(gate.data) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(value.data) & 15u) == 0;
-        const bool direct_slices  = aligned_splits && x.ne[1] > 256;
+        // Avoid narrow N<1024 direct slices (e.g. attn_input_proj K/V=512); fall back to direct
+        // slices only if a tightly-budgeted workspace cannot hold the stage buffer.
+        const bool direct_slices  = aligned_splits && x.ne[1] > 256 &&
+                                    query.ne[0] >= 1024 && key.ne[0] >= 1024 &&
+                                    gate.ne[0] >= 1024 && value.ne[0] >= 1024;
         const bool vec_split      = (query.ne[0] % 8 == 0) && (key.ne[0] % 8 == 0) &&
                                     (gate.ne[0] % 8 == 0) && (value.ne[0] % 8 == 0) &&
                                     query.is_contiguous() && key.is_contiguous() &&
@@ -475,9 +490,15 @@ void w8a8_gemm_split4(const Tensor& x, const Weight& weight, Tensor& query, Tens
                                     (reinterpret_cast<std::uintptr_t>(key.data) & 15u) == 0 &&
                                     (reinterpret_cast<std::uintptr_t>(gate.data) & 15u) == 0 &&
                                     (reinterpret_cast<std::uintptr_t>(value.data) & 15u) == 0;
-        if (plane.codes != nullptr &&
-            w4fp4_cutlass_begin(x, plane, !direct_slices, weight.n, workspace, stream, entry)) {
-            if (direct_slices) {
+        if (plane.codes != nullptr) {
+            bool run_direct = direct_slices;
+            bool begun      = w4fp4_cutlass_begin(x, plane, !run_direct, weight.n, workspace,
+                                                   stream, entry);
+            if (!begun && !run_direct && aligned_splits && x.ne[1] > 256) {
+                run_direct = true;
+                begun      = w4fp4_cutlass_begin(x, plane, false, weight.n, workspace, stream, entry);
+            }
+            if (begun && run_direct) {
                 const std::int32_t k_off    = query.ne[0];
                 const std::int32_t gate_off = k_off + key.ne[0];
                 const std::int32_t v_off    = gate_off + gate.ne[0];
@@ -499,7 +520,8 @@ void w8a8_gemm_split4(const Tensor& x, const Weight& weight, Tensor& query, Tens
                                                    x.ne[0], stream)) {
                     return;
                 }
-            } else if (w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
+            } else if (begun &&
+                       w4fp4_cutlass_gemm_store(entry.acts.codes, entry.acts.sf_atom, plane.codes,
                                                 plane.sf_atom, entry.alpha_one, entry.stage,
                                                 x.ne[1], weight.n, x.ne[0], stream)) {
                 if (vec_split) {

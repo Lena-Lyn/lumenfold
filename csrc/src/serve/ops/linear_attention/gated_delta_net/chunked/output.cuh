@@ -29,8 +29,8 @@ using sinfer::ops::cp_wait;
 using sinfer::ops::exp2_approx;
 using sinfer::ops::ldmatrix_x2;
 using sinfer::ops::ldmatrix_x4;
+using sinfer::ops::ldmatrix_x4_t;
 using sinfer::ops::mma_bf16;
-using sinfer::ops::mma_tf32;
 using sinfer::ops::smem_addr;
 
 static_assert(kChunkSize == 64,
@@ -128,23 +128,20 @@ mma_bf16_panel(float (&D)[N_TILES][4], Bf16SmemTile<A_STRIDE> A,
 
 template <int N_TILES>
 __device__ __forceinline__ void mma_av_panel(float (&D)[N_TILES][4],
-                                              const float A_a[K_TILES_BT][4],
-                                              Bf16SmemTile<D_PANEL> V, int lane_g, int lane_t) {
+                                             const unsigned A_bf16[K_TILES_BT / 2][4],
+                                             Bf16SmemTile<D_PANEL> V, int lane) {
+    static_assert(N_TILES == 2 && D_PANEL == 16 && K_TILES_BT % 2 == 0);
+    const int v_row_off = ((lane >> 3) & 1) * 8 + (lane & 7);
+    const int v_col     = (lane >> 4) * 8;
 #pragma unroll
-    for (int kt = 0; kt < K_TILES_BT; ++kt) {
-        const int k_off = kt * MMA_K;
-        const float a0  = A_a[kt][0];
-        const float a1  = A_a[kt][1];
-        const float a2  = A_a[kt][2];
-        const float a3  = A_a[kt][3];
-
-#pragma unroll
-        for (int nt = 0; nt < N_TILES; ++nt) {
-            const int col  = nt * MMA_N + lane_g;
-            const float b0 = __bfloat162float(*V.ptr(k_off + lane_t, col));
-            const float b1 = __bfloat162float(*V.ptr(k_off + lane_t + 4, col));
-            mma_tf32(D[nt][0], D[nt][1], D[nt][2], D[nt][3], a0, a1, a2, a3, b0, b1);
-        }
+    for (int kt = 0; kt < K_TILES_BT / 2; ++kt) {
+        const int k_off = kt * BF16_MMA_K;
+        unsigned b00, b01, b10, b11;
+        ldmatrix_x4_t(b00, b01, b10, b11, smem_addr(V.ptr(k_off + v_row_off, v_col)));
+        mma_bf16(D[0][0], D[0][1], D[0][2], D[0][3], A_bf16[kt][0], A_bf16[kt][1], A_bf16[kt][2],
+                 A_bf16[kt][3], b00, b01);
+        mma_bf16(D[1][0], D[1][1], D[1][2], D[1][3], A_bf16[kt][0], A_bf16[kt][1], A_bf16[kt][2],
+                 A_bf16[kt][3], b10, b11);
     }
 }
 
@@ -252,31 +249,15 @@ output_job(const __nv_bfloat16* __restrict__ q_in,
         A_strip[nt][3] = (s1 <= row_g1) ? A_strip[nt][3] * dec11 : 0.0f;
     }
 
-    // Convert the m16n8 accumulator layout into the TF32 A-operand layout
-    // needed by A @ V. A remains FP32 throughout.
-    float A_a[K_TILES_BT][4];
-    {
-        const int src_lo        = (lane_g << 2) | (lane_t >> 1);
-        const int src_hi        = src_lo + 2;
-        const bool t_odd        = (lane_t & 1) != 0;
-        constexpr unsigned mask = 0xFFFFFFFFu;
-
+    // Pack two adjacent m16n8 A_strip tiles directly into m16n8k16 BF16 A fragments
+    // (thread/register layout matches m16n8k16 A with zero warp shuffles).
+    unsigned A_bf16[K_TILES_BT / 2][4];
 #pragma unroll
-        for (int kt = 0; kt < K_TILES_BT; ++kt) {
-            const float d0_lo = __shfl_sync(mask, A_strip[kt][0], src_lo);
-            const float d1_lo = __shfl_sync(mask, A_strip[kt][1], src_lo);
-            const float d2_lo = __shfl_sync(mask, A_strip[kt][2], src_lo);
-            const float d3_lo = __shfl_sync(mask, A_strip[kt][3], src_lo);
-            const float d0_hi = __shfl_sync(mask, A_strip[kt][0], src_hi);
-            const float d1_hi = __shfl_sync(mask, A_strip[kt][1], src_hi);
-            const float d2_hi = __shfl_sync(mask, A_strip[kt][2], src_hi);
-            const float d3_hi = __shfl_sync(mask, A_strip[kt][3], src_hi);
-
-            A_a[kt][0] = t_odd ? d1_lo : d0_lo;
-            A_a[kt][1] = t_odd ? d3_lo : d2_lo;
-            A_a[kt][2] = t_odd ? d1_hi : d0_hi;
-            A_a[kt][3] = t_odd ? d3_hi : d2_hi;
-        }
+    for (int kt = 0; kt < K_TILES_BT / 2; ++kt) {
+        A_bf16[kt][0] = pack_bf16x2_bits(A_strip[2 * kt][0], A_strip[2 * kt][1]);
+        A_bf16[kt][1] = pack_bf16x2_bits(A_strip[2 * kt][2], A_strip[2 * kt][3]);
+        A_bf16[kt][2] = pack_bf16x2_bits(A_strip[2 * kt + 1][0], A_strip[2 * kt + 1][1]);
+        A_bf16[kt][3] = pack_bf16x2_bits(A_strip[2 * kt + 1][2], A_strip[2 * kt + 1][3]);
     }
 
     // All K reads must finish before stage0 becomes H panel 0.
@@ -319,7 +300,7 @@ output_job(const __nv_bfloat16* __restrict__ q_in,
             cp_commit();
         }
 
-        mma_av_panel(D_frag, A_a, v_view, lane_g, lane_t);
+        mma_av_panel(D_frag, A_bf16, v_view, lane);
 
 #pragma unroll
         for (int nt = 0; nt < D_PANEL / MMA_N; ++nt) {

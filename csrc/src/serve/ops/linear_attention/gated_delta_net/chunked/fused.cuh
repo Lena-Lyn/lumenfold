@@ -58,20 +58,6 @@ __device__ __forceinline__ unsigned smem_u32(const void* ptr) {
     return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
 }
 
-__device__ __forceinline__ unsigned f32_to_tf32_bits(float v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    unsigned u;
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(u) : "f"(v));
-    return u;
-#else
-    return __float_as_uint(v);
-#endif
-}
-
-__device__ __forceinline__ unsigned bf16_to_tf32_bits(__nv_bfloat16 h) {
-    return static_cast<unsigned>(__bfloat16_as_ushort(h)) << 16;
-}
-
 struct smem_layout {
     static constexpr std::size_t kOffK     = 0;
     static constexpr std::size_t kOffS     = kOffK + BT * kStateDim * sizeof(__nv_bfloat16);
@@ -328,86 +314,167 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         __syncthreads();
 
-        // 3b. Merge T_{10} = -D_1 * A_{10} * D_0 and T_{32} = -D_3 * A_{32} * D_2.
-        {
-            const int r = tid >> 4;
-            const int c = tid & 15;
-            float z10   = 0.0f;
-            float z32   = 0.0f;
-            for (int kk = c; kk < 16; ++kk) {
-                z10 = fmaf(t_fp32[swz64_fp32(16 + r, kk)], t_fp32[swz64_fp32(kk, c)], z10);
-                z32 = fmaf(t_fp32[swz64_fp32(48 + r, 32 + kk)], t_fp32[swz64_fp32(32 + kk, 32 + c)], z32);
-            }
-            scr[r][c]      = z10;
-            scr[16 + r][c] = z32;
+        // 3b. Merge T_{10} = -D_1 * A_{10} * D_0 and T_{32} = -D_3 * A_{32} * D_2 via mma_bf16.
+        if (warp < 4) {
+            const int pair   = warp >> 1;
+            const int wn     = warp & 1;
+            const int base_r = (pair == 0) ? 16 : 48;
+            const int base_c = pair * 32;
+            const int ar0    = gid;
+            const int ar1    = gid + 8;
+            const int k0     = 2 * lid;
+            const int k8     = k0 + 8;
+            const int col    = wn * 8 + gid;
+            const unsigned a0 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_r + ar0, base_c + k0)],
+                                                 t_fp32[swz64_fp32(base_r + ar0, base_c + k0 + 1)]);
+            const unsigned a1 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_r + ar1, base_c + k0)],
+                                                 t_fp32[swz64_fp32(base_r + ar1, base_c + k0 + 1)]);
+            const unsigned a2 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_r + ar0, base_c + k8)],
+                                                 t_fp32[swz64_fp32(base_r + ar0, base_c + k8 + 1)]);
+            const unsigned a3 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_r + ar1, base_c + k8)],
+                                                 t_fp32[swz64_fp32(base_r + ar1, base_c + k8 + 1)]);
+            const unsigned b0 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_c + k0, base_c + col)],
+                                                 t_fp32[swz64_fp32(base_c + k0 + 1, base_c + col)]);
+            const unsigned b1 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_c + k8, base_c + col)],
+                                                 t_fp32[swz64_fp32(base_c + k8 + 1, base_c + col)]);
+            float z[4] = {};
+            mma_bf16(z[0], z[1], z[2], z[3], a0, a1, a2, a3, b0, b1);
+            const int sr = pair * 16;
+            const int sc = wn * 8 + 2 * lid;
+            scr[sr + ar0][sc]     = z[0];
+            scr[sr + ar0][sc + 1] = z[1];
+            scr[sr + ar1][sc]     = z[2];
+            scr[sr + ar1][sc + 1] = z[3];
         }
         __syncthreads();
-        {
-            const int r = tid >> 4;
-            const int c = tid & 15;
-            float res10 = 0.0f;
-            float res32 = 0.0f;
-            for (int kk = 0; kk <= r; ++kk) {
-                res10 = fmaf(t_fp32[swz64_fp32(16 + r, 16 + kk)], scr[kk][c], res10);
-                res32 = fmaf(t_fp32[swz64_fp32(48 + r, 48 + kk)], scr[16 + kk][c], res32);
-            }
-            t_fp32[swz64_fp32(16 + r, c)]      = -res10;
-            t_fp32[swz64_fp32(48 + r, 32 + c)] = -res32;
+        if (warp < 4) {
+            const int pair   = warp >> 1;
+            const int wn     = warp & 1;
+            const int base_r = (pair == 0) ? 16 : 48;
+            const int base_c = pair * 32;
+            const int ar0    = gid;
+            const int ar1    = gid + 8;
+            const int k0     = 2 * lid;
+            const int k8     = k0 + 8;
+            const int col    = wn * 8 + gid;
+            const int sr     = pair * 16;
+            const unsigned a0 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_r + ar0, base_r + k0)],
+                                                 t_fp32[swz64_fp32(base_r + ar0, base_r + k0 + 1)]);
+            const unsigned a1 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_r + ar1, base_r + k0)],
+                                                 t_fp32[swz64_fp32(base_r + ar1, base_r + k0 + 1)]);
+            const unsigned a2 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_r + ar0, base_r + k8)],
+                                                 t_fp32[swz64_fp32(base_r + ar0, base_r + k8 + 1)]);
+            const unsigned a3 = pack_bf16x2_bits(t_fp32[swz64_fp32(base_r + ar1, base_r + k8)],
+                                                 t_fp32[swz64_fp32(base_r + ar1, base_r + k8 + 1)]);
+            const unsigned b0 = pack_bf16x2_bits(scr[sr + k0][col], scr[sr + k0 + 1][col]);
+            const unsigned b1 = pack_bf16x2_bits(scr[sr + k8][col], scr[sr + k8 + 1][col]);
+            float res[4] = {};
+            mma_bf16(res[0], res[1], res[2], res[3], a0, a1, a2, a3, b0, b1);
+            const int wc = base_c + wn * 8 + 2 * lid;
+            t_fp32[swz64_fp32(base_r + ar0, wc)]     = -res[0];
+            t_fp32[swz64_fp32(base_r + ar0, wc + 1)] = -res[1];
+            t_fp32[swz64_fp32(base_r + ar1, wc)]     = -res[2];
+            t_fp32[swz64_fp32(base_r + ar1, wc + 1)] = -res[3];
         }
         __syncthreads();
 
-        // 3c. Merge 32x32 off-diagonal T_{2..3, 0..1} = -T_{23} * A_{2..3, 0..1} * T_{01}.
+        // 3c. Merge 32x32 off-diagonal T_{2..3, 0..1} = -T_{23} * A_{2..3, 0..1} * T_{01} via mma_bf16.
+        {
+            const int wm  = warp >> 2;
+            const int wn  = warp & 3;
+            const int ar0 = wm * 16 + gid;
+            const int ar1 = ar0 + 8;
+            const int col = wn * 8 + gid;
+            float z[4]    = {};
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int idx = tid + e * kThreads;
-            const int r   = idx >> 5;
-            const int c   = idx & 31;
-            float z       = 0.0f;
-            for (int kk = c; kk < 32; ++kk) {
-                z = fmaf(t_fp32[swz64_fp32(32 + r, kk)], t_fp32[swz64_fp32(kk, c)], z);
+            for (int ks = 0; ks < 2; ++ks) {
+                const int k0 = ks * 16 + 2 * lid;
+                const int k8 = k0 + 8;
+                const unsigned a0 = pack_bf16x2_bits(t_fp32[swz64_fp32(32 + ar0, k0)],
+                                                     t_fp32[swz64_fp32(32 + ar0, k0 + 1)]);
+                const unsigned a1 = pack_bf16x2_bits(t_fp32[swz64_fp32(32 + ar1, k0)],
+                                                     t_fp32[swz64_fp32(32 + ar1, k0 + 1)]);
+                const unsigned a2 = pack_bf16x2_bits(t_fp32[swz64_fp32(32 + ar0, k8)],
+                                                     t_fp32[swz64_fp32(32 + ar0, k8 + 1)]);
+                const unsigned a3 = pack_bf16x2_bits(t_fp32[swz64_fp32(32 + ar1, k8)],
+                                                     t_fp32[swz64_fp32(32 + ar1, k8 + 1)]);
+                const unsigned b0 =
+                    pack_bf16x2_bits(t_fp32[swz64_fp32(k0, col)], t_fp32[swz64_fp32(k0 + 1, col)]);
+                const unsigned b1 =
+                    pack_bf16x2_bits(t_fp32[swz64_fp32(k8, col)], t_fp32[swz64_fp32(k8 + 1, col)]);
+                mma_bf16(z[0], z[1], z[2], z[3], a0, a1, a2, a3, b0, b1);
             }
-            scr[r][c] = z;
+            const int sc = wn * 8 + 2 * lid;
+            scr[ar0][sc]     = z[0];
+            scr[ar0][sc + 1] = z[1];
+            scr[ar1][sc]     = z[2];
+            scr[ar1][sc + 1] = z[3];
         }
         __syncthreads();
+        {
+            const int wm  = warp >> 2;
+            const int wn  = warp & 3;
+            const int ar0 = wm * 16 + gid;
+            const int ar1 = ar0 + 8;
+            const int col = wn * 8 + gid;
+            float res[4]  = {};
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int idx = tid + e * kThreads;
-            const int r   = idx >> 5;
-            const int c   = idx & 31;
-            float res     = 0.0f;
-            for (int kk = 0; kk <= r; ++kk) {
-                res = fmaf(t_fp32[swz64_fp32(32 + r, 32 + kk)], scr[kk][c], res);
+            for (int ks = 0; ks < 2; ++ks) {
+                const int k0 = ks * 16 + 2 * lid;
+                const int k8 = k0 + 8;
+                const unsigned a0 = pack_bf16x2_bits(t_fp32[swz64_fp32(32 + ar0, 32 + k0)],
+                                                     t_fp32[swz64_fp32(32 + ar0, 32 + k0 + 1)]);
+                const unsigned a1 = pack_bf16x2_bits(t_fp32[swz64_fp32(32 + ar1, 32 + k0)],
+                                                     t_fp32[swz64_fp32(32 + ar1, 32 + k0 + 1)]);
+                const unsigned a2 = pack_bf16x2_bits(t_fp32[swz64_fp32(32 + ar0, 32 + k8)],
+                                                     t_fp32[swz64_fp32(32 + ar0, 32 + k8 + 1)]);
+                const unsigned a3 = pack_bf16x2_bits(t_fp32[swz64_fp32(32 + ar1, 32 + k8)],
+                                                     t_fp32[swz64_fp32(32 + ar1, 32 + k8 + 1)]);
+                const unsigned b0 = pack_bf16x2_bits(scr[k0][col], scr[k0 + 1][col]);
+                const unsigned b1 = pack_bf16x2_bits(scr[k8][col], scr[k8 + 1][col]);
+                mma_bf16(res[0], res[1], res[2], res[3], a0, a1, a2, a3, b0, b1);
             }
-            t_fp32[swz64_fp32(32 + r, c)] = -res;
+            const int wc = wn * 8 + 2 * lid;
+            t_fp32[swz64_fp32(32 + ar0, wc)]     = -res[0];
+            t_fp32[swz64_fp32(32 + ar0, wc + 1)] = -res[1];
+            t_fp32[swz64_fp32(32 + ar1, wc)]     = -res[2];
+            t_fp32[swz64_fp32(32 + ar1, wc + 1)] = -res[3];
         }
         cp_wait<0>();
         __syncthreads();
 
-        // 4. Compute U = M_u @ V_s into u_reg[4] (TF32) and W = M_w @ K_s into w_s (BF16 m16n8k16).
+        // 4. Compute U = M_u @ V_s into u_reg[4] (BF16 m16n8k16) and W = M_w @ K_s into w_s.
         float u_reg[4]{0.0f, 0.0f, 0.0f, 0.0f};
         const int tile_m = warp >> 1;
         const int tile_n = warp & 1;
         {
-            for (int kt = 0; kt <= tile_m * 2 + 1; ++kt) {
-                const int ar0       = 16 * tile_m + gid;
-                const int ar1       = ar0 + 8;
-                const int ac0       = 8 * kt + lid;
-                const int ac1       = ac0 + 4;
-                const float t0      = (ar0 >= ac0) ? t_fp32[swz64_fp32(ar0, ac0)] : 0.0f;
-                const float t1      = (ar1 >= ac0) ? t_fp32[swz64_fp32(ar1, ac0)] : 0.0f;
-                const float t2      = (ar0 >= ac1) ? t_fp32[swz64_fp32(ar0, ac1)] : 0.0f;
-                const float t3      = (ar1 >= ac1) ? t_fp32[swz64_fp32(ar1, ac1)] : 0.0f;
-                const float b_ac0   = beta_s[ac0];
-                const float b_ac1   = beta_s[ac1];
-                const unsigned u_a0 = f32_to_tf32_bits(t0 * b_ac0);
-                const unsigned u_a1 = f32_to_tf32_bits(t1 * b_ac0);
-                const unsigned u_a2 = f32_to_tf32_bits(t2 * b_ac1);
-                const unsigned u_a3 = f32_to_tf32_bits(t3 * b_ac1);
-                const int vc        = 8 * tile_n + gid;
-                const unsigned v_b0 = bf16_to_tf32_bits(v_s[swz16(ac0, vc)]);
-                const unsigned v_b1 = bf16_to_tf32_bits(v_s[swz16(ac1, vc)]);
-                mma_tf32_bits(u_reg[0], u_reg[1], u_reg[2], u_reg[3], u_a0, u_a1, u_a2, u_a3, v_b0,
-                              v_b1);
+            const int ar0 = 16 * tile_m + gid;
+            const int ar1 = ar0 + 8;
+            const int vc  = 8 * tile_n + gid;
+            for (int kt = 0; kt <= tile_m; ++kt) {
+                const int ac0      = 16 * kt + 2 * lid;
+                const int ac1      = ac0 + 1;
+                const int ac2      = ac0 + 8;
+                const int ac3      = ac2 + 1;
+                const float b_ac0  = beta_s[ac0];
+                const float b_ac1  = beta_s[ac1];
+                const float b_ac2  = beta_s[ac2];
+                const float b_ac3  = beta_s[ac3];
+                const unsigned a0  = pack_bf16x2_bits(
+                    (ar0 >= ac0) ? t_fp32[swz64_fp32(ar0, ac0)] * b_ac0 : 0.0f,
+                    (ar0 >= ac1) ? t_fp32[swz64_fp32(ar0, ac1)] * b_ac1 : 0.0f);
+                const unsigned a1  = pack_bf16x2_bits(
+                    (ar1 >= ac0) ? t_fp32[swz64_fp32(ar1, ac0)] * b_ac0 : 0.0f,
+                    (ar1 >= ac1) ? t_fp32[swz64_fp32(ar1, ac1)] * b_ac1 : 0.0f);
+                const unsigned a2  = pack_bf16x2_bits(
+                    (ar0 >= ac2) ? t_fp32[swz64_fp32(ar0, ac2)] * b_ac2 : 0.0f,
+                    (ar0 >= ac3) ? t_fp32[swz64_fp32(ar0, ac3)] * b_ac3 : 0.0f);
+                const unsigned a3  = pack_bf16x2_bits(
+                    (ar1 >= ac2) ? t_fp32[swz64_fp32(ar1, ac2)] * b_ac2 : 0.0f,
+                    (ar1 >= ac3) ? t_fp32[swz64_fp32(ar1, ac3)] * b_ac3 : 0.0f);
+                const unsigned vb0 = pack_bf16_u32(v_s[swz16(ac0, vc)], v_s[swz16(ac1, vc)]);
+                const unsigned vb1 = pack_bf16_u32(v_s[swz16(ac2, vc)], v_s[swz16(ac3, vc)]);
+                mma_bf16(u_reg[0], u_reg[1], u_reg[2], u_reg[3], a0, a1, a2, a3, vb0, vb1);
             }
 
             float wc[8][4]{};
@@ -562,23 +629,30 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         __syncthreads();
 
-        // 7. Compute O = scale * (exp(g_cum) * (Q @ S^T) + P @ V_new) in TF32 and store out.
+        // 7. Compute O = scale * (exp(g_cum) * (Q @ S^T) + P @ V_new) via BF16 m16n8k16 and store out.
         {
             float intra[4]{0.0f, 0.0f, 0.0f, 0.0f};
-            for (int kt = 0; kt <= tile_m * 2 + 1; ++kt) {
-                const int ar0       = 16 * tile_m + gid;
-                const int ar1       = ar0 + 8;
-                const int ac0       = 8 * kt + lid;
-                const int ac1       = ac0 + 4;
-                const unsigned ua0  = f32_to_tf32_bits(t_fp32[swz64_fp32(ar0, ac0)]);
-                const unsigned ua1  = f32_to_tf32_bits(t_fp32[swz64_fp32(ar1, ac0)]);
-                const unsigned ua2  = f32_to_tf32_bits(t_fp32[swz64_fp32(ar0, ac1)]);
-                const unsigned ua3  = f32_to_tf32_bits(t_fp32[swz64_fp32(ar1, ac1)]);
-                const int vc        = 8 * tile_n + gid;
-                const unsigned ub0  = f32_to_tf32_bits(vnew_fp32[swz16_fp32(ac0, vc)]);
-                const unsigned ub1  = f32_to_tf32_bits(vnew_fp32[swz16_fp32(ac1, vc)]);
-                mma_tf32_bits(intra[0], intra[1], intra[2], intra[3], ua0, ua1, ua2, ua3, ub0,
-                              ub1);
+            const int ar0 = 16 * tile_m + gid;
+            const int ar1 = ar0 + 8;
+            const int vc  = 8 * tile_n + gid;
+            for (int kt = 0; kt <= tile_m; ++kt) {
+                const int ac0      = 16 * kt + 2 * lid;
+                const int ac1      = ac0 + 1;
+                const int ac2      = ac0 + 8;
+                const int ac3      = ac2 + 1;
+                const unsigned ua0 = pack_bf16x2_bits(t_fp32[swz64_fp32(ar0, ac0)],
+                                                      t_fp32[swz64_fp32(ar0, ac1)]);
+                const unsigned ua1 = pack_bf16x2_bits(t_fp32[swz64_fp32(ar1, ac0)],
+                                                      t_fp32[swz64_fp32(ar1, ac1)]);
+                const unsigned ua2 = pack_bf16x2_bits(t_fp32[swz64_fp32(ar0, ac2)],
+                                                      t_fp32[swz64_fp32(ar0, ac3)]);
+                const unsigned ua3 = pack_bf16x2_bits(t_fp32[swz64_fp32(ar1, ac2)],
+                                                      t_fp32[swz64_fp32(ar1, ac3)]);
+                const unsigned ub0 = pack_bf16x2_bits(vnew_fp32[swz16_fp32(ac0, vc)],
+                                                      vnew_fp32[swz16_fp32(ac1, vc)]);
+                const unsigned ub1 = pack_bf16x2_bits(vnew_fp32[swz16_fp32(ac2, vc)],
+                                                      vnew_fp32[swz16_fp32(ac3, vc)]);
+                mma_bf16(intra[0], intra[1], intra[2], intra[3], ua0, ua1, ua2, ua3, ub0, ub1);
             }
             const int r0            = 16 * tile_m + gid;
             const int r1            = r0 + 8;

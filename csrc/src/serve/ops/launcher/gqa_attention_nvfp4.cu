@@ -1010,7 +1010,8 @@ bool try_dispatch_nvfp4_compact_prefill(const Nvfp4AttendArgs& args, cudaStream_
         return false;
     }
     const int group = args.q_heads / args.kv_heads;
-    if (group <= 16 && try_dispatch_nvfp4_compact_prefill_warp<HeadDim>(args, stream)) {
+    if (args.width < 4 && group <= 16 &&
+        try_dispatch_nvfp4_compact_prefill_warp<HeadDim>(args, stream)) {
         return true;
     }
     if (group == 12) {
@@ -1024,15 +1025,30 @@ bool try_dispatch_nvfp4_compact_prefill(const Nvfp4AttendArgs& args, cudaStream_
         return true;
     }
     if ((group % 8) == 0) {
+        constexpr int kSmemWide8 =
+            nvfp4_compact_prefill_smem_bytes<HeadDim, 8, 8, kNvfp4CompactPrefillUnion8>();
+        if (args.width >= 680 && current_device_max_optin_smem() >= kSmemWide8) {
+            launch_compact_prefill_dim<HeadDim, 8, 8, kNvfp4CompactPrefillUnion8>(args, stream);
+            return true;
+        }
         launch_compact_prefill_dim<HeadDim, 8, 4, kNvfp4CompactPrefillUnion4>(args, stream);
         return true;
     }
     if ((group % 4) == 0) {
-        launch_compact_prefill_dim<HeadDim, 4, 8, kNvfp4CompactPrefillUnion8>(args, stream);
+        constexpr int kSmemWide4 =
+            nvfp4_compact_prefill_smem_bytes<HeadDim, 4, 8, kNvfp4CompactPrefillUnion8>();
+        if (current_device_max_optin_smem() >= kSmemWide4) {
+            launch_compact_prefill_dim<HeadDim, 4, 8, kNvfp4CompactPrefillUnion8>(args, stream);
+        } else {
+            launch_compact_prefill_dim<HeadDim, 4, 4, kNvfp4CompactPrefillUnion4>(args, stream);
+        }
         return true;
     }
     if ((group % 2) == 0) {
         launch_compact_prefill_dim<HeadDim, 2, 8, kNvfp4CompactPrefillUnion8>(args, stream);
+        return true;
+    }
+    if (group <= 16 && try_dispatch_nvfp4_compact_prefill_warp<HeadDim>(args, stream)) {
         return true;
     }
     return false;

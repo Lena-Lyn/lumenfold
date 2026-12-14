@@ -18,6 +18,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/kernel/fwht256.cuh"
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
 #include "ops/kernel/nvfp4_kv.h"
 #include "ops/kernel/paged_kv_address.cuh"
@@ -273,6 +274,71 @@ __device__ __forceinline__ void nvfp4_stage_q_normalized_half(
                 store_vec(dst, zero_vec);
                 if (vec_col == 0) { s_row_scale_log2[lr] = 0.0f; }
             }
+        }
+    }
+}
+
+template <int Br, int Threads>
+__device__ __forceinline__ void nvfp4_stage_q_normalized_half_fwht256(
+    const __nv_bfloat16* __restrict__ q_gmem, int width, int q_heads, int head0, int GPack,
+    int valid_tokens, int batch_row, int t0, int row_offset, int active_rows, float scale,
+    __half* __restrict__ q_s, float* __restrict__ s_row_scale_log2, int tid) {
+    constexpr int HeadDim    = 256;
+    constexpr float kLog2E   = 1.4426950408889634074f;
+    constexpr int kVecPerRow = 32; // HeadDim / 8
+    const int warp           = tid >> 5;
+    const int lane           = tid & 31;
+    const int num_warps      = Threads >> 5;
+    const int d0             = lane * 8;
+    const int4 zero_vec      = make_int4(0, 0, 0, 0);
+
+    const std::int64_t q_batch_base =
+        (static_cast<std::int64_t>(batch_row) * width + t0) * q_heads * HeadDim;
+
+    for (int lr = warp; lr < Br; lr += num_warps) {
+        const bool in_bounds = lr < active_rows;
+        const int global_r   = row_offset + lr;
+        const int lt         = global_r / GPack;
+        const int lh         = global_r % GPack;
+        const bool valid_row = in_bounds && (lt < valid_tokens);
+        float vf[8]          = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (valid_row) {
+            const std::int64_t off =
+                q_batch_base +
+                (static_cast<std::int64_t>(lt) * q_heads + (head0 + lh)) * HeadDim + d0;
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(q_gmem + off));
+            const auto* b2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f2 = __bfloat1622float2(b2[i]);
+                vf[2 * i]       = f2.x;
+                vf[2 * i + 1]   = f2.y;
+            }
+        }
+        sinfer::ops::fwht256_contig8(vf, lane);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(vf[i])); }
+#pragma unroll
+        for (int off_x = kVecPerRow >> 1; off_x > 0; off_x >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off_x));
+        }
+        __half* dst = &q_s[lr * HeadDim + gqa_prefill_swz(lr, d0)];
+        if (valid_row) {
+            int qe = 0;
+            if (amax > 0.0f) { frexpf(amax, &qe); }
+            const float qup  = amax > 0.0f ? ldexpf(1.0f, 8 - qe) : 1.0f;
+            const float r_sc = amax > 0.0f ? scale * kLog2E * ldexpf(1.0f, qe - 8) : 0.0f;
+            __half2 h2[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                h2[i] = __floats2half2_rn(vf[2 * i] * qup, vf[2 * i + 1] * qup);
+            }
+            store_vec(dst, *reinterpret_cast<const uint4*>(h2));
+            if (lane == 0) { s_row_scale_log2[lr] = r_sc; }
+        } else {
+            store_vec(dst, zero_vec);
+            if (lane == 0) { s_row_scale_log2[lr] = 0.0f; }
         }
     }
 }
@@ -1527,8 +1593,11 @@ constexpr int nvfp4_compact_prefill_smem_bytes() {
     constexpr int kBitmapTail =
         (MaxUnion + kBmpWords + kWarps + 8 + BrTok + 4) *
         static_cast<int>(sizeof(std::uint32_t));
-    constexpr int kPhase1Max = kSortTail > kBitmapTail ? kSortTail : kBitmapTail;
-    return kUnionBytes + (kSteadyTail > kPhase1Max ? kSteadyTail : kPhase1Max);
+    constexpr int kPhase1Max    = kSortTail > kBitmapTail ? kSortTail : kBitmapTail;
+    constexpr int kUnionAndWork = kUnionBytes + (kSteadyTail > kPhase1Max ? kSteadyTail : kPhase1Max);
+    constexpr int kFwhtOutBytes =
+        (HeadDim == 256) ? (Br * 260 * static_cast<int>(sizeof(float))) : 0;
+    return kUnionAndWork > kFwhtOutBytes ? kUnionAndWork : kFwhtOutBytes;
 }
 
 template <int HeadDim, int GPack, int BrTok, int MaxUnion>
@@ -1729,9 +1798,15 @@ __global__ void __launch_bounds__((BrTok * GPack / 16) * 64)
     }
 
     const int active_rows = tile_tok * GPack;
-    nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads>(
-        q, width, q_heads, head0, GPack, valid_tokens, b, t0, 0, active_rows, scale, q_s,
-        s_alpha, tid);
+    if constexpr (HeadDim == 256) {
+        nvfp4_stage_q_normalized_half_fwht256<Br, kThreads>(
+            q, width, q_heads, head0, GPack, valid_tokens, b, t0, 0, active_rows, scale, q_s,
+            s_alpha, tid);
+    } else {
+        nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads>(
+            q, width, q_heads, head0, GPack, valid_tokens, b, t0, 0, active_rows, scale, q_s,
+            s_alpha, tid);
+    }
 
     const int table_row = table_rows != nullptr ? table_rows[b] : 0;
     const std::int32_t* block_table =
@@ -1965,24 +2040,65 @@ __global__ void __launch_bounds__((BrTok * GPack / 16) * 64)
     const int d_off    = w_half * (HeadDim / 2);
     const int lh0      = lr0 % GPack;
     const int lh1      = lr1 % GPack;
+    if constexpr (HeadDim == 256) {
+        __syncthreads();
+        constexpr int kOStride = 260;
+        float* o_smem          = reinterpret_cast<float*>(prefill_smem);
 #pragma unroll
-    for (int n = 0; n < kPVNtWarp; ++n) {
-        const int d0 = d_off + n * 8 + 2 * lid;
-        if (lt0 < tile_tok) {
-            const std::int64_t out_off =
-                ((static_cast<std::int64_t>(b) * width + (t0 + lt0)) * q_heads + (head0 + lh0)) *
-                    HeadDim +
-                d0;
-            *reinterpret_cast<unsigned*>(out + out_off) =
-                pack_bf16x2(acc[n][0] * inv_l0, acc[n][1] * inv_l0);
+        for (int n = 0; n < kPVNtWarp; ++n) {
+            const int d0 = d_off + n * 8 + 2 * lid;
+            if (lt0 < tile_tok) {
+                *reinterpret_cast<float2*>(&o_smem[lr0 * kOStride + d0]) =
+                    make_float2(acc[n][0] * inv_l0, acc[n][1] * inv_l0);
+            }
+            if (lt1 < tile_tok) {
+                *reinterpret_cast<float2*>(&o_smem[lr1 * kOStride + d0]) =
+                    make_float2(acc[n][2] * inv_l1, acc[n][3] * inv_l1);
+            }
         }
-        if (lt1 < tile_tok) {
+        __syncthreads();
+        for (int r = warp; r < active_rows; r += kWarps) {
+            float reg[8];
+            *reinterpret_cast<float4*>(&reg[0]) =
+                *reinterpret_cast<const float4*>(&o_smem[r * kOStride + lane * 8]);
+            *reinterpret_cast<float4*>(&reg[4]) =
+                *reinterpret_cast<const float4*>(&o_smem[r * kOStride + lane * 8 + 4]);
+            sinfer::ops::fwht256_contig8(reg, lane);
+            unsigned packed[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                packed[j] = pack_bf16x2(reg[2 * j], reg[2 * j + 1]);
+            }
+            const int lt = r / GPack;
+            const int lh = r % GPack;
             const std::int64_t out_off =
-                ((static_cast<std::int64_t>(b) * width + (t0 + lt1)) * q_heads + (head0 + lh1)) *
+                ((static_cast<std::int64_t>(b) * width + (t0 + lt)) * q_heads + (head0 + lh)) *
                     HeadDim +
-                d0;
-            *reinterpret_cast<unsigned*>(out + out_off) =
-                pack_bf16x2(acc[n][2] * inv_l1, acc[n][3] * inv_l1);
+                lane * 8;
+            store_vec(out + out_off, *reinterpret_cast<const uint4*>(packed));
+        }
+    } else {
+#pragma unroll
+        for (int n = 0; n < kPVNtWarp; ++n) {
+            const int d0 = d_off + n * 8 + 2 * lid;
+            if (lt0 < tile_tok) {
+                const std::int64_t out_off =
+                    ((static_cast<std::int64_t>(b) * width + (t0 + lt0)) * q_heads +
+                     (head0 + lh0)) *
+                        HeadDim +
+                    d0;
+                *reinterpret_cast<unsigned*>(out + out_off) =
+                    pack_bf16x2(acc[n][0] * inv_l0, acc[n][1] * inv_l0);
+            }
+            if (lt1 < tile_tok) {
+                const std::int64_t out_off =
+                    ((static_cast<std::int64_t>(b) * width + (t0 + lt1)) * q_heads +
+                     (head0 + lh1)) *
+                        HeadDim +
+                    d0;
+                *reinterpret_cast<unsigned*>(out + out_off) =
+                    pack_bf16x2(acc[n][2] * inv_l1, acc[n][3] * inv_l1);
+            }
         }
     }
     zero_tail(t0 + tile_tok, min(t0 + BrTok, width));
@@ -2077,8 +2193,13 @@ __global__ void __launch_bounds__(128, 2)
     std::int64_t* s_wcell = reinterpret_cast<std::int64_t*>(
         ((reinterpret_cast<std::uintptr_t>(s_lw + kWarps * 16) + 7U) & ~std::uintptr_t{7}));
 
-    nvfp4_stage_q_normalized_half<16, HeadDim, kThreads>(
-        q, width, q_heads, head0, G, 1, b, t, 0, G, scale, q_s, s_row_scale_log2, tid);
+    if constexpr (HeadDim == 256) {
+        nvfp4_stage_q_normalized_half_fwht256<16, kThreads>(
+            q, width, q_heads, head0, G, 1, b, t, 0, G, scale, q_s, s_row_scale_log2, tid);
+    } else {
+        nvfp4_stage_q_normalized_half<16, HeadDim, kThreads>(
+            q, width, q_heads, head0, G, 1, b, t, 0, G, scale, q_s, s_row_scale_log2, tid);
+    }
     __syncthreads();
 
     const int table_row = table_rows != nullptr ? table_rows[b] : 0;
@@ -2301,40 +2422,113 @@ __global__ void __launch_bounds__(128, 2)
     }
 
     float* mrg = reinterpret_cast<float*>(stage_raw);
+    if constexpr (HeadDim == 256) {
+        static_assert(kPasses == 4 && kPD == 64);
+        float* o_smem_lo = reinterpret_cast<float*>(warp_smem);
+        float* o_smem_hi = o_smem_lo + kMaxG * 128;
+        float2 p2_reg[4]{};
+        float2 p3_reg[4]{};
+        const int pairs_total = G * (kPD / 2);
 #pragma unroll
-    for (int pass = 0; pass < kPasses; ++pass) {
-        __syncthreads();
+        for (int pass = 0; pass < kPasses; ++pass) {
+            __syncthreads();
 #pragma unroll
-        for (int s = 0; s < kPD / 8; ++s) {
-            const int nt = pass * (kPD / 8) + s;
-            const int dl = s * 8 + 2 * lid;
-            if (lr0 < G) {
-                *reinterpret_cast<float2*>(mrg + (warp * G + lr0) * kOStride + dl) =
-                    make_float2(acc[nt][0] * f0, acc[nt][1] * f0);
+            for (int s = 0; s < kPD / 8; ++s) {
+                const int nt = pass * (kPD / 8) + s;
+                const int dl = s * 8 + 2 * lid;
+                if (lr0 < G) {
+                    *reinterpret_cast<float2*>(mrg + (warp * G + lr0) * kOStride + dl) =
+                        make_float2(acc[nt][0] * f0, acc[nt][1] * f0);
+                }
+                if (lr1 < G) {
+                    *reinterpret_cast<float2*>(mrg + (warp * G + lr1) * kOStride + dl) =
+                        make_float2(acc[nt][2] * f1, acc[nt][3] * f1);
+                }
             }
-            if (lr1 < G) {
-                *reinterpret_cast<float2*>(mrg + (warp * G + lr1) * kOStride + dl) =
-                    make_float2(acc[nt][2] * f1, acc[nt][3] * f1);
+            __syncthreads();
+            for (int i = tid, idx = 0; i < pairs_total; i += kThreads, ++idx) {
+                const int r     = i / (kPD / 2);
+                const int dl    = (i - r * (kPD / 2)) * 2;
+                const float inv = s_row_scale_log2[r];
+                float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w) {
+                    const float2 v =
+                        *reinterpret_cast<const float2*>(mrg + (w * G + r) * kOStride + dl);
+                    s0 += v.x;
+                    s1 += v.y;
+                }
+                const float2 scaled = make_float2(s0 * inv, s1 * inv);
+                if (pass < 2) {
+                    *reinterpret_cast<float2*>(&o_smem_lo[r * 128 + pass * 64 + dl]) = scaled;
+                } else if (pass == 2) {
+                    p2_reg[idx] = scaled;
+                } else {
+                    p3_reg[idx] = scaled;
+                }
             }
         }
         __syncthreads();
-        const int pairs_total = G * (kPD / 2);
-        for (int i = tid; i < pairs_total; i += kThreads) {
-            const int r     = i / (kPD / 2);
-            const int dl    = (i - r * (kPD / 2)) * 2;
-            const float inv = s_row_scale_log2[r];
-            float s0 = 0.0f, s1 = 0.0f;
+        for (int i = tid, idx = 0; i < pairs_total; i += kThreads, ++idx) {
+            const int r  = i / (kPD / 2);
+            const int dl = (i - r * (kPD / 2)) * 2;
+            *reinterpret_cast<float2*>(&o_smem_hi[r * 128 + dl])      = p2_reg[idx];
+            *reinterpret_cast<float2*>(&o_smem_hi[r * 128 + 64 + dl]) = p3_reg[idx];
+        }
+        __syncthreads();
+        for (int r = warp; r < G; r += kWarps) {
+            float reg[8];
+            const float* src_row = (lane < 16) ? &o_smem_lo[r * 128 + lane * 8]
+                                               : &o_smem_hi[r * 128 + (lane - 16) * 8];
+            *reinterpret_cast<float4*>(&reg[0]) = *reinterpret_cast<const float4*>(src_row);
+            *reinterpret_cast<float4*>(&reg[4]) = *reinterpret_cast<const float4*>(src_row + 4);
+            sinfer::ops::fwht256_contig8(reg, lane);
+            unsigned packed[4];
 #pragma unroll
-            for (int w = 0; w < kWarps; ++w) {
-                const float2 v =
-                    *reinterpret_cast<const float2*>(mrg + (w * G + r) * kOStride + dl);
-                s0 += v.x;
-                s1 += v.y;
+            for (int j = 0; j < 4; ++j) {
+                packed[j] = pack_bf16x2(reg[2 * j], reg[2 * j + 1]);
             }
             const std::int64_t out_off =
                 ((static_cast<std::int64_t>(b) * width + t) * q_heads + (head0 + r)) * HeadDim +
-                (pass * kPD + dl);
-            *reinterpret_cast<unsigned*>(out + out_off) = pack_bf16x2(s0 * inv, s1 * inv);
+                lane * 8;
+            store_vec(out + out_off, *reinterpret_cast<const uint4*>(packed));
+        }
+    } else {
+#pragma unroll
+        for (int pass = 0; pass < kPasses; ++pass) {
+            __syncthreads();
+#pragma unroll
+            for (int s = 0; s < kPD / 8; ++s) {
+                const int nt = pass * (kPD / 8) + s;
+                const int dl = s * 8 + 2 * lid;
+                if (lr0 < G) {
+                    *reinterpret_cast<float2*>(mrg + (warp * G + lr0) * kOStride + dl) =
+                        make_float2(acc[nt][0] * f0, acc[nt][1] * f0);
+                }
+                if (lr1 < G) {
+                    *reinterpret_cast<float2*>(mrg + (warp * G + lr1) * kOStride + dl) =
+                        make_float2(acc[nt][2] * f1, acc[nt][3] * f1);
+                }
+            }
+            __syncthreads();
+            const int pairs_total = G * (kPD / 2);
+            for (int i = tid; i < pairs_total; i += kThreads) {
+                const int r     = i / (kPD / 2);
+                const int dl    = (i - r * (kPD / 2)) * 2;
+                const float inv = s_row_scale_log2[r];
+                float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w) {
+                    const float2 v =
+                        *reinterpret_cast<const float2*>(mrg + (w * G + r) * kOStride + dl);
+                    s0 += v.x;
+                    s1 += v.y;
+                }
+                const std::int64_t out_off =
+                    ((static_cast<std::int64_t>(b) * width + t) * q_heads + (head0 + r)) * HeadDim +
+                    (pass * kPD + dl);
+                *reinterpret_cast<unsigned*>(out + out_off) = pack_bf16x2(s0 * inv, s1 * inv);
+            }
         }
     }
 }

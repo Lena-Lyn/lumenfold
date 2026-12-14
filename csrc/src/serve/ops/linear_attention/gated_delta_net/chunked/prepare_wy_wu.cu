@@ -1,4 +1,5 @@
 #include "core/pdl.cuh"
+#include "ops/kernel/func_attribute.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/chunked/prepare_wy_wu.cuh"
 
@@ -13,9 +14,9 @@ cudaError_t launch_fixed(const prepare_wy_wu_config& cfg, dim3 grid, head_map qk
     constexpr int smem_bytes = dims::SMEM_FLOATS * static_cast<int>(sizeof(float));
     constexpr int threads    = BlockWarps * sinfer::ops::kWarpSize;
 
-    cudaError_t err =
-        cudaFuncSetAttribute(kernel::prepare_wy_wu_kernel<KPanelCols, WuPanelCols, BlockWarps>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    cudaError_t err = set_func_attribute_per_device(
+        kernel::prepare_wy_wu_kernel<KPanelCols, WuPanelCols, BlockWarps>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     if (err != cudaSuccess) { return err; }
 
     return pdl::launch_dependent(
