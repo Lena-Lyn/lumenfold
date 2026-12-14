@@ -1264,86 +1264,6 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_prepare_greedy_pena
     }
 }
 
-__device__ __forceinline__ int speculative_warp_pick_support(
-    const int* dist_idx, const float* dist_prob, int n, bool use_residual,
-    int q_id_lane, float q_pr_lane, const std::int32_t* col_q_ids, const float* col_q_probs,
-    int draft_top_k, int excluded, float ur) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const auto compute_q = [&](int tok) -> float {
-        if (!use_residual) { return 0.0f; }
-        float q = 0.0f;
-        const int fast_k = draft_top_k <= 32 ? draft_top_k : 32;
-        for (int t = 0; t < fast_k; ++t) {
-            const int qid   = __shfl_sync(0xffffffffu, q_id_lane, t);
-            const float qpr = __shfl_sync(0xffffffffu, q_pr_lane, t);
-            if (qid == tok) { q += qpr; }
-        }
-        if (draft_top_k > 32) {
-            for (int t = 32; t < draft_top_k; ++t) {
-                if (col_q_ids[t] == tok) { q += col_q_probs[t]; }
-            }
-        }
-        return q;
-    };
-    if (n <= 64) {
-        const int j0   = tid;
-        const int j1   = tid + 32;
-        const int id0  = j0 < n ? dist_idx[j0] : 0;
-        const int id1  = j1 < n ? dist_idx[j1] : 0;
-        const float p0 = j0 < n ? dist_prob[j0] : 0.0f;
-        const float p1 = j1 < n ? dist_prob[j1] : 0.0f;
-        auto run_scan  = [&](float w0, float w1, float& out_total) -> int {
-            float s0 = w0;
-#pragma unroll
-            for (int d = 1; d < 32; d <<= 1) {
-                const float up = __shfl_up_sync(0xffffffffu, s0, d);
-                if (tid >= d) { s0 += up; }
-            }
-            const float tot0 = __shfl_sync(0xffffffffu, s0, 31);
-            float s1 = w1;
-#pragma unroll
-            for (int d = 1; d < 32; d <<= 1) {
-                const float up = __shfl_up_sync(0xffffffffu, s1, d);
-                if (tid >= d) { s1 += up; }
-            }
-            const float tot1 = __shfl_sync(0xffffffffu, s1, 31);
-            out_total        = tot0 + tot1;
-            if (!(out_total > 0.0f)) { return -1; }
-            const float goal    = ur * out_total;
-            const float acc0    = s0;
-            const float acc1    = tot0 + s1;
-            const unsigned m0   = __ballot_sync(0xffffffffu, j0 < n && w0 > 0.0f && goal < acc0);
-            if (m0 != 0u) { return __shfl_sync(0xffffffffu, id0, __ffs(m0) - 1); }
-            const unsigned m1 = __ballot_sync(0xffffffffu, j1 < n && w1 > 0.0f && goal < acc1);
-            if (m1 != 0u) { return __shfl_sync(0xffffffffu, id1, __ffs(m1) - 1); }
-            const unsigned nz1 = __ballot_sync(0xffffffffu, j1 < n && w1 > 0.0f);
-            if (nz1 != 0u) { return __shfl_sync(0xffffffffu, id1, 31 - __clz(nz1)); }
-            const unsigned nz0 = __ballot_sync(0xffffffffu, j0 < n && w0 > 0.0f);
-            if (nz0 != 0u) { return __shfl_sync(0xffffffffu, id0, 31 - __clz(nz0)); }
-            return -1;
-        };
-        if (use_residual) {
-            const float w0 = j0 < n ? fmaxf(0.0f, p0 - compute_q(id0)) : 0.0f;
-            const float w1 = j1 < n ? fmaxf(0.0f, p1 - compute_q(id1)) : 0.0f;
-            float res_mass = 0.0f;
-            const int res  = run_scan(w0, w1, res_mass);
-            if (res_mass > 0.0f && res >= 0) { return res; }
-        }
-        const float mw0 = (j0 < n && id0 != excluded) ? p0 : 0.0f;
-        const float mw1 = (j1 < n && id1 != excluded) ? p1 : 0.0f;
-        float norm_mass = 0.0f;
-        const int pick  = run_scan(mw0, mw1, norm_mass);
-        return (norm_mass > 0.0f && pick >= 0) ? pick : dist_idx[0];
-    }
-    if (tid == 0) {
-        return use_residual
-                   ? speculative_sample_residual_support(dist_idx, dist_prob, n, col_q_ids,
-                                                         col_q_probs, draft_top_k, excluded, ur)
-                   : sampling_pick_from_support(dist_idx, dist_prob, n, excluded, ur);
-    }
-    return dist_idx[0];
-}
-
 __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
     const std::int32_t* target_tokens, const std::int32_t* drafts,
     const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
@@ -1353,11 +1273,11 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
     const std::int32_t* draft_dist_ids = nullptr, const float* draft_dist_probs = nullptr,
     const float* draft_chosen_prob = nullptr, std::int32_t draft_top_k = 0,
     const std::int32_t* prepared_targets = nullptr) {
-    const int tid            = static_cast<int>(threadIdx.x);
-    const int row            = static_cast<int>(blockIdx.x);
-    const int k              = cols - 1;
-    int extent               = current_extents[row];
-    extent                   = extent < 0 ? 0 : (extent > k ? k : extent);
+    if (threadIdx.x != 0) { return; }
+    const int row   = static_cast<int>(blockIdx.x);
+    const int k     = cols - 1;
+    int extent      = current_extents[row];
+    extent          = extent < 0 ? 0 : (extent > k ? k : extent);
     const SamplingConfig cfg = configs[row];
     if (sampling_wide(cfg) || token_domain <= kSamplerTileItems) { return; }
     const std::int32_t* row_targets = target_tokens + row * cols;
@@ -1368,31 +1288,19 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
         const bool has_pen = speculative_has_penalties(cfg);
         const std::int32_t* row_src =
             (has_pen && prepared_targets != nullptr) ? (prepared_targets + row * cols) : row_targets;
-        int a = extent;
-        for (int base = 0; base < extent; base += 32) {
-            const int idx       = base + tid;
-            const bool mismatch = (idx < extent) && (row_src[idx] != row_drafts[idx]);
-            const unsigned mask = __ballot_sync(0xffffffffu, mismatch);
-            if (mask != 0u) {
-                a = base + (__ffs(mask) - 1);
-                break;
-            }
-        }
+        int a = 0;
+        while (a < extent && row_src[a] == row_drafts[a]) { ++a; }
         const int t_star = row_src[a];
-        __syncwarp();
-        for (int i = tid; i <= k; i += 32) {
-            row_tokens[i] = (i < a) ? row_drafts[i] : (i == a ? t_star : 0);
-        }
-        const int produced = a + 1;
-        if (tid == 0) {
-            licensed_counts[row] = produced;
-            accepted[row]        = a;
-            anchors[row]         = t_star;
-            lengths[row] += produced;
-        }
+        for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
+        for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
+        row_tokens[a]        = t_star;
+        const int produced   = a + 1;
+        licensed_counts[row] = produced;
+        accepted[row]        = a;
+        anchors[row]         = t_star;
+        lengths[row] += produced;
         if (cfg.token_counts != nullptr && has_pen) {
-            __syncwarp();
-            for (int i = tid; i < produced; i += 32) {
+            for (int i = 0; i < produced; ++i) {
                 if (row_tokens[i] >= 0) { atomicAdd(&cfg.token_counts[row_tokens[i]], 1); }
             }
         }
@@ -1409,15 +1317,13 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
         const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
         if (i < extent) {
             const int d = row_drafts[i];
-            float pd_lane = 0.0f;
-            for (int j = tid; j < n; j += 32) {
-                if (dist_idx[j] == d) { pd_lane += dist_prob[j]; }
+            float pd    = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                if (dist_idx[j] == d) {
+                    pd = dist_prob[j];
+                    break;
+                }
             }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                pd_lane += __shfl_xor_sync(0xffffffffu, pd_lane, off);
-            }
-            const float pd   = pd_lane;
             const bool has_q = draft_chosen_prob != nullptr && draft_dist_ids != nullptr &&
                                draft_dist_probs != nullptr && draft_top_k > 0 &&
                                draft_chosen_prob[row * k + i] > 0.0f;
@@ -1427,22 +1333,8 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
             const float* col_q_probs =
                 has_q ? draft_dist_probs + (static_cast<std::int64_t>(row) * k + i) * draft_top_k
                       : nullptr;
-            const int q_id_lane = (has_q && tid < draft_top_k) ? col_q_ids[tid] : -1;
-            const float q_pr_lane = (has_q && tid < draft_top_k) ? col_q_probs[tid] : 0.0f;
-            float qd = 0.0f;
-            if (has_q) {
-                float q_hit = (q_id_lane == d) ? q_pr_lane : 0.0f;
-                if (draft_top_k > 32) {
-                    for (int t = 32 + tid; t < draft_top_k; t += 32) {
-                        if (col_q_ids[t] == d) { q_hit += col_q_probs[t]; }
-                    }
-                }
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    q_hit += __shfl_xor_sync(0xffffffffu, q_hit, off);
-                }
-                qd = q_hit;
-            }
+            const float qd =
+                has_q ? speculative_draft_q_prob(col_q_ids, col_q_probs, draft_top_k, d) : 0.0f;
             const float accept_p = (has_q && qd > 0.0f) ? (pd >= qd ? 1.0f : (pd / qd)) : pd;
             const float u =
                 sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeAccept, 0u);
@@ -1452,31 +1344,26 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
             }
             const float ur =
                 sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeCorrection, 0u);
-            tstar = speculative_warp_pick_support(
-                dist_idx, dist_prob, n, has_q && qd > 0.0f, q_id_lane, q_pr_lane, col_q_ids,
-                col_q_probs, draft_top_k, d, ur);
-            tstar = __shfl_sync(0xffffffffu, tstar, 0);
+            tstar = (has_q && qd > 0.0f)
+                        ? speculative_sample_residual_support(
+                              dist_idx, dist_prob, n, col_q_ids, col_q_probs, draft_top_k, d, ur)
+                        : sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
             break;
         }
         const float u =
             sampling_uniform(cfg.seed, L + extent + 1, kSamplePurposeSpeculativeBonus, 0u);
-        tstar = speculative_warp_pick_support(dist_idx, dist_prob, n, false, -1, 0.0f, nullptr,
-                                              nullptr, 0, -1, u);
-        tstar = __shfl_sync(0xffffffffu, tstar, 0);
+        tstar = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
     }
-    for (int i = tid; i <= k; i += 32) {
-        row_tokens[i] = (i < a) ? row_drafts[i] : (i == a ? tstar : 0);
-    }
-    const int produced = a + 1;
-    if (tid == 0) {
-        licensed_counts[row] = produced;
-        accepted[row]        = a;
-        anchors[row]         = tstar;
-        lengths[row]         = L + produced;
-    }
+    for (int i = 0; i <= k; ++i) { row_tokens[i] = 0; }
+    for (int i = 0; i < a; ++i) { row_tokens[i] = row_drafts[i]; }
+    row_tokens[a]        = tstar;
+    const int produced   = a + 1;
+    licensed_counts[row] = produced;
+    accepted[row]        = a;
+    anchors[row]         = tstar;
+    lengths[row]         = L + produced;
     if (cfg.token_counts != nullptr) {
-        __syncwarp();
-        for (int i = tid; i < produced; i += 32) {
+        for (int i = 0; i < produced; ++i) {
             if (row_tokens[i] >= 0) { atomicAdd(&cfg.token_counts[row_tokens[i]], 1); }
         }
     }
@@ -1846,6 +1733,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_accept_ker
             sh_q_ids[tid]   = col_q_ids[tid];
             sh_q_probs[tid] = col_q_probs[tid];
         }
+        __syncthreads();
         const SpecFilteredColHeader* hdr =
             speculative_filtered_col_ptr(hist_base, col_bytes, row, width, col);
         const float top       = hdr->top;
