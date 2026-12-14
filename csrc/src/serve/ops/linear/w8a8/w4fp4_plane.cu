@@ -28,17 +28,19 @@ constexpr int kThreads = 256;
 constexpr float kFp4Range = 448.0f * 6.0f;  // ue4m3 max * e2m1 max
 
 __device__ __forceinline__ int e2m1_encode(float value) {
-    // Nearest of {0, .5, 1, 1.5, 2, 3, 4, 6} with sign bit 8.
-    const int sign      = value < 0.0f ? 8 : 0;
-    const float mag     = fabsf(value);
+    // Nearest of {0, .5, 1, 1.5, 2, 3, 4, 6} with sign bit 8; RN-even on midpoint ties
+    // (matches SM120 cvt.rn.satfinite.e2m1x2 hardware rounding).
+    const int sign  = (__float_as_uint(value) >> 31) ? 8 : 0;
+    const float mag = fabsf(value);
     int code;
-    if (mag < 0.25f) { code = 0; }
+    if (!(mag == mag)) { code = 7; }
+    else if (mag <= 0.25f) { code = 0; }
     else if (mag < 0.75f) { code = 1; }
-    else if (mag < 1.25f) { code = 2; }
+    else if (mag <= 1.25f) { code = 2; }
     else if (mag < 1.75f) { code = 3; }
-    else if (mag < 2.5f) { code = 4; }
+    else if (mag <= 2.5f) { code = 4; }
     else if (mag < 3.5f) { code = 5; }
-    else if (mag < 5.0f) { code = 6; }
+    else if (mag <= 5.0f) { code = 6; }
     else { code = 7; }
     return sign | code;
 }
@@ -51,10 +53,9 @@ __device__ __forceinline__ float ue4m3_decode(int byte) {
 }
 
 __device__ __forceinline__ int ue4m3_encode_rn(float value) {
-    // Nearest ue4m3 (used for the folded cutlass scales; the row-major plane
-    // keeps encode_up semantics for the exact-clamp guarantee).
+    // Nearest finite ue4m3; clamps to max finite 0x7E (448.0f), never emitting NaN sentinel 0x7F.
     if (!(value > 0.0f)) { return 0; }
-    if (value >= 448.0f) { return 0x7F; }
+    if (value >= 448.0f) { return 0x7E; }
     int e;
     const float frac = frexpf(value, &e);
     int exp_field = (e - 1) + 7;
@@ -65,7 +66,7 @@ __device__ __forceinline__ int ue4m3_encode_rn(float value) {
         if (m > 7) { return 1 << 3; }
         return m < 0 ? 0 : m;
     }
-    if (exp_field > 15) { return 0x7F; }
+    if (exp_field > 15 || (exp_field == 15 && m >= 7)) { return 0x7E; }
     return (exp_field << 3) | m;
 }
 
@@ -77,10 +78,9 @@ __device__ __forceinline__ std::int64_t sf_atom_offset(int m, int kg, int kg_tot
 }
 
 __device__ __forceinline__ int ue4m3_encode_up(float value) {
-    // Smallest ue4m3 >= value (round up so encoded elements never exceed
-    // the e2m1 range); clamps to [0, 448].
+    // Smallest finite ue4m3 >= value; clamps to max finite 0x7E (448.0f), never emitting 0x7F.
     if (!(value > 0.0f)) { return 0; }
-    if (value >= 448.0f) { return 0x7F; }
+    if (value >= 448.0f) { return 0x7E; }
     int e;
     const float frac = frexpf(value, &e);  // value = frac * 2^e, frac in [0.5, 1)
     // value = (2 * frac) * 2^(e-1); mantissa m = ceil((2*frac - 1) * 8)
@@ -91,20 +91,49 @@ __device__ __forceinline__ int ue4m3_encode_up(float value) {
         // subnormal: value = m/8 * 2^-6
         m = static_cast<int>(ceilf(ldexpf(value, 6) * 8.0f));
         if (m > 7) { return 1 << 3; }  // e=1, m=0 = 2^-6
-        return m;
+        return m < 0 ? 0 : m;
     }
-    if (exp_field > 15) { return 0x7F; }
+    if (exp_field > 15 || (exp_field == 15 && m >= 7)) { return 0x7E; }
     return (exp_field << 3) | m;
 }
 
-// One CTA per weight row: rowmax, then per-16 block scales + e2m1 encode.
+// Pass 1: global tensor max(|W|) across the W8G32 matrix.
+__global__ void w4fp4_tensor_amax_kernel(const std::int8_t* __restrict__ codes,
+                                         const __half* __restrict__ scales,
+                                         float* __restrict__ tensor_amax, int n, int k) {
+    __shared__ float red[kThreads];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int kg  = k / 32;
+    float local   = 0.0f;
+    for (int row = static_cast<int>(blockIdx.x); row < n; row += static_cast<int>(gridDim.x)) {
+        const auto* row_codes  = codes + static_cast<std::int64_t>(row) * k;
+        const auto* row_groups = scales + static_cast<std::int64_t>(row) * kg;
+        for (int i = tid; i < k; i += kThreads) {
+            const float v = static_cast<float>(row_codes[i]) * __half2float(row_groups[i >> 5]);
+            if (isfinite(v)) { local = fmaxf(local, fabsf(v)); }
+        }
+    }
+    red[tid] = local;
+    __syncthreads();
+#pragma unroll
+    for (int step = kThreads / 2; step > 0; step >>= 1) {
+        if (tid < step) { red[tid] = fmaxf(red[tid], red[tid + step]); }
+        __syncthreads();
+    }
+    if (tid == 0 && red[0] > 0.0f) {
+        atomicMax(reinterpret_cast<unsigned int*>(tensor_amax), __float_as_uint(red[0]));
+    }
+}
+
+// Pass 2: One CTA per weight row using matrix-wide tensor_scale so sf_plane == sf_atom (no
+// subnormal folding distortion; Prefill CUTLASS and Decode/KT4 share exact weights).
 __global__ void w4fp4_derive_kernel(const std::int8_t* __restrict__ codes,
                                     const __half* __restrict__ scales,
                                     std::uint8_t* __restrict__ fp4_codes,
                                     std::uint8_t* __restrict__ sf_plane,
                                     std::uint8_t* __restrict__ sf_atom,
-                                    float* __restrict__ row_scales, int k) {
-    __shared__ float red[kThreads];
+                                    float* __restrict__ row_scales,
+                                    const float* __restrict__ tensor_amax_ptr, int k) {
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int kg  = k / 32;
@@ -114,18 +143,9 @@ __global__ void w4fp4_derive_kernel(const std::int8_t* __restrict__ codes,
         return static_cast<float>(row_codes[i]) * __half2float(row_groups[i >> 5]);
     };
 
-    float local = 0.0f;
-    for (int i = tid; i < k; i += kThreads) { local = fmaxf(local, fabsf(dequant(i))); }
-    red[tid] = local;
-    __syncthreads();
-#pragma unroll
-    for (int step = kThreads / 2; step > 0; step >>= 1) {
-        if (tid < step) { red[tid] = fmaxf(red[tid], red[tid + step]); }
-        __syncthreads();
-    }
-    const float rowmax    = red[0] > 0.0f ? red[0] : 1.0f;
-    const float row_scale = rowmax / kFp4Range;
-    if (tid == 0) { row_scales[row] = row_scale; }
+    const float amax         = *tensor_amax_ptr;
+    const float tensor_scale = (amax > 0.0f ? amax : 1.0f) / kFp4Range;
+    if (tid == 0) { row_scales[row] = tensor_scale; }
 
     auto* out_codes = fp4_codes + static_cast<std::int64_t>(row) * (k / 2);
     auto* out_sf    = sf_plane + static_cast<std::int64_t>(row) * (k / 16);
@@ -133,12 +153,12 @@ __global__ void w4fp4_derive_kernel(const std::int8_t* __restrict__ codes,
         float gmax = 0.0f;
 #pragma unroll
         for (int i = 0; i < 16; ++i) { gmax = fmaxf(gmax, fabsf(dequant(g * 16 + i))); }
-        const int sf_byte  = ue4m3_encode_up(gmax / (6.0f * row_scale));
-        const float sf_dec = ue4m3_decode(sf_byte);
-        const float inv    = sf_dec > 0.0f ? 1.0f / (row_scale * sf_dec) : 0.0f;
-        out_sf[g] = static_cast<std::uint8_t>(sf_byte);
-        sf_atom[sf_atom_offset(row, g, k / 16)] =
-            static_cast<std::uint8_t>(ue4m3_encode_rn(sf_dec * row_scale));
+        const int sf_byte        = ue4m3_encode_up(gmax / (6.0f * tensor_scale));
+        const float sf_dec       = ue4m3_decode(sf_byte);
+        const float inv          = sf_dec > 0.0f ? 1.0f / (tensor_scale * sf_dec) : 0.0f;
+        const std::uint8_t sf_u8 = static_cast<std::uint8_t>(sf_byte);
+        out_sf[g]                               = sf_u8;
+        sf_atom[sf_atom_offset(row, g, k / 16)] = sf_u8;
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const int lo = e2m1_encode(dequant(g * 16 + 2 * p) * inv);
@@ -308,10 +328,11 @@ __global__ void w4fp4_act_quant_atom_kernel(const __nv_bfloat16* __restrict__ x,
 }
 
 struct PlaneEntry : PlaneStorage {
-    std::uint8_t* codes   = nullptr;
-    std::uint8_t* sf      = nullptr;
-    std::uint8_t* sf_atom = nullptr;
-    float* row_scales     = nullptr;
+    std::uint8_t* codes     = nullptr;
+    std::uint8_t* sf        = nullptr;
+    std::uint8_t* sf_atom   = nullptr;
+    float* row_scales       = nullptr;
+    std::size_t code_bytes  = 0;
 };
 
 struct DeviceState {
@@ -412,7 +433,7 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     const std::size_t code_bytes    = static_cast<std::size_t>(weight.n) * (weight.k / 2);
     const std::size_t sf_bytes      = static_cast<std::size_t>(weight.n) * (weight.k / 16);
     const std::size_t sf_atom_bytes = w4fp4_sf_atom_bytes(weight.n, weight.k);
-    const std::size_t scale_bytes   = static_cast<std::size_t>(weight.n) * sizeof(float);
+    const std::size_t scale_bytes   = static_cast<std::size_t>(weight.n + 1) * sizeof(float);
     const std::size_t total         = w4fp4_plane_payload_bytes(weight.n, weight.k);
     const std::size_t footprint     = w4fp4_plane_footprint_bytes(weight.n, weight.k);
 
@@ -426,17 +447,28 @@ W4Fp4Plane w4fp4_plane_for(const Weight& weight, cudaStream_t stream) {
     PlaneEntry entry;
     entry.storage = try_plane_storage(footprint);
     if (!entry.storage) { return fail(); }
+    entry.code_bytes = code_bytes;
     entry.codes = static_cast<std::uint8_t*>(entry.storage->alloc_bytes(code_bytes).data);
     entry.sf = static_cast<std::uint8_t*>(entry.storage->alloc_bytes(sf_bytes).data);
     entry.sf_atom = static_cast<std::uint8_t*>(entry.storage->alloc_bytes(sf_atom_bytes).data);
     entry.row_scales = static_cast<float*>(entry.storage->alloc_bytes(scale_bytes).data);
+    float* const tensor_amax = entry.row_scales + weight.n;
     if (cudaMemsetAsync(entry.sf_atom, 0, sf_atom_bytes, stream) != cudaSuccess ||
-        cudaEventCreateWithFlags(&entry.ready, cudaEventDisableTiming) != cudaSuccess) { return fail(); }
+        cudaMemsetAsync(tensor_amax, 0, sizeof(float), stream) != cudaSuccess ||
+        cudaEventCreateWithFlags(&entry.ready, cudaEventDisableTiming) != cudaSuccess) {
+        return fail();
+    }
+
+    const int amax_blocks = weight.n < 4096 ? weight.n : 4096;
+    w4fp4_tensor_amax_kernel<<<amax_blocks, kThreads, 0, stream>>>(
+        static_cast<const std::int8_t*>(weight.qdata),
+        static_cast<const __half*>(weight.scales), tensor_amax, weight.n, weight.k);
+    if (cudaGetLastError() != cudaSuccess) { return fail(); }
 
     w4fp4_derive_kernel<<<weight.n, kThreads, 0, stream>>>(
         static_cast<const std::int8_t*>(weight.qdata),
         static_cast<const __half*>(weight.scales), entry.codes, entry.sf, entry.sf_atom,
-        entry.row_scales, weight.k);
+        entry.row_scales, tensor_amax, weight.k);
     if (cudaGetLastError() != cudaSuccess ||
         cudaEventRecord(entry.ready, stream) != cudaSuccess) {
         return fail();
@@ -510,6 +542,19 @@ const float* w4fp4_alpha_one_cached() noexcept {
     auto& state = device_state();
     const std::lock_guard<std::mutex> lock(state.mutex);
     return state.alpha_one ? static_cast<const float*>(state.alpha_one->base()) : nullptr;
+}
+
+const float* w4fp4_tensor_scale_for_codes(const std::uint8_t* w_codes) noexcept {
+    if (w_codes == nullptr) { return nullptr; }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const auto& [key, entry] : g_planes) {
+        (void)key;
+        if (entry.codes != nullptr && w_codes >= entry.codes &&
+            w_codes < entry.codes + entry.code_bytes) {
+            return entry.row_scales;
+        }
+    }
+    return nullptr;
 }
 
 std::size_t w4fp4_cutlass_workspace_bytes(std::int32_t parent_rows, std::int32_t input_rows,

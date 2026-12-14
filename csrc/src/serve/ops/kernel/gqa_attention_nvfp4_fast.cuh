@@ -18,6 +18,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/kernel/fwht256.cuh"
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
 #include "ops/kernel/nvfp4_kv.h"
 #include "ops/kernel/paged_kv_address.cuh"
@@ -209,7 +210,7 @@ __device__ __forceinline__ void nvfp4_stage_kv_raw_tile(
 
 // Loads BF16 `Q` into FP16 swizzled SMEM with per-row power-of-two exponent scaling so |q*qup|<=256.
 // Writes `s_row_scale_log2[row] = scale * Log2E * 2^(qe - 8)`.
-template <int Br, int HeadDim, int Threads>
+template <int Br, int HeadDim, int Threads, bool ApplyFwht256 = false>
 __device__ __forceinline__ void nvfp4_stage_q_normalized_half(
     const __nv_bfloat16* __restrict__ q_gmem, int width, int q_heads, int head0, int GPack,
     int valid_tokens, int batch_row, int t0, int row_offset, int active_rows, float scale,
@@ -248,7 +249,17 @@ __device__ __forceinline__ void nvfp4_stage_q_normalized_half(
                 const float2 f2 = __bfloat1622float2(b2[i]);
                 vf[2 * i]       = f2.x;
                 vf[2 * i + 1]   = f2.y;
-                amax            = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+                if constexpr (!(ApplyFwht256 && HeadDim == 256)) {
+                    amax = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+                }
+            }
+        }
+        if constexpr (ApplyFwht256 && HeadDim == 256) {
+            // HeadDim == 256 gives kVecPerRow == 32 (one warp per row), so all 32 lanes participate.
+            fwht256_contig8(vf, lane, kFwht256NormScale);
+            if (valid_row) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(vf[i])); }
             }
         }
 #pragma unroll
@@ -849,6 +860,17 @@ __global__ void __launch_bounds__(256)
         s_alpha[tid] = 1.0f;
     }
     __syncthreads();
+    if constexpr (HeadDim == 256) {
+        for (int h = warp; h < G; h += kWarps) {
+            float reg[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { reg[j] = sq[h * 256 + lane + 32 * j]; }
+            fwht256_regs(reg, lane, kFwht256NormScale);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { sq[h * 256 + lane + 32 * j] = reg[j]; }
+        }
+        __syncthreads();
+    }
 
     const int table_row = table_rows != nullptr ? table_rows[b] : 0;
     const std::int32_t* block_table =
@@ -1141,7 +1163,7 @@ __global__ void __launch_bounds__((Br / 16) * 32)
         s_q_last[tid]   = q_abs >= 0 ? selection.last_key(q_abs) : -1;
     }
 
-    nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads>(
+    nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads, (HeadDim == 256)>(
         q, width, q_heads, head0, G, valid_w, b, 0, row_offset, active_rows, scale, q_s,
         s_row_scale_log2, tid);
 
@@ -1409,6 +1431,7 @@ __global__ void __launch_bounds__(HeadDim)
         __shared__ float s_w[kFastSplits];
         __shared__ float s_warp[kWarps];
         __shared__ float s_scalar[2]; // [0]=m_max, [1]=inv_l
+        __shared__ float s_fwht[HeadDim == 256 ? 256 : 1];
         const int lane = d & 31;
         const int warp = d >> 5;
 
@@ -1464,10 +1487,15 @@ __global__ void __launch_bounds__(HeadDim)
             const float w = s_w[s];
             if (w != 0.0f) { acc = fmaf(partial_acc[(slot_base + s) * HeadDim + d], w, acc); }
         }
-        out[out_idx] = __float2bfloat16(acc * inv_l);
+        float out_val = acc * inv_l;
+        if constexpr (HeadDim == 256) {
+            out_val = fwht256_cta_row(out_val, s_fwht, d, kFwht256NormScale);
+        }
+        out[out_idx] = __float2bfloat16(out_val);
         return;
     }
 
+    __shared__ float s_fwht_slow[HeadDim == 256 ? 256 : 1];
     float m_max = -CUDART_INF_F;
     for (int s = 0; s < splits; ++s) { m_max = fmaxf(m_max, partial_m[slot_base + s]); }
     if (m_max <= -CUDART_INF_F) {
@@ -1485,7 +1513,11 @@ __global__ void __launch_bounds__(HeadDim)
         l_sum         = fmaf(partial_l[slot], w, l_sum);
         acc           = fmaf(partial_acc[slot * HeadDim + d], w, acc);
     }
-    out[out_idx] = __float2bfloat16(l_sum > 0.0f ? (acc / l_sum) : 0.0f);
+    float out_val = l_sum > 0.0f ? (acc / l_sum) : 0.0f;
+    if constexpr (HeadDim == 256) {
+        out_val = fwht256_cta_row(out_val, s_fwht_slow, d, kFwht256NormScale);
+    }
+    out[out_idx] = __float2bfloat16(out_val);
 }
 
 // ============================================================================

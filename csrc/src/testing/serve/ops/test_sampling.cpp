@@ -382,13 +382,11 @@ int greedy_contract(int physical_rows, int token_domain) {
     std::vector<int> counts(static_cast<std::size_t>(token_domain), 0);
     counts[17] = 9;
     ops::SamplingConfig config;
-    config.temperature       = 0.0f;
-    config.top_k             = 1;
-    config.top_p             = 0.01f;
-    config.min_p             = 0.99f;
-    config.presence_penalty  = 100.0f;
-    config.frequency_penalty = 100.0f;
-    config.seed              = 12345;
+    config.temperature = 0.0f;
+    config.top_k       = 1;
+    config.top_p       = 0.01f;
+    config.min_p       = 0.99f;
+    config.seed        = 12345;
 
     const RunResult result = run_homogeneous_batch(logits, physical_rows, token_domain, batch,
                                                    config, 77, ops::kSamplePurposeDecode, &counts);
@@ -396,7 +394,93 @@ int greedy_contract(int physical_rows, int token_domain) {
     failures += verify_exact("sample greedy mathematical result", result.tokens,
                              greedy_oracle(logits, physical_rows, token_domain, batch));
     for (const std::vector<int>& row_counts : result.counts) {
-        failures += verify_exact("sample greedy skips token_counts updates", row_counts, counts);
+        failures += verify_exact("sample greedy zero-penalty skips token_counts", row_counts,
+                                 counts);
+    }
+    return failures;
+}
+
+int greedy_penalty_contract(int physical_rows, int token_domain) {
+    constexpr int batch = 4;
+    std::vector<float> logits(static_cast<std::size_t>(physical_rows) * batch, -8.0f);
+    std::vector<std::vector<int>> counts(batch, std::vector<int>(token_domain, 0));
+    std::vector<ops::SamplingConfig> configs(batch);
+
+    // Row 0: presence_penalty penalizes token 5 (logit 5.0 -> 3.0) so token 7 (logit 4.0) wins.
+    logits[static_cast<std::size_t>(0) * physical_rows + 5] = 5.0f;
+    logits[static_cast<std::size_t>(0) * physical_rows + 7] = 4.0f;
+    counts[0][5]                                            = 1;
+    configs[0].temperature                                  = 0.0f;
+    configs[0].presence_penalty                             = 2.0f;
+
+    // Row 1: frequency_penalty * count=3 penalizes token 11 (6.0 - 1.5*3 = 1.5) below token 13 (3.0).
+    logits[static_cast<std::size_t>(1) * physical_rows + 11] = 6.0f;
+    logits[static_cast<std::size_t>(1) * physical_rows + 13] = 3.0f;
+    counts[1][11]                                            = 3;
+    configs[1].temperature                                   = 0.0f;
+    configs[1].frequency_penalty                             = 1.5f;
+
+    // Row 2: repetition_penalty=2.0 on positive & negative logits:
+    //   token 17 (cnt=1, +5.0 -> 2.5) loses to token 19 (cnt=0, +3.0).
+    //   token 21 (cnt=1, -1.0 -> -2.0).
+    logits[static_cast<std::size_t>(2) * physical_rows + 17] = 5.0f;
+    logits[static_cast<std::size_t>(2) * physical_rows + 19] = 3.0f;
+    logits[static_cast<std::size_t>(2) * physical_rows + 21] = -1.0f;
+    counts[2][17]                                            = 1;
+    counts[2][21]                                            = 1;
+    configs[2].temperature                                   = -1.0f;
+    configs[2].repetition_penalty                            = 2.0f;
+
+    // Row 3: zero penalty with T<=0 still keeps raw argmax and skips token_counts updates.
+    logits[static_cast<std::size_t>(3) * physical_rows + 23] = 5.0f;
+    logits[static_cast<std::size_t>(3) * physical_rows + 25] = 4.0f;
+    counts[3][23]                                            = 4;
+    configs[3].temperature                                   = 0.0f;
+
+    round_to_bf16(logits);
+    const RunResult result = run_batch(logits, physical_rows, token_domain, configs,
+                                       {10, 20, 30, 40}, ops::kSamplePurposeDecode, counts);
+    int failures = result.integrity_failures;
+    failures += verify_exact("greedy with penalties tokens", result.tokens, {7, 13, 19, 23});
+
+    std::vector<std::vector<int>> expected_counts = counts;
+    ++expected_counts[0][7];
+    ++expected_counts[1][13];
+    ++expected_counts[2][19];
+    for (int row = 0; row < batch; ++row) {
+        failures += verify_exact("greedy penalty token_counts updates",
+                                 result.counts[static_cast<std::size_t>(row)],
+                                 expected_counts[static_cast<std::size_t>(row)]);
+    }
+
+    // Speculative greedy targets must also apply penalties on logits when T <= 0.
+    {
+        std::vector<float> col_logits(static_cast<std::size_t>(physical_rows), -8.0f);
+        col_logits[5] = 5.0f;
+        col_logits[7] = 4.0f;
+        round_to_bf16(col_logits);
+        auto d_logits  = to_device(bf16_bits(repeat_column(col_logits, 2)));
+        auto d_targets = to_device(std::vector<int>(2, 0));
+        std::vector<int> tgt_counts(static_cast<std::size_t>(token_domain), 0);
+        tgt_counts[5] = 1;
+        GuardedDeviceBuffer d_cnt(tgt_counts.size() * sizeof(int));
+        d_cnt.copy_from_host(tgt_counts.data(), d_cnt.bytes());
+        ops::SamplingConfig tgt_cfg;
+        tgt_cfg.temperature      = 0.0f;
+        tgt_cfg.presence_penalty = 2.0f;
+        tgt_cfg.token_counts     = static_cast<int*>(d_cnt.data());
+        auto d_cfg               = to_device(std::vector<ops::SamplingConfig>{tgt_cfg});
+        Tensor scores(d_logits.p, DType::BF16, {physical_rows, 2, 1});
+        Tensor targets(d_targets.p, DType::I32, {2, 1});
+        ops::sampling_update_greedy_targets(
+            scores, targets, token_domain, static_cast<const ops::SamplingConfig*>(d_cfg.p), nullptr);
+        cuda_synchronize();
+        failures += verify_exact("greedy targets with penalty", from_device<int>(d_targets, 2),
+                                 {7, 7});
+        std::vector<int> after_cnt(tgt_counts.size());
+        d_cnt.copy_to_host(after_cnt.data(), d_cnt.bytes());
+        failures += verify_exact("greedy targets leaves token_counts unchanged until accept",
+                                 after_cnt, tgt_counts);
     }
     return failures;
 }
@@ -917,6 +1001,8 @@ int main() {
     // odd one (every row but the first read a token at a time).
     failures += greedy_contract(248320, 248077);
     failures += greedy_contract(151937, 151936);
+    failures += greedy_penalty_contract(128, 64);
+    failures += greedy_penalty_contract(248320, 248077);
     failures += sampled_logprob_contract();
     failures += deterministic_stochastic_contract();
     failures += heterogeneous_batch_contract();

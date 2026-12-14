@@ -3,6 +3,7 @@
 // header-only and heavy; nothing else includes it.
 
 #include "ops/linear/w8a8/w4fp4_cutlass_gemm.h"
+#include "ops/linear/w8a8/w4fp4_plane.h"
 #include "core/engine_context.h"
 #include "ops/linear/plane_storage.h"
 
@@ -287,14 +288,21 @@ bool dispatch_tile(const std::uint8_t* act_codes, const std::uint8_t* act_sf_ato
     }
 }
 
+const float* resolve_w4fp4_alpha_ptr(const std::uint8_t* w_codes, const float* alpha_one) noexcept {
+    if (alpha_one == nullptr) { return nullptr; }
+    const float* tensor_scale = w4fp4_tensor_scale_for_codes(w_codes);
+    return tensor_scale != nullptr ? tensor_scale : alpha_one;
+}
+
 } // namespace
 
 bool w4fp4_cutlass_gemm_store(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
                               const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom,
                               const float* alpha_one, void* out_bf16, std::int32_t tokens,
                               std::int32_t n, std::int32_t k, cudaStream_t stream) {
-    const int tile = select_w4fp4_tile(tokens, n, k, streamk_state().sm_count);
-    return dispatch_tile<false>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one, nullptr,
+    const int tile         = select_w4fp4_tile(tokens, n, k, streamk_state().sm_count);
+    const float* alpha_ptr = resolve_w4fp4_alpha_ptr(w_codes, alpha_one);
+    return dispatch_tile<false>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_ptr, nullptr,
                                 out_bf16, tokens, n, k, tile, stream);
 }
 
@@ -316,8 +324,9 @@ bool w4fp4_cutlass_gemm_residual(const std::uint8_t* act_codes, const std::uint8
                                  const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom,
                                  const float* alpha_one, void* residual_bf16, std::int32_t tokens,
                                  std::int32_t n, std::int32_t k, cudaStream_t stream) {
-    const int tile = select_w4fp4_tile(tokens, n, k, streamk_state().sm_count);
-    return dispatch_tile<true>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_one,
+    const int tile         = select_w4fp4_tile(tokens, n, k, streamk_state().sm_count);
+    const float* alpha_ptr = resolve_w4fp4_alpha_ptr(w_codes, alpha_one);
+    return dispatch_tile<true>(act_codes, act_sf_atom, w_codes, w_sf_atom, alpha_ptr,
                                residual_bf16, residual_bf16, tokens, n, k, tile, stream);
 }
 

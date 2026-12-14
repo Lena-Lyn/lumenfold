@@ -21,7 +21,7 @@ void launch_w8_consistent(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 namespace {
 
 /// The route a benchmarked shape's T bands give, or null for a shape nobody has measured.
-W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
+W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t, bool allow_w4 = true) {
     switch (k) {
     case 10240:
         if (n == 5120) {
@@ -79,7 +79,7 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         // Qwen3.8-Flash-Next attention/GDN output projections (2560 x 6144).
         if (n == 2560) {
             if (t <= 8) { return launch_w8_simt_r8_c4; }
-            if (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+            if (allow_w4 && t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
                 w4fp4_dense_decode_enabled()) {
                 return launch_w8_simt_r8_c4;
             }
@@ -112,7 +112,7 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         break;
     case 4096:
         if (n == 2048) {
-            if (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+            if (allow_w4 && t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
                 w4fp4_dense_decode_enabled()) {
                 return launch_w8_simt_r8_c4;
             }
@@ -136,13 +136,19 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         // kernel (310MB vs the 620MB W8 read; the T=14..16 gap previously
         // fell onto the runtime MMA tile at ~1.76ms per round).
         if (n == 248320 || n == 131072) {
-            if (t <= 16) { return launch_w8_simt_r8_c4; }
+            if (t == 1 || (allow_w4 && t <= 16 &&
+                           w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                           w4fp4_dense_decode_enabled())) {
+                return launch_w8_simt_r8_c4;
+            }
+            if (t <= 16 && !allow_w4 && n == 131072) { return launch_w8_simt_r8_c4; }
             if (n == 248320 && t <= 32) { return launch_w8_small_t; } // PATCHES.md #29
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
         }
         if (n == 6144 || n == 512) {
-            if (t <= 8 || (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+            if (t <= 8 || (allow_w4 && t <= 16 &&
+                           w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
                            w4fp4_dense_decode_enabled())) {
                 return launch_w8_simt_r8_c4;
             }
@@ -152,7 +158,7 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         // routes; the fused input-projection families are not extended for them.
         if (n == 13312 || n == 16384) {
             if (t <= 8) { return launch_w8_simt_r8_c4; }
-            if (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+            if (allow_w4 && t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
                 w4fp4_dense_decode_enabled()) {
                 return launch_w8_simt_r8_c4;
             }
@@ -221,7 +227,12 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         // lumenfold vendor patch (PATCHES.md #13/#29): qwen3.5-0.8b heads
         // (lm head 248320, draft head 131072; hidden 1024).
         if (n == 248320 || n == 131072) {
-            if (t <= 16) { return launch_w8_simt_r8_c4; }
+            if (t == 1 || (allow_w4 && t <= 16 &&
+                           w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+                           w4fp4_dense_decode_enabled())) {
+                return launch_w8_simt_r8_c4;
+            }
+            if (t <= 16 && !allow_w4 && n == 131072) { return launch_w8_simt_r8_c4; }
             if (n == 248320 && t <= 32) { return launch_w8_small_t; } // PATCHES.md #29
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
@@ -278,7 +289,8 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
         // T=2..32 uses compile-time K-unrolled small-T schedules; T=33..64 avoids BN=128 waste.
         case 248320:
         case 131072:
-            if (t == 1 || (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+            if (t == 1 || (allow_w4 && t <= 16 &&
+                           w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
                            w4fp4_dense_decode_enabled())) {
                 return launch_w8_simt_r8_c4;
             }
@@ -307,7 +319,8 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
             if (t <= 64) { return launch_w8_mma_r32_c64; }
             return launch_w8_mma_r64_c128;
         case 9216:
-            if (t == 1 || (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+            if (t == 1 || (allow_w4 && t <= 16 &&
+                           w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
                            w4fp4_dense_decode_enabled())) {
                 return launch_w8_simt_r8_c4;
             }
@@ -316,7 +329,8 @@ W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
             if (t <= 128) { return launch_w8_mma_r32_c128; }
             return launch_w8_mma_r64_c128;
         case 12288:
-            if (t == 1 || (t <= 16 && w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
+            if (t == 1 || (allow_w4 && t <= 16 &&
+                           w8_prefill_quant_mode() == PrefillQuantMode::Fp4 &&
                            w4fp4_dense_decode_enabled())) {
                 return launch_w8_simt_r8_c4;
             }
@@ -453,14 +467,19 @@ W8Launch generic_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     return launch_w8_mma_r64_c128;
 }
 
+W8Launch select_w8_a16_launch_with_policy(std::int32_t n, std::int32_t k, std::int32_t t,
+                                             bool allow_w4) {
+    if (t <= 0) { throw std::invalid_argument("w8 linear: unsupported shape or T"); }
+    if (!batch_invariant()) {
+        if (const W8Launch measured = measured_w8_a16_launch(n, k, t, allow_w4)) { return measured; }
+    }
+    return generic_w8_a16_launch(n, k, t);
+}
+
 } // namespace
 
 W8Launch select_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
-    if (t <= 0) { throw std::invalid_argument("w8 linear: unsupported shape or T"); }
-    if (!batch_invariant()) {
-        if (const W8Launch measured = measured_w8_a16_launch(n, k, t)) { return measured; }
-    }
-    return generic_w8_a16_launch(n, k, t);
+    return select_w8_a16_launch_with_policy(n, k, t, /*allow_w4=*/false);
 }
 
 bool w8_marlin_eligible(std::int32_t n, std::int32_t k) {
@@ -477,8 +496,9 @@ bool w8_marlin_eligible(std::int32_t n, std::int32_t k) {
 W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy) {
     switch (policy) {
     case LinearPolicy::A16Only:
+        return select_w8_a16_launch_with_policy(n, k, t, /*allow_w4=*/false);
     case LinearPolicy::AllowA8:
-        return select_w8_a16_launch(n, k, t);
+        return select_w8_a16_launch_with_policy(n, k, t, /*allow_w4=*/true);
     case LinearPolicy::AllowA4:
         break;
     }
@@ -494,8 +514,12 @@ void w8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy pol
     }
     W8Launch launch = select_w8_launch(w.n, w.k, x.ne[1], policy);
     // A padded weight keeps SIMT wherever the generic routes would have taken it elsewhere.
-    if (w.padded_shape[1] != w.k && measured_w8_a16_launch(w.n, w.k, 1) == nullptr) {
+    if (w.padded_shape[1] != w.k && measured_w8_a16_launch(w.n, w.k, 1, false) == nullptr) {
         launch = launch_w8_simt_r8_c4;
+    }
+    // LinearPolicy::A16Only (e.g. lm_head, DFlash2) forbids silent W4FP4 quantization fallback.
+    if (policy == LinearPolicy::A16Only && launch == launch_w8_simt_r8_c4) {
+        launch = launch_w8_simt_r8_c4_a16;
     }
     launch(x, w, out, stream);
 }

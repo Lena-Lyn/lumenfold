@@ -136,8 +136,9 @@ __global__ void cert_w8_quant_kernel(const std::int8_t* codes, const __half* sca
 __global__ void cert_w8_bounds_kernel(const double* sums, std::int32_t rows, float* bounds) {
     const int row = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (row >= rows) { return; }
+    // Worst-case BF16 mantissa rounding half-ULP is 2^-8 (0x1p-8), not 2^-10.
     const double b =
-        sqrt(sums[row * 3]) + 0x1p-10 * (sqrt(sums[row * 3 + 1]) + sqrt(sums[row * 3 + 2]));
+        sqrt(sums[row * 3]) + 0x1p-8 * (sqrt(sums[row * 3 + 1]) + sqrt(sums[row * 3 + 2]));
     bounds[row] = __double2float_ru(b * (1.0 + 0x1p-20));
 }
 
@@ -151,7 +152,7 @@ __global__ void __launch_bounds__(256)
         int b_bad       = 0;
         int req_k       = 1;
         int any_bitmask = 0;
-        if (!greedy_only) {
+        if (configs != nullptr || !greedy_only) {
             if (configs == nullptr || lanes <= 0 || tokens % lanes != 0) {
                 b_bad = 1;
             } else {
@@ -165,7 +166,7 @@ __global__ void __launch_bounds__(256)
                         break;
                     }
                     if (c.token_bitmask != nullptr) { any_bitmask = 1; }
-                    if (c.temperature > 0.0F) {
+                    if (!greedy_only && c.temperature > 0.0F) {
                         if (c.top_k <= 0 || c.top_k > kCertW8MaxTopK) {
                             b_bad = 1;
                             break;
@@ -442,7 +443,10 @@ __global__ void __launch_bounds__(256)
             const __nv_bfloat16* x_t = x + static_cast<std::int64_t>(t) * k;
             float acc                = 0.0F;
             for (int col = lane; col < k; col += 32) {
-                const float wv = detail::w8_a16_weight(row_c[col], __half2float(row_s[col >> 5]));
+                // Match cert_w8_rescore_kernel's BF16-rounded weight precision so the greedy cutoff
+                // matches exact MMA rescore scores without FP32-vs-BF16 weight drift.
+                const float wv = __bfloat162float(
+                    __float2bfloat16_rn(detail::w8_a16_weight(row_c[col], __half2float(row_s[col >> 5]))));
                 acc            = fmaf(wv, __bfloat162float(x_t[col]), acc);
             }
             for (int o = 16; o > 0; o >>= 1) { acc += __shfl_xor_sync(0xffffffffU, acc, o); }

@@ -6,6 +6,7 @@
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/func_attribute.cuh"
+#include "ops/kernel/fwht256.cuh"
 #include "ops/kernel/gqa_attention_decode_bf16.cuh"
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
 #include "ops/kernel/gqa_attention_nvfp4_fast.cuh"
@@ -125,10 +126,82 @@ __global__ void nvfp4_kv_append_kernel(Nvfp4AppendArgs args) {
     std::uint8_t* scales[2]        = {args.k_scales, args.v_scales};
 #pragma unroll
     for (int plane = 0; plane < 2; ++plane) {
-        const Nvfp4QuantizedK16 packed = quantize_nvfp4_k16(inputs[plane] + source, 1.0f);
+        const Nvfp4QuantizedK16 packed = quantize_nvfp4_k16<true>(inputs[plane] + source, 1.0f);
         store_vec(codes[plane] + cell * (args.head_dim / 2) + group * 8,
                   make_uint2(packed.codes_lo, packed.codes_hi));
         scales[plane][cell * groups_per_head + group] = packed.scale;
+    }
+}
+
+__global__ void nvfp4_kv_append_fwht256_kernel(Nvfp4AppendArgs args) {
+    constexpr int kWarpsPerCta = 4;
+    const int lane             = static_cast<int>(threadIdx.x) & 31;
+    const std::int64_t warp_id =
+        static_cast<std::int64_t>(blockIdx.x) * kWarpsPerCta +
+        (static_cast<std::int64_t>(threadIdx.x) >> 5);
+    const std::int64_t total_heads =
+        static_cast<std::int64_t>(args.batch) * args.width * args.kv_heads;
+    if (warp_id >= total_heads) { return; }
+
+    const int kv_head       = static_cast<int>(warp_id % args.kv_heads);
+    const std::int64_t rest = warp_id / args.kv_heads;
+    const int token         = static_cast<int>(rest % args.width);
+    const int row           = static_cast<int>(rest / args.width);
+    if (args.valid_columns != nullptr && token >= args.valid_columns[row]) { return; }
+
+    const int position        = args.positions[token + args.width * row];
+    const int table_row       = args.table_rows != nullptr ? args.table_rows[row] : 0;
+    const std::int32_t* table = args.block_tables +
+                                static_cast<std::int64_t>(table_row) * args.table_stride;
+    const std::int64_t cell   = nvfp4_cell(table, args.kv_heads, kv_head, position);
+    const std::int64_t head_base =
+        ((static_cast<std::int64_t>(row) * args.width + token) * args.kv_heads + kv_head) * 256;
+    constexpr int kGroupsPerHead = 256 / kNvfp4KvGroup;
+
+    const __nv_bfloat16* inputs[2] = {args.k, args.v};
+    std::uint8_t* codes[2]         = {args.k_codes, args.v_codes};
+    std::uint8_t* scales[2]        = {args.k_scales, args.v_scales};
+
+#pragma unroll
+    for (int plane = 0; plane < 2; ++plane) {
+        const __nv_bfloat16* src = inputs[plane] + head_base + lane * 8;
+        const uint4 raw          = load_vec<uint4>(src);
+        const std::uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+        float vals[8];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f2 = bf16x2_bits_to_float2(words[p]);
+            vals[2 * p]     = f2.x;
+            vals[2 * p + 1] = f2.y;
+        }
+
+        fwht256_contig8(vals, lane, kFwht256NormScale);
+
+        float m8 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { m8 = fmaxf(m8, fabsf(vals[j])); }
+        const float group_max       = fmaxf(m8, __shfl_xor_sync(0xffffffffu, m8, 1));
+        const float scale_unencoded = __fdiv_rn(group_max, 6.0f);
+        std::uint8_t sf             = __nv_cvt_float_to_fp8(scale_unencoded, __NV_SATFINITE, __NV_E4M3);
+        if ((sf & 0x7Fu) == 0x7Fu) { sf = 0x7Eu; }
+        if (sf == 0u && group_max >= 0.25f * 0x1p-9f) { sf = 0x01u; }
+
+        std::uint32_t word_code = 0u;
+        if (sf != 0u) {
+            const float decoded_scale = decode_nvfp4_e4m3(sf);
+            float2 scaled[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                scaled[p] = make_float2(__fdiv_rn(vals[2 * p], decoded_scale),
+                                        __fdiv_rn(vals[2 * p + 1], decoded_scale));
+            }
+            word_code = pack_nvfp4_e2m1x8(scaled);
+        }
+
+        *reinterpret_cast<std::uint32_t*>(codes[plane] + cell * 128 + lane * 4) = word_code;
+        if ((lane & 1) == 0) {
+            scales[plane][cell * kGroupsPerHead + (lane >> 1)] = sf;
+        }
     }
 }
 
@@ -398,8 +471,8 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
         return;
     }
 
-    // Stage Q into XOR-swizzled FP16 SMEM with per-row power-of-2 scaling cleanly.
-    nvfp4_stage_q_normalized_half<Br, HeadDim, Threads>(
+    // Stage Q into XOR-swizzled FP16 SMEM with per-row power-of-2 scaling (and FWHT-256 for D==256).
+    nvfp4_stage_q_normalized_half<Br, HeadDim, Threads, (HeadDim == 256)>(
         args.q, width, q_heads, head0, GPack, valid_tokens, batch_row, t0, 0,
         tile_tok_count * GPack, args.scale, q_s, s_row_scale_log2, tid);
     __syncthreads();
@@ -703,22 +776,73 @@ __global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs
     l1 = warp_sum<4>(l1, FullMask);
     const float inv_l0 = l0 > 0.0f ? (1.0f / l0) : 0.0f;
     const float inv_l1 = l1 > 0.0f ? (1.0f / l1) : 0.0f;
+    if constexpr (D == 256) {
+        __syncthreads();
+        float* s_row = reinterpret_cast<float*>(nvfp4_smem) + warp * D;
+        const auto emit_rotated_row = [&](int g, bool hi_half) {
+            const int warp_row = warp * 16 + g + (hi_half ? 8 : 0);
+            const int lt_g     = warp_row / GPack;
+            if (lt_g >= tile_tok_count) { return; }
+            if (gid == g) {
+                const float inv_l = hi_half ? inv_l1 : inv_l0;
 #pragma unroll
-    for (int n = 0; n < PVNt; ++n) {
-        const int d0 = n * 8 + 2 * lid;
-        if (lt0 < tile_tok_count) {
-            const std::int64_t out_off =
-                (((static_cast<std::int64_t>(batch_row) * width + qrow0) * q_heads + (head0 + lh0)) * D) +
-                d0;
-            *reinterpret_cast<unsigned*>(args.out + out_off) =
-                pack_bf16x2(acc[n][0] * inv_l0, acc[n][1] * inv_l0);
+                for (int n = 0; n < PVNt; ++n) {
+                    const int d0  = n * 8 + 2 * lid;
+                    s_row[d0]     = (hi_half ? acc[n][2] : acc[n][0]) * inv_l;
+                    s_row[d0 + 1] = (hi_half ? acc[n][3] : acc[n][1]) * inv_l;
+                }
+            }
+            __syncwarp();
+            float reg[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { reg[j] = s_row[lane + 32 * j]; }
+            fwht256_regs(reg, lane, kFwht256NormScale);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { s_row[lane + 32 * j] = reg[j]; }
+            __syncwarp();
+            const int qrow_g = t0 + lt_g;
+            const int lh_g   = warp_row % GPack;
+            const std::int64_t out_base =
+                (((static_cast<std::int64_t>(batch_row) * width + qrow_g) * q_heads +
+                  (head0 + lh_g)) * D) +
+                lane * 8;
+            const __nv_bfloat162 b0 =
+                __floats2bfloat162_rn(s_row[lane * 8 + 0], s_row[lane * 8 + 1]);
+            const __nv_bfloat162 b1 =
+                __floats2bfloat162_rn(s_row[lane * 8 + 2], s_row[lane * 8 + 3]);
+            const __nv_bfloat162 b2 =
+                __floats2bfloat162_rn(s_row[lane * 8 + 4], s_row[lane * 8 + 5]);
+            const __nv_bfloat162 b3 =
+                __floats2bfloat162_rn(s_row[lane * 8 + 6], s_row[lane * 8 + 7]);
+            store_vec(args.out + out_base,
+                      make_int4(*reinterpret_cast<const int*>(&b0),
+                                *reinterpret_cast<const int*>(&b1),
+                                *reinterpret_cast<const int*>(&b2),
+                                *reinterpret_cast<const int*>(&b3)));
+            __syncwarp();
+        };
+        for (int g = 0; g < 8; ++g) {
+            emit_rotated_row(g, false);
+            emit_rotated_row(g, true);
         }
-        if (lt1 < tile_tok_count) {
-            const std::int64_t out_off =
-                (((static_cast<std::int64_t>(batch_row) * width + qrow1) * q_heads + (head0 + lh1)) * D) +
-                d0;
-            *reinterpret_cast<unsigned*>(args.out + out_off) =
-                pack_bf16x2(acc[n][2] * inv_l1, acc[n][3] * inv_l1);
+    } else {
+#pragma unroll
+        for (int n = 0; n < PVNt; ++n) {
+            const int d0 = n * 8 + 2 * lid;
+            if (lt0 < tile_tok_count) {
+                const std::int64_t out_off =
+                    (((static_cast<std::int64_t>(batch_row) * width + qrow0) * q_heads + (head0 + lh0)) * D) +
+                    d0;
+                *reinterpret_cast<unsigned*>(args.out + out_off) =
+                    pack_bf16x2(acc[n][0] * inv_l0, acc[n][1] * inv_l0);
+            }
+            if (lt1 < tile_tok_count) {
+                const std::int64_t out_off =
+                    (((static_cast<std::int64_t>(batch_row) * width + qrow1) * q_heads + (head0 + lh1)) * D) +
+                    d0;
+                *reinterpret_cast<unsigned*>(args.out + out_off) =
+                    pack_bf16x2(acc[n][2] * inv_l1, acc[n][3] * inv_l1);
+            }
         }
     }
     zero_tail_outputs(t0 + tile_tok_count, min(t0 + BrTok, width));
@@ -763,6 +887,19 @@ __global__ void nvfp4_kv_attend_kernel(Nvfp4AttendArgs args) {
     const int first           = args.sliding_window > 0 ? max(0, query_pos + 1 - args.sliding_window) : 0;
     const std::int32_t* table = nvfp4_table(args, row);
 
+    float q_reg[kMaxPerLane] = {};
+    for (int i = 0; i < per_lane; ++i) {
+        q_reg[i] = __bfloat162float(args.q[q_base + lane + i * 32]);
+    }
+    if (args.head_dim == 256) {
+        float rot[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { rot[i] = q_reg[i]; }
+        fwht256_regs(rot, lane, kFwht256NormScale);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { q_reg[i] = rot[i]; }
+    }
+
     float acc[kMaxPerLane] = {};
     float maximum          = -CUDART_INF_F;
     float denominator      = 0.0f;
@@ -771,7 +908,7 @@ __global__ void nvfp4_kv_attend_kernel(Nvfp4AttendArgs args) {
         float partial           = 0.0f;
         for (int i = 0; i < per_lane; ++i) {
             const int element = lane + i * 32;
-            partial = fmaf(__bfloat162float(args.q[q_base + element]),
+            partial = fmaf(q_reg[i],
                            nvfp4_cached(args.k_codes, args.k_scales, cell, args.head_dim, element),
                            partial);
         }
@@ -849,8 +986,19 @@ __global__ void nvfp4_kv_attend_kernel(Nvfp4AttendArgs args) {
     }
     if (warp == 0) {
         const float inv = merged_den == 0.0f ? 0.0f : 1.0f / merged_den;
-        for (int i = 0; i < per_lane; ++i) {
-            args.out[q_base + lane + i * 32] = __float2bfloat16(merged[i] * inv);
+        if (args.head_dim == 256) {
+            float rot[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { rot[i] = merged[i] * inv; }
+            fwht256_regs(rot, lane, kFwht256NormScale);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                args.out[q_base + lane + i * 32] = __float2bfloat16(rot[i]);
+            }
+        } else {
+            for (int i = 0; i < per_lane; ++i) {
+                args.out[q_base + lane + i * 32] = __float2bfloat16(merged[i] * inv);
+            }
         }
     }
 }
@@ -1248,9 +1396,17 @@ void gqa_nvfp4_append(const Tensor& k, const Tensor& v, const Tensor& positions,
         .batch         = batch,
         .table_stride  = static_cast<int>(cache.block_tables.ne[0]),
     };
-    const int threads = 256;
-    const int blocks  = static_cast<int>((groups + threads - 1) / threads);
-    nvfp4_kv_append_kernel<<<blocks, threads, 0, stream>>>(args);
+    if (cache.head_dim == 256) {
+        constexpr int kWarpsPerCta = 4;
+        const std::int64_t heads =
+            static_cast<std::int64_t>(batch) * width * cache.num_kv_heads;
+        const int blocks = static_cast<int>((heads + kWarpsPerCta - 1) / kWarpsPerCta);
+        nvfp4_kv_append_fwht256_kernel<<<blocks, kWarpsPerCta * 32, 0, stream>>>(args);
+    } else {
+        const int threads = 256;
+        const int blocks  = static_cast<int>((groups + threads - 1) / threads);
+        nvfp4_kv_append_kernel<<<blocks, threads, 0, stream>>>(args);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

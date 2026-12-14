@@ -3,6 +3,7 @@
 #include "ops/common/math.h"
 #include "core/device.h"
 #include "ops/common/token_slices.h"
+#include "ops/linear/w8/w8_dispatch.h"
 #include "ops/linear/w8/w8_launch.h"
 #include "ops/linear/w8a8/w4fp4_decode.cuh"
 #include "ops/linear/w8a8/w4fp4_plane.h"
@@ -64,11 +65,12 @@ void launch_route(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t st
 
 } // namespace
 
-void launch_w8_simt_r8_c4(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
-    // lumenfold vendor patch (PATCHES.md #22): fp4 profile T=1 decode for the
-    // SIMT-routed families (o_proj, down, lm_head). Batch>1 decode keeps the
-    // multi-column SIMT path.
-    if (x.ne[1] >= 1 && x.ne[1] <= 16 && w4fp4_dense_decode_enabled() &&
+void launch_w8_simt_r8_c4_impl(const Tensor& x, const Weight& w, Tensor& out, bool allow_w4,
+                                cudaStream_t stream) {
+    // lumenfold vendor patch (PATCHES.md #22): fp4 profile T=1..16 decode for
+    // AllowA8 SIMT-routed projections; LinearPolicy::A16Only callers (e.g.
+    // lm_head) enter via launch_w8_simt_r8_c4_a16 with allow_w4=false.
+    if (allow_w4 && x.ne[1] >= 1 && x.ne[1] <= 16 && w4fp4_dense_decode_enabled() &&
         w8_prefill_quant_mode() == PrefillQuantMode::Fp4) {
         const W4Fp4Plane plane = w4fp4_plane_for(w, stream);
         if (plane.codes != nullptr) {
@@ -187,6 +189,16 @@ void launch_w8_simt_r8_c4(const Tensor& x, const Weight& w, Tensor& out, cudaStr
     }
     if (x.ne[1] == 1) { launch_route<1>(x, w, out, stream); }
     else { launch_route<4>(x, w, out, stream); }
+}
+
+} // namespace
+
+void launch_w8_simt_r8_c4(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    launch_w8_simt_r8_c4_impl(x, w, out, /*allow_w4=*/true, stream);
+}
+
+void launch_w8_simt_r8_c4_a16(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    launch_w8_simt_r8_c4_impl(x, w, out, /*allow_w4=*/false, stream);
 }
 
 void launch_w8_simt_r8_c8(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {

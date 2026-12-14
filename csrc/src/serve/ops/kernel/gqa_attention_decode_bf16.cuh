@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 #include <math_constants.h>
 
+#include "ops/kernel/fwht256.cuh"
 #include "ops/kernel/gqa_attention_decode.cuh"
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
 #include "ops/kernel/nvfp4_kv.h"
@@ -677,6 +678,23 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
             qkv_s[local * D + gqa_small_t_tc_swz(local, d)] = value;
         }
         __syncthreads();
+        if constexpr (kNvfp4Cache && D == 256) {
+            for (int r = warp; r < Br; r += Wc) {
+                float reg[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int d_idx = lane + 32 * j;
+                    reg[j] = __bfloat162float(qkv_s[r * D + gqa_small_t_tc_swz(r, d_idx)]);
+                }
+                fwht256_regs(reg, lane, kFwht256NormScale);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int d_idx = lane + 32 * j;
+                    qkv_s[r * D + gqa_small_t_tc_swz(r, d_idx)] = __float2bfloat16(reg[j]);
+                }
+            }
+            __syncthreads();
+        }
         if constexpr (!QResident) {
 #pragma unroll
             for (int k = 0; k < QKKs; ++k) {
@@ -1075,25 +1093,85 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
 
     // Preserve split numerators until normalization. Rounding the unnormalized
     // sum to BF16 here adds a second rounding absent from prompt attention.
+    if constexpr (kNvfp4Cache && D == 256) {
+        static_assert((QResident ? ResidentSmem::kBytes : Smem::kQkvBytes) >=
+                      16 * 256 * static_cast<int>(sizeof(float)));
+        float* s_acc = reinterpret_cast<float*>(gqa_small_t_smem);
+        const int my_rg = warp % RowWarps;
+        for (int rg = 0; rg < RowWarps; ++rg) {
+            __syncthreads();
+            for (int idx = tid; idx < 16 * 256; idx += Threads) { s_acc[idx] = 0.0f; }
+            __syncthreads();
+            if (my_rg == rg) {
 #pragma unroll
-    for (int n = 0; n < PVNt; ++n) {
-        const int d = output_begin + n * 8 + 2 * lid;
-        const int row0 = warp_row0 + gid;
-        const int row1 = row0 + 8;
-        if (row0 < row_count) {
-            int q_head = 0, token = 0;
-            gqa_small_t_tc_row_to_qt<Geometry>(row0, tokens, kv_head, q_head, token);
-            if (gqa_valid_q_head<Geometry>(kv_head, q_head)) {
-                const auto dst = gqa_partial_acc_index<Geometry>(q_head, d, token, split, tokens);
-                store_vec(&partial_acc[dst], make_float2(acc[n][0], acc[n][1]));
+                for (int n = 0; n < PVNt; ++n) {
+                    const int d = output_begin + n * 8 + 2 * lid;
+                    s_acc[gid * 256 + d]           = acc[n][0];
+                    s_acc[gid * 256 + d + 1]       = acc[n][1];
+                    s_acc[(gid + 8) * 256 + d]     = acc[n][2];
+                    s_acc[(gid + 8) * 256 + d + 1] = acc[n][3];
+                }
+            }
+            __syncthreads();
+            for (int r = warp; r < 16; r += Wc) {
+                float reg[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { reg[j] = s_acc[r * 256 + lane + 32 * j]; }
+                fwht256_regs(reg, lane, kFwht256NormScale);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { s_acc[r * 256 + lane + 32 * j] = reg[j]; }
+            }
+            __syncthreads();
+            if (my_rg == rg) {
+                const int row0 = row_base + rg * 16 + gid;
+                const int row1 = row0 + 8;
+#pragma unroll
+                for (int n = 0; n < PVNt; ++n) {
+                    const int d = output_begin + n * 8 + 2 * lid;
+                    if (row0 < row_count) {
+                        int q_head = 0, token = 0;
+                        gqa_small_t_tc_row_to_qt<Geometry>(row0, tokens, kv_head, q_head, token);
+                        if (gqa_valid_q_head<Geometry>(kv_head, q_head)) {
+                            const auto dst =
+                                gqa_partial_acc_index<Geometry>(q_head, d, token, split, tokens);
+                            store_vec(&partial_acc[dst],
+                                      make_float2(s_acc[gid * 256 + d], s_acc[gid * 256 + d + 1]));
+                        }
+                    }
+                    if (row1 < row_count) {
+                        int q_head = 0, token = 0;
+                        gqa_small_t_tc_row_to_qt<Geometry>(row1, tokens, kv_head, q_head, token);
+                        if (gqa_valid_q_head<Geometry>(kv_head, q_head)) {
+                            const auto dst =
+                                gqa_partial_acc_index<Geometry>(q_head, d, token, split, tokens);
+                            store_vec(&partial_acc[dst], make_float2(s_acc[(gid + 8) * 256 + d],
+                                                                     s_acc[(gid + 8) * 256 + d + 1]));
+                        }
+                    }
+                }
             }
         }
-        if (row1 < row_count) {
-            int q_head = 0, token = 0;
-            gqa_small_t_tc_row_to_qt<Geometry>(row1, tokens, kv_head, q_head, token);
-            if (gqa_valid_q_head<Geometry>(kv_head, q_head)) {
-                const auto dst = gqa_partial_acc_index<Geometry>(q_head, d, token, split, tokens);
-                store_vec(&partial_acc[dst], make_float2(acc[n][2], acc[n][3]));
+    } else {
+#pragma unroll
+        for (int n = 0; n < PVNt; ++n) {
+            const int d    = output_begin + n * 8 + 2 * lid;
+            const int row0 = warp_row0 + gid;
+            const int row1 = row0 + 8;
+            if (row0 < row_count) {
+                int q_head = 0, token = 0;
+                gqa_small_t_tc_row_to_qt<Geometry>(row0, tokens, kv_head, q_head, token);
+                if (gqa_valid_q_head<Geometry>(kv_head, q_head)) {
+                    const auto dst = gqa_partial_acc_index<Geometry>(q_head, d, token, split, tokens);
+                    store_vec(&partial_acc[dst], make_float2(acc[n][0], acc[n][1]));
+                }
+            }
+            if (row1 < row_count) {
+                int q_head = 0, token = 0;
+                gqa_small_t_tc_row_to_qt<Geometry>(row1, tokens, kv_head, q_head, token);
+                if (gqa_valid_q_head<Geometry>(kv_head, q_head)) {
+                    const auto dst = gqa_partial_acc_index<Geometry>(q_head, d, token, split, tokens);
+                    store_vec(&partial_acc[dst], make_float2(acc[n][2], acc[n][3]));
+                }
             }
         }
     }
