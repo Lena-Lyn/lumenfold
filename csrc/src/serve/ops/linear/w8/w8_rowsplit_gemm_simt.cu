@@ -63,8 +63,6 @@ void launch_route(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t st
     });
 }
 
-} // namespace
-
 void launch_w8_simt_r8_c4_impl(const Tensor& x, const Weight& w, Tensor& out, bool allow_w4,
                                 cudaStream_t stream) {
     // lumenfold vendor patch (PATCHES.md #22): fp4 profile T=1..16 decode for
