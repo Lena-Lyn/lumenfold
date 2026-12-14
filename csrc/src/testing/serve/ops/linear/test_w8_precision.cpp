@@ -187,7 +187,10 @@ int verify_w4fp4_u4_decode_precision() {
             d_y.fill(0x55);
             Tensor x(d_x.p, DType::BF16, {k, t});
             Tensor y(d_y.data(), DType::BF16, {n, t});
-            ops::linear(x, weight, y, ops::LinearPolicy::AllowA8, nullptr);
+            const std::size_t ws_bytes = ops::linear_workspace_capacity_bytes(
+                weight.qtype, n, k, ops::LinearPolicy::AllowA8, t, t);
+            WorkspaceArena ws_u4(std::max<std::size_t>(ws_bytes, 256));
+            ops::linear(x, weight, y, ops::LinearPolicy::AllowA8, ws_u4, nullptr);
             cuda_synchronize();
 
             const std::string tag = "W4FP4 u4 N=" + std::to_string(n) + " K=" + std::to_string(k) +
@@ -403,7 +406,7 @@ int verify_w4fp4_small_magnitude_and_a16_policy(
     Tensor x_dec(d_x.p, DType::BF16, {kK, 1});
     Tensor y_dec(d_y_dec.data(), DType::BF16, {kN, 1});
     ops::linear(x_pre, small_weight, y_pre, ops::LinearPolicy::AllowA8, ws, nullptr);
-    ops::linear(x_dec, small_weight, y_dec, ops::LinearPolicy::AllowA8, nullptr);
+    ops::linear(x_dec, small_weight, y_dec, ops::LinearPolicy::AllowA8, ws, nullptr);
     cuda_synchronize();
 
     const auto out_pre = from_device_bf16(d_y_pre.data(), static_cast<std::size_t>(kN) * kPrefillT);
@@ -431,10 +434,13 @@ int verify_w4fp4_small_magnitude_and_a16_policy(
     held_weights.push_back(std::make_unique<DeviceBuffer>(to_device(packed_a16.payload)));
     const Weight w_a16 = packed_a16.device_weight(held_weights.back()->p);
     GuardedDeviceBuffer d_y_a16(static_cast<std::size_t>(kA16N) * 4 * sizeof(std::uint16_t));
+    const std::size_t ws_a16_bytes = ops::linear_workspace_capacity_bytes(
+        w_a16.qtype, kA16N, kK, ops::LinearPolicy::A16Only, 4, 4);
+    WorkspaceArena ws_a16(std::max<std::size_t>(ws_a16_bytes, 256));
     for (const int t : {1, 4}) {
         Tensor x_a(d_x.p, DType::BF16, {kK, t});
         Tensor y_a(d_y_a16.data(), DType::BF16, {kA16N, t});
-        ops::linear(x_a, w_a16, y_a, ops::LinearPolicy::A16Only, nullptr);
+        ops::linear(x_a, w_a16, y_a, ops::LinearPolicy::A16Only, ws_a16, nullptr);
         cuda_synchronize();
         const auto got_a = from_device_bf16(d_y_a16.data(), static_cast<std::size_t>(kA16N) * t);
         std::vector<double> act_v, exp_v;
@@ -513,7 +519,10 @@ int main() {
             ops::detail::marlin_plane_set_enabled(marlin);
             for (const int t : {1, 4, 8, 16, 17, 32, 33, 38, 49, 64, 128, 129}) {
                 Tensor x(dx.p, DType::BF16, {k, t}), y(dy.p, DType::BF16, {n, t});
-                ops::linear(x, weight, y, ops::LinearPolicy::AllowA8, nullptr);
+                const std::size_t ws_main_bytes = ops::linear_workspace_capacity_bytes(
+                    weight.qtype, n, k, ops::LinearPolicy::AllowA8, t, t);
+                WorkspaceArena ws_main(std::max<std::size_t>(ws_main_bytes, 256));
+                ops::linear(x, weight, y, ops::LinearPolicy::AllowA8, ws_main, nullptr);
                 cuda_synchronize();
                 const auto actual = from_device<std::uint16_t>(y.data, y.numel());
                 std::size_t mismatches = 0;
