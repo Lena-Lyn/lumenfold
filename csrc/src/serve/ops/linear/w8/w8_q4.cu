@@ -455,7 +455,7 @@ bool launch_swiglu_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t to
 bool w8_q4_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("LUMENFOLD_DFLASH_Q4");
-        return e == nullptr || *e == '\0' || std::strcmp(e, "0") != 0;
+        return e != nullptr && std::strcmp(e, "1") == 0;
     }();
     return on;
 }

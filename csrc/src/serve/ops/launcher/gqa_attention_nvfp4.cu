@@ -1158,7 +1158,7 @@ bool try_dispatch_nvfp4_compact_prefill(const Nvfp4AttendArgs& args, cudaStream_
         return false;
     }
     const int group = args.q_heads / args.kv_heads;
-    if (args.width < 4 && group <= 16 &&
+    if (group <= 16 &&
         try_dispatch_nvfp4_compact_prefill_warp<HeadDim>(args, stream)) {
         return true;
     }

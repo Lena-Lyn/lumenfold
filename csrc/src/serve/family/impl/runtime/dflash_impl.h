@@ -1843,7 +1843,7 @@ inline DFlashTlsSoloCondCache& dflash_tls_solo_cond_cache() {
 inline bool dflash_solo_cond_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_SOLO_COND");
-        return raw == nullptr || *raw == '\0' || std::atoi(raw) != 0;
+        return raw != nullptr && std::atoi(raw) != 0;
     }();
     return enabled;
 }
