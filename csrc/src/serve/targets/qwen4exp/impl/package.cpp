@@ -9,6 +9,7 @@
 #include "artifact/binder.h"
 #include "artifact/reader.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/fp8/w8_to_fp8_inplace.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8/cert_w8_head.h"
 #include "ops/linear/w8/w8_q4.h"
@@ -64,6 +65,7 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 std::uint32_t Package::maximum_context() noexcept { return detail::Variant::maximum_context; }
 
 std::size_t Package::extra_derived_residency_bytes(const EngineOptions& options) {
+    if (ops::detail::inplace_fp8_enabled()) { return 0; }
     std::size_t bytes = 0;
     if (options.speculative.backend == SpeculativeBackend::DFlash && ops::w8_q4_enabled()) {
         bytes += std::size_t{160} << 20;
@@ -76,6 +78,23 @@ std::size_t Package::extra_derived_residency_bytes(const EngineOptions& options)
 
 std::size_t Package::projected_derived_residency_bytes(const artifact::Binder& binder,
                                                      const artifact::MaterializationPlan& plan) {
+    if (ops::detail::inplace_fp8_enabled()) {
+        bool saw_hidden = false;
+        bool hidden_2048 = false;
+        for (const artifact::DeviceMaterialization& object : plan.device_objects) {
+            const auto& descriptor = binder.descriptor(object.object);
+            const auto* tensor     = std::get_if<artifact::TensorDescriptor>(&descriptor);
+            if (tensor == nullptr || tensor->shape.size() != 2) { continue; }
+            if (tensor->name == "text/layers/0/attention/query_key_gate_value" ||
+                tensor->name == "text/layers/0/gdn/query_key_value_z" ||
+                tensor->name == "text/output_head") {
+                saw_hidden  = true;
+                hidden_2048 = tensor->shape[1] == 2048;
+                break;
+            }
+        }
+        if (!saw_hidden || hidden_2048) { return 0; }
+    }
     if (!ops::detail::w8fp8_plane_enabled() && !ops::detail::marlin_plane_enabled()) { return 0; }
     const char* raw_a16 = std::getenv("LUMENFOLD_QWEN4_PREFILL_A16");
     if (raw_a16 != nullptr && raw_a16[0] != '\0' && std::strcmp(raw_a16, "0") != 0) { return 0; }
@@ -247,7 +266,9 @@ Package::create_program(const LoadedModel& model, SequencePlan&& plan, DeviceCon
     // The program captures its decode graphs at construction; the cuBLASLt route must own its
     // handle and workspace before any capture (plans themselves are host-side).
     ops::detail::bf16_cublaslt_prewarm();
-    if (ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4) {
+    if (ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4 &&
+        (!ops::detail::inplace_fp8_enabled() ||
+         model.impl_->data.runtime.output_head.qtype == QType::W8G32_F16S)) {
         (void)ops::detail::w4fp4_alpha_one();
     }
     detail::Variant::prewarm_device_scratch(model.impl_->data.runtime.geometry);
@@ -266,23 +287,30 @@ Package::create_program(const LoadedModel& model, SequencePlan&& plan, DeviceCon
         return false;
     };
     if (!prepare(model.impl_->data.runtime.gdn_layers)) { prepare(model.impl_->data.runtime.full_layers); }
-    (void)ops::cert_w8_head_prepare(model.impl_->data.runtime.output_head, device.stream);
+    if (model.impl_->data.runtime.output_head.qtype == QType::W8G32_F16S) {
+        (void)ops::cert_w8_head_prepare(model.impl_->data.runtime.output_head, device.stream);
+    }
     if (model.impl_->data.runtime.dflash.has_value() && ops::w8_q4_enabled()) {
+        const auto maybe_q4_prepare = [&](const Weight& weight) {
+            if (weight.qtype == QType::W8G32_F16S) {
+                (void)ops::w8_q4_prepare(weight, device.stream);
+            }
+        };
         const auto& df = *model.impl_->data.runtime.dflash;
-        (void)ops::w8_q4_prepare(df.feature_projection, device.stream);
-        (void)ops::w8_q4_prepare(df.selector_projection, device.stream);
+        maybe_q4_prepare(df.feature_projection);
+        maybe_q4_prepare(df.selector_projection);
         for (const auto& layer : df.layers) {
-            (void)ops::w8_q4_prepare(layer.query_key_value, device.stream);
+            maybe_q4_prepare(layer.query_key_value);
             // context_key and context_value ARE invoked at T <= 64 during DFlash decode rounds
             // (append_context_impl), and share query_key_value's Q4 tiles zero-copy via RowSplit
             // offset lookup in w8_q4; prepare falls back cleanly only if unaligned or distinct.
-            (void)ops::w8_q4_prepare(layer.context_key, device.stream);
-            (void)ops::w8_q4_prepare(layer.context_value, device.stream);
-            (void)ops::w8_q4_prepare(layer.attention_output, device.stream);
-            (void)ops::w8_q4_prepare(layer.gate_up, device.stream);
-            (void)ops::w8_q4_prepare(layer.down, device.stream);
-            (void)ops::w8_q4_prepare(layer.attention_conv_projection, device.stream);
-            (void)ops::w8_q4_prepare(layer.mlp_conv_projection, device.stream);
+            maybe_q4_prepare(layer.context_key);
+            maybe_q4_prepare(layer.context_value);
+            maybe_q4_prepare(layer.attention_output);
+            maybe_q4_prepare(layer.gate_up);
+            maybe_q4_prepare(layer.down);
+            maybe_q4_prepare(layer.attention_conv_projection);
+            maybe_q4_prepare(layer.mlp_conv_projection);
         }
     }
     detail::Variant::prepare_expert_split(model.impl_->data.runtime);

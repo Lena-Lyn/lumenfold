@@ -31,6 +31,40 @@ void launch_exact(const Tensor& x, const Weight& weight, Tensor& out, cudaStream
 } // namespace
 
 void launch_fp8_decode(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    if (is_fp8_qwen4_problem(weight.n, weight.k)) {
+        switch (resolve_fp8_qwen4_problem(weight.n, weight.k)) {
+        case Fp8Qwen4Problem::AttnInput:
+            launch_exact<Fp8Qwen4AttnInputGeometry>(x, weight, out, stream);
+            return;
+        case Fp8Qwen4Problem::GdnInput:
+            launch_exact<Fp8Qwen4GdnInputGeometry>(x, weight, out, stream);
+            return;
+        case Fp8Qwen4Problem::Residual4096:
+            launch_exact<Fp8Qwen4Residual4096Geometry>(x, weight, out, stream);
+            return;
+        case Fp8Qwen4Problem::Vocabulary:
+            break;
+        case Fp8Qwen4Problem::SharedGateUp:
+            launch_exact<Fp8Qwen4SharedGateUpGeometry>(x, weight, out, stream);
+            return;
+        case Fp8Qwen4Problem::SharedDown:
+            launch_exact<Fp8Qwen4SharedDownGeometry>(x, weight, out, stream);
+            return;
+        case Fp8Qwen4Problem::DFlash2048x2048:
+            launch_exact<Fp8DFlash2048x2048Geometry>(x, weight, out, stream);
+            return;
+        case Fp8Qwen4Problem::DFlash6144x2048:
+            launch_exact<Fp8DFlash6144x2048Geometry>(x, weight, out, stream);
+            return;
+        case Fp8Qwen4Problem::DFlash2048x6144:
+            launch_exact<Fp8DFlash2048x6144Geometry>(x, weight, out, stream);
+            return;
+        case Fp8Qwen4Problem::DFlash2048x10240:
+            launch_exact<Fp8DFlash2048x10240Geometry>(x, weight, out, stream);
+            return;
+        }
+        throw std::logic_error("FP8 qwen4 vocabulary decode uses its A16 MMA route");
+    }
     switch (resolve_fp8_problem(weight.n, weight.k)) {
     case Fp8Problem::AttnInput:
         launch_exact<Fp8AttnInputGeometry>(x, weight, out, stream);

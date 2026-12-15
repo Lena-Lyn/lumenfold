@@ -1,4 +1,5 @@
 #include "api/ops/hyper_connection.h"
+#include "api/ops/linear.h"
 
 #include "core/device.h"
 #include "core/pdl.cuh"
@@ -6,7 +7,9 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/hyper_connection/hc_fp8_mix.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/w8/w8_rowsplit_storage.cuh"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
 
@@ -1569,6 +1572,8 @@ unsigned grid_for(std::int64_t count) {
 
 bool is_w8(const Weight& weight) { return weight.qtype == QType::W8G32_F16S; }
 
+bool is_fp8(const Weight& weight) { return weight.qtype == QType::FP8_E4M3FN_ROW_BF16S; }
+
 // LUMENFOLD_HC_UP_FINISH=0 keeps the wide mixer on cuBLASLt's up projection and finish_kernel.
 bool up_finish_allowed() {
     static const bool allowed = [] {
@@ -1578,10 +1583,19 @@ bool up_finish_allowed() {
     return allowed;
 }
 
-// The low-rank projections are BF16 or W8 row-split; the inject rows are read by the norm
-// kernel and stay BF16.
+// The low-rank projections are BF16, W8 row-split, or FP8 row-scaled; the inject rows are read
+// by the norm kernel and stay BF16.
 void require_projection_weight(const Weight& weight, std::int32_t n, std::int32_t k,
                                const char* name) {
+    if (is_fp8(weight)) {
+        detail::validate_fp8_weight(weight, "hyper_connection");
+        if (weight.n != n || weight.k != k) {
+            throw std::invalid_argument(std::string("hyper_connection: ") + name +
+                                        " must be FP8 [" + std::to_string(n) + "," +
+                                        std::to_string(k) + "]");
+        }
+        return;
+    }
     if (!is_w8(weight)) {
         require_bf16_weight(weight, n, k, name);
         return;
@@ -1662,9 +1676,13 @@ void w8_projection(const Weight& w, const Tensor& x, std::int32_t slices, float*
     }
 }
 
-// out = w · x through cuBLASLt; a W8 matrix is first dequantised into the workspace.
+// out = w · x through cuBLASLt or FP8 linear; a W8 matrix is first dequantised into the workspace.
 void cublaslt_projection(const Weight& w, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
                          cudaStream_t stream) {
+    if (is_fp8(w)) {
+        ops::linear(x, w, out, LinearPolicy::A16Only, workspace, stream);
+        return;
+    }
     if (!is_w8(w)) {
         detail::bf16_cublaslt_gemm(w, x, out, stream);
         return;
@@ -1768,10 +1786,13 @@ std::size_t hyper_connection_mix_workspace_capacity_bytes(std::int32_t streams,
     }
     if (streams == 4 &&
         ((hidden == 2048 && low_rank == 256) || (hidden == 2560 && low_rank == 320)) &&
-        min_tokens <= 16 && max_tokens >= 2) {
+        min_tokens <= 16) {
         // Pre-warm fused device sync/attributes outside graph capture when sizing decode capacity.
         prewarm_hc_fused_device();
     }
+    bytes = std::max(bytes,
+                     detail::hc_fp8_mix_workspace_capacity_bytes(streams, hidden, low_rank,
+                                                                 min_tokens, max_tokens));
     return bytes;
 }
 
@@ -3838,7 +3859,7 @@ void prewarm_hc_fused_device() { (void)ensure_hc_fused_device(nullptr, -1, -1, n
 bool hc_t1_fused_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_HC_T1_FUSED");
-        return raw != nullptr && std::strcmp(raw, "1") == 0;
+        return raw == nullptr || *raw == '\0' || std::strcmp(raw, "0") != 0;
     }();
     return enabled;
 }
@@ -4002,6 +4023,11 @@ void launch_hyper_connection_mix_impl(
         require_contiguous(*inject, DType::FP32, streams, tokens, "inject");
     }
 
+    if (detail::try_launch_hc_fp8_mix(combine_block_output, combine_extra, combine_inject, residual,
+                                      residual_out, weights, streams, hidden, low_rank, tokens, eps,
+                                      mixed, inject, workspace, stream)) {
+        return;
+    }
     if (try_launch_w8_hc_fused(combine_block_output, combine_extra, combine_inject, residual,
                                residual_out, weights, streams, hidden, low_rank, tokens, eps,
                                mixed, inject, workspace, stream)) {
@@ -4319,8 +4345,8 @@ void launch_hyper_connection_mix_impl(
             inject != nullptr ? static_cast<float*>(inject->data) : nullptr));
         return;
     }
-    if (streams == 4 && !is_w8(weights.up) && tokens >= kUpMinTokens && (hidden % kUpHidden) == 0 &&
-        (low_rank % kUpK) == 0 && up_finish_allowed()) {
+    if (streams == 4 && weights.up.qtype == QType::BF16_CTRL && tokens >= kUpMinTokens &&
+        (hidden % kUpHidden) == 0 && (low_rank % kUpK) == 0 && up_finish_allowed()) {
         const dim3 grid(static_cast<unsigned>(hidden / kUpHidden),
                         static_cast<unsigned>((tokens + kUpTokens - 1) / kUpTokens));
         CUDA_CHECK(pdl::launch_dependent(

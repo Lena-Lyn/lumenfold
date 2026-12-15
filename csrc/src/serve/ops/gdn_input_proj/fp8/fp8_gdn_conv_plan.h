@@ -11,12 +11,16 @@
 
 namespace sinfer::ops::detail {
 
-[[nodiscard]] std::size_t fp8_gdn_snapshot_workspace_capacity_bytes(LinearPolicy policy,
+[[nodiscard]] std::size_t fp8_gdn_snapshot_workspace_capacity_bytes(std::int32_t output_rows,
+                                                                    std::int32_t input_rows,
+                                                                    LinearPolicy policy,
                                                                     std::int32_t batch_size,
                                                                     std::int32_t min_width,
                                                                     std::int32_t max_width);
 
-[[nodiscard]] std::size_t fp8_gdn_record_workspace_capacity_bytes(LinearPolicy policy,
+[[nodiscard]] std::size_t fp8_gdn_record_workspace_capacity_bytes(std::int32_t output_rows,
+                                                                  std::int32_t input_rows,
+                                                                  LinearPolicy policy,
                                                                   std::int32_t batch_size,
                                                                   std::int32_t min_width,
                                                                   std::int32_t max_width,

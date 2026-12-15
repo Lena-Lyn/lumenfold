@@ -82,4 +82,112 @@ struct Fp8LinearA8ProductionSchedule<Fp8Residual17408Geometry> {
                                 Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
 };
 
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8Qwen4AttnInputGeometry> {
+    using Type = Fp8MmaSchedule<32, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8Qwen4AttnInputGeometry> {
+    using Type = Fp8MmaSchedule<64, 128, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8Qwen4GdnInputGeometry> {
+    using Type = Fp8MmaSchedule<32, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8Qwen4GdnInputGeometry> {
+    using Type = Fp8MmaSchedule<64, 128, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8Qwen4Residual4096Geometry> {
+    using Type = Fp8MmaSchedule<32, 32, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8Qwen4Residual4096Geometry> {
+    using Type = Fp8MmaSchedule<64, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8Qwen4SharedGateUpGeometry> {
+    using Type = Fp8MmaSchedule<32, 32, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8Qwen4SharedGateUpGeometry> {
+    using Type = Fp8MmaSchedule<64, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8Qwen4SharedDownGeometry> {
+    using Type = Fp8MmaSchedule<32, 32, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8Qwen4SharedDownGeometry> {
+    using Type = Fp8MmaSchedule<64, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8DFlash2048x2048Geometry> {
+    using Type = Fp8MmaSchedule<32, 32, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8DFlash2048x2048Geometry> {
+    using Type = Fp8MmaSchedule<64, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8DFlash6144x2048Geometry> {
+    using Type = Fp8MmaSchedule<32, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8DFlash6144x2048Geometry> {
+    using Type = Fp8MmaSchedule<64, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8DFlash2048x6144Geometry> {
+    using Type = Fp8MmaSchedule<32, 32, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8DFlash2048x6144Geometry> {
+    using Type = Fp8MmaSchedule<64, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8BatchScheduleFor<Fp8DFlash2048x10240Geometry> {
+    using Type = Fp8MmaSchedule<32, 32, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
+template <>
+struct Fp8LinearA8ProductionSchedule<Fp8DFlash2048x10240Geometry> {
+    using Type = Fp8MmaSchedule<64, 64, 128, 2, 4, 2, 2, Cache::cg, Cache::cg,
+                                Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+};
+
 } // namespace sinfer::ops::detail
