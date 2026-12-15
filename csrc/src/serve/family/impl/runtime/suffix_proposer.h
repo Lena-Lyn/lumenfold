@@ -21,7 +21,7 @@ inline bool dflash_suffix_spec_enabled() noexcept {
 inline std::int32_t dflash_suffix_min_match() noexcept {
     static const std::int32_t min_match = [] {
         const char* raw = std::getenv("LUMENFOLD_SUFFIX_MIN_MATCH");
-        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{6}; }
+        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{4}; }
         const long parsed = std::strtol(raw, nullptr, 10);
         if (parsed < 2) { return std::int32_t{2}; }
         if (parsed > 16) { return std::int32_t{16}; }
@@ -40,7 +40,7 @@ inline std::int32_t dflash_suffix_min_match() noexcept {
 class SuffixAutomaton {
 public:
     static constexpr std::int32_t kMaxQueryLength = 64;
-    static constexpr std::int32_t kRetainWindow   = 4096;
+    static constexpr std::int32_t kRetainWindow   = 16384;
     static constexpr std::int32_t kRebuildLimit   = 2 * kRetainWindow;
 
     SuffixAutomaton() { reset(0); }
@@ -55,6 +55,28 @@ public:
         tail_s63_             = 0;
         has_anchor_frontier_  = true;
         anchor_frontier_      = frontier_of_next_anchor;
+    }
+
+    /// Seeds up to `kRetainWindow` trailing verified tokens from `tokens[0 .. count - 1]` and
+    /// aligns the automaton's expected next anchor frontier to `frontier`.
+    void seed_prefix(const std::int32_t* tokens, std::int32_t count, std::int32_t frontier) {
+        tokens_.clear();
+        nodes_.clear();
+        edges_.clear();
+        const std::int32_t retain =
+            (tokens != nullptr && count > 0) ? std::min<std::int32_t>(count, kRetainWindow) : 0;
+        nodes_.reserve(static_cast<std::size_t>(retain) * 2U + 2U);
+        edges_.reserve(static_cast<std::size_t>(retain) * 3U + 4U);
+        tokens_.reserve(static_cast<std::size_t>(retain));
+        nodes_.push_back(Node{-1, 0, -1, -1});
+        clear_table(static_cast<std::size_t>(retain) * 2U + 256U);
+        last_                = 0;
+        tail_s63_            = 0;
+        has_anchor_frontier_ = true;
+        anchor_frontier_     = frontier;
+        if (retain <= 0) { return; }
+        const std::int32_t begin = count - retain;
+        for (std::int32_t i = begin; i < count; ++i) { extend_internal(tokens[i]); }
     }
 
     [[nodiscard]] bool synced_to(std::int32_t frontier) const noexcept {
@@ -334,6 +356,37 @@ public:
         }
     }
 
+    void invalidate_lane(std::int32_t lane) noexcept {
+        if (lane < 0 || static_cast<std::size_t>(lane) >= lanes_.size()) { return; }
+        LaneState& ls           = lanes_[static_cast<std::size_t>(lane)];
+        ls.has_pending          = false;
+        ls.has_context_frontier = false;
+        ls.pending_tokens.clear();
+        ls.sam.reset(0);
+    }
+
+    void seed_lane_if_needed(std::int32_t lane, std::int32_t frontier, std::int32_t anchor,
+                             const std::int32_t* ledger_tokens, std::size_t ledger_size) {
+        if (lane < 0 || frontier <= 0 || ledger_tokens == nullptr ||
+            ledger_size < static_cast<std::size_t>(frontier)) {
+            return;
+        }
+        LaneState& ls = ensure_lane(lane);
+        if (ls.has_pending) {
+            const std::int32_t count = static_cast<std::int32_t>(ls.pending_tokens.size());
+            if (count > 0 && frontier == ls.expected_next_frontier && anchor == ls.expected_anchor &&
+                ls.sam.synced_to(frontier - (count - 1))) {
+                return;
+            }
+        } else if (ls.sam.synced_to(frontier)) {
+            return;
+        }
+        ls.has_pending          = false;
+        ls.has_context_frontier = false;
+        ls.pending_tokens.clear();
+        ls.sam.seed_prefix(ledger_tokens, frontier, frontier);
+    }
+
     template <class SuppressedFn>
     bool prepare_round(std::int32_t batch_size, std::int32_t k, const std::int32_t* row_lanes,
                        const std::int32_t* row_frontiers,
@@ -370,7 +423,8 @@ public:
                     const bool ctx_ok =
                         (row_context_frontiers == nullptr) ||
                         (ctx_frontier <= frontier && ctx_monotonic &&
-                         ctx_frontier == ls.expected_context_frontier);
+                         (ctx_frontier == ls.expected_context_frontier ||
+                          ctx_frontier == frontier));
                     if (count > 0 && ctx_ok && frontier == ls.expected_next_frontier &&
                         anchor == ls.expected_anchor &&
                         ls.sam.synced_to(frontier - (count - 1))) {
@@ -383,7 +437,7 @@ public:
                 } else {
                     const bool ctx_cont =
                         (row_context_frontiers == nullptr) ||
-                        (ctx_frontier < frontier && ctx_monotonic);
+                        (ctx_frontier <= frontier && ctx_monotonic);
                     if (!ctx_cont || !ls.sam.synced_to(frontier)) { ls.sam.reset(frontier); }
                 }
 

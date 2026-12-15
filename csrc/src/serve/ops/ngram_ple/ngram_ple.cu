@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -363,6 +364,180 @@ __global__ void ple_conv_state_update_kernel(const __nv_bfloat16* __restrict__ n
     for (int j = 0; j < history; ++j) { destination[j] = __float2bfloat16_rn(fresh[j]); }
 }
 
+// Single-token (T=1) fused gate + ple_conv + state_update kernel (-2/-3 Layer-1 launches):
+// keeps gated and normalized values in registers without GMEM intermediate allocations/traffic.
+template <bool kSnapshot>
+__global__ __launch_bounds__(kThreads) void ple_gate_conv_state_t1_kernel(
+    __nv_bfloat16* __restrict__ residual, const __nv_bfloat16* __restrict__ key,
+    const __nv_bfloat16* __restrict__ value, const float* __restrict__ norm_key,
+    const float* __restrict__ norm_query, const float* __restrict__ norm_conv,
+    const __nv_bfloat16* __restrict__ conv_weight, const int* __restrict__ segment_begin,
+    const int* __restrict__ slots, const int* __restrict__ segment_last, int hidden, int streams,
+    int conv_kernel, int dilation, int history, float eps, std::int64_t conv_slot_stride,
+    __nv_bfloat16* __restrict__ conv_state, int snapshot_width,
+    std::int64_t snapshot_slot_stride, __nv_bfloat16* __restrict__ snapshots) {
+    __shared__ float scratch[kThreads / 32];
+    __shared__ float inv_key[kMaxStreams];
+    __shared__ float inv_query[kMaxStreams];
+    __shared__ float gate[kMaxStreams];
+
+    const int width = hidden * streams;
+    for (int s = 0; s < streams; ++s) {
+        float sum_k = 0.0F;
+        float sum_x = 0.0F;
+        for (int d = static_cast<int>(threadIdx.x); d < hidden; d += kThreads) {
+            const int i    = s * hidden + d;
+            const float kv = __bfloat162float(key[i]);
+            const float xv = __bfloat162float(residual[i]);
+            sum_k          = fmaf(kv, kv, sum_k);
+            sum_x          = fmaf(xv, xv, sum_x);
+        }
+        const float total_k = block_sum(sum_k, scratch);
+        const float total_x = block_sum(sum_x, scratch);
+        if (threadIdx.x == 0) {
+            inv_key[s]   = rsqrtf(total_k / static_cast<float>(hidden) + eps);
+            inv_query[s] = rsqrtf(total_x / static_cast<float>(hidden) + eps);
+        }
+    }
+    __syncthreads();
+    for (int s = 0; s < streams; ++s) {
+        float dot = 0.0F;
+        for (int d = static_cast<int>(threadIdx.x); d < hidden; d += kThreads) {
+            const int i    = s * hidden + d;
+            const float kn = __bfloat162float(key[i]) * inv_key[s] * norm_key[i];
+            const float qn = __bfloat162float(residual[i]) * inv_query[s] * norm_query[i];
+            dot            = fmaf(kn, qn, dot);
+        }
+        const float total = block_sum(dot, scratch);
+        if (threadIdx.x == 0) {
+            const float scaled    = total * rsqrtf(static_cast<float>(hidden));
+            const float magnitude = sqrtf(fmaxf(fabsf(scaled), 1e-6F));
+            gate[s]               = sigmoid(copysignf(magnitude, scaled));
+        }
+    }
+    __syncthreads();
+
+    float sum_v = 0.0F;
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += kThreads) {
+        const float vv = __bfloat162float(value[d]);
+        sum_v          = fmaf(vv, vv, sum_v);
+    }
+    const float mean_v2 = block_sum(sum_v, scratch) / static_cast<float>(hidden);
+
+    const int begin        = segment_begin[0];
+    const int slot         = slots[0];
+    const bool do_snap_t0  = kSnapshot && (0 - begin < snapshot_width);
+    const bool do_last_t0  = (segment_last[0] != 0);
+    const auto state_entry = [&](int c, int source) -> float {
+        const int older = begin - source;
+        if (older <= 0 || older > history) { return 0.0F; }
+        const int col = history - older;
+        return __bfloat162float(
+            conv_state[static_cast<std::int64_t>(slot) * conv_slot_stride +
+                       static_cast<std::int64_t>(c) * history + col]);
+    };
+
+    for (int s = 0; s < streams; ++s) {
+        const float g   = gate[s];
+        const float inv = rsqrtf(mean_v2 * g * g + eps);
+        for (int d = static_cast<int>(threadIdx.x); d < hidden; d += kThreads) {
+            const int c          = s * hidden + d;
+            const float gv       = g * __bfloat162float(value[d]);
+            const float gv_bf    = __bfloat162float(__float2bfloat16_rn(gv));
+            const float norm_bf  = __bfloat162float(__float2bfloat16_rn(gv * inv * norm_conv[c]));
+
+            float acc = 0.0F;
+            for (int k = 0; k < conv_kernel; ++k) {
+                const int back   = (conv_kernel - 1 - k) * dilation;
+                const int source = -back;
+                const float w    = __bfloat162float(conv_weight[static_cast<std::int64_t>(k) * width + c]);
+                const float in_v =
+                    (source == 0 && 0 >= begin) ? norm_bf : state_entry(c, source);
+                acc = fmaf(w, in_v, acc);
+            }
+            residual[c] = __float2bfloat16_rn(__bfloat162float(residual[c]) + gv_bf + silu(acc));
+
+            if (do_snap_t0 || do_last_t0) {
+                float fresh[16];
+                for (int j = 0; j < history; ++j) {
+                    const int source = 1 - (history - j);
+                    fresh[j] =
+                        (source == 0 && 0 >= begin) ? norm_bf : state_entry(c, source);
+                }
+                if (do_snap_t0) {
+                    __nv_bfloat16* snap_dst =
+                        snapshots + static_cast<std::int64_t>(slot) * snapshot_slot_stride +
+                        (static_cast<std::int64_t>(0 - begin) * width + c) * history;
+                    for (int j = 0; j < history; ++j) {
+                        snap_dst[j] = __float2bfloat16_rn(fresh[j]);
+                    }
+                }
+                if (do_last_t0) {
+                    __nv_bfloat16* state_dst =
+                        conv_state + static_cast<std::int64_t>(slot) * conv_slot_stride +
+                        static_cast<std::int64_t>(c) * history;
+                    for (int j = 0; j < history; ++j) {
+                        state_dst[j] = __float2bfloat16_rn(fresh[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Multi-token (1 < tokens <= 32) fused conv + snapshot + state_update kernel:
+// one thread per channel walks t = 0..tokens-1 sequentially, eliminating inter-CTA conv_state
+// write hazards while merging 2-3 launches cleanly into 1.
+template <bool kSnapshot>
+__global__ __launch_bounds__(kThreads) void ple_conv_state_fused_kernel(
+    const __nv_bfloat16* __restrict__ gated, const __nv_bfloat16* __restrict__ normalized,
+    const __nv_bfloat16* __restrict__ weight, const int* __restrict__ segment_begin,
+    const int* __restrict__ slots, const int* __restrict__ segment_last, int tokens, int width,
+    int kernel, int dilation, int history, std::int64_t conv_slot_stride,
+    __nv_bfloat16* __restrict__ conv_state, int snapshot_width, std::int64_t snapshot_slot_stride,
+    __nv_bfloat16* __restrict__ snapshots, __nv_bfloat16* __restrict__ residual) {
+    const int c = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
+    if (c >= width) { return; }
+
+    for (int t = 0; t < tokens; ++t) {
+        const int begin = segment_begin[t];
+        const int slot  = slots[t];
+        float acc       = 0.0F;
+        for (int k = 0; k < kernel; ++k) {
+            const int back = (kernel - 1 - k) * dilation;
+            const float w  = __bfloat162float(weight[static_cast<std::int64_t>(k) * width + c]);
+            acc = fmaf(w, conv_input(normalized, conv_state, width, c, t, back, begin, slot, history,
+                                     conv_slot_stride),
+                       acc);
+        }
+        const std::int64_t i = static_cast<std::int64_t>(t) * width + c;
+        const float value    = __bfloat162float(residual[i]) + __bfloat162float(gated[i]) + silu(acc);
+        residual[i]          = __float2bfloat16_rn(value);
+
+        const bool do_snap = kSnapshot && (t - begin < snapshot_width);
+        const bool do_last = (segment_last[t] != 0);
+        if (do_snap || do_last) {
+            float fresh[16];
+            for (int j = 0; j < history; ++j) {
+                fresh[j] = conv_input(normalized, conv_state, width, c, t + 1, history - j, begin,
+                                      slot, history, conv_slot_stride);
+            }
+            if (do_snap) {
+                __nv_bfloat16* snap_dst =
+                    snapshots + static_cast<std::int64_t>(slot) * snapshot_slot_stride +
+                    (static_cast<std::int64_t>(t - begin) * width + c) * history;
+                for (int j = 0; j < history; ++j) { snap_dst[j] = __float2bfloat16_rn(fresh[j]); }
+            }
+            if (do_last) {
+                __nv_bfloat16* state_dst =
+                    conv_state + static_cast<std::int64_t>(slot) * conv_slot_stride +
+                    static_cast<std::int64_t>(c) * history;
+                for (int j = 0; j < history; ++j) { state_dst[j] = __float2bfloat16_rn(fresh[j]); }
+            }
+        }
+    }
+}
+
 __global__ void mark_last_kernel(int* __restrict__ flags, const int* __restrict__ count, int base,
                                  int columns) {
     int index = base + *count - 1;
@@ -632,18 +807,56 @@ void ngram_ple_forward_impl(Tensor& residual, const NgramPleColumns& columns,
         embedding_ptr = &owned_embedding;
     }
 
-    Tensor key        = workspace.alloc(DType::BF16, {width, tokens});
-    Tensor value      = workspace.alloc(DType::BF16, {hidden, tokens});
-    Tensor gated      = workspace.alloc(DType::BF16, {width, tokens});
-    Tensor normalized = workspace.alloc(DType::BF16, {width, tokens});
+    Tensor key   = workspace.alloc(DType::BF16, {width, tokens});
+    Tensor value = workspace.alloc(DType::BF16, {hidden, tokens});
 
-    const auto* begin = static_cast<const int*>(columns.segment_begin.data);
-    const auto* slots = static_cast<const int*>(columns.slots.data);
-    const auto* last  = static_cast<const int*>(columns.segment_last.data);
-    auto* conv_state  = static_cast<__nv_bfloat16*>(state.conv_state.data);
+    const auto* begin                  = static_cast<const int*>(columns.segment_begin.data);
+    const auto* slots                  = static_cast<const int*>(columns.slots.data);
+    const auto* last                   = static_cast<const int*>(columns.segment_last.data);
+    auto* conv_state                   = static_cast<__nv_bfloat16*>(state.conv_state.data);
+    const std::int64_t bf16_bytes      = static_cast<std::int64_t>(dtype_size(DType::BF16));
+    const std::int64_t conv_slot_stride = state.conv_state.nb[2] / bf16_bytes;
+    const std::int64_t conv_snapshot_slot_stride =
+        snapshots ? state.conv_snapshots.nb[3] / bf16_bytes : 0;
 
     detail::bf16_cublaslt_gemm(weights.key, *embedding_ptr, key, stream);
     detail::bf16_cublaslt_gemm(weights.value, *embedding_ptr, value, stream);
+
+    static const bool ple_fused_enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_PLE_FUSED");
+        return raw == nullptr || std::strcmp(raw, "0") != 0;
+    }();
+    if (ple_fused_enabled && tokens == 1) {
+        if (snapshots) {
+            ple_gate_conv_state_t1_kernel<true><<<1, kThreads, 0, stream>>>(
+                static_cast<__nv_bfloat16*>(residual.data),
+                static_cast<const __nv_bfloat16*>(key.data),
+                static_cast<const __nv_bfloat16*>(value.data),
+                static_cast<const float*>(weights.norm_key.data),
+                static_cast<const float*>(weights.norm_query.data),
+                static_cast<const float*>(weights.norm_conv.data),
+                static_cast<const __nv_bfloat16*>(weights.convolution.data), begin, slots, last,
+                hidden, streams, conv_kernel, conv_dilation, history, eps, conv_slot_stride,
+                conv_state, snapshot_width, conv_snapshot_slot_stride,
+                static_cast<__nv_bfloat16*>(state.conv_snapshots.data));
+        } else {
+            ple_gate_conv_state_t1_kernel<false><<<1, kThreads, 0, stream>>>(
+                static_cast<__nv_bfloat16*>(residual.data),
+                static_cast<const __nv_bfloat16*>(key.data),
+                static_cast<const __nv_bfloat16*>(value.data),
+                static_cast<const float*>(weights.norm_key.data),
+                static_cast<const float*>(weights.norm_query.data),
+                static_cast<const float*>(weights.norm_conv.data),
+                static_cast<const __nv_bfloat16*>(weights.convolution.data), begin, slots, last,
+                hidden, streams, conv_kernel, conv_dilation, history, eps, conv_slot_stride,
+                conv_state, 0, 0, nullptr);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    Tensor gated      = workspace.alloc(DType::BF16, {width, tokens});
+    Tensor normalized = workspace.alloc(DType::BF16, {width, tokens});
     gate_kernel<<<static_cast<unsigned>(tokens), kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(residual.data),
         static_cast<const __nv_bfloat16*>(key.data),
@@ -653,10 +866,29 @@ void ngram_ple_forward_impl(Tensor& residual, const NgramPleColumns& columns,
         static_cast<const float*>(weights.norm_conv.data), hidden, streams, eps,
         static_cast<__nv_bfloat16*>(gated.data), static_cast<__nv_bfloat16*>(normalized.data));
     CUDA_CHECK(cudaGetLastError());
-    const std::int64_t bf16_bytes = static_cast<std::int64_t>(dtype_size(DType::BF16));
-    const std::int64_t conv_slot_stride = state.conv_state.nb[2] / bf16_bytes;
-    const std::int64_t conv_snapshot_slot_stride =
-        snapshots ? state.conv_snapshots.nb[3] / bf16_bytes : 0;
+
+    if (ple_fused_enabled && tokens <= 32) {
+        if (snapshots) {
+            ple_conv_state_fused_kernel<true><<<grid_for(width), kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gated.data),
+                static_cast<const __nv_bfloat16*>(normalized.data),
+                static_cast<const __nv_bfloat16*>(weights.convolution.data), begin, slots, last,
+                tokens, width, conv_kernel, conv_dilation, history, conv_slot_stride, conv_state,
+                snapshot_width, conv_snapshot_slot_stride,
+                static_cast<__nv_bfloat16*>(state.conv_snapshots.data),
+                static_cast<__nv_bfloat16*>(residual.data));
+        } else {
+            ple_conv_state_fused_kernel<false><<<grid_for(width), kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gated.data),
+                static_cast<const __nv_bfloat16*>(normalized.data),
+                static_cast<const __nv_bfloat16*>(weights.convolution.data), begin, slots, last,
+                tokens, width, conv_kernel, conv_dilation, history, conv_slot_stride, conv_state,
+                0, 0, nullptr, static_cast<__nv_bfloat16*>(residual.data));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const dim3 conv_grid(grid_for(width), static_cast<unsigned>(tokens));
     ple_conv_kernel<<<conv_grid, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(gated.data),

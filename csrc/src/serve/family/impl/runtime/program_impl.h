@@ -2424,6 +2424,9 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         sequence.tail_hidden_valid = base == prompt_tokens && sequence.tail_hidden_valid;
         sequence.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
         sequence.prefix_identity.assign(prompt, request_plan.lora_slot, lora_generation);
+        if (io.dflash_decode) {
+            schedule::dflash_invalidate_suffix_lane(*io.dflash_decode, sequence.lane);
+        }
 
 
 
@@ -3379,6 +3382,9 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
             LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
     }
     sequence.kv.reset();
+    if (io.dflash_decode) {
+        schedule::dflash_invalidate_suffix_lane(*io.dflash_decode, sequence.lane);
+    }
     request.lifecycle           = Lifecycle::Empty;
     sequence.execution_frontier = 0;
     sequence.ledger_frontier    = 0;
@@ -7355,6 +7361,12 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
                         dflash_profile->definition, /*runtime_lazy=*/true);
                 });
         }
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            const SequenceState& seq = sequences[lanes[row]];
+            schedule::dflash_stage_suffix_ledger(
+                *io.dflash_decode, static_cast<std::int32_t>(row),
+                static_cast<std::int32_t>(lanes.size()), seq.ledger.data(), seq.ledger.size());
+        }
         schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                       active_dflash_window, envelopes, target_envelope, executable);
         in_flight_ = InFlightRound{.id = ++in_flight_counter_,
@@ -7539,12 +7551,16 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_dflash_round(runtime::Ro
             std::copy(row_tokens.begin(), row_tokens.end(), request.outcome.licensed_tokens.begin());
             std::memcpy(outcome_export_.data() + row * sizeof(SpeculativeOutcome),
                         &request.outcome, sizeof(SpeculativeOutcome));
-            request.speculative_stats.rounds_per_draft_window[active_dflash_window] += 1;
-            if (extent == 0) {
+            const std::uint32_t drafted_extent =
+                (lanes.size() == 1 && io.dflash_decode)
+                    ? schedule::dflash_effective_solo_extent(*io.dflash_decode, base_E, extent)
+                    : extent;
+            request.speculative_stats.rounds_per_draft_window[drafted_extent] += 1;
+            if (drafted_extent == 0) {
                 request.speculative_stats.fallback_steps += 1;
             } else {
                 request.speculative_stats.rounds += 1;
-                request.speculative_stats.drafted_tokens += extent;
+                request.speculative_stats.drafted_tokens += drafted_extent;
                 request.speculative_stats.accepted_tokens += static_cast<std::uint32_t>(accepted_i);
                 for (std::int32_t i = 0; i < accepted_i; ++i) {
                     request.speculative_stats.accepted_per_position[static_cast<std::size_t>(i)] +=

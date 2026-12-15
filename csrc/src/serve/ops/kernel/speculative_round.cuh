@@ -1369,6 +1369,263 @@ __launch_bounds__(32) __global__ void speculative_sampling_accept_topk_kernel(
     }
 }
 
+// Deadlock-free 1-warp-per-verify-column speculative acceptance over prebuilt top-K support
+// (SM120 uniform warp collectives: every __shfl_* and __ballot_sync is executed by all 32 lanes).
+__launch_bounds__(512) __global__ void speculative_sampling_accept_topk_warp_kernel(
+    const std::int32_t* target_tokens, const std::int32_t* drafts,
+    const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
+    std::int32_t* licensed_tokens, std::int32_t* licensed_counts, std::int32_t* accepted,
+    const SamplingConfig* configs, std::int32_t token_domain, std::int32_t cols,
+    SamplingWorkspace workspace, std::size_t workspace_row_stride,
+    const std::int32_t* draft_dist_ids = nullptr, const float* draft_dist_probs = nullptr,
+    const float* draft_chosen_prob = nullptr, std::int32_t draft_top_k = 0,
+    const std::int32_t* prepared_targets = nullptr) {
+    const int row            = static_cast<int>(blockIdx.x);
+    const SamplingConfig cfg = configs[row];
+    if (sampling_wide(cfg) || token_domain <= kSamplerTileItems) { return; }
+
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int num_warps  = static_cast<int>(blockDim.x) >> 5;
+    const int k          = cols - 1;
+    int extent           = current_extents[row];
+    extent               = extent < 0 ? 0 : (extent > k ? k : extent);
+
+    const std::int32_t* row_targets = target_tokens + row * cols;
+    const std::int32_t* row_drafts  = drafts + row * k;
+    std::int32_t* row_tokens        = licensed_tokens + row * cols;
+
+    __shared__ int sh_rejected[kSamplerMaxColumns];
+    __shared__ int sh_terminal[kSamplerMaxColumns];
+
+    if (!(cfg.temperature > 0.0f)) {
+        if (warp == 0) {
+            const bool has_pen = speculative_has_penalties(cfg);
+            if (lane == 0) {
+                const std::int32_t* row_src =
+                    (has_pen && prepared_targets != nullptr) ? (prepared_targets + row * cols)
+                                                             : row_targets;
+                int a = 0;
+                while (a < extent && row_src[a] == row_drafts[a]) { ++a; }
+                sh_rejected[0] = a;
+                sh_terminal[0] = row_src[a];
+            }
+            __syncwarp();
+            const int a      = sh_rejected[0];
+            const int t_star = sh_terminal[0];
+            for (int i = lane; i <= k; i += 32) {
+                row_tokens[i] = (i < a) ? row_drafts[i] : ((i == a) ? t_star : 0);
+            }
+            const int produced = a + 1;
+            if (lane == 0) {
+                licensed_counts[row] = produced;
+                accepted[row]        = a;
+                anchors[row]         = t_star;
+                lengths[row] += produced;
+            }
+            if (cfg.token_counts != nullptr && has_pen) {
+                __syncwarp();
+                for (int i = lane; i < produced; i += 32) {
+                    const int tok = row_tokens[i];
+                    if (tok >= 0) { atomicAdd(&cfg.token_counts[tok], 1); }
+                }
+            }
+        }
+        return;
+    }
+
+    for (int i = tid; i <= extent; i += static_cast<int>(blockDim.x)) {
+        sh_rejected[i] = 0;
+        sh_terminal[i] = 0;
+    }
+    __syncthreads();
+
+    workspace   = speculative_workspace_row(workspace, workspace_row_stride, row);
+    const int L = lengths[row];
+
+    for (int col = warp; col <= extent; col += num_warps) {
+        const int n            = workspace.dist_support[col];
+        const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(col, 0);
+        const float* dist_prob = workspace.dist_prob + sampling_dist_offset(col, 0);
+
+        const int idx0 = (lane < n) ? dist_idx[lane] : INT_MAX;
+        const int idx1 = (lane + 32 < n) ? dist_idx[lane + 32] : INT_MAX;
+        const float p0 = (lane < n) ? dist_prob[lane] : 0.0f;
+        const float p1 = (lane + 32 < n) ? dist_prob[lane + 32] : 0.0f;
+
+        bool reject = false;
+        int purpose = kSamplePurposeSpeculativeBonus;
+        float w0    = p0;
+        float w1    = p1;
+
+        if (col < extent) {
+            const int d    = row_drafts[col];
+            float pd       = ((idx0 == d) ? p0 : 0.0f) + ((idx1 == d) ? p1 : 0.0f);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                pd += __shfl_xor_sync(0xffffffffu, pd, off);
+            }
+            const bool has_q = draft_chosen_prob != nullptr && draft_dist_ids != nullptr &&
+                               draft_dist_probs != nullptr && draft_top_k > 0 &&
+                               draft_chosen_prob[row * k + col] > 0.0f;
+            const std::int32_t* col_q_ids =
+                has_q ? draft_dist_ids + (static_cast<std::int64_t>(row) * k + col) * draft_top_k
+                      : nullptr;
+            const float* col_q_probs =
+                has_q ? draft_dist_probs + (static_cast<std::int64_t>(row) * k + col) * draft_top_k
+                      : nullptr;
+            float qd = 0.0f;
+            if (has_q) {
+                for (int qb = 0; qb < draft_top_k; qb += 32) {
+                    const int q_id_l   = (qb + lane < draft_top_k) ? col_q_ids[qb + lane] : -1;
+                    const float q_pr_l = (qb + lane < draft_top_k && q_id_l >= 0)
+                                             ? col_q_probs[qb + lane]
+                                             : 0.0f;
+                    float qd_chunk     = (q_id_l == d) ? q_pr_l : 0.0f;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        qd_chunk += __shfl_xor_sync(0xffffffffu, qd_chunk, off);
+                    }
+                    qd += qd_chunk;
+                }
+            }
+            const float accept_p = (has_q && qd > 0.0f) ? (pd >= qd ? 1.0f : (pd / qd)) : pd;
+            const float u =
+                sampling_uniform(cfg.seed, L + col + 1, kSamplePurposeSpeculativeAccept, 0u);
+            reject = !(u < accept_p);
+            if (reject) {
+                purpose = kSamplePurposeSpeculativeCorrection;
+                if (has_q && qd > 0.0f) {
+                    float qt0 = 0.0f;
+                    float qt1 = 0.0f;
+                    if (draft_top_k <= 16) {
+                        const int q_id_l   = (lane < draft_top_k) ? col_q_ids[lane] : -1;
+                        const float q_pr_l = (lane < draft_top_k && q_id_l >= 0)
+                                                 ? col_q_probs[lane]
+                                                 : 0.0f;
+#pragma unroll
+                        for (int c = 0; c < 16; ++c) {
+                            const int id_b   = __shfl_sync(0xffffffffu, q_id_l, c);
+                            const float pr_b = __shfl_sync(0xffffffffu, q_pr_l, c);
+                            if (id_b >= 0) {
+                                if (lane < n && idx0 == id_b) { qt0 += pr_b; }
+                                if (lane + 32 < n && idx1 == id_b) { qt1 += pr_b; }
+                            }
+                        }
+                    } else {
+                        for (int qb = 0; qb < draft_top_k; qb += 32) {
+                            const int q_id_l =
+                                (qb + lane < draft_top_k) ? col_q_ids[qb + lane] : -1;
+                            const float q_pr_l = (qb + lane < draft_top_k && q_id_l >= 0)
+                                                     ? col_q_probs[qb + lane]
+                                                     : 0.0f;
+#pragma unroll
+                            for (int c = 0; c < 32; ++c) {
+                                const int id_b   = __shfl_sync(0xffffffffu, q_id_l, c);
+                                const float pr_b = __shfl_sync(0xffffffffu, q_pr_l, c);
+                                if (id_b >= 0) {
+                                    if (lane < n && idx0 == id_b) { qt0 += pr_b; }
+                                    if (lane + 32 < n && idx1 == id_b) { qt1 += pr_b; }
+                                }
+                            }
+                        }
+                    }
+                    w0 = (lane < n) ? fmaxf(0.0f, p0 - qt0) : 0.0f;
+                    w1 = (lane + 32 < n) ? fmaxf(0.0f, p1 - qt1) : 0.0f;
+                    float res_mass = w0 + w1;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        res_mass += __shfl_xor_sync(0xffffffffu, res_mass, off);
+                    }
+                    if (!(res_mass > 0.0f)) {
+                        w0 = (lane < n && idx0 != d) ? p0 : 0.0f;
+                        w1 = (lane + 32 < n && idx1 != d) ? p1 : 0.0f;
+                    }
+                } else {
+                    w0 = (lane < n && idx0 != d) ? p0 : 0.0f;
+                    w1 = (lane + 32 < n && idx1 != d) ? p1 : 0.0f;
+                }
+            }
+        }
+
+        if (reject || col == extent) {
+            float cdf0 = w0;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float up = __shfl_up_sync(0xffffffffu, cdf0, off);
+                if (lane >= off) { cdf0 += up; }
+            }
+            const float mass0 = __shfl_sync(0xffffffffu, cdf0, 31);
+            float cdf1        = w1;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float up = __shfl_up_sync(0xffffffffu, cdf1, off);
+                if (lane >= off) { cdf1 += up; }
+            }
+            cdf1 += mass0;
+            const float mass = __shfl_sync(0xffffffffu, cdf1, 31);
+            int selected     = (n > 0) ? dist_idx[0] : 0;
+            if (mass > 0.0f) {
+                const float ur       = sampling_uniform(cfg.seed, L + col + 1, purpose, 0u);
+                const float goal     = ur * mass;
+                const unsigned hits0 = __ballot_sync(0xffffffffu, w0 > 0.0f && goal < cdf0);
+                const unsigned hits1 = __ballot_sync(0xffffffffu, w1 > 0.0f && goal < cdf1);
+                const unsigned pos0  = __ballot_sync(0xffffffffu, w0 > 0.0f);
+                const unsigned pos1  = __ballot_sync(0xffffffffu, w1 > 0.0f);
+                if (lane == 0) {
+                    int slot = 0;
+                    if (hits0 != 0u) {
+                        slot = __ffs(hits0) - 1;
+                    } else if (hits1 != 0u) {
+                        slot = 32 + __ffs(hits1) - 1;
+                    } else if (pos1 != 0u) {
+                        slot = 32 + 31 - __clz(pos1);
+                    } else if (pos0 != 0u) {
+                        slot = 31 - __clz(pos0);
+                    }
+                    selected = dist_idx[slot];
+                }
+            }
+            if (lane == 0) {
+                sh_rejected[col] = reject ? 1 : 0;
+                sh_terminal[col] = selected;
+            }
+        }
+    }
+
+    __syncthreads();
+    if (warp == 0) {
+        int a = extent;
+        for (int c = 0; c < extent; c += 32) {
+            const bool rej       = (c + lane < extent) ? (sh_rejected[c + lane] != 0) : false;
+            const unsigned fails = __ballot_sync(0xffffffffu, rej);
+            if (fails != 0u) {
+                a = c + (__ffs(fails) - 1);
+                break;
+            }
+        }
+        const int tstar = sh_terminal[a];
+        for (int i = lane; i <= k; i += 32) {
+            row_tokens[i] = (i < a) ? row_drafts[i] : ((i == a) ? tstar : 0);
+        }
+        const int produced = a + 1;
+        if (lane == 0) {
+            licensed_counts[row] = produced;
+            accepted[row]        = a;
+            anchors[row]         = tstar;
+            lengths[row]         = L + produced;
+        }
+        if (cfg.token_counts != nullptr) {
+            __syncwarp();
+            for (int i = lane; i < produced; i += 32) {
+                const int tok = row_tokens[i];
+                if (tok >= 0) { atomicAdd(&cfg.token_counts[tok], 1); }
+            }
+        }
+    }
+}
+
 __global__ void speculative_accept_greedy_only_kernel(
     const std::int32_t* __restrict__ target_tokens, const std::int32_t* __restrict__ drafts,
     const std::int32_t* __restrict__ current_extents, std::int32_t* __restrict__ lengths,

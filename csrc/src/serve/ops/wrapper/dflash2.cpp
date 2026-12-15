@@ -35,6 +35,19 @@ bool overlaps(const Tensor& lhs, const Tensor& rhs) {
 
 bool aligned16(const void* pointer) { return (reinterpret_cast<std::uintptr_t>(pointer) & 15U) == 0; }
 
+bool valid_fused_head_weight(const Weight& head) noexcept {
+    if (head.qdata == nullptr || head.scales == nullptr || head.n <= 0 || head.k <= 0 ||
+        head.padded_shape[1] != head.k || (head.k % 512) != 0) {
+        return false;
+    }
+    if ((head.qtype == QType::W8G32_F16S || head.qtype == QType::Q4G64_F16S) &&
+        head.layout == QuantLayout::RowSplit) {
+        return true;
+    }
+    return head.qtype == QType::FP8_E4M3FN_ROW_BF16S && head.layout == QuantLayout::RowScale &&
+           head.scale_dtype == DType::BF16 && head.group == head.k;
+}
+
 } // namespace
 
 void dflash_conv(const Tensor& input, const Tensor& dynamic, const Tensor& base,
@@ -102,11 +115,9 @@ void dflash_select_top_k_fused(const Tensor& hidden, const Weight& head, const T
     require(k >= 1 && k <= 32, op, "K must be 1..32");
     require(columns > 0 && matrix(hidden, DType::BF16, head.k, columns), op,
             "hidden must be a contiguous BF16 [K, columns] matrix");
-    require(head.qdata != nullptr && head.scales != nullptr &&
-                (head.qtype == QType::W8G32_F16S || head.qtype == QType::Q4G64_F16S) &&
-                head.layout == QuantLayout::RowSplit && head.padded_shape[1] == head.k &&
-                head.k > 0 && (head.k % 512) == 0,
-            op, "head must be a W8G32_F16S or Q4G64_F16S RowSplit weight with K divisible by 512");
+    require(valid_fused_head_weight(head), op,
+            "head must be a W8G32_F16S/Q4G64_F16S RowSplit or FP8_E4M3FN_ROW_BF16S RowScale weight "
+            "with K divisible by 512");
     require(domain >= 1 && (row_ids != nullptr || domain <= head.n), op,
             "domain is out of range");
     if (row_ids != nullptr) {
@@ -435,10 +446,7 @@ bool dflash_fused_head_supported(const Weight& head, std::int32_t k,
         const char* raw = std::getenv("LUMENFOLD_DFLASH_FUSED_HEAD");
         return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
     }();
-    if (!enabled || head.qdata == nullptr || head.scales == nullptr ||
-        (head.qtype != QType::W8G32_F16S && head.qtype != QType::Q4G64_F16S) ||
-        head.layout != QuantLayout::RowSplit || head.n <= 0 || head.k <= 0 ||
-        head.padded_shape[1] != head.k || (head.k % 512) != 0 || k < 1 || k > 32 || columns < 1) {
+    if (!enabled || !valid_fused_head_weight(head) || k < 1 || k > 32 || columns < 1) {
         return false;
     }
     return ((reinterpret_cast<std::uintptr_t>(head.qdata) |

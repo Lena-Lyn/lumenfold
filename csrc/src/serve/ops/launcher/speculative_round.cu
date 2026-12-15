@@ -59,6 +59,14 @@ bool& speculative_exact_split() {
     return on;
 }
 
+bool spec_warp_accept_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_SPEC_WARP_ACCEPT");
+        return raw == nullptr || raw[0] == '\0' || std::atoi(raw) != 0;
+    }();
+    return enabled;
+}
+
 namespace {
 
 bool speculative_hist_filter_enabled() {
@@ -324,15 +332,32 @@ void speculative_accept_greedy_drafts_launch_typed(
         spec_chunks, spec_groups, scratch, layout.bytes);
     CUDA_CHECK(cudaGetLastError());
     launch_greedy_penalty_prepare();
-    speculative_sampling_accept_topk_kernel<<<static_cast<unsigned int>(batch), 32, 0, stream>>>(
-        static_cast<const std::int32_t*>(target_tokens.data),
-        static_cast<const std::int32_t*>(drafts.data),
-        static_cast<const std::int32_t*>(current_extents.data),
-        static_cast<std::int32_t*>(lengths.data), static_cast<std::int32_t*>(anchors.data),
-        static_cast<std::int32_t*>(licensed_tokens.data),
-        static_cast<std::int32_t*>(licensed_counts.data), static_cast<std::int32_t*>(accepted.data),
-        configs, token_domain, cols, scratch, layout.bytes, d_ids, d_probs, d_chosen, d_top_k,
-        static_cast<const std::int32_t*>(licensed_tokens.data));
+    if (spec_warp_accept_enabled()) {
+        const int accept_warps = std::max(1, std::min<int>(cols, 16));
+        speculative_sampling_accept_topk_warp_kernel<<<
+            static_cast<unsigned int>(batch), static_cast<unsigned int>(accept_warps * 32), 0,
+            stream>>>(
+            static_cast<const std::int32_t*>(target_tokens.data),
+            static_cast<const std::int32_t*>(drafts.data),
+            static_cast<const std::int32_t*>(current_extents.data),
+            static_cast<std::int32_t*>(lengths.data), static_cast<std::int32_t*>(anchors.data),
+            static_cast<std::int32_t*>(licensed_tokens.data),
+            static_cast<std::int32_t*>(licensed_counts.data),
+            static_cast<std::int32_t*>(accepted.data), configs, token_domain, cols, scratch,
+            layout.bytes, d_ids, d_probs, d_chosen, d_top_k,
+            static_cast<const std::int32_t*>(licensed_tokens.data));
+    } else {
+        speculative_sampling_accept_topk_kernel<<<static_cast<unsigned int>(batch), 32, 0, stream>>>(
+            static_cast<const std::int32_t*>(target_tokens.data),
+            static_cast<const std::int32_t*>(drafts.data),
+            static_cast<const std::int32_t*>(current_extents.data),
+            static_cast<std::int32_t*>(lengths.data), static_cast<std::int32_t*>(anchors.data),
+            static_cast<std::int32_t*>(licensed_tokens.data),
+            static_cast<std::int32_t*>(licensed_counts.data),
+            static_cast<std::int32_t*>(accepted.data), configs, token_domain, cols, scratch,
+            layout.bytes, d_ids, d_probs, d_chosen, d_top_k,
+            static_cast<const std::int32_t*>(licensed_tokens.data));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

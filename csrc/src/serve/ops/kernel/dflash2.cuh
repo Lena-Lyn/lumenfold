@@ -11,6 +11,7 @@
 #include <cub/warp/warp_merge_sort.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <math_constants.h>
 
 #include <climits>
@@ -85,6 +86,147 @@ __global__ void dflash_conv_kernel(const __nv_bfloat16* __restrict__ input,
 #pragma unroll
         for (int i = 0; i < 4; ++i) { pairs[i] = __floats2bfloat162_rn(value[2 * i], value[2 * i + 1]); }
         *reinterpret_cast<uint4*>(out + offset) = packed;
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+// Fused DFlash2 post-sublayer conv(stage, residual) + RMSNorm into the next sublayer's
+// normalized hidden buffer. One 256-thread CTA owns one column across all `hidden` channels:
+// writes the bit-exact BF16-rounded `residual` update, reduces sum-of-squares in SMEM with
+// uniform warp collectives, and emits `norm_out` directly from registers when `hidden <= 2048`.
+__global__ __launch_bounds__(256) void dflash_conv_rmsnorm_kernel(
+    const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ dynamic,
+    const __nv_bfloat16* __restrict__ base, const __nv_bfloat16* __restrict__ norm_weight,
+    float rms_eps, __nv_bfloat16* __restrict__ residual, __nv_bfloat16* __restrict__ norm_out,
+    int hidden, int columns, int groups, int stage, int width) {
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int lane         = tid & 31;
+    const int warp         = tid >> 5;
+    const int column       = static_cast<int>(blockIdx.x);
+    const int vectors      = hidden >> 3;
+    const int ch_per_group = hidden / groups;
+    const int row          = column % width;
+
+    __shared__ float warp_sums[8];
+    __shared__ float inv_rms_sh;
+
+    const auto load_f8 = [](const __nv_bfloat16* source, float (&values)[8]) {
+        const uint4 packed = *reinterpret_cast<const uint4*>(source);
+        const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 pair = __bfloat1622float2(pairs[i]);
+            values[2 * i]     = pair.x;
+            values[2 * i + 1] = pair.y;
+        }
+    };
+
+    float pre_cur[8]{};
+    float pre_prev[8]{};
+    const bool preload_base = (column < columns) && (tid < vectors);
+    if (preload_base) {
+        const int channel = tid * 8;
+        load_f8(base + (stage * 2) * hidden + channel, pre_cur);
+        if (row > 0) { load_f8(base + (stage * 2 + 1) * hidden + channel, pre_prev); }
+    }
+    pdl::wait_for_dependencies();
+
+    float sum_sq                 = 0.0F;
+    uint4 cached_r               = {0U, 0U, 0U, 0U};
+    const __nv_bfloat16* weights = dynamic + static_cast<long long>(column) * 4 * groups;
+    if (column < columns) {
+        for (int vec = tid; vec < vectors; vec += 256) {
+            const int channel   = vec * 8;
+            const int group     = channel / ch_per_group;
+            const long long off = static_cast<long long>(column) * hidden + channel;
+            float current[8];
+            float previous[8];
+            if (vec == tid) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    current[i]  = pre_cur[i];
+                    previous[i] = pre_prev[i];
+                }
+            } else {
+                load_f8(base + (stage * 2) * hidden + channel, current);
+                if (row > 0) { load_f8(base + (stage * 2 + 1) * hidden + channel, previous); }
+            }
+            const float current_dynamic =
+                __bfloat162float(weights[(stage * 2) * groups + group]);
+            const float previous_dynamic =
+                __bfloat162float(weights[(stage * 2 + 1) * groups + group]);
+            float x[8];
+            float value[8];
+            load_f8(input + off, x);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] = x[i] * (current[i] + current_dynamic); }
+            if (row > 0) {
+                float before[8];
+                load_f8(input + off - hidden, before);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    value[i] += before[i] * (previous[i] + previous_dynamic);
+                }
+            }
+            float stream[8];
+            load_f8(residual + off, stream);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] += stream[i]; }
+
+            uint4 packed_res;
+            auto* res_pairs = reinterpret_cast<__nv_bfloat162*>(&packed_res);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                res_pairs[i] = __floats2bfloat162_rn(value[2 * i], value[2 * i + 1]);
+            }
+            *reinterpret_cast<uint4*>(residual + off) = packed_res;
+            if (vec == tid) { cached_r = packed_res; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 rp = __bfloat1622float2(res_pairs[i]);
+                sum_sq += rp.x * rp.x + rp.y * rp.y;
+            }
+        }
+    }
+
+    float wsum = sum_sq;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        wsum += __shfl_xor_sync(0xffffffffU, wsum, off);
+    }
+    if (lane == 0) { warp_sums[warp] = wsum; }
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0F;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { total += warp_sums[w]; }
+        inv_rms_sh = rsqrtf(total / static_cast<float>(hidden) + rms_eps);
+    }
+    __syncthreads();
+
+    if (column < columns) {
+        const float inv_rms = inv_rms_sh;
+        for (int vec = tid; vec < vectors; vec += 256) {
+            const int channel   = vec * 8;
+            const long long off = static_cast<long long>(column) * hidden + channel;
+            const uint4 res_vec =
+                (vec == tid) ? cached_r : *reinterpret_cast<const uint4*>(residual + off);
+            const uint4 nw_vec    = *reinterpret_cast<const uint4*>(norm_weight + channel);
+            const auto* res_pairs = reinterpret_cast<const __nv_bfloat162*>(&res_vec);
+            const auto* nw_pairs  = reinterpret_cast<const __nv_bfloat162*>(&nw_vec);
+            uint4 out_vec;
+            auto* out_pairs = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 rp = __bfloat1622float2(res_pairs[i]);
+                const float2 np = __bfloat1622float2(nw_pairs[i]);
+                out_pairs[i] =
+                    __floats2bfloat162_rn(rp.x * inv_rms * np.x, rp.y * inv_rms * np.y);
+            }
+            *reinterpret_cast<uint4*>(norm_out + off) = out_vec;
+        }
     }
     __threadfence();
     __syncthreads();
@@ -428,8 +570,14 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                                    float* __restrict__ draft_dist_probs,
                                    float* __restrict__ draft_chosen_prob,
                                    float draw_temp_scale,
-                                   float* __restrict__ draft_conf = nullptr) {
+                                   float* __restrict__ draft_conf = nullptr,
+                                   bool aligned_walk              = true) {
     __shared__ float scores[32];
+    __shared__ float walk_s[32];
+    __shared__ int walk_ids[32];
+    __shared__ float walk_wt[32];
+    __shared__ float walk_ed[32];
+    __shared__ float walk_zt;
     __shared__ float4 lm_lo[128];
     __shared__ float4 lm_hi[128];
     __shared__ int previous;
@@ -615,10 +763,121 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                         draft_dist_ids[col_off + lane]   = cand_id;
                         draft_dist_probs[col_off + lane] = (lane == chosen) ? 1.0F : 0.0F;
                     }
+                } else if (aligned_walk) {
+                    // Target-aligned top_k / min_p / top_p truncation evaluated at target temperature
+                    // so candidate support aligns with target verification even under cooled draws,
+                    // followed by cooled-temperature normalization over the surviving support.
+                    const float inv_target_t = 1.0F / cfg.temperature;
+                    const float inv_draw_t   = 1.0F / (cfg.temperature * draw_temp_scale);
+                    const float w_tgt =
+                        valid ? ((s_val == best_s) ? 1.0F : expf((s_val - best_s) * inv_target_t))
+                              : 0.0F;
+                    const float e_drw =
+                        valid ? ((s_val == best_s) ? 1.0F : expf((s_val - best_s) * inv_draw_t))
+                              : 0.0F;
+                    walk_s[lane]   = valid ? s_val : -CUDART_INF_F;
+                    walk_ids[lane] = valid ? cand_id : -1;
+                    walk_wt[lane]  = w_tgt;
+                    walk_ed[lane]  = e_drw;
+                    __syncwarp();
+                    int chosen_slot = 0;
+                    if (lane == 0) {
+                        int ord[32];
+                        int valid_cnt = 0;
+                        for (int j = 0; j < k; ++j) {
+                            if (walk_ids[j] >= 0 && isfinite(walk_s[j])) { ord[valid_cnt++] = j; }
+                        }
+                        for (int a = 1; a < valid_cnt; ++a) {
+                            const int key_j = ord[a];
+                            const float ks  = walk_s[key_j];
+                            const int kid   = walk_ids[key_j];
+                            int b           = a - 1;
+                            while (b >= 0) {
+                                const float bs = walk_s[ord[b]];
+                                const int bid  = walk_ids[ord[b]];
+                                if (ks > bs || (ks == bs && kid < bid)) {
+                                    ord[b + 1] = ord[b];
+                                    --b;
+                                } else {
+                                    break;
+                                }
+                            }
+                            ord[b + 1] = key_j;
+                        }
+                        const int eff_k =
+                            (cfg.top_k > 0 && cfg.top_k < valid_cnt) ? cfg.top_k : valid_cnt;
+                        const float minp_floor = (cfg.min_p > 0.0F) ? cfg.min_p : -1.0F;
+                        float sum_minp         = 0.0F;
+                        for (int r = 0; r < eff_k; ++r) {
+                            const float wt = walk_wt[ord[r]];
+                            if (r == 0 || minp_floor < 0.0F || wt >= minp_floor) {
+                                sum_minp += wt;
+                            }
+                        }
+                        const bool top_p_active = (cfg.top_p > 0.0F && cfg.top_p < 1.0F);
+                        const float top_p_goal  = cfg.top_p * sum_minp;
+                        float cum               = 0.0F;
+                        int support             = 0;
+                        for (int r = 0; r < eff_k; ++r) {
+                            const float wt = walk_wt[ord[r]];
+                            if (r > 0 && minp_floor >= 0.0F && wt < minp_floor) { break; }
+                            cum += wt;
+                            support = r + 1;
+                            if (top_p_active && cum >= top_p_goal) { break; }
+                        }
+                        if (support < 1) { support = 1; }
+                        bool kept[32];
+                        for (int j = 0; j < k; ++j) { kept[j] = false; }
+                        float zt = 0.0F;
+                        for (int r = 0; r < support; ++r) {
+                            const int j = ord[r];
+                            kept[j]     = true;
+                            zt += walk_ed[j];
+                        }
+                        for (int j = 0; j < k; ++j) {
+                            if (!kept[j]) { walk_ed[j] = 0.0F; }
+                        }
+                        walk_zt = zt;
+                        const float u =
+                            sampling_uniform(cfg.seed, base_frontier + position + 1,
+                                             kDFlashSamplePurposeDraft, 0u) *
+                            zt;
+                        float acc  = 0.0F;
+                        int chosen = ord[0];
+                        bool found = false;
+                        for (int r = 0; r < support; ++r) {
+                            const int j    = ord[r];
+                            const float ej = walk_ed[j];
+                            if (ej > 0.0F) {
+                                if (!found) { chosen = j; }
+                                acc += ej;
+                                if (u < acc) {
+                                    chosen = j;
+                                    found  = true;
+                                    break;
+                                }
+                            }
+                        }
+                        chosen_slot     = chosen;
+                        const int token = ids[col_off + chosen];
+                        drafts[column]  = token;
+                        previous        = token;
+                        if (draft_chosen_prob != nullptr) {
+                            draft_chosen_prob[column] =
+                                (zt > 0.0F) ? (walk_ed[chosen] / zt) : 1.0F;
+                        }
+                    }
+                    chosen_slot        = __shfl_sync(0xffffffffu, chosen_slot, 0);
+                    const float zt_val = walk_zt;
+                    const float qp     = (zt_val > 0.0F)
+                                             ? (walk_ed[lane] / zt_val)
+                                             : ((lane == chosen_slot) ? 1.0F : 0.0F);
+                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                        draft_dist_ids[col_off + lane]   = cand_id;
+                        draft_dist_probs[col_off + lane] = qp;
+                    }
                 } else {
-                    // Untruncated cooled softmax across valid shortlist/selector candidates (adapted
-                    // from basalt dense_ops.cu candidate_pick, MIT): avoids top_p/min_p pruning at
-                    // cooled draft temperature and eliminates serial FP64 exp stalls on SM120.
+                    // Legacy untruncated cooled softmax across valid shortlist/selector candidates.
                     const float inv_t =
                         1.0F / (cfg.temperature * draw_temp_scale);
                     const float e =
@@ -640,9 +899,9 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                             sampling_uniform(cfg.seed, base_frontier + position + 1,
                                              kDFlashSamplePurposeDraft, 0u) *
                             zt;
-                        float acc   = 0.0F;
-                        int chosen  = 0;
-                        bool found  = false;
+                        float acc  = 0.0F;
+                        int chosen = 0;
+                        bool found = false;
                         for (int j = 0; j < k; ++j) {
                             const float ej = scores[j];
                             if (ej > 0.0F) {
@@ -861,6 +1120,16 @@ struct alignas(16) MmaShared {
     } payload;
 };
 
+// Decodes packed E4M3 pairs to packed BF16x2 for mma_bf16 (E4M3FN max=448 fits cleanly in FP16/BF16).
+__device__ __forceinline__ unsigned fp8_pair_to_bf16x2(std::uint16_t packed) {
+    __nv_fp8x2_e4m3 fp8;
+    fp8.__x                = packed;
+    const __half2 h2       = static_cast<__half2>(fp8);
+    const __nv_bfloat162 b = __halves2bfloat162(__nv_bfloat16(__low2half(h2)),
+                                                __nv_bfloat16(__high2half(h2)));
+    return *reinterpret_cast<const unsigned*>(&b);
+}
+
 // Q4G64_F16S two's-complement nibble pair decode (matches q4_small_t_mma.cuh: low nibble even,
 // high nibble odd, xor-8 minus-8 -> int4 [-8, 7]) scaled into packed BF16x2 for mma_bf16.
 __device__ __forceinline__ unsigned q4_pair_to_bf16x2(std::uint8_t packed, float scale) {
@@ -919,7 +1188,7 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
     std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns,
     bool head_is_q4 = false, const std::uint8_t* __restrict__ q4_base_codes = nullptr,
     const __half* __restrict__ q4_base_scales = nullptr, int q4_base_rows = 0,
-    int q4_base_padded_k = 0) {
+    int q4_base_padded_k = 0, bool head_is_fp8 = false) {
     const int kKTiles                  = hidden_dim / kBlockK;
     constexpr int kBlockRows           = kRowsPerProducer;
     constexpr int kSortItems           = 2;
@@ -948,9 +1217,11 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
     const int b_row      = lane & 7;
     const int b_coloff   = ((lane >> 3) & 1) << 3;
     const int row_begin  = producer * kBlockRows;
-    const bool use_q4_base = !head_is_q4 && q4_base_codes != nullptr && q4_base_scales != nullptr &&
+    const bool use_q4_base = !head_is_q4 && !head_is_fp8 && q4_base_codes != nullptr &&
+                             q4_base_scales != nullptr &&
                              (row_begin + kBlockRows) <= q4_base_rows;
     const bool cta_q4                 = head_is_q4 || use_q4_base;
+    const bool cta_fp8                = head_is_fp8 && !cta_q4;
     const std::uint8_t* active_codes  = use_q4_base ? q4_base_codes : weight_codes;
     const __half* active_scales       = use_q4_base ? q4_base_scales : scales;
     const int active_padded_k         = use_q4_base ? q4_base_padded_k : padded_k;
@@ -1031,6 +1302,13 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
                             static_cast<std::uint8_t>((packed >> 16) & 0xffU), sc);
                         decoded.w = q4_pair_to_bf16x2(
                             static_cast<std::uint8_t>((packed >> 24) & 0xffU), sc);
+                    } else if (cta_fp8) {
+                        const uint2 packed =
+                            *reinterpret_cast<const uint2*>(&mainloop.codes[local_row][col]);
+                        decoded.x = fp8_pair_to_bf16x2(static_cast<std::uint16_t>(packed.x & 0xffffU));
+                        decoded.y = fp8_pair_to_bf16x2(static_cast<std::uint16_t>(packed.x >> 16));
+                        decoded.z = fp8_pair_to_bf16x2(static_cast<std::uint16_t>(packed.y & 0xffffU));
+                        decoded.w = fp8_pair_to_bf16x2(static_cast<std::uint16_t>(packed.y >> 16));
                     } else {
                         const uint2 packed =
                             *reinterpret_cast<const uint2*>(&mainloop.codes[local_row][col]);
@@ -1115,13 +1393,22 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
         auto& scores         = shared.payload.reduction.scores;
         const int local_row0 = warp_row * 16 + gid;
         const int local_row1 = local_row0 + 8;
+        float fp8_sc0        = 1.0F;
+        float fp8_sc1        = 1.0F;
+        if (cta_fp8) {
+            const auto* fp8_scales = reinterpret_cast<const __nv_bfloat16*>(active_scales);
+            const int r0           = shared.row_ids_cache[local_row0];
+            const int r1           = shared.row_ids_cache[local_row1];
+            if (r0 >= 0) { fp8_sc0 = __bfloat162float(__ldg(&fp8_scales[r0])); }
+            if (r1 >= 0) { fp8_sc1 = __bfloat162float(__ldg(&fp8_scales[r1])); }
+        }
 #pragma unroll
         for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
             const int column0               = warp_col * kWarpColumns + token_mma * 8 + 2 * lid;
-            scores[column0][local_row0]     = accumulators[token_mma][0];
-            scores[column0][local_row1]     = accumulators[token_mma][2];
-            scores[column0 + 1][local_row0] = accumulators[token_mma][1];
-            scores[column0 + 1][local_row1] = accumulators[token_mma][3];
+            scores[column0][local_row0]     = accumulators[token_mma][0] * fp8_sc0;
+            scores[column0][local_row1]     = accumulators[token_mma][2] * fp8_sc1;
+            scores[column0 + 1][local_row0] = accumulators[token_mma][1] * fp8_sc0;
+            scores[column0 + 1][local_row1] = accumulators[token_mma][3] * fp8_sc1;
         }
     }
     __syncthreads();
@@ -1163,7 +1450,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
     std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns,
     bool head_is_q4 = false, const std::uint8_t* __restrict__ q4_base_codes = nullptr,
     const __half* __restrict__ q4_base_scales = nullptr, int q4_base_rows = 0,
-    int q4_base_padded_k = 0) {
+    int q4_base_padded_k = 0, bool head_is_fp8 = false) {
     constexpr int kTileK           = kSlicedTileK;
     constexpr int kWarps           = kSlicedWarps;
     constexpr int kRows            = kSlicedTileRows;
@@ -1176,10 +1463,11 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
     constexpr int kActStages       = (Capacity <= 8 && kCodeStages == 2) ? 2 : 1;
     const int kGroups              = hidden_dim / kBlockK;
     const int block_row_begin      = static_cast<int>(blockIdx.x) * kSlicedRows;
-    const bool use_q4_base         = !head_is_q4 && q4_base_codes != nullptr &&
+    const bool use_q4_base         = !head_is_q4 && !head_is_fp8 && q4_base_codes != nullptr &&
                                      q4_base_scales != nullptr &&
                                      (block_row_begin + kSlicedRows) <= q4_base_rows;
     const bool cta_q4              = head_is_q4 || use_q4_base;
+    const bool cta_fp8             = head_is_fp8 && !cta_q4;
     const std::uint8_t* active_codes = use_q4_base ? q4_base_codes : weight_codes;
     const __half* active_scales      = use_q4_base ? q4_base_scales : scales;
     const int active_padded_k        = use_q4_base ? q4_base_padded_k : padded_k;
@@ -1311,7 +1599,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
                         &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups + q4_g]));
                     sc_bot_1 = sc_bot_0;
                 }
-            } else {
+            } else if (!cta_fp8) {
                 const int g_base = (group_index * kBlockK + warp_k0) >> 5;
                 if (packed_scale) {
                     if (row_top >= 0) {
@@ -1364,6 +1652,17 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
                     a1 = q4_pair_to_bf16x2(load_q4(gid + 8, code_col), sc_bot);
                     a2 = q4_pair_to_bf16x2(load_q4(gid, code_col + 8), sc_top);
                     a3 = q4_pair_to_bf16x2(load_q4(gid + 8, code_col + 8), sc_bot);
+                } else if (cta_fp8) {
+                    const auto load_pair = [&](int local_row, int col) {
+                        const int chunk  = (warp_k0 + col) >> 4;
+                        const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
+                        return *reinterpret_cast<const std::uint16_t*>(
+                            &code_shared[buf][local_row][offset]);
+                    };
+                    a0 = fp8_pair_to_bf16x2(load_pair(gid, code_col));
+                    a1 = fp8_pair_to_bf16x2(load_pair(gid + 8, code_col));
+                    a2 = fp8_pair_to_bf16x2(load_pair(gid, code_col + 8));
+                    a3 = fp8_pair_to_bf16x2(load_pair(gid + 8, code_col + 8));
                 } else {
                     const auto load_pair = [&](int local_row, int col) {
                         const int chunk  = (warp_k0 + col) >> 4;
@@ -1428,6 +1727,13 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
         }
         __syncthreads();
         if (warp == 0) {
+            float fp8_sc_top = 1.0F;
+            float fp8_sc_bot = 1.0F;
+            if (cta_fp8) {
+                const auto* fp8_scales = reinterpret_cast<const __nv_bfloat16*>(active_scales);
+                if (row_top >= 0) { fp8_sc_top = __bfloat162float(__ldg(&fp8_scales[row_top])); }
+                if (row_bot >= 0) { fp8_sc_bot = __bfloat162float(__ldg(&fp8_scales[row_bot])); }
+            }
 #pragma unroll
             for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                 float4 sum = make_float4(accumulators[token_mma][0], accumulators[token_mma][1],
@@ -1440,6 +1746,12 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
                     sum.y += value.y;
                     sum.z += value.z;
                     sum.w += value.w;
+                }
+                if (cta_fp8) {
+                    sum.x *= fp8_sc_top;
+                    sum.y *= fp8_sc_top;
+                    sum.z *= fp8_sc_bot;
+                    sum.w *= fp8_sc_bot;
                 }
                 const int column0 = token_mma * 8 + 2 * lid;
                 if (column0 < Capacity) {
