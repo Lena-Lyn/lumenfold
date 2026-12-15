@@ -1043,8 +1043,8 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
         }
 
         const bool use_fused_conv_norm = config.has_conv() && (config.hidden & 7) == 0 &&
-                                         config.conv_groups > 0 &&
-                                         ((config.hidden / config.conv_groups) & 7) == 0;
+                                         config.conv_group > 0 &&
+                                         ((config.hidden / config.conv_group) & 7) == 0;
         Tensor conv_layer_hidden;
         if (use_fused_conv_norm) {
             conv_layer_hidden = state.execution.work.alloc(DType::BF16, {config.hidden, columns});
@@ -1139,7 +1139,7 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                     ops::detail::dflash_conv_rmsnorm_launch(
                         conv.projected, conv.dynamic, weight.attention_conv_base,
                         weight.post_attention_norm, config.rms_epsilon, 1, width, residual,
-                        conv_layer_hidden, config.conv_groups, state.execution.device.stream);
+                        conv_layer_hidden, config.conv_group, state.execution.device.stream);
                 } else if (config.has_conv()) {
                     // The sublayer's output reaches the residual stream through the same
                     // convolution's second stage.
@@ -1181,7 +1181,7 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                     ops::detail::dflash_conv_rmsnorm_launch(
                         conv.projected, conv.dynamic, weight.mlp_conv_base, next_norm,
                         config.rms_epsilon, 1, width, residual, conv_layer_hidden,
-                        config.conv_groups, state.execution.device.stream);
+                        config.conv_group, state.execution.device.stream);
                 } else if (config.has_conv()) {
                     dflash_q4_linear(roots.hidden, weight.mlp_conv_projection, conv.dynamic,
                                      state.execution.device.stream);
