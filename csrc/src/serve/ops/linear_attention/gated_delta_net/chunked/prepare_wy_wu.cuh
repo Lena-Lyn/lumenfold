@@ -1,10 +1,16 @@
 #pragma once
 
 #include "core/pdl.cuh"
+#include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/kernel/func_attribute.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/common.cuh"
 
 #include <cmath>
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <string_view>
 
 // Stage 2 (fused): build T_inv in smem, immediately consume it to produce
 // W and U. T_inv never crosses HBM or occupies workspace.
@@ -18,13 +24,32 @@ namespace sinfer::ops::detail::gated_delta_net::chunked::prepare_wy_wu {
 
 using sinfer::ops::mma_tf32;
 using sinfer::ops::Cache;
+using sinfer::ops::bf16x2_bits_to_float2;
 using sinfer::ops::cp_async;
+using sinfer::ops::cp_async_zfill;
 using sinfer::ops::cp_commit;
 using sinfer::ops::cp_wait;
 using sinfer::ops::ldmatrix_x2;
+using sinfer::ops::ldmatrix_x2_t;
 using sinfer::ops::ldmatrix_x4;
+using sinfer::ops::ldmatrix_x4_t;
 using sinfer::ops::mma_bf16;
+using sinfer::ops::pack_bf16x2;
 using sinfer::ops::smem_addr;
+
+// Runtime toggle LUMENFOLD_GDN_BF16_MMA=1 (default ON) vs =0 (legacy TF32 MMA fallback).
+__device__ __constant__ int g_bf16_mma_enabled = 1;
+
+inline bool bf16_mma_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("LUMENFOLD_GDN_BF16_MMA");
+        if (text == nullptr || *text == '\0') { return true; }
+        const std::string_view value(text);
+        return !(value == "0" || value == "false" || value == "FALSE" || value == "off" ||
+                 value == "OFF");
+    }();
+    return enabled;
+}
 
 static_assert(kChunkSize == 64, "stage_prepare_wy_wu: kChunkSize must be 64 (kernel hard-codes "
                                 "BT=64 = 4 * BC=16)");
@@ -73,21 +98,33 @@ struct kernel_dims {
     static constexpr int bg_floats   = BT;
     static constexpr int SMEM_FLOATS =
         T_inv_floats + stage_floats + output_stage_floats + g_floats + beta_floats + bg_floats;
+    static_assert(stage_floats * static_cast<int>(sizeof(float)) >=
+                  2 * BT * WuPanelCols * static_cast<int>(sizeof(__nv_bfloat16)));
 };
 
 template <int STRIDE>
 struct Bf16SmemTile {
     __nv_bfloat16* __restrict__ base;
-    static_assert(STRIDE == 32 || STRIDE == 64);
+    static_assert(STRIDE == 16 || STRIDE == 32 || STRIDE == 64);
 
     __device__ __forceinline__ int swizzled_col(int row, int col) const {
-        return col ^ ((row & (STRIDE / 8 - 1)) << 3);
+        if constexpr (STRIDE == 16) {
+            return col ^ (((row >> 2) & 1) << 3);
+        } else {
+            return col ^ ((row & (STRIDE / 8 - 1)) << 3);
+        }
     }
 
     __device__ __forceinline__ __nv_bfloat16* ptr(int row, int col) const {
         return base + row * STRIDE + swizzled_col(row, col);
     }
 };
+
+__device__ __forceinline__ void split_bf16x2(float f0, float f1, unsigned& hi, unsigned& lo) {
+    hi             = pack_bf16x2(f0, f1);
+    const float2 h = bf16x2_bits_to_float2(hi);
+    lo             = pack_bf16x2(f0 - h.x, f1 - h.y);
+}
 
 template <int Stride>
 __device__ __forceinline__ int wu_output_swizzled_col(int row, int col) {
@@ -123,6 +160,29 @@ __device__ __forceinline__ void mma16_raw_x_swiz(float D[8], int lane,
                                                  int M_col_off) {
     const int lane_g = lane >> 2;
     const int lane_t = lane & 3;
+    if (g_bf16_mma_enabled != 0) {
+        const int col0 = lane_t << 1;
+        const int col1 = col0 + 8;
+        const unsigned a0 =
+            pack_bf16x2(A_buf[lane_g * SCR_STRIDE + col0], A_buf[lane_g * SCR_STRIDE + col0 + 1]);
+        const unsigned a1 = pack_bf16x2(A_buf[(lane_g + 8) * SCR_STRIDE + col0],
+                                        A_buf[(lane_g + 8) * SCR_STRIDE + col0 + 1]);
+        const unsigned a2 =
+            pack_bf16x2(A_buf[lane_g * SCR_STRIDE + col1], A_buf[lane_g * SCR_STRIDE + col1 + 1]);
+        const unsigned a3 = pack_bf16x2(A_buf[(lane_g + 8) * SCR_STRIDE + col1],
+                                        A_buf[(lane_g + 8) * SCR_STRIDE + col1 + 1]);
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int n_col  = M_col_off + nt * MMA_N + lane_g;
+            const unsigned b0 = pack_bf16x2(M_view.at(M_row_off + col0, n_col),
+                                            M_view.at(M_row_off + col0 + 1, n_col));
+            const unsigned b1 = pack_bf16x2(M_view.at(M_row_off + col1, n_col),
+                                            M_view.at(M_row_off + col1 + 1, n_col));
+            mma_bf16(D[nt * 4 + 0], D[nt * 4 + 1], D[nt * 4 + 2], D[nt * 4 + 3], a0, a1, a2, a3,
+                     b0, b1);
+        }
+        return;
+    }
 #pragma unroll
     for (int kt = 0; kt < 2; ++kt) {
         const int k_off = kt * MMA_K;
@@ -147,6 +207,29 @@ __device__ __forceinline__ void mma16_swiz_x_raw(float D[8], int lane, SmemTile<
                                                  const float* __restrict__ B_buf) {
     const int lane_g = lane >> 2;
     const int lane_t = lane & 3;
+    if (g_bf16_mma_enabled != 0) {
+        const int col0 = lane_t << 1;
+        const int col1 = col0 + 8;
+        const unsigned a0 = pack_bf16x2(M_view.at(M_row_off + lane_g, M_col_off + col0),
+                                        M_view.at(M_row_off + lane_g, M_col_off + col0 + 1));
+        const unsigned a1 = pack_bf16x2(M_view.at(M_row_off + lane_g + 8, M_col_off + col0),
+                                        M_view.at(M_row_off + lane_g + 8, M_col_off + col0 + 1));
+        const unsigned a2 = pack_bf16x2(M_view.at(M_row_off + lane_g, M_col_off + col1),
+                                        M_view.at(M_row_off + lane_g, M_col_off + col1 + 1));
+        const unsigned a3 = pack_bf16x2(M_view.at(M_row_off + lane_g + 8, M_col_off + col1),
+                                        M_view.at(M_row_off + lane_g + 8, M_col_off + col1 + 1));
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int n_col  = nt * MMA_N + lane_g;
+            const unsigned b0 =
+                pack_bf16x2(B_buf[col0 * SCR_STRIDE + n_col], B_buf[(col0 + 1) * SCR_STRIDE + n_col]);
+            const unsigned b1 =
+                pack_bf16x2(B_buf[col1 * SCR_STRIDE + n_col], B_buf[(col1 + 1) * SCR_STRIDE + n_col]);
+            mma_bf16(D[nt * 4 + 0], D[nt * 4 + 1], D[nt * 4 + 2], D[nt * 4 + 3], a0, a1, a2, a3,
+                     b0, b1);
+        }
+        return;
+    }
 #pragma unroll
     for (int kt = 0; kt < 2; ++kt) {
         const int k_off = kt * MMA_K;
@@ -234,6 +317,159 @@ __device__ __forceinline__ void solve_diag_block(int lane, SmemTile<BT> M_view) 
 
 template <int WU_PANEL_COLS, int BLOCK_THREADS>
 __device__ __forceinline__ void
+issue_load_bf16_wu_panel(Bf16SmemTile<WU_PANEL_COLS> panel,
+                         const __nv_bfloat16* __restrict__ input_row0,
+                         std::int64_t input_row_stride, int panel_col, int tid,
+                         int valid_rows = BT) {
+    constexpr int VEC_PER_ROW = WU_PANEL_COLS / 8;
+    constexpr int N_VEC       = BT * VEC_PER_ROW;
+#pragma unroll
+    for (int v = tid; v < N_VEC; v += BLOCK_THREADS) {
+        const int row    = v / VEC_PER_ROW;
+        const int col8   = (v - row * VEC_PER_ROW) * 8;
+        const bool valid = row < valid_rows;
+        cp_async_zfill<16, Cache::cg>(
+            panel.ptr(row, col8),
+            valid ? input_row0 + static_cast<std::int64_t>(row) * input_row_stride + panel_col + col8
+                  : input_row0,
+            valid ? 16 : 0);
+    }
+}
+
+template <int WU_PANEL_COLS, int BLOCK_THREADS>
+__device__ __forceinline__ void copy_bf16_panel(Bf16SmemTile<WU_PANEL_COLS> dst,
+                                                Bf16SmemTile<WU_PANEL_COLS> src, int tid) {
+    constexpr int VEC_PER_ROW = WU_PANEL_COLS / 8;
+    constexpr int N_VEC       = BT * VEC_PER_ROW;
+#pragma unroll
+    for (int v = tid; v < N_VEC; v += BLOCK_THREADS) {
+        const int row  = v / VEC_PER_ROW;
+        const int col8 = (v - row * VEC_PER_ROW) * 8;
+        store_vec(dst.ptr(row, col8), load_vec<uint4>(src.ptr(row, col8)));
+    }
+}
+
+template <bool InterleaveOutput, int WARP_PANEL_COLS, int WU_N_TILES>
+__device__ __forceinline__ void
+store_wu_panel_tiles(const float (&D)[WU_N_TILES][4], __nv_bfloat16* __restrict__ output_smem,
+                     __nv_bfloat16* __restrict__ output_row0, std::int64_t output_row_stride,
+                     int panel_col, int warp_panel_col, int row_tile, int warp, int lane,
+                     int lane_g, int col_pair) {
+    __nv_bfloat16* const warp_output = output_smem + warp * MMA_M * WARP_PANEL_COLS;
+#pragma unroll
+    for (int n = 0; n < WU_N_TILES; ++n) {
+        const int col = n * MMA_N + col_pair;
+        store_vec(&warp_output[lane_g * WARP_PANEL_COLS +
+                               wu_output_swizzled_col<WARP_PANEL_COLS>(lane_g, col)],
+                  __floats2bfloat162_rn(D[n][0], D[n][1]));
+        store_vec(&warp_output[(lane_g + 8) * WARP_PANEL_COLS +
+                               wu_output_swizzled_col<WARP_PANEL_COLS>(lane_g + 8, col)],
+                  __floats2bfloat162_rn(D[n][2], D[n][3]));
+    }
+    __syncwarp();
+
+    constexpr int STORE_ELEMS    = 8;
+    constexpr int STORE_PER_ROW  = WARP_PANEL_COLS / STORE_ELEMS;
+    constexpr int STORE_PER_WARP = MMA_M * STORE_PER_ROW;
+#pragma unroll
+    for (int v = lane; v < STORE_PER_WARP; v += sinfer::ops::kWarpSize) {
+        const int row  = v / STORE_PER_ROW;
+        const int col8 = (v - row * STORE_PER_ROW) * STORE_ELEMS;
+        uint4 packed =
+            load_vec<uint4>(&warp_output[row * WARP_PANEL_COLS +
+                                         wu_output_swizzled_col<WARP_PANEL_COLS>(row, col8)]);
+        if constexpr (InterleaveOutput) {
+            // W is a private prepare -> state-passing workspace. Store every
+            // group of eight columns as {0,4,1,5,2,6,3,7}, so the legacy TF32
+            // consumer's ldmatrix.x2 directly produces its TF32 A fragment.
+            packed = {
+                (packed.x & 0x0000ffffU) | (packed.z << 16),
+                (packed.x >> 16) | (packed.z & 0xffff0000U),
+                (packed.y & 0x0000ffffU) | (packed.w << 16),
+                (packed.y >> 16) | (packed.w & 0xffff0000U),
+            };
+        }
+        store_vec(output_row0 + (std::int64_t)(row_tile * MMA_M + row) * output_row_stride +
+                      panel_col + warp_panel_col + col8,
+                  packed);
+    }
+}
+
+template <int WU_PANEL_COLS, int BLOCK_WARPS>
+__device__ __forceinline__ void
+compute_store_wu_panel_bf16(SmemTile<BT> T_view, const float* __restrict__ scale_smem,
+                            Bf16SmemTile<WU_PANEL_COLS> panel,
+                            __nv_bfloat16* __restrict__ output_smem,
+                            __nv_bfloat16* __restrict__ output_row0, std::int64_t output_row_stride,
+                            int panel_col, int warp, int lane) {
+    static_assert(BLOCK_WARPS == 4 || BLOCK_WARPS == 8);
+    constexpr int WARPS_PER_ROW   = BLOCK_WARPS / N_SUB;
+    constexpr int WARP_PANEL_COLS = WU_PANEL_COLS / WARPS_PER_ROW;
+    constexpr int WU_N_TILES      = WARP_PANEL_COLS / MMA_N;
+    static_assert(WU_N_TILES % 2 == 0);
+
+    const int lane_g         = lane >> 2;
+    const int lane_t         = lane & 3;
+    const int row_tile       = warp / WARPS_PER_ROW;
+    const int warp_panel_col = (warp - row_tile * WARPS_PER_ROW) * WARP_PANEL_COLS;
+    const int row_g0         = row_tile * MMA_M + lane_g;
+    const int row_g1         = row_g0 + 8;
+    const int col_pair       = lane_t << 1;
+
+    const int b_mat  = lane >> 3;
+    const int b_rin  = lane & 7;
+    const int b_koff = (b_mat & 1) << 3;
+    const int b_noff = (b_mat >> 1) << 3;
+
+    float D[WU_N_TILES][4] = {};
+    for (int k16 = 0; k16 <= row_tile; ++k16) {
+        const int k_off = k16 * BF16_MMA_K;
+        const int c_lo0 = k_off + col_pair;
+        const int c_lo1 = c_lo0 + 1;
+        const int c_hi0 = c_lo0 + 8;
+        const int c_hi1 = c_hi0 + 1;
+
+        const float s_lo0 = scale_smem[c_lo0];
+        const float s_lo1 = scale_smem[c_lo1];
+        const float s_hi0 = scale_smem[c_hi0];
+        const float s_hi1 = scale_smem[c_hi1];
+
+        unsigned a0_hi, a0_lo, a1_hi, a1_lo, a2_hi, a2_lo, a3_hi, a3_lo;
+        split_bf16x2(T_view.at(row_g0, c_lo0) * s_lo0, T_view.at(row_g0, c_lo1) * s_lo1, a0_hi,
+                     a0_lo);
+        split_bf16x2(T_view.at(row_g1, c_lo0) * s_lo0, T_view.at(row_g1, c_lo1) * s_lo1, a1_hi,
+                     a1_lo);
+        split_bf16x2(T_view.at(row_g0, c_hi0) * s_hi0, T_view.at(row_g0, c_hi1) * s_hi1, a2_hi,
+                     a2_lo);
+        split_bf16x2(T_view.at(row_g1, c_hi0) * s_hi0, T_view.at(row_g1, c_hi1) * s_hi1, a3_hi,
+                     a3_lo);
+
+#pragma unroll
+        for (int np = 0; np < WU_N_TILES / 2; ++np) {
+            unsigned bf[4];
+            ldmatrix_x4_t(
+                bf[0], bf[1], bf[2], bf[3],
+                smem_addr(panel.ptr(k_off + b_koff + b_rin, warp_panel_col + np * 16 + b_noff)));
+            const int n0 = np * 2;
+            const int n1 = n0 + 1;
+            mma_bf16(D[n0][0], D[n0][1], D[n0][2], D[n0][3], a0_hi, a1_hi, a2_hi, a3_hi, bf[0],
+                     bf[1]);
+            mma_bf16(D[n0][0], D[n0][1], D[n0][2], D[n0][3], a0_lo, a1_lo, a2_lo, a3_lo, bf[0],
+                     bf[1]);
+            mma_bf16(D[n1][0], D[n1][1], D[n1][2], D[n1][3], a0_hi, a1_hi, a2_hi, a3_hi, bf[2],
+                     bf[3]);
+            mma_bf16(D[n1][0], D[n1][1], D[n1][2], D[n1][3], a0_lo, a1_lo, a2_lo, a3_lo, bf[2],
+                     bf[3]);
+        }
+    }
+
+    store_wu_panel_tiles<false, WARP_PANEL_COLS, WU_N_TILES>(
+        D, output_smem, output_row0, output_row_stride, panel_col, warp_panel_col, row_tile, warp,
+        lane, lane_g, col_pair);
+}
+
+template <int WU_PANEL_COLS, int BLOCK_THREADS>
+__device__ __forceinline__ void
 load_scaled_wu_panel(SmemTile<WU_PANEL_COLS> panel, const __nv_bfloat16* __restrict__ input_row0,
                      std::int64_t input_row_stride, const float* __restrict__ scale, int panel_col,
                      int tid, int valid_rows = BT) {
@@ -311,44 +547,9 @@ compute_store_wu_panel(SmemTile<BT> T_view, SmemTile<WU_PANEL_COLS> panel,
         }
     }
 
-    __nv_bfloat16* const warp_output = output_smem + warp * MMA_M * WARP_PANEL_COLS;
-#pragma unroll
-    for (int n = 0; n < WU_N_TILES; ++n) {
-        const int col = n * MMA_N + col_pair;
-        store_vec(&warp_output[lane_g * WARP_PANEL_COLS +
-                               wu_output_swizzled_col<WARP_PANEL_COLS>(lane_g, col)],
-                  __floats2bfloat162_rn(D[n][0], D[n][1]));
-        store_vec(&warp_output[(lane_g + 8) * WARP_PANEL_COLS +
-                               wu_output_swizzled_col<WARP_PANEL_COLS>(lane_g + 8, col)],
-                  __floats2bfloat162_rn(D[n][2], D[n][3]));
-    }
-    __syncwarp();
-
-    constexpr int STORE_ELEMS    = 8;
-    constexpr int STORE_PER_ROW  = WARP_PANEL_COLS / STORE_ELEMS;
-    constexpr int STORE_PER_WARP = MMA_M * STORE_PER_ROW;
-#pragma unroll
-    for (int v = lane; v < STORE_PER_WARP; v += sinfer::ops::kWarpSize) {
-        const int row  = v / STORE_PER_ROW;
-        const int col8 = (v - row * STORE_PER_ROW) * STORE_ELEMS;
-        uint4 packed =
-            load_vec<uint4>(&warp_output[row * WARP_PANEL_COLS +
-                                         wu_output_swizzled_col<WARP_PANEL_COLS>(row, col8)]);
-        if constexpr (InterleaveOutput) {
-            // W is a private prepare -> state-passing workspace. Store every
-            // group of eight columns as {0,4,1,5,2,6,3,7}, so the consumer's
-            // native-BF16 ldmatrix.x2 directly produces its TF32 A fragment.
-            packed = {
-                (packed.x & 0x0000ffffU) | (packed.z << 16),
-                (packed.x >> 16) | (packed.z & 0xffff0000U),
-                (packed.y & 0x0000ffffU) | (packed.w << 16),
-                (packed.y >> 16) | (packed.w & 0xffff0000U),
-            };
-        }
-        store_vec(output_row0 + (std::int64_t)(row_tile * MMA_M + row) * output_row_stride +
-                      panel_col + warp_panel_col + col8,
-                  packed);
-    }
+    store_wu_panel_tiles<InterleaveOutput, WARP_PANEL_COLS, WU_N_TILES>(
+        D, output_smem, output_row0, output_row_stride, panel_col, warp_panel_col, row_tile, warp,
+        lane, lane_g, col_pair);
 }
 
 template <int K_PANEL_COLS, int WU_PANEL_COLS, int BLOCK_WARPS>
@@ -675,52 +876,104 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16
     __syncthreads();
 
     // === Phase WY-E: +I on diagonal of T_inv (no HBM write; sync fused into WU-A) ===
-    if (tid < BT) { M_view.at(tid, tid) += 1.0f; }
-
-    // W/U preserve the former precision path. BF16 inputs are converted to
-    // FP32, multiplied by their FP32 row scale, stored as FP32, and consumed by
-    // TF32 MMA with FP32 accumulation. In particular, T_inv and scaled V/K are
-    // never down-cast to BF16.
-    if (tid < BT) { bg_smem[tid] = beta_smem[tid] * expf(g_smem[tid]); }
+    if (tid < BT) {
+        M_view.at(tid, tid) += 1.0f;
+        bg_smem[tid] = beta_smem[tid] * expf(g_smem[tid]);
+    }
 
     const int64_t out_base       = cs * H_v * kStateDim + static_cast<int64_t>(h_v) * kStateDim;
     const int64_t out_row_stride = H_v * kStateDim;
     const int64_t k_wu_base =
         cs * k_stride_t + static_cast<int64_t>(qk_map.qk_head(h_v)) * kStateDim;
 
-    // === Phase WU-A/B: U = T_inv @ (beta * V), one 64x32 FP32 panel at a time ===
-#pragma unroll
-    for (int panel = 0; panel < N_WU_PANELS; ++panel) {
-        if (panel != 0) { __syncthreads(); }
-        const int panel_col = panel * WU_PANEL_COLS;
+    if (g_bf16_mma_enabled != 0) {
+        // Double-buffered native BF16 panels overlapped with 2-term (T * scale) MMA.
+        auto* const wu_bf16_base = reinterpret_cast<__nv_bfloat16*>(stage_smem);
+        auto wu_buf              = [&](int idx) -> Bf16SmemTile<WU_PANEL_COLS> {
+            return {wu_bf16_base + idx * BT * WU_PANEL_COLS};
+        };
+        auto issue_wu_panel = [&](int step, int buf_idx) {
+            const bool is_w         = step >= N_WU_PANELS;
+            const int panel         = is_w ? (step - N_WU_PANELS) : step;
+            const int panel_col     = panel * WU_PANEL_COLS;
+            const __nv_bfloat16* in = is_w ? (k_in + k_wu_base) : (v_in + v_base);
+            const int64_t stride    = is_w ? k_stride_t : v_stride_t;
+            issue_load_bf16_wu_panel<WU_PANEL_COLS, BLOCK_THREADS>(
+                wu_buf(buf_idx), in, stride, panel_col, tid, valid_tokens - cs);
+            cp_commit();
+        };
+
         if constexpr (BLOCK_WARPS == 8) {
-            if (panel == 0) {
-                load_scaled_wu_panel_from_smem<WU_PANEL_COLS, BLOCK_THREADS>(
-                    WU_view, Bf16SmemTile<WU_PANEL_COLS>{output_smem}, beta_smem, tid);
+            copy_bf16_panel<WU_PANEL_COLS, BLOCK_THREADS>(
+                wu_buf(0), Bf16SmemTile<WU_PANEL_COLS>{output_smem}, tid);
+            issue_wu_panel(1, 1);
+            __syncthreads();
+        } else {
+            issue_wu_panel(0, 0);
+            issue_wu_panel(1, 1);
+            cp_wait<1>();
+            __syncthreads();
+        }
+
+        constexpr int TOTAL_WU_PANELS = 2 * N_WU_PANELS;
+#pragma unroll
+        for (int p = 0; p < TOTAL_WU_PANELS; ++p) {
+            const bool is_w              = p >= N_WU_PANELS;
+            const int panel              = is_w ? (p - N_WU_PANELS) : p;
+            const int panel_col          = panel * WU_PANEL_COLS;
+            const float* const scale_ptr = is_w ? bg_smem : beta_smem;
+            __nv_bfloat16* const out_ptr = is_w ? (W + out_base) : (U + out_base);
+            compute_store_wu_panel_bf16<WU_PANEL_COLS, BLOCK_WARPS>(
+                T_view, scale_ptr, wu_buf(p & 1), output_smem, out_ptr, out_row_stride, panel_col,
+                warp, lane);
+            if (p + 1 < TOTAL_WU_PANELS) {
+                if (p + 2 < TOTAL_WU_PANELS) {
+                    __syncthreads();
+                    issue_wu_panel(p + 2, p & 1);
+                    cp_wait<1>();
+                    __syncthreads();
+                } else {
+                    cp_wait<0>();
+                    __syncthreads();
+                }
+            }
+        }
+    } else {
+        // Legacy TF32 path gated behind LUMENFOLD_GDN_BF16_MMA=0.
+#pragma unroll
+        for (int panel = 0; panel < N_WU_PANELS; ++panel) {
+            if (panel != 0) { __syncthreads(); }
+            const int panel_col = panel * WU_PANEL_COLS;
+            if constexpr (BLOCK_WARPS == 8) {
+                if (panel == 0) {
+                    load_scaled_wu_panel_from_smem<WU_PANEL_COLS, BLOCK_THREADS>(
+                        WU_view, Bf16SmemTile<WU_PANEL_COLS>{output_smem}, beta_smem, tid);
+                } else {
+                    load_scaled_wu_panel<WU_PANEL_COLS, BLOCK_THREADS>(
+                        WU_view, v_in + v_base, v_stride_t, beta_smem, panel_col, tid,
+                        valid_tokens - cs);
+                }
             } else {
                 load_scaled_wu_panel<WU_PANEL_COLS, BLOCK_THREADS>(
-                    WU_view, v_in + v_base, v_stride_t, beta_smem, panel_col, tid, valid_tokens - cs);
+                    WU_view, v_in + v_base, v_stride_t, beta_smem, panel_col, tid,
+                    valid_tokens - cs);
             }
-        } else {
-            load_scaled_wu_panel<WU_PANEL_COLS, BLOCK_THREADS>(WU_view, v_in + v_base, v_stride_t,
-                                                               beta_smem, panel_col, tid, valid_tokens - cs);
+            __syncthreads();
+            compute_store_wu_panel<false, WU_PANEL_COLS, BLOCK_WARPS>(
+                T_view, WU_view, output_smem, U + out_base, out_row_stride, panel_col, warp, lane);
         }
-        __syncthreads();
-        compute_store_wu_panel<false, WU_PANEL_COLS, BLOCK_WARPS>(
-            T_view, WU_view, output_smem, U + out_base, out_row_stride, panel_col, warp, lane);
-    }
 
-    // === Phase WU-C/D: W = T_inv @ (beta * exp(g) * K), same FP32 panel path ===
-    __syncthreads();
-#pragma unroll
-    for (int panel = 0; panel < N_WU_PANELS; ++panel) {
-        if (panel != 0) { __syncthreads(); }
-        const int panel_col = panel * WU_PANEL_COLS;
-        load_scaled_wu_panel<WU_PANEL_COLS, BLOCK_THREADS>(WU_view, k_in + k_wu_base, k_stride_t,
-                                                           bg_smem, panel_col, tid);
         __syncthreads();
-        compute_store_wu_panel<true, WU_PANEL_COLS, BLOCK_WARPS>(
-            T_view, WU_view, output_smem, W + out_base, out_row_stride, panel_col, warp, lane);
+#pragma unroll
+        for (int panel = 0; panel < N_WU_PANELS; ++panel) {
+            if (panel != 0) { __syncthreads(); }
+            const int panel_col = panel * WU_PANEL_COLS;
+            load_scaled_wu_panel<WU_PANEL_COLS, BLOCK_THREADS>(
+                WU_view, k_in + k_wu_base, k_stride_t, bg_smem, panel_col, tid);
+            __syncthreads();
+            compute_store_wu_panel<true, WU_PANEL_COLS, BLOCK_WARPS>(
+                T_view, WU_view, output_smem, W + out_base, out_row_stride, panel_col, warp, lane);
+        }
     }
     __threadfence();
     __syncthreads();
@@ -728,3 +981,34 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net::chunked::prepare_wy_wu
+
+namespace sinfer::ops::detail::gated_delta_net::chunked {
+
+using sinfer::ops::set_func_attribute_per_device;
+
+inline cudaError_t set_func_attribute_per_device(
+    void (*kernel)(const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*,
+                   __nv_bfloat16*, __nv_bfloat16*, float*, head_map, int),
+    cudaFuncAttribute attribute, int value) {
+    if (!prepare_wy_wu::bf16_mma_enabled()) {
+        static std::mutex mutex;
+        static std::set<int> synced_devices;
+        int device               = 0;
+        const cudaError_t dev_er = cudaGetDevice(&device);
+        if (dev_er != cudaSuccess) { return dev_er; }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (synced_devices.count(device) == 0) {
+            const int zero             = 0;
+            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+            cudaThreadExchangeStreamCaptureMode(&mode);
+            const cudaError_t err =
+                cudaMemcpyToSymbol(prepare_wy_wu::g_bf16_mma_enabled, &zero, sizeof(zero));
+            cudaThreadExchangeStreamCaptureMode(&mode);
+            if (err != cudaSuccess) { return err; }
+            synced_devices.insert(device);
+        }
+    }
+    return sinfer::ops::set_func_attribute_per_device(kernel, attribute, value);
+}
+
+} // namespace sinfer::ops::detail::gated_delta_net::chunked
