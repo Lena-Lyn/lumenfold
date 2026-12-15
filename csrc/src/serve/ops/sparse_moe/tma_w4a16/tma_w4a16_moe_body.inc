@@ -3260,7 +3260,8 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(gu_blocks), dim3(GateCfg::kThreads), GateCfg::kSmemBytes, stream}, gu_kernel,
             n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of, gu_codes, gu_scales,
-            weights.routed_gate_up_scale, alpha, x_f16, h_act_f16, partials));
+            weights.routed_gate_up_scale, alpha, x_f16, h_act_f16, partials,
+            nullptr, nullptr, nullptr, nullptr, tokens));
 
         if (use_fused_combine && shared_join != nullptr) { shared_join->wait_on(stream); }
 
