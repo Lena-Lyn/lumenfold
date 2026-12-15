@@ -41,6 +41,9 @@ struct QkNormRope {
     /// kernels' or its generic kernel's, as it would pick); a whole 64-wide rotation, no table, no
     /// interleaved sections. Anything else returns false and the caller runs the two ops.
     const RopeYarn* yarn = nullptr;
+    /// Optional NVFP4 W=1 HeadDim=256 decode hoist: compute normalized, rotated Q's
+    /// 256-point orthonormal FWHT directly in-register on query warps (keys remain un-rotated).
+    bool q_fwht256 = false;
 };
 
 /**

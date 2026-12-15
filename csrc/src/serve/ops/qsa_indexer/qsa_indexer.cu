@@ -149,68 +149,10 @@ __device__ __forceinline__ __nv_bfloat16* ring_tail_slot_ptr(
            static_cast<std::int64_t>(ring) * tail_stride;
 }
 
-// Writes trailing raw BF16 keys + MRoPE coordinates into the `idx_tail` circular buffer
-// (or the page's boundary fallback slot when no `idx_tail` buffer is supplied).
-__global__ void qsa_append_tail_kernel(const __nv_bfloat16* __restrict__ keys,
-                                       const std::int32_t* __restrict__ positions,
-                                       const std::int32_t* __restrict__ table_rows,
-                                       std::int32_t columns_per_row,
-                                       const std::int32_t* __restrict__ valid_columns,
-                                       const std::int32_t* __restrict__ block_tables,
-                                       std::int32_t table_stride, std::uint8_t* __restrict__ plane,
-                                       __nv_bfloat16* __restrict__ tail_plane,
-                                       std::int32_t tail_stride, std::int64_t tail_slot_stride,
-                                       int tokens, const std::int32_t* rope_positions,
-                                       std::int64_t rope_axis_stride, int rope_axes) {
-    const int warp  = static_cast<int>(threadIdx.x) / kWarp;
-    const int lane  = static_cast<int>(threadIdx.x) % kWarp;
-    const int token = static_cast<int>(blockIdx.x) * kWarps + warp;
-    if (token >= tokens) { return; }
-    const int row     = token / columns_per_row;
-    const int col     = token - row * columns_per_row;
-    const int seq_len = valid_columns != nullptr ? min(columns_per_row, max(0, valid_columns[row]))
-                                                 : columns_per_row;
-    if (col >= seq_len) { return; }
-    const int position = positions[token];
-    if (position < 0) { return; }
-
-    const int rem_in_block = (kBlock - 1) - (position % kBlock);
-    const bool is_open_partial =
-        (position % kBlock) < (kBlock - 1) && (col + rem_in_block >= seq_len);
-    const bool write_ring =
-        tail_plane != nullptr &&
-        !(seq_len > kQsaIndexerTailRingTokens && col < seq_len - kQsaIndexerTailRingTokens);
-    const bool write_page = is_open_partial;
-    if (!write_ring && !write_page) { return; }
-
-    const int d0    = lane * kPerLane;
-    const uint2 k2  = *reinterpret_cast<const uint2*>(
-        keys + static_cast<std::int64_t>(token) * kHeadDim + d0);
-    int4 hdr{};
-    if (lane == 0) {
-        const std::int32_t rx = rope_positions[token];
-        const std::int32_t ry = rope_axes == 3 ? rope_positions[token + rope_axis_stride] : rx;
-        const std::int32_t rz = rope_axes == 3 ? rope_positions[token + 2 * rope_axis_stride] : rx;
-        hdr = int4{rx, ry, rz, position + 1};
-    }
-    if (write_ring) {
-        __nv_bfloat16* dst = ring_tail_slot_ptr(tail_plane, tail_stride, tail_slot_stride,
-                                                table_rows[row], position);
-        *reinterpret_cast<uint2*>(dst + d0) = k2;
-        if (lane == 0) { *reinterpret_cast<int4*>(dst + kHeadDim) = hdr; }
-    }
-    if (write_page) {
-        const std::int32_t* block_table =
-            block_tables + static_cast<std::int64_t>(table_rows[row]) * table_stride;
-        __nv_bfloat16* dst = page_tail_slot_ptr(plane, block_table, position);
-        *reinterpret_cast<uint2*>(dst + d0) = k2;
-        if (lane == 0) { *reinterpret_cast<int4*>(dst + kHeadDim) = hdr; }
-    }
-}
-
-// One warp per new column: if the column completed a 4-cell block, folds those 4 BF16 keys
-// (directly from `keys` for intra-batch predecessors, falling back to `idx_tail` for earlier
-// tokens) into a quantized FP8 pooled block key + group-32 BF16 scales.
+// Fused append + tail kernel: one warp per new column writes trailing raw BF16 keys + MRoPE
+// coordinates into `idx_tail` (or the page fallback slot) when needed, and if the column
+// completed a 4-cell block, folds all 4 keys (using intra-batch `keys` or prior-step `idx_tail`)
+// into a quantized FP8 pooled block key + group-32 BF16 scales.
 __global__ void qsa_append_fold_kernel(const __nv_bfloat16* __restrict__ keys,
                                        const std::int32_t* __restrict__ positions,
                                        const std::int32_t* __restrict__ table_rows,
@@ -220,7 +162,7 @@ __global__ void qsa_append_fold_kernel(const __nv_bfloat16* __restrict__ keys,
                                        std::int32_t table_stride,
                                        const __nv_bfloat16* __restrict__ key_norm,
                                        std::uint8_t* __restrict__ plane,
-                                       const __nv_bfloat16* __restrict__ tail_plane,
+                                       __nv_bfloat16* __restrict__ tail_plane,
                                        std::int32_t tail_stride, std::int64_t tail_slot_stride,
                                        int tokens, const std::int32_t* rope_positions,
                                        std::int64_t rope_axis_stride, int rope_axes,
@@ -237,17 +179,60 @@ __global__ void qsa_append_fold_kernel(const __nv_bfloat16* __restrict__ keys,
                                                  : columns_per_row;
     if (col >= seq_len) { return; }
     const int position = positions[token];
-    if (position < 0 || (position + 1) % kBlock != 0) { return; }
+    if (position < 0) { return; }
 
     const int d0                    = lane * kPerLane;
     const std::int32_t seq_slot     = table_rows[row];
     const std::int32_t* block_table = block_tables + static_cast<std::int64_t>(seq_slot) * table_stride;
-    const int first                 = position - (kBlock - 1);
 
-    float value[kPerLane] = {0.0F, 0.0F, 0.0F, 0.0F};
+    const int rem_in_block = (kBlock - 1) - (position % kBlock);
+    const bool is_open_partial =
+        (position % kBlock) < (kBlock - 1) && (col + rem_in_block >= seq_len);
+    const bool write_ring =
+        tail_plane != nullptr &&
+        !(seq_len > kQsaIndexerTailRingTokens && col < seq_len - kQsaIndexerTailRingTokens);
+    const bool write_page = is_open_partial;
+    const bool do_fold    = (position + 1) % kBlock == 0;
+    if (!write_ring && !write_page && !do_fold) { return; }
+
+    const uint2 cur_k2 = *reinterpret_cast<const uint2*>(
+        keys + static_cast<std::int64_t>(token) * kHeadDim + d0);
+    if (write_ring || write_page) {
+        int4 hdr{};
+        if (lane == 0) {
+            const std::int32_t rx = rope_positions[token];
+            const std::int32_t ry = rope_axes == 3 ? rope_positions[token + rope_axis_stride] : rx;
+            const std::int32_t rz = rope_axes == 3 ? rope_positions[token + 2 * rope_axis_stride] : rx;
+            hdr = int4{rx, ry, rz, position + 1};
+        }
+        if (write_ring) {
+            __nv_bfloat16* dst = ring_tail_slot_ptr(tail_plane, tail_stride, tail_slot_stride,
+                                                    seq_slot, position);
+            *reinterpret_cast<uint2*>(dst + d0) = cur_k2;
+            if (lane == 0) { *reinterpret_cast<int4*>(dst + kHeadDim) = hdr; }
+        }
+        if (write_page) {
+            __nv_bfloat16* dst = page_tail_slot_ptr(plane, block_table, position);
+            *reinterpret_cast<uint2*>(dst + d0) = cur_k2;
+            if (lane == 0) { *reinterpret_cast<int4*>(dst + kHeadDim) = hdr; }
+        }
+    }
+    if (!do_fold) { return; }
+
+    const int first = position - (kBlock - 1);
+    float value[kPerLane];
+    {
+        const auto* b2  = reinterpret_cast<const __nv_bfloat162*>(&cur_k2);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        value[0] = f0.x;
+        value[1] = f0.y;
+        value[2] = f1.x;
+        value[3] = f1.y;
+    }
     int4 first_axes{first, first, first, first};
 
-    for (int c = 0; c < kBlock; ++c) {
+    for (int c = 0; c < kBlock - 1; ++c) {
         const int cell_pos        = first + c;
         const int delta           = (kBlock - 1) - c;
         const int src_col         = col - delta;
@@ -266,8 +251,7 @@ __global__ void qsa_append_fold_kernel(const __nv_bfloat16* __restrict__ keys,
             int4 meta{};
             if (tail_plane != nullptr) {
                 const __nv_bfloat16* ring_ptr =
-                    ring_tail_slot_ptr(const_cast<__nv_bfloat16*>(tail_plane), tail_stride,
-                                       tail_slot_stride, seq_slot, cell_pos);
+                    ring_tail_slot_ptr(tail_plane, tail_stride, tail_slot_stride, seq_slot, cell_pos);
                 meta = *reinterpret_cast<const int4*>(ring_ptr + kHeadDim);
                 if (meta.w == cell_pos + 1) { slot_ptr = ring_ptr; }
             }
@@ -483,13 +467,149 @@ __device__ __forceinline__ void qsa_cta_row_range(int block_y, int row_count,
     }
 }
 
+// Fused indexer query RMSNorm + RoPE (1D / 3D MRoPE / YaRN), reading contiguous or strided
+// `[tokens, 3]` positions directly and writing in-place or out-of-place across all Heads per CTA.
+template <int Heads>
+__global__ void __launch_bounds__(Heads * kWarp)
+    qsa_query_norm_rope_kernel(const __nv_bfloat16* in, const __nv_bfloat16* __restrict__ gain,
+                               const std::int32_t* __restrict__ rope_positions,
+                               std::int64_t rope_axis_stride, int rope_axes, int rotary_dim,
+                               float theta, float eps, int height_pairs, int width_pairs,
+                               RopeYarn yarn, bool use_yarn, __nv_bfloat16* out) {
+    const int tok  = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int head = tid / kWarp;
+    const int lane = tid % kWarp;
+    const int d0   = lane * kPerLane;
+    const int half = rotary_dim / 2;
+
+    const std::int64_t row_off = (static_cast<std::int64_t>(tok) * Heads + head) * kHeadDim;
+    const uint2 raw            = *reinterpret_cast<const uint2*>(in + row_off + d0);
+    const uint2 gn_raw         = *reinterpret_cast<const uint2*>(gain + d0);
+
+    const auto* vb2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const float2 vf0 = __bfloat1622float2(vb2[0]);
+    const float2 vf1 = __bfloat1622float2(vb2[1]);
+    float sq         = vf0.x * vf0.x + vf0.y * vf0.y + vf1.x * vf1.x + vf1.y * vf1.y;
+    sq               = warp_reduce_sum(sq);
+    sq               = __shfl_sync(kFullWarpMask, sq, 0);
+    const float inv  = rsqrtf(sq / static_cast<float>(kHeadDim) + eps);
+
+    const auto* gb2  = reinterpret_cast<const __nv_bfloat162*>(&gn_raw);
+    const float2 g0  = __bfloat1622float2(gb2[0]);
+    const float2 g1  = __bfloat1622float2(gb2[1]);
+    const float2 nb0 = __bfloat1622float2(__floats2bfloat162_rn(vf0.x * inv * g0.x,
+                                                                 vf0.y * inv * g0.y));
+    const float2 nb1 = __bfloat1622float2(__floats2bfloat162_rn(vf1.x * inv * g1.x,
+                                                                 vf1.y * inv * g1.y));
+    float value[kPerLane] = {nb0.x, nb0.y, nb1.x, nb1.y};
+
+    __shared__ float s_cos[kHeadDim / 2];
+    __shared__ float s_sin[kHeadDim / 2];
+    if (tid < half) {
+        const int pair = tid;
+        int axis       = 0;
+        if (rope_axes == 3) {
+            const int hp = use_yarn ? yarn.height_pairs : height_pairs;
+            const int wp = use_yarn ? yarn.width_pairs : width_pairs;
+            if (hp >= 0) {
+                axis = (pair % 3 == 1 && pair / 3 < hp) ? 1
+                     : (pair % 3 == 2 && pair / 3 < wp) ? 2 : 0;
+            } else {
+                axis = pair % 3;
+            }
+        }
+        const std::int32_t pos =
+            rope_positions[tok + static_cast<std::int64_t>(axis) * rope_axis_stride];
+        if (use_yarn) {
+            rope_yarn_sincos(pos, pair, yarn, &s_sin[pair], &s_cos[pair]);
+        } else {
+            const double freq  = pow(static_cast<double>(theta),
+                                     -2.0 * static_cast<double>(pair) /
+                                         static_cast<double>(rotary_dim));
+            const double angle = static_cast<double>(pos) * freq;
+            double sv = 0.0, cv = 1.0;
+            sincos(angle, &sv, &cv);
+            s_sin[pair] = static_cast<float>(sv);
+            s_cos[pair] = static_cast<float>(cv);
+        }
+    }
+    __syncthreads();
+
+    float out_v[kPerLane];
+    if ((half & 3) == 0) {
+        const int mate_lane = (d0 < half ? d0 + half : d0 - half) >> 2;
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const float partner_v = __shfl_sync(kFullWarpMask, value[i], mate_lane);
+            const int d           = d0 + i;
+            if (d < rotary_dim) {
+                const int pair = d < half ? d : d - half;
+                const float c  = s_cos[pair];
+                const float sn = s_sin[pair];
+                out_v[i]       = d < half ? (value[i] * c - partner_v * sn)
+                                          : (value[i] * c + partner_v * sn);
+            } else {
+                out_v[i] = value[i];
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int d     = d0 + i;
+            const int mate  = d < half ? d + half : d - half;
+            float partner_v = 0.0F;
+#pragma unroll
+            for (int j = 0; j < kPerLane; ++j) {
+                const float cand = __shfl_sync(kFullWarpMask, value[j], mate / kPerLane);
+                if (mate % kPerLane == j) { partner_v = cand; }
+            }
+            if (d < rotary_dim) {
+                const int pair = d < half ? d : d - half;
+                const float c  = s_cos[pair];
+                const float sn = s_sin[pair];
+                out_v[i]       = d < half ? (value[i] * c - partner_v * sn)
+                                          : (value[i] * c + partner_v * sn);
+            } else {
+                out_v[i] = value[i];
+            }
+        }
+    }
+
+    const __nv_bfloat162 out2[2] = {__floats2bfloat162_rn(out_v[0], out_v[1]),
+                                    __floats2bfloat162_rn(out_v[2], out_v[3])};
+    uint2 packed;
+    memcpy(&packed, out2, sizeof(packed));
+    *reinterpret_cast<uint2*>(out + row_off + d0) = packed;
+}
+
+__device__ __forceinline__ float qsa_load_bf16x4(const __nv_bfloat16* ptr, float (&dst)[4]) {
+    const uint32_t raw_a = *reinterpret_cast<const uint32_t*>(ptr);
+    const uint32_t raw_b = *reinterpret_cast<const uint32_t*>(ptr + 2);
+    const float2 fa      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_a));
+    const float2 fb      = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_b));
+    dst[0]               = fa.x;
+    dst[1]               = fa.y;
+    dst[2]               = fb.x;
+    dst[3]               = fb.y;
+    return fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)), fmaxf(fabsf(fb.x), fabsf(fb.y)));
+}
+
+__device__ __forceinline__ unsigned qsa_quant_fp8x4(const float (&v)[4], float scale_up) {
+    const std::uint16_t b01 = static_cast<std::uint16_t>(__nv_cvt_float2_to_fp8x2(
+        make_float2(v[0] * scale_up, v[1] * scale_up), __NV_SATFINITE, __NV_E4M3));
+    const std::uint16_t b23 = static_cast<std::uint16_t>(__nv_cvt_float2_to_fp8x2(
+        make_float2(v[2] * scale_up, v[3] * scale_up), __NV_SATFINITE, __NV_E4M3));
+    return static_cast<unsigned>(b01) | (static_cast<unsigned>(b23) << 16);
+}
+
 // Single-pass Tensor Core block scorer over [block_begin, block_end).
-// Uses double-buffered cp.async into swizzled shared memory + m16n8k16.f32.f16.f16.f32
-// with per-(row, head) power-of-2 prescaled BF16->FP16 query, per-(block, group-32)
-// exponent-normalized FP8->FP16 key scaling, single-cycle final rescaling, optional exact
-// lower-bound candidate filtering (`FilterMode`), and GPU-predicated overflow fallback skipping.
+// Uses double-buffered cp.async into swizzled shared memory + either exact `m16n8k16` FP16 MMA
+// (`UseFp8Mma = false`, default for exact `< 1e-5` Top-K parity) or optional single-pass SM120 FP8
+// `m16n8k32.f32.e4m3.e4m3.f32` (`UseFp8Mma = true` via `LUMENFOLD_QSA_FP8_MMA=1`), with optional
+// exact lower-bound candidate filtering (`FilterMode`) and GPU-predicated overflow fallback skipping.
 template <int Heads, int ScoreWarps = 4, int ScorePages = 4, int QTilesPerWarp = 1,
-          bool FilterMode = false>
+          bool FilterMode = false, bool UseFp8Mma = false>
 __global__ void __launch_bounds__(ScoreWarps * kWarp)
     qsa_score_kernel(const __nv_bfloat16* __restrict__ q,
                      const std::int32_t* __restrict__ positions,
@@ -645,7 +765,7 @@ __global__ void __launch_bounds__(ScoreWarps * kWarp)
     const int my_page_sub  = (QTilesPerWarp > 1) ? 0 : (warp % warps_per_mt);
     const int gid          = lane >> 2;
     const int lid          = lane & 3;
-    constexpr int kKSteps  = kHeadDim / 16; // 8 m16n8k16 steps per 128-dim pooled key
+    constexpr int kKSteps  = UseFp8Mma ? kGroupsPerKey : (kHeadDim / 16);
 
     unsigned a_q[QTilesPerWarp][kKSteps][4];
     float q_down0[QTilesPerWarp];
@@ -663,77 +783,134 @@ __global__ void __launch_bounds__(ScoreWarps * kWarp)
         const bool v0   = lr0 < cta_rows;
         const bool v1   = lr1 < cta_rows;
 
-        float f0[kKSteps][4];
-        float f1[kKSteps][4];
-        float amax0 = 0.0F;
-        float amax1 = 0.0F;
         const __nv_bfloat16* rq0 =
             v0 ? (q + (static_cast<std::int64_t>(r_begin + lr0) * Heads + head0) * kHeadDim)
                : nullptr;
         const __nv_bfloat16* rq1 =
             v1 ? (q + (static_cast<std::int64_t>(r_begin + lr1) * Heads + head1) * kHeadDim)
                : nullptr;
-#pragma unroll
-        for (int ks = 0; ks < kKSteps; ++ks) {
-            if (v0) {
-                const uint32_t raw_a = *reinterpret_cast<const uint32_t*>(rq0 + ks * 16 + 2 * lid);
-                const uint32_t raw_b =
-                    *reinterpret_cast<const uint32_t*>(rq0 + ks * 16 + 8 + 2 * lid);
-                const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_a));
-                const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_b));
-                f0[ks][0] = fa.x; f0[ks][1] = fa.y;
-                f0[ks][2] = fb.x; f0[ks][3] = fb.y;
-                amax0     = fmaxf(amax0, fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)),
-                                               fmaxf(fabsf(fb.x), fabsf(fb.y))));
-            } else {
-                f0[ks][0] = f0[ks][1] = f0[ks][2] = f0[ks][3] = 0.0F;
-            }
-            if (v1) {
-                const uint32_t raw_a = *reinterpret_cast<const uint32_t*>(rq1 + ks * 16 + 2 * lid);
-                const uint32_t raw_b =
-                    *reinterpret_cast<const uint32_t*>(rq1 + ks * 16 + 8 + 2 * lid);
-                const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_a));
-                const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_b));
-                f1[ks][0] = fa.x; f1[ks][1] = fa.y;
-                f1[ks][2] = fb.x; f1[ks][3] = fb.y;
-                amax1     = fmaxf(amax1, fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)),
-                                               fmaxf(fabsf(fb.x), fabsf(fb.y))));
-            } else {
-                f1[ks][0] = f1[ks][1] = f1[ks][2] = f1[ks][3] = 0.0F;
-            }
-        }
-        amax0 = fmaxf(amax0, __shfl_xor_sync(kFullWarpMask, amax0, 1, 4));
-        amax0 = fmaxf(amax0, __shfl_xor_sync(kFullWarpMask, amax0, 2, 4));
-        amax1 = fmaxf(amax1, __shfl_xor_sync(kFullWarpMask, amax1, 1, 4));
-        amax1 = fmaxf(amax1, __shfl_xor_sync(kFullWarpMask, amax1, 2, 4));
 
-        float qup0 = 0.0F, qdn0 = 0.0F;
-        if (amax0 > 0.0F) {
-            int e0 = 0;
-            frexpf(amax0, &e0);
-            qup0 = ldexpf(1.0F, 8 - e0);
-            qdn0 = ldexpf(1.0F, e0 - 8);
-        }
-        float qup1 = 0.0F, qdn1 = 0.0F;
-        if (amax1 > 0.0F) {
-            int e1 = 0;
-            frexpf(amax1, &e1);
-            qup1 = ldexpf(1.0F, 8 - e1);
-            qdn1 = ldexpf(1.0F, e1 - 8);
-        }
-        q_down0[qt] = qdn0;
-        q_down1[qt] = qdn1;
+        if constexpr (UseFp8Mma) {
+            float f0_lo[kGroupsPerKey][4];
+            float f0_hi[kGroupsPerKey][4];
+            float f1_lo[kGroupsPerKey][4];
+            float f1_hi[kGroupsPerKey][4];
+            float amax0 = 0.0F;
+            float amax1 = 0.0F;
+#pragma unroll
+            for (int g = 0; g < kGroupsPerKey; ++g) {
+                if (v0) {
+                    const __nv_bfloat16* g0 = rq0 + g * kGroupSize + 4 * lid;
+                    amax0 = fmaxf(amax0,
+                                  fmaxf(qsa_load_bf16x4(g0, f0_lo[g]),
+                                        qsa_load_bf16x4(g0 + 16, f0_hi[g])));
+                } else {
+                    for (int i = 0; i < 4; ++i) { f0_lo[g][i] = f0_hi[g][i] = 0.0F; }
+                }
+                if (v1) {
+                    const __nv_bfloat16* g1 = rq1 + g * kGroupSize + 4 * lid;
+                    amax1 = fmaxf(amax1,
+                                  fmaxf(qsa_load_bf16x4(g1, f1_lo[g]),
+                                        qsa_load_bf16x4(g1 + 16, f1_hi[g])));
+                } else {
+                    for (int i = 0; i < 4; ++i) { f1_lo[g][i] = f1_hi[g][i] = 0.0F; }
+                }
+            }
+            amax0 = fmaxf(amax0, __shfl_xor_sync(kFullWarpMask, amax0, 1, 4));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(kFullWarpMask, amax0, 2, 4));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(kFullWarpMask, amax1, 1, 4));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(kFullWarpMask, amax1, 2, 4));
+
+            float qup0 = 0.0F, qdn0 = 0.0F;
+            if (amax0 > 0.0F) {
+                int e0 = 0;
+                frexpf(amax0, &e0);
+                qup0 = ldexpf(1.0F, 8 - e0);
+                qdn0 = ldexpf(1.0F, e0 - 8);
+            }
+            float qup1 = 0.0F, qdn1 = 0.0F;
+            if (amax1 > 0.0F) {
+                int e1 = 0;
+                frexpf(amax1, &e1);
+                qup1 = ldexpf(1.0F, 8 - e1);
+                qdn1 = ldexpf(1.0F, e1 - 8);
+            }
+            q_down0[qt] = qdn0;
+            q_down1[qt] = qdn1;
+#pragma unroll
+            for (int g = 0; g < kGroupsPerKey; ++g) {
+                a_q[qt][g][0] = qsa_quant_fp8x4(f0_lo[g], qup0);
+                a_q[qt][g][1] = qsa_quant_fp8x4(f1_lo[g], qup1);
+                a_q[qt][g][2] = qsa_quant_fp8x4(f0_hi[g], qup0);
+                a_q[qt][g][3] = qsa_quant_fp8x4(f1_hi[g], qup1);
+            }
+        } else {
+            float f0[kKSteps][4];
+            float f1[kKSteps][4];
+            float amax0 = 0.0F;
+            float amax1 = 0.0F;
+#pragma unroll
+            for (int ks = 0; ks < kKSteps; ++ks) {
+                if (v0) {
+                    const uint32_t raw_a = *reinterpret_cast<const uint32_t*>(rq0 + ks * 16 + 2 * lid);
+                    const uint32_t raw_b =
+                        *reinterpret_cast<const uint32_t*>(rq0 + ks * 16 + 8 + 2 * lid);
+                    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_a));
+                    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_b));
+                    f0[ks][0] = fa.x; f0[ks][1] = fa.y;
+                    f0[ks][2] = fb.x; f0[ks][3] = fb.y;
+                    amax0     = fmaxf(amax0, fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)),
+                                                   fmaxf(fabsf(fb.x), fabsf(fb.y))));
+                } else {
+                    f0[ks][0] = f0[ks][1] = f0[ks][2] = f0[ks][3] = 0.0F;
+                }
+                if (v1) {
+                    const uint32_t raw_a = *reinterpret_cast<const uint32_t*>(rq1 + ks * 16 + 2 * lid);
+                    const uint32_t raw_b =
+                        *reinterpret_cast<const uint32_t*>(rq1 + ks * 16 + 8 + 2 * lid);
+                    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_a));
+                    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_b));
+                    f1[ks][0] = fa.x; f1[ks][1] = fa.y;
+                    f1[ks][2] = fb.x; f1[ks][3] = fb.y;
+                    amax1     = fmaxf(amax1, fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)),
+                                                   fmaxf(fabsf(fb.x), fabsf(fb.y))));
+                } else {
+                    f1[ks][0] = f1[ks][1] = f1[ks][2] = f1[ks][3] = 0.0F;
+                }
+            }
+            amax0 = fmaxf(amax0, __shfl_xor_sync(kFullWarpMask, amax0, 1, 4));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(kFullWarpMask, amax0, 2, 4));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(kFullWarpMask, amax1, 1, 4));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(kFullWarpMask, amax1, 2, 4));
+
+            float qup0 = 0.0F, qdn0 = 0.0F;
+            if (amax0 > 0.0F) {
+                int e0 = 0;
+                frexpf(amax0, &e0);
+                qup0 = ldexpf(1.0F, 8 - e0);
+                qdn0 = ldexpf(1.0F, e0 - 8);
+            }
+            float qup1 = 0.0F, qdn1 = 0.0F;
+            if (amax1 > 0.0F) {
+                int e1 = 0;
+                frexpf(amax1, &e1);
+                qup1 = ldexpf(1.0F, 8 - e1);
+                qdn1 = ldexpf(1.0F, e1 - 8);
+            }
+            q_down0[qt] = qdn0;
+            q_down1[qt] = qdn1;
 
 #pragma unroll
-        for (int ks = 0; ks < kKSteps; ++ks) {
-            const __half2 h0a = __floats2half2_rn(f0[ks][0] * qup0, f0[ks][1] * qup0);
-            const __half2 h1a = __floats2half2_rn(f1[ks][0] * qup1, f1[ks][1] * qup1);
-            const __half2 h0b = __floats2half2_rn(f0[ks][2] * qup0, f0[ks][3] * qup0);
-            const __half2 h1b = __floats2half2_rn(f1[ks][2] * qup1, f1[ks][3] * qup1);
-            a_q[qt][ks][0]    = *reinterpret_cast<const unsigned*>(&h0a);
-            a_q[qt][ks][1]    = *reinterpret_cast<const unsigned*>(&h1a);
-            a_q[qt][ks][2]    = *reinterpret_cast<const unsigned*>(&h0b);
-            a_q[qt][ks][3]    = *reinterpret_cast<const unsigned*>(&h1b);
+            for (int ks = 0; ks < kKSteps; ++ks) {
+                const __half2 h0a = __floats2half2_rn(f0[ks][0] * qup0, f0[ks][1] * qup0);
+                const __half2 h1a = __floats2half2_rn(f1[ks][0] * qup1, f1[ks][1] * qup1);
+                const __half2 h0b = __floats2half2_rn(f0[ks][2] * qup0, f0[ks][3] * qup0);
+                const __half2 h1b = __floats2half2_rn(f1[ks][2] * qup1, f1[ks][3] * qup1);
+                a_q[qt][ks][0]    = *reinterpret_cast<const unsigned*>(&h0a);
+                a_q[qt][ks][1]    = *reinterpret_cast<const unsigned*>(&h1a);
+                a_q[qt][ks][2]    = *reinterpret_cast<const unsigned*>(&h0b);
+                a_q[qt][ks][3]    = *reinterpret_cast<const unsigned*>(&h1b);
+            }
         }
     }
 
@@ -904,49 +1081,6 @@ __global__ void __launch_bounds__(ScoreWarps * kWarp)
             const auto* s_tile = reinterpret_cast<const __nv_bfloat16*>(
                 &smem_s[buf][p * kBlocksPerPage * kGroupsPerKey]);
 
-            const uint2 sc0_raw = *reinterpret_cast<const uint2*>(&s_tile[gid * 4]);
-            const uint2 sc1_raw = *reinterpret_cast<const uint2*>(&s_tile[(8 + gid) * 4]);
-            const auto* s0p     = reinterpret_cast<const __nv_bfloat162*>(&sc0_raw);
-            const auto* s1p     = reinterpret_cast<const __nv_bfloat162*>(&sc1_raw);
-            const float2 f0_lo  = __bfloat1622float2(s0p[0]);
-            const float2 f0_hi  = __bfloat1622float2(s0p[1]);
-            const float2 f1_lo  = __bfloat1622float2(s1p[0]);
-            const float2 f1_hi  = __bfloat1622float2(s1p[1]);
-            const float max_s0  = fmaxf(fmaxf(fabsf(f0_lo.x), fabsf(f0_lo.y)),
-                                        fmaxf(fabsf(f0_hi.x), fabsf(f0_hi.y)));
-            const float max_s1  = fmaxf(fmaxf(fabsf(f1_lo.x), fabsf(f1_lo.y)),
-                                        fmaxf(fabsf(f1_hi.x), fabsf(f1_hi.y)));
-            float kup0 = 0.0F, kdn0 = 0.0F;
-            if (max_s0 > 0.0F) {
-                int es0 = 0;
-                frexpf(max_s0, &es0);
-                kup0 = ldexpf(1.0F, 5 - es0);
-                kdn0 = ldexpf(1.0F, es0 - 5);
-            }
-            float kup1 = 0.0F, kdn1 = 0.0F;
-            if (max_s1 > 0.0F) {
-                int es1 = 0;
-                frexpf(max_s1, &es1);
-                kup1 = ldexpf(1.0F, 5 - es1);
-                kdn1 = ldexpf(1.0F, es1 - 5);
-            }
-            const __half2 sc0[4] = {
-                __half2half2(__float2half_rn(f0_lo.x * kup0)),
-                __half2half2(__float2half_rn(f0_lo.y * kup0)),
-                __half2half2(__float2half_rn(f0_hi.x * kup0)),
-                __half2half2(__float2half_rn(f0_hi.y * kup0)),
-            };
-            const __half2 sc1[4] = {
-                __half2half2(__float2half_rn(f1_lo.x * kup1)),
-                __half2half2(__float2half_rn(f1_lo.y * kup1)),
-                __half2half2(__float2half_rn(f1_hi.x * kup1)),
-                __half2half2(__float2half_rn(f1_hi.y * kup1)),
-            };
-            const float kdn0_ev = __shfl_sync(kFullWarpMask, kdn0, (2 * lid) * 4);
-            const float kdn0_od = __shfl_sync(kFullWarpMask, kdn0, (2 * lid + 1) * 4);
-            const float kdn1_ev = __shfl_sync(kFullWarpMask, kdn1, (2 * lid) * 4);
-            const float kdn1_od = __shfl_sync(kFullWarpMask, kdn1, (2 * lid + 1) * 4);
-
             float dot0[QTilesPerWarp][4];
             float dot1[QTilesPerWarp][4];
 #pragma unroll
@@ -954,56 +1088,152 @@ __global__ void __launch_bounds__(ScoreWarps * kWarp)
                 dot0[qt][0] = dot0[qt][1] = dot0[qt][2] = dot0[qt][3] = 0.0F;
                 dot1[qt][0] = dot1[qt][1] = dot1[qt][2] = dot1[qt][3] = 0.0F;
             }
-            const int kr0            = gid;
-            const int kr1            = 8 + gid;
-            const std::uint8_t* kp0  = k_tile + kr0 * kHeadDim + 2 * lid;
-            const std::uint8_t* kp1  = k_tile + kr1 * kHeadDim + 2 * lid;
+            float kdn0_ev = 1.0F, kdn0_od = 1.0F, kdn1_ev = 1.0F, kdn1_od = 1.0F;
+            const int kr0 = gid;
+            const int kr1 = 8 + gid;
 
+            if constexpr (UseFp8Mma) {
+                const uint2 ks0_ev_raw = *reinterpret_cast<const uint2*>(&s_tile[(2 * lid) * 4]);
+                const uint2 ks0_od_raw =
+                    *reinterpret_cast<const uint2*>(&s_tile[(2 * lid + 1) * 4]);
+                const uint2 ks1_ev_raw =
+                    *reinterpret_cast<const uint2*>(&s_tile[(8 + 2 * lid) * 4]);
+                const uint2 ks1_od_raw =
+                    *reinterpret_cast<const uint2*>(&s_tile[(8 + 2 * lid + 1) * 4]);
+                const auto unpack_scales = [](uint2 raw, float (&out)[kGroupsPerKey]) {
+                    const auto* p2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+                    const float2 lo = __bfloat1622float2(p2[0]);
+                    const float2 hi = __bfloat1622float2(p2[1]);
+                    out[0]          = lo.x;
+                    out[1]          = lo.y;
+                    out[2]          = hi.x;
+                    out[3]          = hi.y;
+                };
+                float k_sc0_ev[kGroupsPerKey], k_sc0_od[kGroupsPerKey];
+                float k_sc1_ev[kGroupsPerKey], k_sc1_od[kGroupsPerKey];
+                unpack_scales(ks0_ev_raw, k_sc0_ev);
+                unpack_scales(ks0_od_raw, k_sc0_od);
+                unpack_scales(ks1_ev_raw, k_sc1_ev);
+                unpack_scales(ks1_od_raw, k_sc1_od);
+
+                const std::uint8_t* kp0 = k_tile + kr0 * kHeadDim + 4 * lid;
+                const std::uint8_t* kp1 = k_tile + kr1 * kHeadDim + 4 * lid;
 #pragma unroll
-            for (int g = 0; g < kGroupsPerKey; ++g) {
-                const __half2 s0g = sc0[g];
-                const __half2 s1g = sc1[g];
-#pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int ks  = 2 * g + sub;
-                    const int o0  = (ks ^ (kr0 & 7)) << 4;
-                    const int o1  = (ks ^ (kr1 & 7)) << 4;
-                    const std::uint16_t raw0a =
-                        *reinterpret_cast<const std::uint16_t*>(kp0 + o0);
-                    const std::uint16_t raw0b =
-                        *reinterpret_cast<const std::uint16_t*>(kp0 + o0 + 8);
-                    const std::uint16_t raw1a =
-                        *reinterpret_cast<const std::uint16_t*>(kp1 + o1);
-                    const std::uint16_t raw1b =
-                        *reinterpret_cast<const std::uint16_t*>(kp1 + o1 + 8);
-                    const __half2_raw h0a =
-                        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(raw0a),
-                                                   __NV_E4M3);
-                    const __half2_raw h0b =
-                        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(raw0b),
-                                                   __NV_E4M3);
-                    const __half2_raw h1a =
-                        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(raw1a),
-                                                   __NV_E4M3);
-                    const __half2_raw h1b =
-                        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(raw1b),
-                                                   __NV_E4M3);
-                    const __half2 m0a = __hmul2(*reinterpret_cast<const __half2*>(&h0a), s0g);
-                    const __half2 m0b = __hmul2(*reinterpret_cast<const __half2*>(&h0b), s0g);
-                    const __half2 m1a = __hmul2(*reinterpret_cast<const __half2*>(&h1a), s1g);
-                    const __half2 m1b = __hmul2(*reinterpret_cast<const __half2*>(&h1b), s1g);
-                    const unsigned b00 = *reinterpret_cast<const unsigned*>(&m0a);
-                    const unsigned b01 = *reinterpret_cast<const unsigned*>(&m0b);
-                    const unsigned b10 = *reinterpret_cast<const unsigned*>(&m1a);
-                    const unsigned b11 = *reinterpret_cast<const unsigned*>(&m1b);
+                for (int g = 0; g < kGroupsPerKey; ++g) {
+                    const int o0_0     = (((2 * g) ^ (kr0 & 7)) << 4);
+                    const int o0_1     = (((2 * g + 1) ^ (kr0 & 7)) << 4);
+                    const int o1_0     = (((2 * g) ^ (kr1 & 7)) << 4);
+                    const int o1_1     = (((2 * g + 1) ^ (kr1 & 7)) << 4);
+                    const unsigned b00 = *reinterpret_cast<const unsigned*>(kp0 + o0_0);
+                    const unsigned b01 = *reinterpret_cast<const unsigned*>(kp0 + o0_1);
+                    const unsigned b10 = *reinterpret_cast<const unsigned*>(kp1 + o1_0);
+                    const unsigned b11 = *reinterpret_cast<const unsigned*>(kp1 + o1_1);
+                    const float k0e    = k_sc0_ev[g];
+                    const float k0o    = k_sc0_od[g];
+                    const float k1e    = k_sc1_ev[g];
+                    const float k1o    = k_sc1_od[g];
 #pragma unroll
                     for (int qt = 0; qt < QTilesPerWarp; ++qt) {
-                        mma_f16(dot0[qt][0], dot0[qt][1], dot0[qt][2], dot0[qt][3],
-                                a_q[qt][ks][0], a_q[qt][ks][1], a_q[qt][ks][2], a_q[qt][ks][3], b00,
-                                b01);
-                        mma_f16(dot1[qt][0], dot1[qt][1], dot1[qt][2], dot1[qt][3],
-                                a_q[qt][ks][0], a_q[qt][ks][1], a_q[qt][ks][2], a_q[qt][ks][3], b10,
-                                b11);
+                        float t0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                        float t1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                        mma_fp8_e4m3(t0[0], t0[1], t0[2], t0[3], a_q[qt][g][0], a_q[qt][g][1],
+                                     a_q[qt][g][2], a_q[qt][g][3], b00, b01);
+                        mma_fp8_e4m3(t1[0], t1[1], t1[2], t1[3], a_q[qt][g][0], a_q[qt][g][1],
+                                     a_q[qt][g][2], a_q[qt][g][3], b10, b11);
+                        dot0[qt][0] = fmaf(t0[0], k0e, dot0[qt][0]);
+                        dot0[qt][1] = fmaf(t0[1], k0o, dot0[qt][1]);
+                        dot0[qt][2] = fmaf(t0[2], k0e, dot0[qt][2]);
+                        dot0[qt][3] = fmaf(t0[3], k0o, dot0[qt][3]);
+                        dot1[qt][0] = fmaf(t1[0], k1e, dot1[qt][0]);
+                        dot1[qt][1] = fmaf(t1[1], k1o, dot1[qt][1]);
+                        dot1[qt][2] = fmaf(t1[2], k1e, dot1[qt][2]);
+                        dot1[qt][3] = fmaf(t1[3], k1o, dot1[qt][3]);
+                    }
+                }
+            } else {
+                const uint2 sc0_raw = *reinterpret_cast<const uint2*>(&s_tile[gid * 4]);
+                const uint2 sc1_raw = *reinterpret_cast<const uint2*>(&s_tile[(8 + gid) * 4]);
+                const auto* s0p     = reinterpret_cast<const __nv_bfloat162*>(&sc0_raw);
+                const auto* s1p     = reinterpret_cast<const __nv_bfloat162*>(&sc1_raw);
+                const float2 f0_lo  = __bfloat1622float2(s0p[0]);
+                const float2 f0_hi  = __bfloat1622float2(s0p[1]);
+                const float2 f1_lo  = __bfloat1622float2(s1p[0]);
+                const float2 f1_hi  = __bfloat1622float2(s1p[1]);
+                const float max_s0  = fmaxf(fmaxf(fabsf(f0_lo.x), fabsf(f0_lo.y)),
+                                            fmaxf(fabsf(f0_hi.x), fabsf(f0_hi.y)));
+                const float max_s1  = fmaxf(fmaxf(fabsf(f1_lo.x), fabsf(f1_lo.y)),
+                                            fmaxf(fabsf(f1_hi.x), fabsf(f1_hi.y)));
+                float kup0 = 0.0F, kdn0 = 0.0F;
+                if (max_s0 > 0.0F) {
+                    int es0 = 0;
+                    frexpf(max_s0, &es0);
+                    kup0 = ldexpf(1.0F, 5 - es0);
+                    kdn0 = ldexpf(1.0F, es0 - 5);
+                }
+                float kup1 = 0.0F, kdn1 = 0.0F;
+                if (max_s1 > 0.0F) {
+                    int es1 = 0;
+                    frexpf(max_s1, &es1);
+                    kup1 = ldexpf(1.0F, 5 - es1);
+                    kdn1 = ldexpf(1.0F, es1 - 5);
+                }
+                const __half2 sc0_lo = __floats2half2_rn(f0_lo.x * kup0, f0_lo.y * kup0);
+                const __half2 sc0_hi = __floats2half2_rn(f0_hi.x * kup0, f0_hi.y * kup0);
+                const __half2 sc1_lo = __floats2half2_rn(f1_lo.x * kup1, f1_lo.y * kup1);
+                const __half2 sc1_hi = __floats2half2_rn(f1_hi.x * kup1, f1_hi.y * kup1);
+                const __half2 sc0[4] = {__low2half2(sc0_lo), __high2half2(sc0_lo),
+                                        __low2half2(sc0_hi), __high2half2(sc0_hi)};
+                const __half2 sc1[4] = {__low2half2(sc1_lo), __high2half2(sc1_lo),
+                                        __low2half2(sc1_hi), __high2half2(sc1_hi)};
+                kdn0_ev = __shfl_sync(kFullWarpMask, kdn0, (2 * lid) * 4);
+                kdn0_od = __shfl_sync(kFullWarpMask, kdn0, (2 * lid + 1) * 4);
+                kdn1_ev = __shfl_sync(kFullWarpMask, kdn1, (2 * lid) * 4);
+                kdn1_od = __shfl_sync(kFullWarpMask, kdn1, (2 * lid + 1) * 4);
+
+                const std::uint8_t* kp0 = k_tile + kr0 * kHeadDim + 2 * lid;
+                const std::uint8_t* kp1 = k_tile + kr1 * kHeadDim + 2 * lid;
+#pragma unroll
+                for (int g = 0; g < kGroupsPerKey; ++g) {
+                    const __half2 s0g = sc0[g];
+                    const __half2 s1g = sc1[g];
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int ks = 2 * g + sub;
+                        const int o0 = (ks ^ (kr0 & 7)) << 4;
+                        const int o1 = (ks ^ (kr1 & 7)) << 4;
+                        const std::uint16_t raw0a =
+                            *reinterpret_cast<const std::uint16_t*>(kp0 + o0);
+                        const std::uint16_t raw0b =
+                            *reinterpret_cast<const std::uint16_t*>(kp0 + o0 + 8);
+                        const std::uint16_t raw1a =
+                            *reinterpret_cast<const std::uint16_t*>(kp1 + o1);
+                        const std::uint16_t raw1b =
+                            *reinterpret_cast<const std::uint16_t*>(kp1 + o1 + 8);
+                        const __half2_raw h0a = __nv_cvt_fp8x2_to_halfraw2(
+                            static_cast<__nv_fp8x2_storage_t>(raw0a), __NV_E4M3);
+                        const __half2_raw h0b = __nv_cvt_fp8x2_to_halfraw2(
+                            static_cast<__nv_fp8x2_storage_t>(raw0b), __NV_E4M3);
+                        const __half2_raw h1a = __nv_cvt_fp8x2_to_halfraw2(
+                            static_cast<__nv_fp8x2_storage_t>(raw1a), __NV_E4M3);
+                        const __half2_raw h1b = __nv_cvt_fp8x2_to_halfraw2(
+                            static_cast<__nv_fp8x2_storage_t>(raw1b), __NV_E4M3);
+                        const __half2 m0a = __hmul2(*reinterpret_cast<const __half2*>(&h0a), s0g);
+                        const __half2 m0b = __hmul2(*reinterpret_cast<const __half2*>(&h0b), s0g);
+                        const __half2 m1a = __hmul2(*reinterpret_cast<const __half2*>(&h1a), s1g);
+                        const __half2 m1b = __hmul2(*reinterpret_cast<const __half2*>(&h1b), s1g);
+                        const unsigned b00 = *reinterpret_cast<const unsigned*>(&m0a);
+                        const unsigned b01 = *reinterpret_cast<const unsigned*>(&m0b);
+                        const unsigned b10 = *reinterpret_cast<const unsigned*>(&m1a);
+                        const unsigned b11 = *reinterpret_cast<const unsigned*>(&m1b);
+#pragma unroll
+                        for (int qt = 0; qt < QTilesPerWarp; ++qt) {
+                            mma_f16(dot0[qt][0], dot0[qt][1], dot0[qt][2], dot0[qt][3],
+                                    a_q[qt][ks][0], a_q[qt][ks][1], a_q[qt][ks][2], a_q[qt][ks][3],
+                                    b00, b01);
+                            mma_f16(dot1[qt][0], dot1[qt][1], dot1[qt][2], dot1[qt][3],
+                                    a_q[qt][ks][0], a_q[qt][ks][1], a_q[qt][ks][2], a_q[qt][ks][3],
+                                    b10, b11);
+                        }
                     }
                 }
             }
@@ -1017,14 +1247,14 @@ __global__ void __launch_bounds__(ScoreWarps * kWarp)
             for (int qt = 0; qt < QTilesPerWarp; ++qt) {
                 const float q0d = q_down0[qt];
                 const float q1d = q_down1[qt];
-                float s0_a = fmaxf(dot0[qt][0] * (q0d * kdn0_ev), 0.0F);
-                float s0_b = fmaxf(dot0[qt][1] * (q0d * kdn0_od), 0.0F);
-                float s0_c = fmaxf(dot0[qt][2] * (q1d * kdn0_ev), 0.0F);
-                float s0_d = fmaxf(dot0[qt][3] * (q1d * kdn0_od), 0.0F);
-                float s1_a = fmaxf(dot1[qt][0] * (q0d * kdn1_ev), 0.0F);
-                float s1_b = fmaxf(dot1[qt][1] * (q0d * kdn1_od), 0.0F);
-                float s1_c = fmaxf(dot1[qt][2] * (q1d * kdn1_ev), 0.0F);
-                float s1_d = fmaxf(dot1[qt][3] * (q1d * kdn1_od), 0.0F);
+                float s0_a = fmaxf(UseFp8Mma ? dot0[qt][0] * q0d : dot0[qt][0] * (q0d * kdn0_ev), 0.0F);
+                float s0_b = fmaxf(UseFp8Mma ? dot0[qt][1] * q0d : dot0[qt][1] * (q0d * kdn0_od), 0.0F);
+                float s0_c = fmaxf(UseFp8Mma ? dot0[qt][2] * q1d : dot0[qt][2] * (q1d * kdn0_ev), 0.0F);
+                float s0_d = fmaxf(UseFp8Mma ? dot0[qt][3] * q1d : dot0[qt][3] * (q1d * kdn0_od), 0.0F);
+                float s1_a = fmaxf(UseFp8Mma ? dot1[qt][0] * q0d : dot1[qt][0] * (q0d * kdn1_ev), 0.0F);
+                float s1_b = fmaxf(UseFp8Mma ? dot1[qt][1] * q0d : dot1[qt][1] * (q0d * kdn1_od), 0.0F);
+                float s1_c = fmaxf(UseFp8Mma ? dot1[qt][2] * q1d : dot1[qt][2] * (q1d * kdn1_ev), 0.0F);
+                float s1_d = fmaxf(UseFp8Mma ? dot1[qt][3] * q1d : dot1[qt][3] * (q1d * kdn1_od), 0.0F);
 
                 reduce_heads(s0_a); reduce_heads(s0_b); reduce_heads(s0_c); reduce_heads(s0_d);
                 reduce_heads(s1_a); reduce_heads(s1_b); reduce_heads(s1_c); reduce_heads(s1_d);
@@ -1406,6 +1636,46 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("qsa_indexer: ") + message); }
 }
 
+bool qsa_fp8_mma_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* raw = std::getenv("LUMENFOLD_QSA_FP8_MMA");
+        return raw != nullptr && *raw != '\0' && std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+template <int Heads, int ScoreWarps, int ScorePages, int QTilesPerWarp, bool FilterMode>
+void launch_qsa_score(const dim3& grid, cudaStream_t stream, bool fp8_mma,
+                      const __nv_bfloat16* q, const std::int32_t* positions,
+                      const std::int32_t* table_rows, std::int32_t columns_per_row,
+                      std::int32_t row_offset, int first_seq, int seq_stride_groups,
+                      const std::int32_t* block_tables, std::int32_t table_stride,
+                      const std::uint8_t* plane, int row_count, int budget_blocks, int span,
+                      float* scores, int score_stride, int block_begin, int block_end,
+                      const std::uint32_t* tile_tau = nullptr,
+                      const std::int32_t* tile_tau_max_id = nullptr,
+                      std::uint32_t* cand_keys = nullptr, std::int32_t* cand_ids = nullptr,
+                      std::int32_t* cand_counts = nullptr, std::int32_t cand_cap = 0,
+                      std::int32_t* overflow_tile_rows = nullptr,
+                      std::int32_t* any_overflow = nullptr) {
+    constexpr int kThreadsScore = ScoreWarps * kWarp;
+    if (fp8_mma) {
+        qsa_score_kernel<Heads, ScoreWarps, ScorePages, QTilesPerWarp, FilterMode, true>
+            <<<grid, kThreadsScore, 0, stream>>>(
+                q, positions, table_rows, columns_per_row, row_offset, first_seq,
+                seq_stride_groups, block_tables, table_stride, plane, row_count, budget_blocks,
+                span, scores, score_stride, block_begin, block_end, tile_tau, tile_tau_max_id,
+                cand_keys, cand_ids, cand_counts, cand_cap, overflow_tile_rows, any_overflow);
+    } else {
+        qsa_score_kernel<Heads, ScoreWarps, ScorePages, QTilesPerWarp, FilterMode, false>
+            <<<grid, kThreadsScore, 0, stream>>>(
+                q, positions, table_rows, columns_per_row, row_offset, first_seq,
+                seq_stride_groups, block_tables, table_stride, plane, row_count, budget_blocks,
+                span, scores, score_stride, block_begin, block_end, tile_tau, tile_tau_max_id,
+                cand_keys, cand_ids, cand_counts, cand_cap, overflow_tile_rows, any_overflow);
+    }
+}
+
 void select_compact_impl(const Tensor& q, const Tensor& positions, const Tensor& table_rows,
                          std::int32_t columns_per_row, const QsaIndexerGeometry& geometry,
                          PagedKVBatchLayerView cache, std::int32_t keys, WorkspaceArena& workspace,
@@ -1515,18 +1785,19 @@ void select_compact_impl(const Tensor& q, const Tensor& positions, const Tensor&
                                    : (last_seq - first_seq + 1);
         const int score_step = wide_score ? 128 : (fine_small ? 32 : 64);
 
+        const bool fp8_mma = qsa_fp8_mma_enabled();
         const auto launch_score_base = [&](const dim3& grid, int span, float* dst_scores,
                                            int score_stride, int chunk_begin, int chunk_end,
                                            const std::int32_t* ov_rows,
                                            const std::int32_t* ov_any) {
             if constexpr (kHeads == 4) {
                 if (mega_score) {
-                    qsa_score_kernel<kHeads, 8, 4, 1, false><<<grid, 256, 0, stream>>>(
-                        q_rows, row_positions, table_rows_ptr, columns_per_row, first, first_seq,
-                        seq_stride_groups, tables, table_stride, plane, count, plan.budget, span,
-                        dst_scores, score_stride, chunk_begin, chunk_end, nullptr, nullptr, nullptr,
-                        nullptr, nullptr, 0, const_cast<std::int32_t*>(ov_rows),
-                        const_cast<std::int32_t*>(ov_any));
+                    launch_qsa_score<kHeads, 8, 4, 1, false>(
+                        grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr,
+                        columns_per_row, first, first_seq, seq_stride_groups, tables, table_stride,
+                        plane, count, plan.budget, span, dst_scores, score_stride, chunk_begin,
+                        chunk_end, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                        const_cast<std::int32_t*>(ov_rows), const_cast<std::int32_t*>(ov_any));
                     return;
                 }
             }
@@ -1561,25 +1832,25 @@ void select_compact_impl(const Tensor& q, const Tensor& positions, const Tensor&
                 return;
             }
             if (wide_score) {
-                qsa_score_kernel<kHeads, 8, 8, 1, false><<<grid, 256, 0, stream>>>(
-                    q_rows, row_positions, table_rows_ptr, columns_per_row, first, first_seq,
-                    seq_stride_groups, tables, table_stride, plane, count, plan.budget, span,
-                    dst_scores, score_stride, chunk_begin, chunk_end, nullptr, nullptr, nullptr,
-                    nullptr, nullptr, 0, const_cast<std::int32_t*>(ov_rows),
+                launch_qsa_score<kHeads, 8, 8, 1, false>(
+                    grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr, columns_per_row,
+                    first, first_seq, seq_stride_groups, tables, table_stride, plane, count,
+                    plan.budget, span, dst_scores, score_stride, chunk_begin, chunk_end, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, 0, const_cast<std::int32_t*>(ov_rows),
                     const_cast<std::int32_t*>(ov_any));
             } else if (fine_small) {
-                qsa_score_kernel<kHeads, 4, 2, 1, false><<<grid, 128, 0, stream>>>(
-                    q_rows, row_positions, table_rows_ptr, columns_per_row, first, first_seq,
-                    seq_stride_groups, tables, table_stride, plane, count, plan.budget, span,
-                    dst_scores, score_stride, chunk_begin, chunk_end, nullptr, nullptr, nullptr,
-                    nullptr, nullptr, 0, const_cast<std::int32_t*>(ov_rows),
+                launch_qsa_score<kHeads, 4, 2, 1, false>(
+                    grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr, columns_per_row,
+                    first, first_seq, seq_stride_groups, tables, table_stride, plane, count,
+                    plan.budget, span, dst_scores, score_stride, chunk_begin, chunk_end, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, 0, const_cast<std::int32_t*>(ov_rows),
                     const_cast<std::int32_t*>(ov_any));
             } else {
-                qsa_score_kernel<kHeads, 4, 4, 1, false><<<grid, 128, 0, stream>>>(
-                    q_rows, row_positions, table_rows_ptr, columns_per_row, first, first_seq,
-                    seq_stride_groups, tables, table_stride, plane, count, plan.budget, span,
-                    dst_scores, score_stride, chunk_begin, chunk_end, nullptr, nullptr, nullptr,
-                    nullptr, nullptr, 0, const_cast<std::int32_t*>(ov_rows),
+                launch_qsa_score<kHeads, 4, 4, 1, false>(
+                    grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr, columns_per_row,
+                    first, first_seq, seq_stride_groups, tables, table_stride, plane, count,
+                    plan.budget, span, dst_scores, score_stride, chunk_begin, chunk_end, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, 0, const_cast<std::int32_t*>(ov_rows),
                     const_cast<std::int32_t*>(ov_any));
             }
         };
@@ -1650,26 +1921,27 @@ void select_compact_impl(const Tensor& q, const Tensor& positions, const Tensor&
                 const dim3 f_grid((mid_len + f_span - 1) / f_span, y_groups);
                 if constexpr (kHeads == 4) {
                     if (mega_score) {
-                        qsa_score_kernel<kHeads, 8, 4, 1, true><<<f_grid, 256, 0, stream>>>(
-                            q_rows, row_positions, table_rows_ptr, columns_per_row, first,
-                            first_seq, seq_stride_groups, tables, table_stride, plane, count,
-                            plan.budget, f_span, nullptr, 0, kSeedFront, seed_back_begin, tau_ptr,
-                            tau_id_ptr, f_keys, f_ids, fcnt_ptr, qsa_detail::kTopkCandCap, ov_ptr,
-                            any_ptr);
+                        launch_qsa_score<kHeads, 8, 4, 1, true>(
+                            f_grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr,
+                            columns_per_row, first, first_seq, seq_stride_groups, tables,
+                            table_stride, plane, count, plan.budget, f_span, nullptr, 0,
+                            kSeedFront, seed_back_begin, tau_ptr, tau_id_ptr, f_keys, f_ids,
+                            fcnt_ptr, qsa_detail::kTopkCandCap, ov_ptr, any_ptr);
                     } else {
-                        qsa_score_kernel<kHeads, 8, 8, 1, true><<<f_grid, 256, 0, stream>>>(
-                            q_rows, row_positions, table_rows_ptr, columns_per_row, first,
-                            first_seq, seq_stride_groups, tables, table_stride, plane, count,
-                            plan.budget, f_span, nullptr, 0, kSeedFront, seed_back_begin, tau_ptr,
-                            tau_id_ptr, f_keys, f_ids, fcnt_ptr, qsa_detail::kTopkCandCap, ov_ptr,
-                            any_ptr);
+                        launch_qsa_score<kHeads, 8, 8, 1, true>(
+                            f_grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr,
+                            columns_per_row, first, first_seq, seq_stride_groups, tables,
+                            table_stride, plane, count, plan.budget, f_span, nullptr, 0,
+                            kSeedFront, seed_back_begin, tau_ptr, tau_id_ptr, f_keys, f_ids,
+                            fcnt_ptr, qsa_detail::kTopkCandCap, ov_ptr, any_ptr);
                     }
                 } else {
-                    qsa_score_kernel<kHeads, 8, 8, 1, true><<<f_grid, 256, 0, stream>>>(
-                        q_rows, row_positions, table_rows_ptr, columns_per_row, first, first_seq,
-                        seq_stride_groups, tables, table_stride, plane, count, plan.budget, f_span,
-                        nullptr, 0, kSeedFront, seed_back_begin, tau_ptr, tau_id_ptr, f_keys, f_ids,
-                        fcnt_ptr, qsa_detail::kTopkCandCap, ov_ptr, any_ptr);
+                    launch_qsa_score<kHeads, 8, 8, 1, true>(
+                        f_grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr,
+                        columns_per_row, first, first_seq, seq_stride_groups, tables,
+                        table_stride, plane, count, plan.budget, f_span, nullptr, 0, kSeedFront,
+                        seed_back_begin, tau_ptr, tau_id_ptr, f_keys, f_ids, fcnt_ptr,
+                        qsa_detail::kTopkCandCap, ov_ptr, any_ptr);
                 }
             }
 
@@ -2025,14 +2297,58 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
         geometry.rotary_dim, geometry.rope_theta, geometry.rms_eps, geometry.mrope_height,
         geometry.mrope_width, geometry.yarn != nullptr ? *geometry.yarn : RopeYarn{},
         geometry.yarn != nullptr);
-    qsa_append_tail_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(keys.data),
-        static_cast<const std::int32_t*>(positions.data),
-        static_cast<const std::int32_t*>(table_rows.data), columns_per_row, valid_ptr,
-        static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-        static_cast<std::uint8_t*>(cache.indexer_pages.data), tail_ptr, tail_stride,
-        tail_slot_stride, tokens,
-        static_cast<const std::int32_t*>(rope.data), rope_axis_stride, rope.ne[1]);
+}
+
+void qsa_query_norm_rope(const Tensor& queries, const Tensor& query_norm,
+                         const Tensor& rope_positions, const QsaIndexerGeometry& geometry,
+                         Tensor& out, cudaStream_t stream) {
+    require(geometry.head_dim == kHeadDim && (geometry.heads == 4 || geometry.heads == 8),
+            "qsa_query_norm_rope: unregistered indexer geometry");
+    require(geometry.rotary_dim > 0 && geometry.rotary_dim <= kHeadDim &&
+                (geometry.rotary_dim & 1) == 0 && geometry.rms_eps > 0.0F,
+            "qsa_query_norm_rope: invalid rotary_dim or rms_eps");
+    require(queries.dtype == DType::BF16 && query_norm.dtype == DType::BF16 &&
+                out.dtype == DType::BF16,
+            "qsa_query_norm_rope: queries/norm/out must be BF16");
+    const std::int32_t tokens = queries.ne[2];
+    require(queries.ne[0] == kHeadDim && queries.ne[1] == geometry.heads && queries.ne[3] == 1 &&
+                out.ne[0] == kHeadDim && out.ne[1] == geometry.heads && out.ne[2] == tokens &&
+                out.ne[3] == 1 && queries.is_contiguous() && out.is_contiguous(),
+            "qsa_query_norm_rope: queries and out must be contiguous [head_dim, heads, tokens]");
+    require(query_norm.ne[0] == kHeadDim && query_norm.ne[1] == 1 && query_norm.ne[2] == 1 &&
+                query_norm.ne[3] == 1 && query_norm.is_contiguous(),
+            "qsa_query_norm_rope: query_norm must be contiguous [head_dim]");
+    require(rope_positions.dtype == DType::I32 && rope_positions.ne[0] == tokens &&
+                (rope_positions.ne[1] == 1 || rope_positions.ne[1] == 3) &&
+                rope_positions.ne[2] == 1 && rope_positions.ne[3] == 1 &&
+                rope_positions.nb[0] == sizeof(std::int32_t),
+            "qsa_query_norm_rope: positions must be I32 [T] or [T,3]");
+    if (tokens == 0) { return; }
+    require(queries.data != nullptr && query_norm.data != nullptr && out.data != nullptr &&
+                rope_positions.data != nullptr,
+            "qsa_query_norm_rope: null tensor data");
+    const auto rope_axis_stride =
+        static_cast<std::int64_t>(rope_positions.nb[1] / sizeof(std::int32_t));
+    const auto* yarn = geometry.yarn;
+    const RopeYarn yarn_val = yarn != nullptr ? *yarn : RopeYarn{};
+    if (geometry.heads == 4) {
+        qsa_query_norm_rope_kernel<4><<<static_cast<unsigned>(tokens), 4 * kWarp, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(queries.data),
+            static_cast<const __nv_bfloat16*>(query_norm.data),
+            static_cast<const std::int32_t*>(rope_positions.data), rope_axis_stride,
+            rope_positions.ne[1], geometry.rotary_dim, geometry.rope_theta, geometry.rms_eps,
+            geometry.mrope_height, geometry.mrope_width, yarn_val, yarn != nullptr,
+            static_cast<__nv_bfloat16*>(out.data));
+    } else {
+        qsa_query_norm_rope_kernel<8><<<static_cast<unsigned>(tokens), 8 * kWarp, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(queries.data),
+            static_cast<const __nv_bfloat16*>(query_norm.data),
+            static_cast<const std::int32_t*>(rope_positions.data), rope_axis_stride,
+            rope_positions.ne[1], geometry.rotary_dim, geometry.rope_theta, geometry.rms_eps,
+            geometry.mrope_height, geometry.mrope_width, yarn_val, yarn != nullptr,
+            static_cast<__nv_bfloat16*>(out.data));
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void qsa_indexer_select_compact(const Tensor& q, const Tensor& positions, const Tensor& table_rows,

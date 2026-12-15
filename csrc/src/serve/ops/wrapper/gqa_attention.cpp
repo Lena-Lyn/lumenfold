@@ -1112,7 +1112,34 @@ std::size_t gqa_attention_history_workspace_capacity_bytes(std::int32_t head_dim
 }
 
 
+namespace detail {
+void gqa_nvfp4_compact_small_t_opts(const Tensor& q, const Tensor& positions,
+                                    const Tensor& valid_columns, const Tensor& kv_table_rows,
+                                    float scale, const PagedKVBatchLayerView& cache,
+                                    GqaExecutionEnvelope envelope, const GqaBlockMask& selection,
+                                    WorkspaceArena& workspace, Tensor& out, const Tensor* gate,
+                                    bool q_fwht256, bool* gate_fused, cudaStream_t stream);
+} // namespace detail
+
 namespace {
+
+bool nvfp4_fuse_gate_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_FUSE_GATE");
+        return raw == nullptr || *raw == '\0' || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+void validate_optional_gate(const Tensor* gate, const Tensor& out, const char* op) {
+    if (gate == nullptr) { return; }
+    if (gate->dtype != DType::BF16 || !gate->is_contiguous() || gate->data == nullptr ||
+        gate->ne[0] != out.ne[0] || gate->ne[1] != out.ne[1] || gate->ne[2] != out.ne[2] ||
+        gate->ne[3] != out.ne[3]) {
+        throw std::invalid_argument(std::string(op) +
+                                    ": gate must be contiguous BF16 matching out shape");
+    }
+}
 
 // Every registered decode geometry up to head dim 256 dequantizes NVFP4 on the tuned split-KV
 // SmallT schedule; prompt widths, image blocks, and other shapes run through gqa_nvfp4_attend.
@@ -1136,13 +1163,16 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                    const Tensor& valid_columns, const Tensor& kv_table_rows, float scale,
                    PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                   GqaBlockMask selection, GqaRoundMetadata* round) {
+                   GqaBlockMask selection, GqaRoundMetadata* round, const Tensor* gate,
+                   bool* gate_fused, bool q_fwht256) {
     constexpr const char* op = "gqa_attention";
+    if (gate_fused != nullptr) { *gate_fused = false; }
     if (selection.image_begin < 0 || selection.image_end < selection.image_begin ||
         static_cast<std::uint32_t>(selection.image_end) > envelope.max_visible_keys ||
         (selection.image_end && q.ne[3] != 1)) { throw std::invalid_argument("invalid image attention block"); }
     validate_batched_attention_tensors(q, positions, valid_columns, kv_table_rows, out, cache,
                                        envelope, scale, op);
+    validate_optional_gate(gate, out, op);
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
         throw std::invalid_argument("gqa_attention: k/v must be BF16");
     }
@@ -1158,10 +1188,17 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
     if (cache.dtype == DType::NVFP4) {
         detail::gqa_nvfp4_append(k, v, positions, valid_columns, kv_table_rows, cache, stream);
         if (detail::gqa_nvfp4_compact_small_t_supported(head_dim, q.ne[1], kv_heads, width,
-                                                        selection)) {
-            detail::gqa_nvfp4_compact_small_t(q, positions, valid_columns, kv_table_rows, scale,
-                                              cache, envelope, selection, workspace, out, stream);
+                                                        selection) &&
+            (!q_fwht256 || (width == 1 && head_dim == 256))) {
+            detail::gqa_nvfp4_compact_small_t_opts(
+                q, positions, valid_columns, kv_table_rows, scale, cache, envelope, selection,
+                workspace, out, nvfp4_fuse_gate_enabled() ? gate : nullptr, q_fwht256, gate_fused,
+                stream);
             return;
+        }
+        if (q_fwht256) {
+            throw std::invalid_argument(
+                "gqa_attention: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
         }
         if (!nvfp4_tuned_small_t(head_dim, q.ne[1], kv_heads, width, batch, envelope, selection)) {
             detail::gqa_nvfp4_attend(q, positions, valid_columns, kv_table_rows, scale, cache,
@@ -1186,6 +1223,10 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
         return;
     }
 
+    if (q_fwht256) {
+        throw std::invalid_argument(
+            "gqa_attention: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
+    }
     if (fa3_takes_rows(head_dim, q.ne[1], kv_heads, cache.dtype, width, batch, selection)) {
         detail::gqa_generic_kv_append_launch(k, v, positions, valid_columns, kv_table_rows, cache,
                                              stream);
@@ -1303,22 +1344,32 @@ void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor& valid_columns,
                           const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
                           GqaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
-                          cudaStream_t stream, GqaBlockMask selection, GqaRoundMetadata* round) {
+                          cudaStream_t stream, GqaBlockMask selection, GqaRoundMetadata* round,
+                          const Tensor* gate, bool* gate_fused, bool q_fwht256) {
     constexpr const char* op = "gqa_attention_cached";
+    if (gate_fused != nullptr) { *gate_fused = false; }
     if (selection.image_begin < 0 || selection.image_end < selection.image_begin ||
         static_cast<std::uint32_t>(selection.image_end) > envelope.max_visible_keys ||
         (selection.image_end && q.ne[3] != 1)) { throw std::invalid_argument("invalid image attention block"); }
     validate_batched_attention_tensors(q, positions, valid_columns, kv_table_rows, out, cache,
                                        envelope, scale, op);
+    validate_optional_gate(gate, out, op);
     const std::int32_t width = q.ne[2];
     const std::int32_t batch = q.ne[3];
     require_registered_shape(q.ne[0], q.ne[1], cache.num_kv_heads, op);
     if (cache.dtype == DType::NVFP4) {
         if (detail::gqa_nvfp4_compact_small_t_supported(q.ne[0], q.ne[1], cache.num_kv_heads, width,
-                                                        selection)) {
-            detail::gqa_nvfp4_compact_small_t(q, positions, valid_columns, kv_table_rows, scale,
-                                              cache, envelope, selection, workspace, out, stream);
+                                                        selection) &&
+            (!q_fwht256 || (width == 1 && q.ne[0] == 256))) {
+            detail::gqa_nvfp4_compact_small_t_opts(
+                q, positions, valid_columns, kv_table_rows, scale, cache, envelope, selection,
+                workspace, out, nvfp4_fuse_gate_enabled() ? gate : nullptr, q_fwht256, gate_fused,
+                stream);
             return;
+        }
+        if (q_fwht256) {
+            throw std::invalid_argument(
+                "gqa_attention_cached: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
         }
         if (!nvfp4_tuned_small_t(q.ne[0], q.ne[1], cache.num_kv_heads, width, batch, envelope,
                                  selection)) {
@@ -1344,6 +1395,10 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
         return;
     }
 
+    if (q_fwht256) {
+        throw std::invalid_argument(
+            "gqa_attention_cached: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
+    }
     if (fa3_takes_rows(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype, width, batch, selection)) {
         launch_fa3_rows(q, positions, valid_columns, kv_table_rows, scale, envelope, cache,
                         workspace, out, stream, round);
@@ -1408,12 +1463,15 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
 void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
                           const PagedKVLayerView& cache, GqaExecutionEnvelope envelope,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                          GqaBlockMask selection) {
+                          GqaBlockMask selection, const Tensor* gate, bool* gate_fused,
+                          bool q_fwht256) {
     constexpr const char* op = "gqa_attention_cached";
+    if (gate_fused != nullptr) { *gate_fused = false; }
     if (selection.image_begin < 0 || selection.image_end < selection.image_begin ||
         static_cast<std::uint32_t>(selection.image_end) > envelope.max_visible_keys ||
         (selection.image_end && q.ne[3] != 1)) { throw std::invalid_argument("invalid image attention block"); }
     validate_attention_tensors(q, positions, out, cache, envelope, scale, op);
+    validate_optional_gate(gate, out, op);
     const PagedKVBatchLayerView batch_cache{
         .k_pages = cache.k_pages, .v_pages = cache.v_pages,
         .k_scale_pages = cache.k_scale_pages, .v_scale_pages = cache.v_scale_pages,
@@ -1424,10 +1482,16 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
     };
     if (cache.dtype == DType::NVFP4) {
         if (detail::gqa_nvfp4_compact_small_t_supported(q.ne[0], q.ne[1], cache.num_kv_heads,
-                                                        q.ne[2], selection)) {
-            detail::gqa_nvfp4_compact_small_t(q, positions, Tensor{}, Tensor{}, scale, batch_cache,
-                                              envelope, selection, workspace, out, stream);
+                                                        q.ne[2], selection) &&
+            (!q_fwht256 || (q.ne[2] == 1 && q.ne[0] == 256))) {
+            detail::gqa_nvfp4_compact_small_t_opts(
+                q, positions, Tensor{}, Tensor{}, scale, batch_cache, envelope, selection, workspace,
+                out, nvfp4_fuse_gate_enabled() ? gate : nullptr, q_fwht256, gate_fused, stream);
             return;
+        }
+        if (q_fwht256) {
+            throw std::invalid_argument(
+                "gqa_attention_cached: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
         }
         if (!nvfp4_tuned_small_t(q.ne[0], q.ne[1], cache.num_kv_heads, q.ne[2], 1, envelope,
                                  selection)) {
@@ -1452,6 +1516,10 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
         return;
     }
 
+    if (q_fwht256) {
+        throw std::invalid_argument(
+            "gqa_attention_cached: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
+    }
     if (fa3_takes_rows(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype, q.ne[2], 1, selection)) {
         launch_fa3_rows(q, positions, Tensor{}, Tensor{}, scale, envelope, batch_cache, workspace,
                         out, stream);

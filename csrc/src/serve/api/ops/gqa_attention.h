@@ -197,7 +197,9 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                    const Tensor& valid_columns, const Tensor& kv_table_rows, float scale,
                    PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                   GqaBlockMask selection = {}, GqaRoundMetadata* round = nullptr);
+                   GqaBlockMask selection = {}, GqaRoundMetadata* round = nullptr,
+                   const Tensor* gate = nullptr, bool* gate_fused = nullptr,
+                   bool q_fwht256 = false);
 
 /**
  * A2: perform only the cache-write part of A1. k/v are contiguous BF16 `[256,4|2,T]`, positions is
@@ -216,7 +218,8 @@ void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
                           const PagedKVLayerView& cache, GqaExecutionEnvelope envelope,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                          GqaBlockMask selection = {});
+                          GqaBlockMask selection = {}, const Tensor* gate = nullptr,
+                          bool* gate_fused = nullptr, bool q_fwht256 = false);
 
 /**
  * A3 across a batch of sequences: A1's shapes and execution envelope, over a cache this call
@@ -231,7 +234,8 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
                           const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
                           GqaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
                           cudaStream_t stream, GqaBlockMask selection = {},
-                          GqaRoundMetadata* round = nullptr);
+                          GqaRoundMetadata* round = nullptr, const Tensor* gate = nullptr,
+                          bool* gate_fused = nullptr, bool q_fwht256 = false);
 
 /// One sequence's part of gqa_attention_packed_prompts: its query columns
 /// [column, column + width) of q, k, v, positions and out, the block-table row its cache is

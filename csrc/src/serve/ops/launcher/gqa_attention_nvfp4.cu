@@ -19,8 +19,11 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace sinfer::ops::detail {
@@ -64,6 +67,7 @@ struct Nvfp4AttendArgs {
     int sliding_window;
     int sparse_shift;
     float scale;
+    GqaExecutionEnvelope envelope;
     GqaBlockMask selection;
 };
 
@@ -1150,6 +1154,26 @@ bool try_dispatch_nvfp4_compact_prefill_warp(const Nvfp4AttendArgs& args, cudaSt
     return true;
 }
 
+std::uint32_t nvfp4_warp_prefill_max_keys() {
+    static const std::uint32_t limit = []() -> std::uint32_t {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_WARP_MAX_KEYS");
+        if (raw == nullptr || *raw == '\0') { return 32768U; }
+        char* end        = nullptr;
+        const long value = std::strtol(raw, &end, 10);
+        if (end == raw || *end != '\0' || value < 0) { return 32768U; }
+        return static_cast<std::uint32_t>(value);
+    }();
+    return limit;
+}
+
+bool nvfp4_union8_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_UNION8");
+        return raw != nullptr && *raw != '\0' && std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
 template <int HeadDim>
 bool try_dispatch_nvfp4_compact_prefill(const Nvfp4AttendArgs& args, cudaStream_t stream) {
     if (!args.selection.uses_compact_ids() || args.selection.image_end != 0 ||
@@ -1157,44 +1181,64 @@ bool try_dispatch_nvfp4_compact_prefill(const Nvfp4AttendArgs& args, cudaStream_
         (args.q_heads % args.kv_heads) != 0) {
         return false;
     }
-    const int group = args.q_heads / args.kv_heads;
-    if (group <= 16 &&
+    const int group                   = args.q_heads / args.kv_heads;
+    const std::uint32_t warp_max_keys = nvfp4_warp_prefill_max_keys();
+    const bool allow_warp =
+        args.width < 4 || args.envelope.max_visible_keys <= warp_max_keys;
+    if (allow_warp && group <= 16 &&
         try_dispatch_nvfp4_compact_prefill_warp<HeadDim>(args, stream)) {
         return true;
     }
+    const bool allow_union8 = nvfp4_union8_enabled();
     if (group == 12) {
         constexpr int kSmemWide =
             nvfp4_compact_prefill_smem_bytes<HeadDim, 12, 8, kNvfp4CompactPrefillUnion8>();
-        if (args.width >= 680 && current_device_max_optin_smem() >= kSmemWide) {
+        constexpr int kSmemNarrow =
+            nvfp4_compact_prefill_smem_bytes<HeadDim, 12, 4, kNvfp4CompactPrefillUnion4>();
+        if (allow_union8 && args.width >= 680 && current_device_max_optin_smem() >= kSmemWide) {
             launch_compact_prefill_dim<HeadDim, 12, 8, kNvfp4CompactPrefillUnion8>(args, stream);
             return true;
         }
-        launch_compact_prefill_dim<HeadDim, 12, 4, kNvfp4CompactPrefillUnion4>(args, stream);
-        return true;
+        if (current_device_max_optin_smem() >= kSmemNarrow) {
+            launch_compact_prefill_dim<HeadDim, 12, 4, kNvfp4CompactPrefillUnion4>(args, stream);
+            return true;
+        }
     }
     if ((group % 8) == 0) {
         constexpr int kSmemWide8 =
             nvfp4_compact_prefill_smem_bytes<HeadDim, 8, 8, kNvfp4CompactPrefillUnion8>();
-        if (args.width >= 680 && current_device_max_optin_smem() >= kSmemWide8) {
+        constexpr int kSmemNarrow8 =
+            nvfp4_compact_prefill_smem_bytes<HeadDim, 8, 4, kNvfp4CompactPrefillUnion4>();
+        if (allow_union8 && args.width >= 680 && current_device_max_optin_smem() >= kSmemWide8) {
             launch_compact_prefill_dim<HeadDim, 8, 8, kNvfp4CompactPrefillUnion8>(args, stream);
             return true;
         }
-        launch_compact_prefill_dim<HeadDim, 8, 4, kNvfp4CompactPrefillUnion4>(args, stream);
-        return true;
+        if (current_device_max_optin_smem() >= kSmemNarrow8) {
+            launch_compact_prefill_dim<HeadDim, 8, 4, kNvfp4CompactPrefillUnion4>(args, stream);
+            return true;
+        }
     }
     if ((group % 4) == 0) {
         constexpr int kSmemWide4 =
             nvfp4_compact_prefill_smem_bytes<HeadDim, 4, 8, kNvfp4CompactPrefillUnion8>();
-        if (current_device_max_optin_smem() >= kSmemWide4) {
+        constexpr int kSmemNarrow4 =
+            nvfp4_compact_prefill_smem_bytes<HeadDim, 4, 4, kNvfp4CompactPrefillUnion4>();
+        if (allow_union8 && current_device_max_optin_smem() >= kSmemWide4) {
             launch_compact_prefill_dim<HeadDim, 4, 8, kNvfp4CompactPrefillUnion8>(args, stream);
-        } else {
-            launch_compact_prefill_dim<HeadDim, 4, 4, kNvfp4CompactPrefillUnion4>(args, stream);
+            return true;
         }
-        return true;
+        if (current_device_max_optin_smem() >= kSmemNarrow4) {
+            launch_compact_prefill_dim<HeadDim, 4, 4, kNvfp4CompactPrefillUnion4>(args, stream);
+            return true;
+        }
     }
     if ((group % 2) == 0) {
-        launch_compact_prefill_dim<HeadDim, 2, 8, kNvfp4CompactPrefillUnion8>(args, stream);
-        return true;
+        constexpr int kSmemWide2 =
+            nvfp4_compact_prefill_smem_bytes<HeadDim, 2, 8, kNvfp4CompactPrefillUnion8>();
+        if (current_device_max_optin_smem() >= kSmemWide2) {
+            launch_compact_prefill_dim<HeadDim, 2, 8, kNvfp4CompactPrefillUnion8>(args, stream);
+            return true;
+        }
     }
     if (group <= 16 && try_dispatch_nvfp4_compact_prefill_warp<HeadDim>(args, stream)) {
         return true;
@@ -1267,11 +1311,12 @@ std::size_t gqa_nvfp4_compact_small_t_workspace_bytes(
     return peak;
 }
 
-void gqa_nvfp4_compact_small_t(const Tensor& q, const Tensor& positions,
-                               const Tensor& valid_columns, const Tensor& kv_table_rows,
-                               float scale, const PagedKVBatchLayerView& cache,
-                               GqaExecutionEnvelope envelope, const GqaBlockMask& selection,
-                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+void gqa_nvfp4_compact_small_t_opts(const Tensor& q, const Tensor& positions,
+                                    const Tensor& valid_columns, const Tensor& kv_table_rows,
+                                    float scale, const PagedKVBatchLayerView& cache,
+                                    GqaExecutionEnvelope envelope, const GqaBlockMask& selection,
+                                    WorkspaceArena& workspace, Tensor& out, const Tensor* gate,
+                                    bool q_fwht256, bool* gate_fused, cudaStream_t stream) {
     require_nvfp4_cache(cache, cache.num_kv_heads);
     const int head_dim = cache.head_dim;
     const int q_heads  = static_cast<int>(q.ne[1]);
@@ -1281,6 +1326,10 @@ void gqa_nvfp4_compact_small_t(const Tensor& q, const Tensor& positions,
     const int group    = q_heads / kv_heads;
     if (!gqa_nvfp4_compact_small_t_supported(head_dim, q_heads, kv_heads, width, selection)) {
         throw std::invalid_argument("gqa_nvfp4_compact_small_t: unsupported compact shape");
+    }
+    if (q_fwht256 && (width != 1 || head_dim != 256)) {
+        throw std::invalid_argument(
+            "gqa_nvfp4_compact_small_t: pre-rotated q_fwht256 requires width == 1 and head_dim == 256");
     }
 
     const int splits = compact_small_t_splits(kv_heads, width, batch, group, envelope);
@@ -1304,18 +1353,41 @@ void gqa_nvfp4_compact_small_t(const Tensor& q, const Tensor& positions,
     auto* m_ptr                = static_cast<float*>(partial_m.data);
     auto* l_ptr                = static_cast<float*>(partial_l.data);
     auto* out_ptr              = static_cast<__nv_bfloat16*>(out.data);
+    const auto* gate_ptr =
+        gate != nullptr ? static_cast<const __nv_bfloat16*>(gate->data) : nullptr;
+    if (gate_fused != nullptr) { *gate_fused = (gate_ptr != nullptr); }
 
     const auto launch_for_dim = [&]<int Dim>() {
         if (width == 1) {
             const int smem_w1 = nvfp4_compact_w1_smem_bytes<Dim>(group);
             const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(splits),
                             static_cast<unsigned>(batch));
-            nvfp4_compact_decode_w1_kernel<Dim><<<grid, 256, smem_w1, stream>>>(
-                q_ptr, pos_ptr, valid_ptr, trows_ptr, btable_ptr, table_stride, k_codes_ptr,
-                v_codes_ptr, k_scales_ptr, v_scales_ptr, selection.selected_blocks,
-                selection.selected_counts, selection.selected_stride, q_heads, kv_heads, batch,
-                splits, selection.block, envelope.sliding_window, scale, selection, acc_ptr, m_ptr,
-                l_ptr);
+            if constexpr (Dim == 256) {
+                if (q_fwht256) {
+                    nvfp4_compact_decode_w1_kernel<Dim, true><<<grid, 256, smem_w1, stream>>>(
+                        q_ptr, pos_ptr, valid_ptr, trows_ptr, btable_ptr, table_stride,
+                        k_codes_ptr, v_codes_ptr, k_scales_ptr, v_scales_ptr,
+                        selection.selected_blocks, selection.selected_counts,
+                        selection.selected_stride, q_heads, kv_heads, batch, splits,
+                        selection.block, envelope.sliding_window, scale, selection, acc_ptr,
+                        m_ptr, l_ptr);
+                } else {
+                    nvfp4_compact_decode_w1_kernel<Dim, false><<<grid, 256, smem_w1, stream>>>(
+                        q_ptr, pos_ptr, valid_ptr, trows_ptr, btable_ptr, table_stride,
+                        k_codes_ptr, v_codes_ptr, k_scales_ptr, v_scales_ptr,
+                        selection.selected_blocks, selection.selected_counts,
+                        selection.selected_stride, q_heads, kv_heads, batch, splits,
+                        selection.block, envelope.sliding_window, scale, selection, acc_ptr,
+                        m_ptr, l_ptr);
+                }
+            } else {
+                nvfp4_compact_decode_w1_kernel<Dim, false><<<grid, 256, smem_w1, stream>>>(
+                    q_ptr, pos_ptr, valid_ptr, trows_ptr, btable_ptr, table_stride, k_codes_ptr,
+                    v_codes_ptr, k_scales_ptr, v_scales_ptr, selection.selected_blocks,
+                    selection.selected_counts, selection.selected_stride, q_heads, kv_heads, batch,
+                    splits, selection.block, envelope.sliding_window, scale, selection, acc_ptr,
+                    m_ptr, l_ptr);
+            }
         } else {
             const int union_stride = width * selection.selected_stride;
             Tensor union_blocks    = workspace.alloc(DType::I32, {union_stride, batch});
@@ -1371,7 +1443,7 @@ void gqa_nvfp4_compact_small_t(const Tensor& q, const Tensor& positions,
         const dim3 mgrid(static_cast<unsigned>(q_heads), static_cast<unsigned>(width),
                          static_cast<unsigned>(batch));
         nvfp4_compact_merge_kernel<Dim><<<mgrid, Dim, 0, stream>>>(
-            acc_ptr, m_ptr, l_ptr, valid_ptr, q_heads, width, batch, splits, out_ptr);
+            acc_ptr, m_ptr, l_ptr, valid_ptr, q_heads, width, batch, splits, out_ptr, gate_ptr);
     };
 
     if (head_dim == 256) {
@@ -1382,6 +1454,16 @@ void gqa_nvfp4_compact_small_t(const Tensor& q, const Tensor& positions,
         launch_for_dim.template operator()<64>();
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void gqa_nvfp4_compact_small_t(const Tensor& q, const Tensor& positions,
+                               const Tensor& valid_columns, const Tensor& kv_table_rows,
+                               float scale, const PagedKVBatchLayerView& cache,
+                               GqaExecutionEnvelope envelope, const GqaBlockMask& selection,
+                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+    gqa_nvfp4_compact_small_t_opts(q, positions, valid_columns, kv_table_rows, scale, cache,
+                                   envelope, selection, workspace, out, nullptr, false, nullptr,
+                                   stream);
 }
 
 void gqa_nvfp4_append(const Tensor& k, const Tensor& v, const Tensor& positions,
@@ -1464,6 +1546,7 @@ void gqa_nvfp4_attend(const Tensor& q, const Tensor& positions, const Tensor& va
         .sliding_window = envelope.sliding_window,
         .sparse_shift   = sshift,
         .scale          = scale,
+        .envelope       = envelope,
         .selection      = selection,
     };
 

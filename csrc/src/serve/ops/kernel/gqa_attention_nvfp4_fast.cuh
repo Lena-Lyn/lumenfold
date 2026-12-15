@@ -485,11 +485,10 @@ __device__ __forceinline__ int nvfp4_radix_union_smem(
         for (int base = 0; base < total_items; base += Threads) {
             const int idx         = base + tid;
             const bool valid      = idx < total_items;
-            const unsigned active = __ballot_sync(0xFFFFFFFFU, valid);
             const std::uint32_t d = valid ? ((src[idx] >> shift) & 15U) : 16U;
 #pragma unroll
             for (int b = 0; b < 16; ++b) {
-                const unsigned m = __ballot_sync(active, d == static_cast<std::uint32_t>(b));
+                const unsigned m = __ballot_sync(0xFFFFFFFFU, d == static_cast<std::uint32_t>(b));
                 if (lane == b) { s_warp_hist[warp * 16 + b] += __popc(m); }
             }
         }
@@ -521,13 +520,12 @@ __device__ __forceinline__ int nvfp4_radix_union_smem(
         for (int base = 0; base < total_items; base += Threads) {
             const int idx           = base + tid;
             const bool valid        = idx < total_items;
-            const unsigned active   = __ballot_sync(0xFFFFFFFFU, valid);
             const std::uint32_t val = valid ? src[idx] : 0U;
             const std::uint32_t d   = valid ? ((val >> shift) & 15U) : 16U;
             int out_pos             = -1;
 #pragma unroll
             for (int b = 0; b < 16; ++b) {
-                const unsigned m = __ballot_sync(active, d == static_cast<std::uint32_t>(b));
+                const unsigned m = __ballot_sync(0xFFFFFFFFU, d == static_cast<std::uint32_t>(b));
                 if (d == static_cast<std::uint32_t>(b)) {
                     out_pos = warp_off[b] + __popc(m & low_mask);
                 }
@@ -849,7 +847,7 @@ constexpr int nvfp4_compact_w1_smem_bytes(int group_size) {
            kTileKeys * static_cast<int>(sizeof(std::int64_t)) + 256;
 }
 
-template <int HeadDim>
+template <int HeadDim, bool PreRotatedQ = false>
 __global__ void __launch_bounds__(256)
     nvfp4_compact_decode_w1_kernel(const __nv_bfloat16* __restrict__ q,
                                    const std::int32_t* __restrict__ positions,
@@ -925,7 +923,7 @@ __global__ void __launch_bounds__(256)
         s_alpha[tid] = 1.0f;
     }
     __syncthreads();
-    if constexpr (HeadDim == 256) {
+    if constexpr (HeadDim == 256 && !PreRotatedQ) {
         for (int h = warp; h < G; h += kWarps) {
             float reg[8];
 #pragma unroll
@@ -1468,13 +1466,46 @@ __global__ void __launch_bounds__((Br / 16) * 32)
 // ============================================================================
 // Unified split merge kernel for W=1..16 (nat-log `partial_m` + `partial_l`).
 // ============================================================================
+// All-8-warp 256-point FWHT for merge CTAs (`blockDim.x == 256`).
+// All 8 warps compute their 5 lane-bit stages concurrently with full-warp masks, sync once
+// through `s_row[256]`, then each lane evaluates its target warp's 8-element radix tree with
+// bank-conflict-free loads and zero local indexing.
+// ============================================================================
+__device__ __forceinline__ float fwht256_cta_allwarps(float val, float* s_row, int tid,
+                                                        float scale = kFwht256NormScale) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    s_row[tid]     = sinfer::ops::fwht256_lane_bits(val, lane, scale);
+    __syncthreads();
+
+    const float x0 = s_row[0 * 32 + lane];
+    const float x1 = s_row[1 * 32 + lane];
+    const float x2 = s_row[2 * 32 + lane];
+    const float x3 = s_row[3 * 32 + lane];
+    const float x4 = s_row[4 * 32 + lane];
+    const float x5 = s_row[5 * 32 + lane];
+    const float x6 = s_row[6 * 32 + lane];
+    const float x7 = s_row[7 * 32 + lane];
+    const float s0 = (warp & 1) ? -1.0f : 1.0f;
+    const float s1 = (warp & 2) ? -1.0f : 1.0f;
+    const float s2 = (warp & 4) ? -1.0f : 1.0f;
+    const float a0 = x0 + s0 * x1;
+    const float a1 = x2 + s0 * x3;
+    const float a2 = x4 + s0 * x5;
+    const float a3 = x6 + s0 * x7;
+    const float b0 = a0 + s1 * a1;
+    const float b1 = a2 + s1 * a3;
+    return b0 + s2 * b1;
+}
+
 template <int HeadDim>
 __global__ void __launch_bounds__(HeadDim)
     nvfp4_compact_merge_kernel(const float* __restrict__ partial_acc,
                                const float* __restrict__ partial_m,
                                const float* __restrict__ partial_l,
                                const std::int32_t* __restrict__ valid_columns, int q_heads,
-                               int width, int batch, int splits, __nv_bfloat16* __restrict__ out) {
+                               int width, int batch, int splits, __nv_bfloat16* __restrict__ out,
+                               const __nv_bfloat16* __restrict__ gate = nullptr) {
     const int q_head = static_cast<int>(blockIdx.x);
     const int tok    = static_cast<int>(blockIdx.y);
     const int b      = static_cast<int>(blockIdx.z);
@@ -1554,7 +1585,11 @@ __global__ void __launch_bounds__(HeadDim)
         }
         float out_val = acc * inv_l;
         if constexpr (HeadDim == 256) {
-            out_val = fwht256_cta_row(out_val, s_fwht, d, kFwht256NormScale);
+            out_val = fwht256_cta_allwarps(out_val, s_fwht, d, kFwht256NormScale);
+        }
+        if (gate != nullptr) {
+            const float g = __bfloat162float(__ldg(gate + out_idx));
+            out_val *= 1.0f / (1.0f + expf(-g));
         }
         out[out_idx] = __float2bfloat16(out_val);
         return;
@@ -1580,7 +1615,11 @@ __global__ void __launch_bounds__(HeadDim)
     }
     float out_val = l_sum > 0.0f ? (acc / l_sum) : 0.0f;
     if constexpr (HeadDim == 256) {
-        out_val = fwht256_cta_row(out_val, s_fwht_slow, d, kFwht256NormScale);
+        out_val = fwht256_cta_allwarps(out_val, s_fwht_slow, d, kFwht256NormScale);
+    }
+    if (gate != nullptr) {
+        const float g = __bfloat162float(__ldg(gate + out_idx));
+        out_val *= 1.0f / (1.0f + expf(-g));
     }
     out[out_idx] = __float2bfloat16(out_val);
 }

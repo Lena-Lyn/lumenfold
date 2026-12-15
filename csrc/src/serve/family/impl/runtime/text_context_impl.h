@@ -1363,8 +1363,12 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
 
         Tensor x = work_.alloc(weights_.geometry.residual_dtype(), {cfg_.residual, batch});
         if constexpr (Hooks::prologue) {
-            prologue_ =
-                prologue_staging::decode_columns(work_, ids, linear_state_slots, batch, stream);
+            if (cfg_geometry().ple_ngram > 0) {
+                prologue_ =
+                    prologue_staging::decode_columns(work_, ids, linear_state_slots, batch, stream);
+            } else {
+                prologue_ = {};
+            }
         }
         active_ids_ = ids;
         if (stage_embeds()) { Hooks::embed(weights_, ids, x, work_, stream); } else { stage_import(x, stream); }
@@ -1429,11 +1433,15 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         if constexpr (Hooks::prologue) {
             // A speculative verify gives each lane several consecutive columns, and they are
             // one segment of that lane's history; an ordinary round's columns are one each.
-            prologue_ = width != 1
-                            ? prologue_staging::verify_columns(work_, flat_ids, linear_state_slots,
-                                                               width, batch, stream)
-                            : prologue_staging::decode_columns(work_, flat_ids, linear_state_slots,
-                                                               columns, stream);
+            if (cfg_geometry().ple_ngram > 0) {
+                prologue_ = width != 1
+                                ? prologue_staging::verify_columns(work_, flat_ids, linear_state_slots,
+                                                                   width, batch, stream)
+                                : prologue_staging::decode_columns(work_, flat_ids, linear_state_slots,
+                                                                   columns, stream);
+            } else {
+                prologue_ = {};
+            }
         }
         active_ids_ = flat_ids;
         if (stage_embeds()) { Hooks::embed(weights_, flat_ids, x, work_, stream); } else { stage_import(x, stream); }
@@ -1549,29 +1557,56 @@ Tensor TextContext::contiguous_positions(const Tensor& positions, cudaStream_t s
     return out;
 }
 
-bool TextContext::fused_qk_norm_rope(const Tensor* q_norm, const Tensor* k_norm, int layer,
-                                     const Tensor& q, const Tensor& k, Tensor& qn, Tensor& kn,
-                                     const Tensor& rope_positions, bool owns_kv, cudaStream_t s) {
+template <class V>
+constexpr bool has_custom_attention_gate() noexcept {
+    return requires(const Tensor& g, Tensor& x, cudaStream_t st) {
+        V::apply_attention_gate(g, x, st);
+    };
+}
+
+template <class V>
+constexpr bool has_qsa_indexer_trait() noexcept {
+    return requires { V::has_qsa_indexer; };
+}
+
+template <class V>
+inline bool qsa_projection_valid(const FullLayerW& w) noexcept {
+    if constexpr (has_qsa_indexer_trait<V>()) {
+        const auto& payload =
+            static_cast<const typename V::FullAttentionProjectionWeights&>(*w.projection);
+        return payload.indexer.valid();
+    } else {
+        (void)w;
+        return false;
+    }
+}
+
+template <class Variant>
+inline bool run_fused_qk_norm_rope(const ModelConfig& cfg, const family::TextGeometry& g,
+                                   const Tensor* q_norm, const Tensor* k_norm, int layer,
+                                   const Tensor& q, const Tensor& k, Tensor& qn, Tensor& kn,
+                                   const Tensor& rope_positions, bool owns_kv, bool probes_armed,
+                                   bool q_fwht256, cudaStream_t s) {
     if constexpr (attention_qk_norm<Variant>() && applies_rotary<Variant>()) {
-        if (cfg_.layer_rotary_dim(layer) <= 0 || q_norm == nullptr ||
-            (owns_kv && k_norm == nullptr) || debug_probes_armed()) {
+        if (cfg.layer_rotary_dim(layer) <= 0 || q_norm == nullptr ||
+            (owns_kv && k_norm == nullptr) || probes_armed) {
             return false;
         }
-        const auto& g = weights_.geometry;
         ops::QkNormRope args;
         args.q = &q, args.q_norm = q_norm, args.q_out = &qn;
         if (owns_kv) { args.k = &k, args.k_norm = k_norm, args.k_out = &kn; }
         args.k_heads      = kn.ne[1];
-        args.eps          = cfg_.rms_eps;
+        args.eps          = cfg.rms_eps;
         args.unit_offset  = norm_unit_offset<Variant>();
         args.positions    = &rope_positions;
-        args.rotary_dim   = cfg_.layer_rotary_dim(layer);
-        args.active_pairs = cfg_.layer_rotary_pairs(layer);
+        args.rotary_dim   = cfg.layer_rotary_dim(layer);
+        args.active_pairs = cfg.layer_rotary_pairs(layer);
         args.theta        = layer_rope_theta(layer, g);
+        args.q_fwht256    = q_fwht256;
         // The same choice the separate rope makes below: YaRN's form when the model is served
         // with it, else interleaved MRoPE for [T,3] positions of a model that declares sections.
-        if (cfg_.rope_yarn) {
-            args.yarn = &*cfg_.rope_yarn;
+        if (cfg.rope_yarn) {
+            args.yarn = &*cfg.rope_yarn;
         } else if (rope_positions.ne[1] == 3 && g.mrope_temporal) {
             args.sections = {g.mrope_temporal, g.mrope_height, g.mrope_width};
         }
@@ -1579,6 +1614,14 @@ bool TextContext::fused_qk_norm_rope(const Tensor* q_norm, const Tensor* k_norm,
     } else {
         return false;
     }
+}
+
+bool TextContext::fused_qk_norm_rope(const Tensor* q_norm, const Tensor* k_norm, int layer,
+                                     const Tensor& q, const Tensor& k, Tensor& qn, Tensor& kn,
+                                     const Tensor& rope_positions, bool owns_kv, cudaStream_t s) {
+    return run_fused_qk_norm_rope<Variant>(cfg_, weights_.geometry, q_norm, k_norm, layer, q, k, qn,
+                                           kn, rope_positions, owns_kv, debug_probes_armed(), false,
+                                           s);
 }
 
 inline bool verify_timing_enabled() noexcept {
@@ -1725,8 +1768,44 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
     if (weights_.vision_geometry.gemma_version && rope_for_op.ne[1] == 3) {
         rope_for_op = rope_for_op.slice(1, 0, 1).view({T});
     }
-    const bool fused_norm_rope =
-        fused_qk_norm_rope(w.q_norm, w.k_norm, layer, q, k, qn, kn, rope_for_op, owns_kv, s);
+    const auto kv_view =
+        mtp ? batch_mtp_kv_->batch_layer_view(0) : batch_text_kv_->batch_layer_view(fidx);
+    static const bool q_fwht_hoist_enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_Q_FWHT_HOIST");
+        return raw == nullptr || *raw == '\0' || std::strcmp(raw, "0") != 0;
+    }();
+    bool want_q_fwht256 = false;
+    if constexpr (has_qsa_indexer_trait<Variant>()) {
+        static const bool no_qsa_indexer = std::getenv("LUMENFOLD_NO_QSA_INDEXER") != nullptr;
+        const bool no_image_override =
+            !image_attention_end_ ||
+            !(weights_.vision_geometry.attention_mode == 1 ||
+              (weights_.vision_geometry.attention_mode == 2 &&
+               layer_sliding_window(layer, weights_.geometry) > 0));
+        if (q_fwht_hoist_enabled && !no_qsa_indexer && !mtp && kv_view.dtype == DType::NVFP4 &&
+            layer_head_dim == 256 && active_sequence_batch_ != 0 &&
+            active_sequence_width_ == 1 && !debug_probes_armed() && no_image_override &&
+            kv_view.indexer_pages.data != nullptr && T > 0 && (cfg_.n_q % layer_n_kv) == 0 &&
+            (cfg_.n_q / layer_n_kv) <= 16 && qsa_projection_valid<Variant>(w)) {
+            const ops::QsaIndexerGeometry qsa_g{
+                .head_dim = cfg_geometry().indexer_head_dim,
+                .heads    = cfg_geometry().indexer_heads,
+                .block    = cfg_geometry().indexer_block,
+                .top_k    = cfg_geometry().indexer_top_k,
+            };
+            const bool max_ctx_sparse =
+                batch_text_kv_ == nullptr ||
+                !ops::qsa_selection_is_dense(
+                    static_cast<std::int32_t>(batch_text_kv_->max_context()), qsa_g);
+            const bool env_sparse = !ops::qsa_selection_is_dense(
+                static_cast<std::int32_t>(active_gqa_envelope_->max_visible_keys), qsa_g);
+            want_q_fwht256 = max_ctx_sparse && env_sparse;
+        }
+    }
+    const bool fused_norm_rope = run_fused_qk_norm_rope<Variant>(
+        cfg_, weights_.geometry, w.q_norm, w.k_norm, layer, q, k, qn, kn, rope_for_op, owns_kv,
+        debug_probes_armed(), want_q_fwht256, s);
+    const bool q_fwht256_applied = want_q_fwht256 && fused_norm_rope;
     if constexpr (attention_qk_norm<Variant>()) {
         if (!fused_norm_rope) {
             ops::rmsnorm(q, *w.q_norm, cfg_.rms_eps, norm_unit_offset<Variant>(), qn, s);
@@ -1765,10 +1844,6 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
         mtp ? (active_backend_kv_table_rows_ != nullptr ? *active_backend_kv_table_rows_
                                                         : io_.backend_kv_table_row)
             : (active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row);
-    // The planes this layer attends over. Its own where it has any; an earlier layer's where
-    // it shares -- `fidx` is already that layer's index, because `kv_plane_index` resolved it.
-    const auto kv_view =
-        mtp ? batch_mtp_kv_->batch_layer_view(0) : batch_text_kv_->batch_layer_view(fidx);
     // Appending here would corrupt the source layer's history with this one's, which is not an
     // error anywhere -- it is a model that answers slightly wrongly from the layer after the
     // first shared one onwards.
@@ -1800,6 +1875,8 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
     layer_envelope.sliding_window =
         mtp ? 0 : layer_sliding_window(layer, weights_.geometry);
     if (v_sub) { v_lap(vtimer->a_qsa, sub_a_qsa); }
+    constexpr bool has_custom_gate = has_custom_attention_gate<Variant>();
+    bool gate_fused = false;
     if (active_sequence_batch_ != 0) {
         const std::int32_t width = active_sequence_width_;
         if (width <= 0 || width * active_sequence_batch_ != T) {
@@ -1809,27 +1886,37 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
         Tensor k_batch        = kn.view({layer_head_dim, layer_n_kv, width, active_sequence_batch_});
         Tensor v_batch        = v.view({layer_head_dim, layer_n_kv, width, active_sequence_batch_});
         Tensor a_batch        = a.view({layer_head_dim, cfg_.n_q, width, active_sequence_batch_});
+        Tensor gate_batch     = gate.view({layer_head_dim, cfg_.n_q, width, active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
         // The draft head runs outside the stack's layer loop, over its own positions.
         ops::GqaRoundMetadata* round = mtp ? nullptr : &attention_round_;
+        const Tensor* gate_ptr = (kAttentionOutputGate && !has_custom_gate) ? &gate_batch : nullptr;
         if (owns_kv) {
             ops::gqa_attention(q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
-                               cfg_.attention_scale, kv_view, layer_envelope, work_, a_batch, s, selection,
-                               round);
+                               cfg_.attention_scale, kv_view, layer_envelope, work_, a_batch, s,
+                               selection, round, gate_ptr, &gate_fused, q_fwht256_applied);
         } else {
-            ops::gqa_attention_cached(q_batch, position_batch, valid, kv_table_rows, cfg_.attention_scale,
-                                      kv_view, layer_envelope, work_, a_batch, s, selection, round);
+            ops::gqa_attention_cached(q_batch, position_batch, valid, kv_table_rows,
+                                      cfg_.attention_scale, kv_view, layer_envelope, work_, a_batch,
+                                      s, selection, round, gate_ptr, &gate_fused,
+                                      q_fwht256_applied);
         }
     } else if (owns_kv) {
+        const Tensor* gate_ptr = (kAttentionOutputGate && !has_custom_gate) ? &gate : nullptr;
         ops::gqa_attention(qn, kn, v, cache_positions, Tensor{}, kv_table_rows, cfg_.attention_scale,
-                           kv_view, layer_envelope, work_, a, s, selection);
+                           kv_view, layer_envelope, work_, a, s, selection, nullptr, gate_ptr,
+                           &gate_fused, false);
     } else {
-        ops::gqa_attention_cached(qn, cache_positions, Tensor{}, kv_table_rows, cfg_.attention_scale,
-                                  kv_view, layer_envelope, work_, a, s, selection);
+        const Tensor* gate_ptr = (kAttentionOutputGate && !has_custom_gate) ? &gate : nullptr;
+        ops::gqa_attention_cached(qn, cache_positions, Tensor{}, kv_table_rows,
+                                  cfg_.attention_scale, kv_view, layer_envelope, work_, a, s,
+                                  selection, nullptr, gate_ptr, &gate_fused, false);
     }
     // A dense stack writes no gate rows; see attention_output_gate<Variant>().
-    if constexpr (kAttentionOutputGate) { apply_attention_gate<Variant>(gate, a, s); }
+    if constexpr (kAttentionOutputGate) {
+        if (!gate_fused) { apply_attention_gate<Variant>(gate, a, s); }
+    }
     if (v_sub) { v_lap(vtimer->a_attend, sub_a_attend); }
 
     debug_probe<Variant>("attn_core", a.view({layer_q_size, T}), cfg_.n_layers, s);
@@ -2786,36 +2873,11 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         const std::int32_t width = geometry.head_dim * geometry.heads;
         Tensor queries           = work_.alloc(DType::BF16, {width, tokens});
         ops::detail::bf16_cublaslt_gemm(indexer.query, hidden, queries, s);
-        Tensor normalized = work_.alloc(DType::BF16, {width, tokens});
-        Tensor heads      = queries.view({geometry.head_dim, geometry.heads, tokens});
-        Tensor heads_norm = normalized.view({geometry.head_dim, geometry.heads, tokens});
-        ops::rmsnorm(heads, indexer.query_norm, geometry.rms_eps, false, heads_norm, s);
-        if (indexer_positions.ne[1] == 3) {
-            auto position_scope = work_.scope();
-            // A packed segment can be a strided slice of all three position axes.
-            // Compact only this small position array; the query heads stay in place.
-            Tensor rope_view = indexer_positions;
-            if (!rope_view.is_contiguous()) {
-                rope_view = work_.alloc(DType::I32, {tokens, 3});
-                CUDA_CHECK(cudaMemcpy2DAsync(rope_view.data, rope_view.nb[1], indexer_positions.data,
-                    indexer_positions.nb[1], tokens * sizeof(std::int32_t), 3, cudaMemcpyDeviceToDevice, s));
-            }
-            if (cfg_.rope_yarn) {
-                // YaRN's form carries the model's sections (ModelConfig), as the block keys'
-                // fold reads them from the geometry.
-                ops::rope(rope_view, geometry.rotary_dim, geometry.rope_theta, *cfg_.rope_yarn,
-                          heads_norm, s);
-            } else {
-                ops::rope_interleaved(rope_view, geometry.rotary_dim, geometry.rope_theta,
-                                      {cfg_geometry().mrope_temporal, geometry.mrope_height, geometry.mrope_width},
-                                      heads_norm, s);
-            }
-        } else {
-            rope_text(cfg_, indexer_positions, geometry.rotary_dim, geometry.rope_theta, heads_norm, s);
-        }
+        Tensor heads = queries.view({geometry.head_dim, geometry.heads, tokens});
+        ops::qsa_query_norm_rope(heads, indexer.query_norm, indexer_positions, geometry, heads, s);
 
         if (compact_nvfp4) {
-            ops::qsa_indexer_select_compact(heads_norm, column_positions, table_rows,
+            ops::qsa_indexer_select_compact(heads, column_positions, table_rows,
                                             columns_per_row, geometry, cache, keys, work_,
                                             selected_blocks, selected_counts, s);
             return ops::GqaBlockMask{
@@ -2824,7 +2886,7 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
                 .selected_counts = static_cast<const std::int32_t*>(selected_counts.data),
                 .selected_stride = selected_blocks.ne[0]};
         }
-        ops::qsa_indexer_select(heads_norm, column_positions, table_rows, columns_per_row, geometry,
+        ops::qsa_indexer_select(heads, column_positions, table_rows, columns_per_row, geometry,
                                 cache, keys, work_, mask, s);
         if (!tile_lists) {
             return ops::GqaBlockMask{.words  = static_cast<const std::uint32_t*>(mask.data),
@@ -3100,47 +3162,51 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
         }
     }
     if constexpr (Hooks::prologue) {
-        // Segment columns take their segment's start and slot. Each decode lane behind them owns
-        // `width` consecutive columns, one segment on its own slot -- a speculative verify's
-        // layout (prologue_staging::verify_columns): the n-gram state after each of a lane's
-        // columns lands in that slot's snapshots, and the speculative fold commits the accepted
-        // prefix's last one, as it does after a verify round.
-        std::vector<int> begin_host(static_cast<std::size_t>(total));
-        std::vector<int> last_host(static_cast<std::size_t>(total), 0);
-        std::vector<int> slot_host(static_cast<std::size_t>(prefill_cols));
-        for (std::size_t i = 0; i < segments.size(); ++i) {
-            const int length = static_cast<int>(segments[i].ids.size());
-            for (int c = 0; c < length; ++c) {
-                begin_host[static_cast<std::size_t>(segment_begin[i] + c)] = segment_begin[i];
-                slot_host[static_cast<std::size_t>(segment_begin[i] + c)]  = segments[i].state_slot;
+        if (cfg_geometry().ple_ngram > 0) {
+            // Segment columns take their segment's start and slot. Each decode lane behind them owns
+            // `width` consecutive columns, one segment on its own slot -- a speculative verify's
+            // layout (prologue_staging::verify_columns): the n-gram state after each of a lane's
+            // columns lands in that slot's snapshots, and the speculative fold commits the accepted
+            // prefix's last one, as it does after a verify round.
+            std::vector<int> begin_host(static_cast<std::size_t>(total));
+            std::vector<int> last_host(static_cast<std::size_t>(total), 0);
+            std::vector<int> slot_host(static_cast<std::size_t>(prefill_cols));
+            for (std::size_t i = 0; i < segments.size(); ++i) {
+                const int length = static_cast<int>(segments[i].ids.size());
+                for (int c = 0; c < length; ++c) {
+                    begin_host[static_cast<std::size_t>(segment_begin[i] + c)] = segment_begin[i];
+                    slot_host[static_cast<std::size_t>(segment_begin[i] + c)]  = segments[i].state_slot;
+                }
+                last_host[static_cast<std::size_t>(segment_begin[i] + length - 1)] = 1;
             }
-            last_host[static_cast<std::size_t>(segment_begin[i] + length - 1)] = 1;
-        }
-        for (int c = prefill_cols; c < total; ++c) {
-            const int column = c - prefill_cols;
-            begin_host[static_cast<std::size_t>(c)] = prefill_cols + column - column % width;
-            last_host[static_cast<std::size_t>(c)]  = column % width == width - 1 ? 1 : 0;
-        }
-        prologue_.ids           = ids_device;
-        prologue_.segment_begin = work_.alloc(DType::I32, {total});
-        prologue_.segment_last  = work_.alloc(DType::I32, {total});
-        prologue_.slots         = work_.alloc(DType::I32, {total});
-        copy_i32(begin_host.data(), prologue_.segment_begin, s);
-        copy_i32(last_host.data(), prologue_.segment_last, s);
-        Tensor slots_prefill = prologue_.slots.slice(0, 0, prefill_cols);
-        copy_i32(slot_host.data(), slots_prefill, s);
-        Tensor slots_decode = prologue_.slots.slice(0, prefill_cols, decode_columns);
-        if (width == 1) {
-            CUDA_CHECK(cudaMemcpyAsync(slots_decode.data, decode.linear_state_slots.data,
-                                       static_cast<std::size_t>(decode_columns) * sizeof(std::int32_t),
-                                       cudaMemcpyDeviceToDevice, s));
-        } else if (decode_columns > 0) {
-            // The lane's slot repeated over its columns; the expansion's own starts and closes
-            // are relative to the decode columns, so the ones written above stand.
-            Tensor begin_scratch = work_.alloc(DType::I32, {decode_columns});
-            Tensor last_scratch  = work_.alloc(DType::I32, {decode_columns});
-            ops::ngram_ple_expand_columns(decode.linear_state_slots, width, slots_decode,
-                                          begin_scratch, last_scratch, s);
+            for (int c = prefill_cols; c < total; ++c) {
+                const int column = c - prefill_cols;
+                begin_host[static_cast<std::size_t>(c)] = prefill_cols + column - column % width;
+                last_host[static_cast<std::size_t>(c)]  = column % width == width - 1 ? 1 : 0;
+            }
+            prologue_.ids           = ids_device;
+            prologue_.segment_begin = work_.alloc(DType::I32, {total});
+            prologue_.segment_last  = work_.alloc(DType::I32, {total});
+            prologue_.slots         = work_.alloc(DType::I32, {total});
+            copy_i32(begin_host.data(), prologue_.segment_begin, s);
+            copy_i32(last_host.data(), prologue_.segment_last, s);
+            Tensor slots_prefill = prologue_.slots.slice(0, 0, prefill_cols);
+            copy_i32(slot_host.data(), slots_prefill, s);
+            Tensor slots_decode = prologue_.slots.slice(0, prefill_cols, decode_columns);
+            if (width == 1) {
+                CUDA_CHECK(cudaMemcpyAsync(slots_decode.data, decode.linear_state_slots.data,
+                                           static_cast<std::size_t>(decode_columns) * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToDevice, s));
+            } else if (decode_columns > 0) {
+                // The lane's slot repeated over its columns; the expansion's own starts and closes
+                // are relative to the decode columns, so the ones written above stand.
+                Tensor begin_scratch = work_.alloc(DType::I32, {decode_columns});
+                Tensor last_scratch  = work_.alloc(DType::I32, {decode_columns});
+                ops::ngram_ple_expand_columns(decode.linear_state_slots, width, slots_decode,
+                                              begin_scratch, last_scratch, s);
+            }
+        } else {
+            prologue_ = {};
         }
     }
     Tensor positions_decode = positions.slice(0, prefill_cols, decode_columns);
@@ -3383,6 +3449,8 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                                                       positions, packed, cfg_.attention_scale, kv_view,
                                                       work_, a, s);
                 }
+                constexpr bool has_custom_gate = has_custom_attention_gate<Variant>();
+                bool decode_gate_fused = false;
                 if (batch > 0) {
                     Tensor qb = qn.slice(2, prefill_cols, decode_columns)
                                     .view({layer_head_dim, cfg_.n_q, width, batch});
@@ -3392,6 +3460,10 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                                     .view({layer_head_dim, layer_n_kv, width, batch});
                     Tensor ab = a.slice(2, prefill_cols, decode_columns)
                                     .view({layer_head_dim, cfg_.n_q, width, batch});
+                    Tensor gate_b = gate.slice(2, prefill_cols, decode_columns)
+                                        .view({layer_head_dim, cfg_.n_q, width, batch});
+                    const Tensor* gate_ptr =
+                        (kAttentionOutputGate && !has_custom_gate) ? &gate_b : nullptr;
                     Tensor position_batch = decode.cache_positions.view({width, batch});
                     auto decode_scope = work_.scope();
                     const ops::GqaBlockMask decode_selection = text_indexer_selection(
@@ -3404,16 +3476,26 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                     if (owns_kv) {
                         ops::gqa_attention(qb, kb, vb, position_batch, decode.valid_columns, decode.kv_table_rows,
                                            cfg_.attention_scale, kv_view, decode_layer_envelope,
-                                           work_, ab, s, decode_selection, &attention_round_);
+                                           work_, ab, s, decode_selection, &attention_round_,
+                                           gate_ptr, &decode_gate_fused, false);
                     } else {
                         ops::gqa_attention_cached(qb, position_batch, decode.valid_columns, decode.kv_table_rows,
                                                   cfg_.attention_scale, kv_view,
                                                   decode_layer_envelope, work_, ab, s,
-                                                  decode_selection, &attention_round_);
+                                                  decode_selection, &attention_round_,
+                                                  gate_ptr, &decode_gate_fused, false);
                     }
                 }
                 // A dense stack writes no gate rows; see attention_output_gate<Variant>().
-                if constexpr (kAttentionOutputGate) { apply_attention_gate<Variant>(gate, a, s); }
+                if constexpr (kAttentionOutputGate) {
+                    if (!decode_gate_fused) {
+                        apply_attention_gate<Variant>(gate, a, s);
+                    } else if (prefill_cols > 0) {
+                        Tensor prefill_gate = gate.slice(2, 0, prefill_cols);
+                        Tensor prefill_a    = a.slice(2, 0, prefill_cols);
+                        apply_attention_gate<Variant>(prefill_gate, prefill_a, s);
+                    }
+                }
                 Hooks::attention_output(a.view({layer_q_size, total}), *full.o_proj,
                                         *full.projection, x,
                                                      Phase::Prefill, work_, s);
@@ -3884,8 +3966,12 @@ void TextContext::prefill_graph_window(std::int32_t bucket) {
 
     Tensor x = roots.residual;
     if constexpr (Hooks::prologue) {
-        prologue_ = prologue_staging::single_segment_columns(
-            work_, ids_device, bucket, linear_state_current_slot_, &graph_pad_valid_storage_, 0, s);
+        if (cfg_geometry().ple_ngram > 0) {
+            prologue_ = prologue_staging::single_segment_columns(
+                work_, ids_device, bucket, linear_state_current_slot_, &graph_pad_valid_storage_, 0, s);
+        } else {
+            prologue_ = {};
+        }
     }
     active_ids_ = ids_device;
     if (stage_embeds()) { Hooks::embed(weights_, ids_device, x, work_, s); } else { stage_import(x, s); }
@@ -3988,20 +4074,24 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
     const ops::GqaExecutionEnvelope decode_envelope = mixed_graph_decode_.envelope;
 
     if constexpr (Hooks::prologue) {
-        // Prefill window: one segment on the scratch slot, ending at the ingress valid count;
-        // decode columns: one-column segments on the lanes' slots.
-        prologue_ = prologue_staging::single_segment_columns(work_, ids_device, total,
-                                                             linear_state_current_slot_, &valid,
-                                                             0, s);
-        if (batch > 0) {
-            Tensor begin_decode = prologue_.segment_begin.slice(0, prefill_cols, batch);
-            ops::fill_i32_positions(begin_decode, prefill_cols, s);
-            Tensor last_decode = prologue_.segment_last.slice(0, prefill_cols, batch);
-            prologue_staging::fill_i32(last_decode, 1, s);
-            Tensor slots_decode = prologue_.slots.slice(0, prefill_cols, batch);
-            CUDA_CHECK(cudaMemcpyAsync(slots_decode.data, decode.linear_state_slots.data,
-                                       static_cast<std::size_t>(batch) * sizeof(std::int32_t),
-                                       cudaMemcpyDeviceToDevice, s));
+        if (cfg_geometry().ple_ngram > 0) {
+            // Prefill window: one segment on the scratch slot, ending at the ingress valid count;
+            // decode columns: one-column segments on the lanes' slots.
+            prologue_ = prologue_staging::single_segment_columns(work_, ids_device, total,
+                                                                 linear_state_current_slot_, &valid,
+                                                                 0, s);
+            if (batch > 0) {
+                Tensor begin_decode = prologue_.segment_begin.slice(0, prefill_cols, batch);
+                ops::fill_i32_positions(begin_decode, prefill_cols, s);
+                Tensor last_decode = prologue_.segment_last.slice(0, prefill_cols, batch);
+                prologue_staging::fill_i32(last_decode, 1, s);
+                Tensor slots_decode = prologue_.slots.slice(0, prefill_cols, batch);
+                CUDA_CHECK(cudaMemcpyAsync(slots_decode.data, decode.linear_state_slots.data,
+                                           static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToDevice, s));
+            }
+        } else {
+            prologue_ = {};
         }
     }
     Tensor x = roots.residual;
@@ -4119,6 +4209,8 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                                                   segment_selection);
                     }
                 }
+                constexpr bool has_custom_gate = has_custom_attention_gate<Variant>();
+                bool decode_gate_fused = false;
                 if (batch > 0) {
                     Tensor qb = qn.slice(2, prefill_cols, batch)
                                     .view({layer_head_dim, cfg_.n_q, 1, batch});
@@ -4128,6 +4220,10 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                                     .view({layer_head_dim, layer_n_kv, 1, batch});
                     Tensor ab = a.slice(2, prefill_cols, batch)
                                     .view({layer_head_dim, cfg_.n_q, 1, batch});
+                    Tensor gate_b = gate.slice(2, prefill_cols, batch)
+                                        .view({layer_head_dim, cfg_.n_q, 1, batch});
+                    const Tensor* gate_ptr =
+                        (kAttentionOutputGate && !has_custom_gate) ? &gate_b : nullptr;
                     Tensor position_batch = decode.cache_positions.view({1, batch});
                     auto decode_scope = work_.scope();
                     const ops::GqaBlockMask decode_selection = text_indexer_selection(
@@ -4138,16 +4234,26 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                     if (owns_kv) {
                         ops::gqa_attention(qb, kb, vb, position_batch, Tensor{}, decode.kv_table_rows,
                                            cfg_.attention_scale, kv_view, decode_layer_envelope,
-                                           work_, ab, s, decode_selection, &attention_round_);
+                                           work_, ab, s, decode_selection, &attention_round_,
+                                           gate_ptr, &decode_gate_fused, false);
                     } else {
                         ops::gqa_attention_cached(qb, position_batch, Tensor{}, decode.kv_table_rows,
                                                   cfg_.attention_scale, kv_view,
                                                   decode_layer_envelope, work_, ab, s,
-                                                  decode_selection, &attention_round_);
+                                                  decode_selection, &attention_round_,
+                                                  gate_ptr, &decode_gate_fused, false);
                     }
                 }
                 // A dense stack writes no gate rows; see attention_output_gate<Variant>().
-                if constexpr (kAttentionOutputGate) { apply_attention_gate<Variant>(gate, a, s); }
+                if constexpr (kAttentionOutputGate) {
+                    if (!decode_gate_fused) {
+                        apply_attention_gate<Variant>(gate, a, s);
+                    } else if (prefill_cols > 0) {
+                        Tensor prefill_gate = gate.slice(2, 0, prefill_cols);
+                        Tensor prefill_a    = a.slice(2, 0, prefill_cols);
+                        apply_attention_gate<Variant>(prefill_gate, prefill_a, s);
+                    }
+                }
                 Hooks::attention_output(a.view({layer_q_size, total}), *full.o_proj,
                                         *full.projection, x,
                                                      Phase::Prefill, work_, s);
@@ -4684,8 +4790,12 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
 
             Tensor x = roots.residual;
             if constexpr (Hooks::prologue) {
-                prologue_ = prologue_staging::single_segment_columns(
-                    work_, ids_device, len, linear_state_current_slot_, nullptr, len, s);
+                if (cfg_geometry().ple_ngram > 0) {
+                    prologue_ = prologue_staging::single_segment_columns(
+                        work_, ids_device, len, linear_state_current_slot_, nullptr, len, s);
+                } else {
+                    prologue_ = {};
+                }
             }
             active_ids_ = ids_device;
     if (stage_embeds()) { Hooks::embed(weights_, ids_device, x, work_, s); } else { stage_import(x, s); }
