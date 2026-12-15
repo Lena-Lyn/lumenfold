@@ -16,6 +16,7 @@
 // work, without a host synchronisation.
 #include "family/impl/runtime/target_support.h"
 #include "family/impl/runtime/program.h"
+#include "family/impl/runtime/schedule.h"
 
 #include "api/ops/lora_store.h"
 #include "core/device_footprint.h"
@@ -43,6 +44,44 @@ enum Reason : int {
     kRestore     = ProgramImplCore::HostTier::kCopyRestore,
     kControlHost = ProgramImplCore::HostTier::kCopyControlHost,
 };
+
+inline void trim_default_cuda_mem_pool(int device_id) noexcept {
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, device_id) == cudaSuccess && pool != nullptr) {
+        (void)cudaMemPoolTrimTo(pool, 0);
+    }
+}
+
+[[nodiscard]] inline std::size_t
+aligned_prefix_ranges_bytes(const std::vector<ElasticPrefixRange>& ranges,
+                            std::size_t granule_bytes) noexcept {
+    if (ranges.empty() || granule_bytes == 0) { return 0; }
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    spans.reserve(ranges.size());
+    for (const ElasticPrefixRange& r : ranges) {
+        if (r.byte_len == 0) { continue; }
+        const std::size_t begin_g = r.byte_offset / granule_bytes;
+        const std::size_t end_g =
+            (r.byte_offset + r.byte_len + granule_bytes - 1U) / granule_bytes;
+        spans.emplace_back(begin_g, end_g);
+    }
+    if (spans.empty()) { return 0; }
+    std::sort(spans.begin(), spans.end());
+    std::size_t granules  = 0;
+    std::size_t cur_begin = spans.front().first;
+    std::size_t cur_end   = spans.front().second;
+    for (std::size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].first <= cur_end) {
+            cur_end = std::max(cur_end, spans[i].second);
+        } else {
+            granules += (cur_end - cur_begin);
+            cur_begin = spans[i].first;
+            cur_end   = spans[i].second;
+        }
+    }
+    granules += (cur_end - cur_begin);
+    return granules * granule_bytes;
+}
 
 [[nodiscard]] inline std::int64_t control_epoch_ms_now() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1421,6 +1460,116 @@ bool ProgramImplCore::has_pending_background_offload() const noexcept {
 }
 
 void ProgramImplCore::background_offload() noexcept {
+    {
+        const host_tier_detail::ScopedCudaDeviceNoThrow dev_scope(device.device);
+        if (in_flight_.rows == 0 && !mixed_in_flight_.valid) {
+            std::uint32_t active_lanes     = 0U;
+            bool any_vision_workspace_live = false;
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                const Lifecycle st = requests[lane].lifecycle;
+                if (st == Lifecycle::Prefilling || st == Lifecycle::Active ||
+                    st == Lifecycle::Pending) {
+                    ++active_lanes;
+                    if (requests[lane].prefill &&
+                        (requests[lane].prefill->vision ||
+                         requests[lane].prefill->media_workspace)) {
+                        any_vision_workspace_live = true;
+                    }
+                }
+            }
+            if (active_lanes <= 1U) {
+                bool trimmed                  = false;
+                const std::uint32_t keep_rows = std::min<std::uint32_t>(1U, batch_capacity);
+                if (gdn_replay_pool_ && gdn_replay_pool_->mapped_bytes() > 0) {
+                    bool shrunk_replay = false;
+                    for (std::uint32_t r = keep_rows; r < gdn_replay_pool_->slot_count(); ++r) {
+                        if (gdn_replay_pool_->has_slot(r)) {
+                            gdn_replay_pool_->release(r);
+                            shrunk_replay = true;
+                        }
+                    }
+                    if (shrunk_replay) {
+                        last_replay_rows_ = std::min(last_replay_rows_, keep_rows);
+                        trimmed           = true;
+                    }
+                }
+                if (round_prefix_pool_ && round_prefix_pool_->mapped_bytes() > 0) {
+                    const std::size_t before_bytes = round_prefix_pool_->mapped_bytes();
+                    const std::uint32_t spec_w =
+                        speculative_backend == SpeculativeBackend::DFlash
+                            ? (active_dflash_window > 0 ? active_dflash_window + 1U
+                                                        : draft_window + 1U)
+                            : (draft_window + 1U);
+                    std::vector<ElasticPrefixRange> keep_ranges = round_prefix_ranges_for(
+                        io.ordinary ? keep_rows : 0U,
+                        io.mtp_decode ? keep_rows : 0U,
+                        io.dflash_decode ? keep_rows : 0U,
+                        spec_w,
+                        speculative_token_bitmask_in_prefix_ ? keep_rows : 0U,
+                        spec_w);
+                    const std::size_t target_bytes = host_tier_detail::aligned_prefix_ranges_bytes(
+                        keep_ranges, round_prefix_pool_->granule_bytes());
+                    if (target_bytes < before_bytes) {
+                        round_prefix_pool_->shrink_to_ranges(keep_ranges);
+                        last_round_prefix_ranges_ = std::move(keep_ranges);
+                        trimmed                   = true;
+                    }
+                }
+                if (dflash) {
+                    const auto& dcfg        = model.geometry.dflash;
+                    const std::size_t max_w = std::max<std::size_t>(
+                        1U,
+                        static_cast<std::size_t>(std::max(draft_window, active_dflash_window)) +
+                            1U);
+                    const auto align256 = [](std::size_t bytes) noexcept {
+                        return (bytes + 255U) & ~std::size_t{255};
+                    };
+                    const std::size_t single_row_commit_bytes =
+                        align256(static_cast<std::size_t>(dcfg.feature_rows) * max_w *
+                                 sizeof(std::uint16_t)) +
+                        align256(max_w * sizeof(std::int32_t)) +
+                        2U * align256(sizeof(std::int32_t)) +
+                        2U * align256(static_cast<std::size_t>(dcfg.hidden) * max_w *
+                                      sizeof(std::uint16_t)) +
+                        (1U + 2U * static_cast<std::size_t>(dcfg.layers)) *
+                            align256(static_cast<std::size_t>(dcfg.kv_size()) * max_w *
+                                     sizeof(std::uint16_t)) +
+                        65536U;
+                    constexpr std::size_t kDFlashGranule = 2ULL << 20;
+                    const std::size_t single_row_aligned =
+                        ((single_row_commit_bytes + kDFlashGranule - 1U) / kDFlashGranule) *
+                        kDFlashGranule;
+                    if (schedule::dflash_commit_mapped_bytes(&*dflash) > single_row_aligned) {
+                        schedule::release_dflash_commit_elastic_pool(&*dflash);
+                        trimmed = true;
+                    }
+                }
+                if (workspace_prefix_pool_ && workspace_prefix_pool_->mapped_bytes() > 0) {
+                    const std::size_t g_bytes = workspace_prefix_pool_->granule_bytes();
+                    std::size_t keep_bytes    = workspace_plan.elastic_reservation();
+                    if (any_vision_workspace_live) {
+                        keep_bytes = std::max(keep_bytes, workspace_plan.vision_encode);
+                    }
+                    keep_bytes = std::min(keep_bytes, workspace_storage.capacity());
+                    const std::size_t keep_aligned =
+                        g_bytes > 0 ? ((keep_bytes + g_bytes - 1U) / g_bytes) * g_bytes
+                                    : keep_bytes;
+                    if (workspace_prefix_pool_->mapped_bytes() > keep_aligned) {
+                        workspace_prefix_pool_->release_range_above(
+                            0, workspace_storage.capacity(), keep_aligned);
+                        workspace_mapped_high_water_ =
+                            std::min(workspace_mapped_high_water_, keep_aligned);
+                        trimmed = true;
+                    }
+                }
+                if (trimmed) {
+                    try { flush_lane_slot_releases(); } catch (...) {}
+                    host_tier_detail::trim_default_cuda_mem_pool(device.device);
+                    ++elastic_release_epoch_;
+                }
+            }
+        }
+    }
     if (!host_tier_state || !host_tier_state->pool) { return; }
     auto& tier = *host_tier_state;
     try {
@@ -3030,6 +3179,22 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
             }
         }
         kv_settle();
+        bool any_lane_active = (in_flight_.rows != 0 || mixed_in_flight_.valid);
+        if (!any_lane_active) {
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                const Lifecycle state = requests[lane].lifecycle;
+                if (state == Lifecycle::Prefilling || state == Lifecycle::Active ||
+                    state == Lifecycle::Pending) {
+                    any_lane_active = true;
+                    break;
+                }
+            }
+        }
+        if (!any_lane_active) {
+            reclaim_idle_transient_vram();
+            try { flush_lane_slot_releases(); } catch (...) {}
+            kv_settle();
+        }
         const auto occ_after = decoder->text_kv.pool().occupancy().pages_in_use;
         res.cleared_vram_pages =
             occ_before > occ_after ? static_cast<std::uint64_t>(occ_before - occ_after) : 0ULL;

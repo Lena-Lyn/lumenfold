@@ -1517,28 +1517,18 @@ std::vector<std::int32_t> PagedKVPool::take_pages(std::uint32_t count,
                      free_page_count_);
     }
     if (has_elastic) {
-        // Physical memory follows the pages just handed out, across primary and aux regions.
-        std::vector<std::int32_t> order(out);
-        if (order.size() > 1U) {
-            ensure_mapped_masks();
-            const ElasticRegionCounts& primary = elastic_trackers_.front();
-            const auto& primary_mapped         = mapped_masks.front();
-            std::stable_partition(order.begin(), order.end(), [&](std::int32_t page) {
-                return primary_mapped[static_cast<std::uint32_t>(page) / primary.granule] != 0U;
-            });
-        }
-        std::vector<std::pair<ElasticKvRegion*, std::int32_t>> acquired;
-        acquired.reserve(order.size() * elastic_trackers_.size());
+        // Physical memory follows the pages just handed out, across primary and aux regions,
+        // coalescing contiguous unmapped granule runs into bounded VMM batch mappings.
+        std::vector<ElasticKvRegion*> acquired_regions;
+        acquired_regions.reserve(elastic_trackers_.size());
         try {
-            for (const std::int32_t page : order) {
-                for (ElasticRegionCounts& t : elastic_trackers_) {
-                    t.region->acquire_page(page);
-                    acquired.emplace_back(t.region, page);
-                }
+            for (ElasticRegionCounts& t : elastic_trackers_) {
+                t.region->acquire_pages(out);
+                acquired_regions.push_back(t.region);
             }
         } catch (...) {
-            for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
-                it->first->release_page(it->second);
+            for (auto it = acquired_regions.rbegin(); it != acquired_regions.rend(); ++it) {
+                (*it)->release_pages(out);
             }
             for (const std::int32_t p : out) { (void)mark_page_free(static_cast<std::uint32_t>(p)); }
             mapped_pages_ -= count;
@@ -1561,12 +1551,8 @@ void PagedKVPool::return_pages(std::span<const std::int32_t> pages) noexcept {
                      static_cast<void*>(this), pages.size(), pages.front(), pages.back(),
                      duplicate ? " DUPLICATE IN FREE LIST" : "");
     }
-    if (elastic_) {
-        for (const std::int32_t page : pages) { elastic_->release_page(page); }
-    }
-    for (auto& aux : aux_elastic_) {
-        for (const std::int32_t page : pages) { aux->release_page(page); }
-    }
+    if (elastic_) { elastic_->release_pages(pages); }
+    for (auto& aux : aux_elastic_) { aux->release_pages(pages); }
 }
 
 void PagedKVPool::add_entitlement(std::uint32_t pages) noexcept {

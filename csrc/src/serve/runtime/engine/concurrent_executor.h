@@ -3,6 +3,7 @@
 // Configurable request scheduling and bounded batched decode execution for every backend.
 
 #include "core/device_memory_error.h"
+#include "core/elastic_kv_region.h"
 #include "core/engine_context.h"
 #include "api/types.h"
 #include "api/family/runtime.h"
@@ -702,6 +703,18 @@ public:
                     instance_.program->drop_shared_prefixes();
                 }
                 instance_.program->kv_settle();
+                bool any_lane_active = false;
+                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                    if (slots_[lane] != nullptr) {
+                        any_lane_active = true;
+                        break;
+                    }
+                }
+                if (!any_lane_active) {
+                    if constexpr (requires { instance_.program->reclaim_idle_transient_vram(); }) {
+                        instance_.program->reclaim_idle_transient_vram();
+                    }
+                }
             }
         }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -1018,6 +1031,7 @@ public:
             throw;
         }
         if (grouped) { return Submission(*this, std::move(request)); }
+        std::size_t submit_prompt_tokens = 0;
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_ || failed_) {
@@ -1029,10 +1043,12 @@ public:
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
+            submit_prompt_tokens = request->prompt_summary.prompt_tokens;
             pending_.push_back(request);
             live_requests_.emplace(request->id, request);
         }
         queue_cv_.notify_one();
+        prefetch_elastic_regions_async(device_, submit_prompt_tokens);
         return Submission(*this, std::move(request));
     }
 
@@ -5028,6 +5044,8 @@ private:
         bool previous_unit_was_decode    = false;
         bool idle_offload_done           = false;
         bool idle_vram_reclaimed         = true;
+        bool wide_pools_trim_pending     = false;
+        std::optional<Clock::time_point> idle_since;
         std::uint32_t idle_offload_polls = 0;
         std::uint64_t idle_offload_seen  = 0;
         const auto idle_reclaim_cooldown = []() noexcept -> std::chrono::seconds {
@@ -5080,16 +5098,28 @@ private:
                     if (!working && lane_ops_.empty() && !file_busy && !need_offload) {
                         idle_offload_done  = false;
                         idle_offload_polls = 0;
-                        if (!control_snapshot_settled_idle_ ||
+                        if (!idle_since.has_value()) { idle_since = Clock::now(); }
+                        if (wide_pools_trim_pending || !control_snapshot_settled_idle_ ||
                             control_snapshot_dirty_.load(std::memory_order_acquire)) {
+                            const bool trim_wide = wide_pools_trim_pending;
+                            bool executed        = false;
                             lock.unlock();
                             {
                                 auto execution_lock = lock_awake_execution();
                                 if (execution_lock.owns_lock()) {
+                                    if (trim_wide) {
+                                        if constexpr (requires(typename Package::Program& p) {
+                                                          p.background_offload();
+                                                      }) {
+                                            instance_.program->background_offload();
+                                        }
+                                    }
                                     refresh_control_snapshots_locked();
                                     control_snapshot_settled_idle_ = true;
+                                    executed                       = true;
                                 }
                             }
+                            if (executed && trim_wide) { wide_pools_trim_pending = false; }
                             continue;
                         }
                         const auto wake_pred = [&] {
@@ -5102,7 +5132,15 @@ private:
                         };
                         if (!idle_vram_reclaimed && !asleep_ &&
                             idle_reclaim_cooldown.count() > 0) {
-                            if (!queue_cv_.wait_for(lock, idle_reclaim_cooldown, wake_pred)) {
+                            const auto now     = Clock::now();
+                            const auto elapsed = now >= *idle_since
+                                                     ? (now - *idle_since)
+                                                     : Clock::duration::zero();
+                            const bool expired =
+                                (elapsed >= idle_reclaim_cooldown) ||
+                                !queue_cv_.wait_for(lock, idle_reclaim_cooldown - elapsed,
+                                                    wake_pred);
+                            if (expired) {
                                 if (!stopping_ && !asleep_ && pending_.empty() &&
                                     lane_ops_.empty() &&
                                     lane_file_busy_.load(std::memory_order_acquire) == 0) {
@@ -5123,11 +5161,19 @@ private:
                                     }
                                     continue;
                                 }
+                            } else if (!stopping_ && pending_.empty() && lane_ops_.empty() &&
+                                       lane_file_busy_.load(std::memory_order_acquire) == 0) {
+                                continue;
                             }
                         } else {
                             queue_cv_.wait(lock, wake_pred);
+                            if (!stopping_ && pending_.empty() && lane_ops_.empty() &&
+                                lane_file_busy_.load(std::memory_order_acquire) == 0) {
+                                continue;
+                            }
                         }
                     } else if (!working && lane_ops_.empty() && (file_busy || need_offload)) {
+                        idle_since.reset();
                         if (need_offload && !file_busy) {
                             const std::uint64_t cur = offload_progress_count();
                             if (idle_offload_polls == 0 || cur != idle_offload_seen) {
@@ -5147,12 +5193,16 @@ private:
                             });
                         }
                     } else {
-                        idle_offload_done  = false;
-                        idle_offload_polls = 0;
+                        idle_since.reset();
+                        wide_pools_trim_pending = true;
+                        idle_offload_done       = false;
+                        idle_offload_polls      = 0;
                     }
                 } else if (!stopping_ && !pending_.empty()) {
-                    idle_offload_done  = false;
-                    idle_offload_polls = 0;
+                    idle_since.reset();
+                    wide_pools_trim_pending = true;
+                    idle_offload_done       = false;
+                    idle_offload_polls      = 0;
                     // Nothing is decoding and the last pass could not place a waiter
                     // (or the device gate is short). Retry a few milliseconds later
                     // instead of planning that queue in a tight loop.
@@ -5167,6 +5217,7 @@ private:
                         });
                     }
                 } else {
+                    idle_since.reset();
                     idle_offload_done  = false;
                     idle_offload_polls = 0;
                 }
@@ -5181,6 +5232,8 @@ private:
             try {
                 auto execution_lock = lock_awake_execution();
                 if (!execution_lock.owns_lock()) { continue; }
+                idle_since.reset();
+                wide_pools_trim_pending        = true;
                 control_snapshot_settled_idle_ = false;
                 idle_vram_reclaimed            = false;
                 struct ControlSnapshotGuard {
