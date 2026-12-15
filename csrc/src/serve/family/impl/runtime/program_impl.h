@@ -428,6 +428,7 @@ void trim_default_cuda_mem_pool(int device_id) noexcept {
     if (cudaDeviceGetDefaultMemPool(&pool, device_id) == cudaSuccess && pool != nullptr) {
         cudaMemPoolTrimTo(pool, 0);
     }
+    (void)cudaDeviceGraphMemTrim(device_id);
 }
 
 bool evict_wide_decode_graphs_family(DecodeGraphFamily& fam, std::uint32_t max_keep_batch,
@@ -1251,7 +1252,8 @@ void ProgramImplCore::reclaim_idle_transient_vram() noexcept {
     if (decoder->text_kv.pool().occupancy().pages_in_use == 0) {
         reclaim_kv_reserves_for(*decoder);
     }
-    (void)reclaim_wide_graphs_and_excess_pools(eager_decode_graph_batch_limit_);
+    (void)reclaim_wide_graphs_and_excess_pools(
+        std::min<std::uint32_t>(1U, eager_decode_graph_batch_limit_), /*evict_prefill=*/true);
     trim_default_cuda_mem_pool(device.device);
 }
 

@@ -94,7 +94,7 @@ bool valid_pointer_alignment(const void* ptr, std::size_t alignment) noexcept {
 bool inplace_fp8_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_QWEN4_INPLACE_FP8");
-        return raw == nullptr || *raw == '\0' || std::strcmp(raw, "0") != 0;
+        return raw != nullptr && *raw != '\0' && std::strcmp(raw, "0") != 0;
     }();
     return enabled;
 }

@@ -1,4 +1,5 @@
 #include "api/ops/dflash2.h"
+#include "api/ops/rmsnorm.h"
 #include "core/device.h"
 #include "ops/launcher/dflash2.h"
 #include "ops/op_tester.h"
@@ -70,6 +71,47 @@ int run_conv(int stage, bool residual) {
     cuda_synchronize();
     return verify_bf16("dflash_conv stage=" + std::to_string(stage) + (residual ? " residual" : ""),
                        from_device_bf16(out_d, expected.size()), expected);
+}
+
+int run_conv_rmsnorm(int stage) {
+    // Exercise hidden=2048 with ch_per_group=128 (groups=16 != ch_per_group) to verify group indexing.
+    constexpr int hidden = 2048, groups = 16, width = 8, batch = 2, columns = width * batch;
+    constexpr float eps = 1e-6f;
+    const auto input   = bf16_values(static_cast<std::size_t>(hidden) * columns, 111 + stage, -1.5f, 1.5f);
+    const auto dynamic = bf16_values(static_cast<std::size_t>(4 * groups) * columns, 123 + stage, -.5f, .5f);
+    const auto base    = bf16_values(static_cast<std::size_t>(4) * hidden, 131, -1.f, 1.f);
+    const auto stream  = bf16_values(static_cast<std::size_t>(hidden) * columns, 147, -2.f, 2.f);
+    const auto norm_w  = bf16_values(static_cast<std::size_t>(hidden), 159, 0.5f, 1.5f);
+
+    DeviceBuffer input_d = to_device_bf16(input), dynamic_d = to_device_bf16(dynamic), base_d = to_device_bf16(base);
+    DeviceBuffer norm_w_d = to_device_bf16(norm_w);
+    DeviceBuffer ref_res_d = to_device_bf16(stream), fused_res_d = to_device_bf16(stream);
+    DeviceBuffer ref_norm_d(static_cast<std::size_t>(hidden) * columns * sizeof(std::uint16_t));
+    DeviceBuffer fused_norm_d(static_cast<std::size_t>(hidden) * columns * sizeof(std::uint16_t));
+
+    Tensor input_t(input_d.p, DType::BF16, {hidden, columns});
+    Tensor dynamic_t(dynamic_d.p, DType::BF16, {4 * groups, columns});
+    Tensor base_t(base_d.p, DType::BF16, {hidden, 2, 2});
+    Tensor norm_w_t(norm_w_d.p, DType::BF16, {hidden});
+    Tensor ref_res_t(ref_res_d.p, DType::BF16, {hidden, columns});
+    Tensor ref_norm_t(ref_norm_d.p, DType::BF16, {hidden, columns});
+    Tensor fused_res_t(fused_res_d.p, DType::BF16, {hidden, columns});
+    Tensor fused_norm_t(fused_norm_d.p, DType::BF16, {hidden, columns});
+
+    ops::dflash_conv(input_t, dynamic_t, base_t, stage, width, &ref_res_t, ref_res_t, nullptr);
+    ops::rmsnorm(ref_res_t, norm_w_t, eps, false, ref_norm_t, nullptr);
+    ops::detail::dflash_conv_rmsnorm_launch(input_t, dynamic_t, base_t, norm_w_t, eps, stage, width,
+                                            fused_res_t, fused_norm_t, groups, nullptr);
+    cuda_synchronize();
+
+    const std::size_t elems = static_cast<std::size_t>(hidden) * columns;
+    int failures = verify_bf16("dflash_conv_rmsnorm residual stage=" + std::to_string(stage),
+                               from_device_bf16(fused_res_d, elems),
+                               from_device_bf16(ref_res_d, elems));
+    failures += verify_bf16("dflash_conv_rmsnorm norm_out stage=" + std::to_string(stage),
+                            from_device_bf16(fused_norm_d, elems),
+                            from_device_bf16(ref_norm_d, elems));
+    return failures;
 }
 
 int run_top_k(int rows, int domain, int k, std::uint32_t seed) {
@@ -603,6 +645,7 @@ int main() {
     int failures = 0;
     failures += run_conv(0, false);
     failures += run_conv(1, true);
+    failures += run_conv_rmsnorm(1);
     failures += run_top_k(1024, 1024, 16, 1);
     failures += run_top_k(1024, 997, 16, 2);
     failures += run_top_k(1003, 1001, 5, 3);

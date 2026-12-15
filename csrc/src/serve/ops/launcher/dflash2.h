@@ -13,6 +13,11 @@ void dflash_conv_launch(const Tensor& input, const Tensor& dynamic, const Tensor
                         std::int32_t stage, std::int32_t width, const Tensor* residual, Tensor& out,
                         std::int32_t groups, cudaStream_t stream);
 
+void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, const Tensor& base,
+                                const Tensor& norm_weight, float rms_eps, std::int32_t stage,
+                                std::int32_t width, Tensor& residual, Tensor& norm_out,
+                                std::int32_t groups, cudaStream_t stream);
+
 void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tensor& ids,
                                 Tensor& values, cudaStream_t stream);
 

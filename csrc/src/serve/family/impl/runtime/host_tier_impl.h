@@ -50,6 +50,7 @@ inline void trim_default_cuda_mem_pool(int device_id) noexcept {
     if (cudaDeviceGetDefaultMemPool(&pool, device_id) == cudaSuccess && pool != nullptr) {
         (void)cudaMemPoolTrimTo(pool, 0);
     }
+    (void)cudaDeviceGraphMemTrim(device_id);
 }
 
 [[nodiscard]] inline std::size_t

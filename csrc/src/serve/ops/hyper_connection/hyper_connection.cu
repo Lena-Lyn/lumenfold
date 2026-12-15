@@ -9,6 +9,8 @@
 #include "ops/common/warp.cuh"
 #include "ops/hyper_connection/hc_fp8_mix.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/fp8/fp8_cublaslt.h"
+#include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/w8/w8_rowsplit_storage.cuh"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
@@ -1680,7 +1682,17 @@ void w8_projection(const Weight& w, const Tensor& x, std::int32_t slices, float*
 void cublaslt_projection(const Weight& w, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
                          cudaStream_t stream) {
     if (is_fp8(w)) {
-        ops::linear(x, w, out, LinearPolicy::A16Only, workspace, stream);
+        const std::int32_t tokens = x.ne[1];
+        LinearPolicy policy       = LinearPolicy::A16Only;
+        if (tokens > kW8DirectTokens && detail::fp8_cublaslt_route(tokens) &&
+            detail::fp8_linear_serves(w.n, w.k)) {
+            const std::size_t a8_need = ops::linear_workspace_capacity_bytes(
+                QType::FP8_E4M3FN_ROW_BF16S, w.n, w.k, LinearPolicy::AllowA8, tokens, tokens);
+            if (workspace.used() + a8_need <= workspace.capacity()) {
+                policy = LinearPolicy::AllowA8;
+            }
+        }
+        ops::linear(x, w, out, policy, workspace, stream);
         return;
     }
     if (!is_w8(w)) {

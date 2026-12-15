@@ -1663,20 +1663,19 @@ __global__ void bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ src, __half
 template <int LogicalPerCta, int ConsumerThreads, bool Overwrite>
 __device__ __forceinline__ void finalize_rblk_to_destination(
     int rblk, int cid, int tokens, const float* __restrict__ routed_sum,
+    const int* __restrict__ ids, const int* __restrict__ slot_of_expert,
     const float* __restrict__ shared_scale, const __nv_bfloat16* __restrict__ shared_output,
     __nv_bfloat16* __restrict__ destination) {
     static_assert(LogicalPerCta % 8 == 0);
     constexpr int kVecsPerRow = LogicalPerCta / 8;
     const int total_vecs      = tokens * kVecsPerRow;
     for (int v = cid; v < total_vecs; v += ConsumerThreads) {
-        const int t               = v / kVecsPerRow;
-        const int ch8             = (v - t * kVecsPerRow) * 8;
-        const int out_col         = rblk * LogicalPerCta + ch8;
-        const std::int64_t toff   = static_cast<std::int64_t>(t) * kHidden + out_col;
-        const float4 p0           = __ldcg(reinterpret_cast<const float4*>(routed_sum + toff));
-        const float4 p1           = __ldcg(reinterpret_cast<const float4*>(routed_sum + toff + 4));
-        float s0 = p0.x, s1 = p0.y, s2 = p0.z, s3 = p0.w;
-        float s4 = p1.x, s5 = p1.y, s6 = p1.z, s7 = p1.w;
+        const int t             = v / kVecsPerRow;
+        const int ch8           = (v - t * kVecsPerRow) * 8;
+        const int out_col       = rblk * LogicalPerCta + ch8;
+        const std::int64_t toff = static_cast<std::int64_t>(t) * kHidden + out_col;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
         if constexpr (!Overwrite) {
             const uint4 dv  = *reinterpret_cast<const uint4*>(destination + toff);
             const auto* dp  = reinterpret_cast<const __nv_bfloat162*>(&dv);
@@ -1684,14 +1683,34 @@ __device__ __forceinline__ void finalize_rblk_to_destination(
             const float2 f1 = __bfloat1622float2(dp[1]);
             const float2 f2 = __bfloat1622float2(dp[2]);
             const float2 f3 = __bfloat1622float2(dp[3]);
-            s0 += f0.x;
-            s1 += f0.y;
-            s2 += f1.x;
-            s3 += f1.y;
-            s4 += f2.x;
-            s5 += f2.y;
-            s6 += f3.x;
-            s7 += f3.y;
+            s0              = f0.x;
+            s1              = f0.y;
+            s2              = f1.x;
+            s3              = f1.y;
+            s4              = f2.x;
+            s5              = f2.y;
+            s6              = f3.x;
+            s7              = f3.y;
+        }
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k) {
+            const int e     = (ids != nullptr) ? __ldg(ids + t * kTopK + k) : -1;
+            const bool ok_k = (e >= 0 && e < kExperts) &&
+                              ((slot_of_expert == nullptr) || (__ldg(slot_of_expert + e) >= 0));
+            if (ok_k) {
+                const std::int64_t poff =
+                    (static_cast<std::int64_t>(t) * kTopK + k) * kHidden + out_col;
+                const float4 p0 = __ldcg(reinterpret_cast<const float4*>(routed_sum + poff));
+                const float4 p1 = __ldcg(reinterpret_cast<const float4*>(routed_sum + poff + 4));
+                s0 += p0.x;
+                s1 += p0.y;
+                s2 += p0.z;
+                s3 += p0.w;
+                s4 += p1.x;
+                s5 += p1.y;
+                s6 += p1.z;
+                s7 += p1.w;
+            }
         }
         if constexpr (kHasShared) {
             if (shared_output != nullptr) {
@@ -1725,12 +1744,12 @@ __device__ __forceinline__ void finalize_rblk_to_destination(
 template <class Cfg, bool FusedCombine, bool Overwrite>
 __device__ __forceinline__ void persistent_down_epilogue(
     int n_entries, int entry0, int rblk, int block, int warp, int lane, int cid,
-    const int* __restrict__ dst_slot, const int* __restrict__ tok_of,
-    const float* __restrict__ alpha, const float* __restrict__ weight_scales,
-    const float (&acc)[Cfg::kNC][4], float* __restrict__ partials, int* __restrict__ rblk_done,
-    int total_tiles, const float* __restrict__ shared_scale,
-    const __nv_bfloat16* __restrict__ shared_output, __nv_bfloat16* __restrict__ destination,
-    int tokens, int* last_flag_smem) {
+    const int* __restrict__ dst_slot, const int* __restrict__ ids,
+    const int* __restrict__ slot_of_expert, const float* __restrict__ alpha,
+    const float* __restrict__ weight_scales, const float (&acc)[Cfg::kNC][4],
+    float* __restrict__ partials, int* __restrict__ rblk_done, int total_tiles,
+    const float* __restrict__ shared_scale, const __nv_bfloat16* __restrict__ shared_output,
+    __nv_bfloat16* __restrict__ destination, int tokens, int* last_flag_smem) {
     constexpr int kLogicalPerCta = Cfg::kRows;
     const int g                  = lane >> 2;
     const int c                  = lane & 3;
@@ -1739,12 +1758,10 @@ __device__ __forceinline__ void persistent_down_epilogue(
     const int ch1                = ch0 + 8;
 
     int my_dst = 0;
-    int my_tok = 0;
     float my_w = 0.0f;
     if (lane < n_entries) {
         my_dst = __ldg(dst_slot + entry0 + lane);
-        if constexpr (FusedCombine) { my_tok = __ldg(tok_of + entry0 + lane); }
-        my_w = __ldg(alpha + my_dst) * dscale;
+        my_w   = __ldg(alpha + my_dst) * dscale;
     }
 
 #pragma unroll
@@ -1753,47 +1770,36 @@ __device__ __forceinline__ void persistent_down_epilogue(
         const int col1 = col0 + 1;
         const int dst0 = __shfl_sync(kFullWarpMask, my_dst, col0);
         const int dst1 = __shfl_sync(kFullWarpMask, my_dst, col1);
-        const int t0   = FusedCombine ? __shfl_sync(kFullWarpMask, my_tok, col0) : 0;
-        const int t1   = FusedCombine ? __shfl_sync(kFullWarpMask, my_tok, col1) : 0;
         const float w0 = __shfl_sync(kFullWarpMask, my_w, col0);
         const float w1 = __shfl_sync(kFullWarpMask, my_w, col1);
         if (col0 < n_entries) {
-            if constexpr (FusedCombine) {
-                const std::int64_t base0 = static_cast<std::int64_t>(t0) * kHidden;
-                atomicAdd(&partials[base0 + ch0], w0 * acc[nb][0]);
-                atomicAdd(&partials[base0 + ch1], w0 * acc[nb][2]);
-            } else {
-                const std::int64_t base0 = static_cast<std::int64_t>(dst0) * kHidden;
-                partials[base0 + ch0]    = w0 * acc[nb][0];
-                partials[base0 + ch1]    = w0 * acc[nb][2];
-            }
+            const std::int64_t base0 = static_cast<std::int64_t>(dst0) * kHidden;
+            partials[base0 + ch0]    = w0 * acc[nb][0];
+            partials[base0 + ch1]    = w0 * acc[nb][2];
         }
         if (col1 < n_entries) {
-            if constexpr (FusedCombine) {
-                const std::int64_t base1 = static_cast<std::int64_t>(t1) * kHidden;
-                atomicAdd(&partials[base1 + ch0], w1 * acc[nb][1]);
-                atomicAdd(&partials[base1 + ch1], w1 * acc[nb][3]);
-            } else {
-                const std::int64_t base1 = static_cast<std::int64_t>(dst1) * kHidden;
-                partials[base1 + ch0]    = w1 * acc[nb][1];
-                partials[base1 + ch1]    = w1 * acc[nb][3];
-            }
+            const std::int64_t base1 = static_cast<std::int64_t>(dst1) * kHidden;
+            partials[base1 + ch0]    = w1 * acc[nb][1];
+            partials[base1 + ch1]    = w1 * acc[nb][3];
         }
     }
 
     if constexpr (FusedCombine) {
+        __threadfence();
         tma_w4a16::bar_sync(1, Cfg::kCW * 32);
         if (cid == 0) {
-            __threadfence();
             const int prev  = atomicAdd(&rblk_done[rblk], 1);
             *last_flag_smem = (prev + 1 == total_tiles) ? 1 : 0;
         }
         tma_w4a16::bar_sync(1, Cfg::kCW * 32);
         if (*last_flag_smem != 0) {
             finalize_rblk_to_destination<kLogicalPerCta, Cfg::kCW * 32, Overwrite>(
-                rblk, cid, tokens, partials, shared_scale, shared_output, destination);
+                rblk, cid, tokens, partials, ids, slot_of_expert, shared_scale, shared_output,
+                destination);
         }
     } else {
+        (void)ids;
+        (void)slot_of_expert;
         (void)rblk_done;
         (void)total_tiles;
         (void)shared_scale;
@@ -1813,7 +1819,8 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     const float* __restrict__ weight_scales, const float* __restrict__ alpha,
     const __half* __restrict__ x_f16, __half* __restrict__ h_act, float* __restrict__ partials,
-    int* __restrict__ rblk_done = nullptr, const float* __restrict__ shared_scale = nullptr,
+    int* __restrict__ rblk_done = nullptr, const int* __restrict__ ids = nullptr,
+    const int* __restrict__ slot_of_expert = nullptr, const float* __restrict__ shared_scale = nullptr,
     const __nv_bfloat16* __restrict__ shared_output = nullptr,
     __nv_bfloat16* __restrict__ destination = nullptr, int tokens = 0) {
     extern __shared__ std::uint8_t smem_raw[];
@@ -1962,7 +1969,8 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
             for (int rb = static_cast<int>(blockIdx.x); rb < kRowBlocks;
                  rb += static_cast<int>(gridDim.x)) {
                 finalize_rblk_to_destination<kLogicalPerCta, Cfg::kCW * 32, Overwrite>(
-                    rb, tid, tokens, partials, shared_scale, shared_output, destination);
+                    rb, tid, tokens, partials, ids, slot_of_expert, shared_scale, shared_output,
+                    destination);
             }
             tma_w4a16::bar_sync(1, Cfg::kCW * 32);
             pdl::trigger_dependents();
@@ -2096,9 +2104,9 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
             }
         } else {
             persistent_down_epilogue<Cfg, FusedCombine, Overwrite>(
-                n_entries, entry0, rblk, block, warp, lane, tid, dst_slot, tok_of, alpha,
-                weight_scales, acc, partials, rblk_done, total_tiles, shared_scale, shared_output,
-                destination, tokens, last_flag_smem);
+                n_entries, entry0, rblk, block, warp, lane, tid, dst_slot, ids, slot_of_expert,
+                alpha, weight_scales, acc, partials, rblk_done, total_tiles, shared_scale,
+                shared_output, destination, tokens, last_flag_smem);
         }
     }
 
@@ -2115,6 +2123,7 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
     const float* __restrict__ weight_scales, const float* __restrict__ alpha,
     const __nv_bfloat16* __restrict__ x_bf16, __half* __restrict__ h_act_f16,
     float* __restrict__ partials, int* __restrict__ rblk_done = nullptr,
+    const int* __restrict__ ids = nullptr, const int* __restrict__ slot_of_expert = nullptr,
     const float* __restrict__ shared_scale = nullptr,
     const __nv_bfloat16* __restrict__ shared_output = nullptr,
     __nv_bfloat16* __restrict__ destination = nullptr, int tokens = 0) {
@@ -2133,6 +2142,8 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
     (void)h_act_f16;
     (void)partials;
     (void)rblk_done;
+    (void)ids;
+    (void)slot_of_expert;
     (void)shared_scale;
     (void)shared_output;
     (void)destination;
@@ -2282,7 +2293,8 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
             for (int rb = static_cast<int>(blockIdx.x); rb < kRowBlocks;
                  rb += static_cast<int>(gridDim.x)) {
                 finalize_rblk_to_destination<kLogicalPerCta, Cfg::kCW * 32, Overwrite>(
-                    rb, tid, tokens, partials, shared_scale, shared_output, destination);
+                    rb, tid, tokens, partials, ids, slot_of_expert, shared_scale, shared_output,
+                    destination);
             }
             tma_w4a16::bar_sync(1, Cfg::kCW * 32);
             pdl::trigger_dependents();
@@ -2512,9 +2524,9 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
             }
         } else {
             persistent_down_epilogue<Cfg, FusedCombine, Overwrite>(
-                n_entries, entry0, rblk, block, warp, lane, tid, dst_slot, tok_of, alpha,
-                weight_scales, acc, partials, rblk_done, total_tiles, shared_scale, shared_output,
-                destination, tokens, last_flag_smem);
+                n_entries, entry0, rblk, block, warp, lane, tid, dst_slot, ids, slot_of_expert,
+                alpha, weight_scales, acc, partials, rblk_done, total_tiles, shared_scale,
+                shared_output, destination, tokens, last_flag_smem);
         }
     }
 
@@ -3170,24 +3182,22 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
                                    __nv_bfloat16* destination, int* n_groups, int* n_tiles,
                                    int* group_expert, int* group_start, int* dst_slot, int* tok_of,
                                    int2* tile_meta, void* h_act_raw, float* partials,
-                                   bool need_plan_only, bool convert_x, bool use_nvfp4_mma,
-                                   bool use_fused_combine, SparseMoeEpilogue epilogue,
+                                   int* rblk_done, bool need_plan_only, bool convert_x,
+                                   bool use_nvfp4_mma, bool use_fused_combine,
+                                   SparseMoeEpilogue epilogue,
                                    const SparseMoeSharedJoin* shared_join, cudaStream_t stream,
                                    const std::int8_t* fused_shared_down_codes = nullptr,
                                    const __half* fused_shared_down_scales     = nullptr) {
     auto* h_act_f16  = static_cast<__half*>(h_act_raw);
 
     constexpr int kDownRows = SmallT ? 32 : 64;
-    const int clear_floats  = tokens * kHidden;
-    const int clear_rblks   = kHidden / kDownRows;
-    int* rblk_done = use_fused_combine ? reinterpret_cast<int*>(partials + clear_floats) : nullptr;
+    const int clear_rblks   = use_fused_combine ? (kHidden / kDownRows) : 0;
 
     if (need_plan_only) {
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(1), dim3(512), 0, stream}, plan_only_kernel<TT>, ids, slot_of_expert, tokens,
             n_groups, n_tiles, group_expert, group_start, dst_slot, tok_of, tile_meta,
-            use_fused_combine ? partials : nullptr, use_fused_combine ? clear_floats : 0,
-            rblk_done, use_fused_combine ? clear_rblks : 0));
+            nullptr, 0, use_fused_combine ? rblk_done : nullptr, clear_rblks));
     }
 
     if (!use_nvfp4_mma && convert_x) {
@@ -3232,7 +3242,7 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
             {dim3(gu_blocks), dim3(GateMmaCfg::kThreads), GateMmaCfg::kSmemBytes, stream},
             gu_kernel, gu_map, n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of,
             gu_scales, weights.routed_gate_up_scale, alpha, x_ptr, h_act_f16, partials,
-            nullptr, nullptr, nullptr, nullptr, tokens));
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tokens));
 
         if (use_fused_combine && shared_join != nullptr) { shared_join->wait_on(stream); }
 
@@ -3247,8 +3257,8 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(dn_blks), dim3(DownMmaCfg::kThreads), smem, stream}, down_kernel, dn_map,
                 n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of, dn_scales,
-                weights.routed_down_scale, alpha, x_ptr, h_act_f16, partials, rblk_done,
-                shared_scale, shared_output, destination, tokens));
+                weights.routed_down_scale, alpha, x_ptr, h_act_f16, partials, rblk_done, ids,
+                weights.slot_of_expert, shared_scale, shared_output, destination, tokens));
         };
         if (use_fused_combine) {
             if (epilogue == SparseMoeEpilogue::Overwrite) {
@@ -3277,7 +3287,7 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
             {dim3(gu_blocks), dim3(GateCfg::kThreads), GateCfg::kSmemBytes, stream}, gu_kernel,
             n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of, gu_codes, gu_scales,
             weights.routed_gate_up_scale, alpha, x_f16, h_act_f16, partials,
-            nullptr, nullptr, nullptr, nullptr, tokens));
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tokens));
 
         if (use_fused_combine && shared_join != nullptr) { shared_join->wait_on(stream); }
 
@@ -3288,8 +3298,8 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(dn_blks), dim3(DownCfg::kThreads), smem, stream}, down_kernel, n_tiles,
                 tile_meta, group_expert, group_start, dst_slot, tok_of, dn_codes, dn_scales,
-                weights.routed_down_scale, alpha, x_f16, h_act_f16, partials, rblk_done,
-                shared_scale, shared_output, destination, tokens));
+                weights.routed_down_scale, alpha, x_f16, h_act_f16, partials, rblk_done, ids,
+                weights.slot_of_expert, shared_scale, shared_output, destination, tokens));
         };
         if (use_fused_combine) {
             if (epilogue == SparseMoeEpilogue::Overwrite) {
@@ -3554,8 +3564,9 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         // 3. T >= 2 persistent warp-specialized Tensor Core path (SM120 NVFP4 MMA default ON)
         const std::int32_t paths     = tokens * kTopK;
         const std::int32_t max_tiles = kExperts + paths / 8;
+        const std::int32_t max_rblks = kHidden / 32;
         Tensor plan_ints = workspace.alloc(DType::I32, {2 + kExperts + (kExperts + 1) + 2 * paths +
-                                                        2 * max_tiles});
+                                                        2 * max_tiles + max_rblks});
         Tensor partials_t = workspace.alloc(DType::FP32, {kHidden, paths});
 
         // Place `tile_meta` (`int2`, 8-byte aligned) at offset 0 of the 256B-aligned buffer
@@ -3568,6 +3579,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         int* group_start   = group_expert + kExperts;
         int* dst_slot      = group_start + (kExperts + 1);
         int* tok_of        = dst_slot + paths;
+        int* rblk_done     = tok_of + paths;
         auto* partials     = static_cast<float*>(partials_t.data);
 
         const bool use_tt4 = !hook_resolves && (tokens <= 4);
@@ -3579,16 +3591,12 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         bool convert_x      = !use_nvfp4_mma;
 
         if (!hook_resolves && tokens <= 8) {
-            const int clear_floats = use_fused_combine ? (tokens * kHidden) : 0;
-            const int clear_rblks  = use_fused_combine ? (kHidden / 32) : 0;
-            int* rblk_done =
-                use_fused_combine ? reinterpret_cast<int*>(partials + tokens * kHidden) : nullptr;
+            const int clear_rblks = use_fused_combine ? max_rblks : 0;
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(1), dim3(256), 0, stream}, select_and_plan_t8_kernel<8>, scores, ids, alpha,
                 shared_scale, weights.router_bias, weights.per_expert_scale, weights.slot_of_expert,
                 tokens, n_groups, n_tiles, group_expert, group_start, dst_slot, tok_of,
-                tile_meta, use_fused_combine ? partials : nullptr, clear_floats, rblk_done,
-                clear_rblks));
+                tile_meta, nullptr, 0, use_fused_combine ? rblk_done : nullptr, clear_rblks));
             if (hook != nullptr && hook->capture != nullptr) {
                 hook->capture(hook->capture_context, ids_t, hook->capture_base + offset, tokens,
                               stream);
@@ -3633,26 +3641,28 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             launch_w4a16_persistent_slice<4, true>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
-                tok_of, tile_meta, h_act_t.data, partials, need_plan_only, convert_x, use_nvfp4_mma,
-                use_fused_combine, epilogue, slice_join, stream, t8_dn_codes, t8_dn_scales);
+                tok_of, tile_meta, h_act_t.data, partials, rblk_done, need_plan_only, convert_x,
+                use_nvfp4_mma, use_fused_combine, epilogue, slice_join, stream, t8_dn_codes,
+                t8_dn_scales);
         } else if (small_t) {
             launch_w4a16_persistent_slice<8, true>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
-                tok_of, tile_meta, h_act_t.data, partials, need_plan_only, convert_x, use_nvfp4_mma,
-                use_fused_combine, epilogue, slice_join, stream, t8_dn_codes, t8_dn_scales);
+                tok_of, tile_meta, h_act_t.data, partials, rblk_done, need_plan_only, convert_x,
+                use_nvfp4_mma, use_fused_combine, epilogue, slice_join, stream, t8_dn_codes,
+                t8_dn_scales);
         } else if (use_tt8) {
             launch_w4a16_persistent_slice<8, false>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
-                tok_of, tile_meta, h_act_t.data, partials, need_plan_only, convert_x, use_nvfp4_mma,
-                false, epilogue, slice_join, stream);
+                tok_of, tile_meta, h_act_t.data, partials, rblk_done, need_plan_only, convert_x,
+                use_nvfp4_mma, false, epilogue, slice_join, stream);
         } else {
             launch_w4a16_persistent_slice<16, false>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
-                tok_of, tile_meta, h_act_t.data, partials, need_plan_only, convert_x, use_nvfp4_mma,
-                false, epilogue, slice_join, stream);
+                tok_of, tile_meta, h_act_t.data, partials, rblk_done, need_plan_only, convert_x,
+                use_nvfp4_mma, false, epilogue, slice_join, stream);
         }
     }
 }

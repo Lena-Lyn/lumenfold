@@ -8,8 +8,8 @@
 
 namespace sinfer::ops::detail {
 
-/// Master toggle for load-time in-place W8G32_F16S -> FP8_E4M3FN_ROW_BF16S conversion (default ON;
-/// LUMENFOLD_QWEN4_INPLACE_FP8=0 disables and retains W8G32_F16S).
+/// Master toggle for load-time in-place W8G32_F16S -> FP8_E4M3FN_ROW_BF16S conversion
+/// (default OFF; set LUMENFOLD_QWEN4_INPLACE_FP8=1 to opt in).
 [[nodiscard]] bool inplace_fp8_enabled() noexcept;
 
 /// Whether `weight` is a contiguous RowSplit W8G32_F16S weight eligible for race-free in-place
