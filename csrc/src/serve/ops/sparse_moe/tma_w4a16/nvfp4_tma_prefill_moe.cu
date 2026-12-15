@@ -1239,7 +1239,7 @@ std::size_t align256(std::size_t bytes) noexcept { return (bytes + 255u) & ~std:
 bool available() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_SM120_TMA_PREFILL_MOE");
-        return raw == nullptr || std::strcmp(raw, "0") != 0;
+        return raw != nullptr && std::strcmp(raw, "1") == 0;
     }();
     return enabled && tma_w4a16::current_device_fp4_supported();
 }
