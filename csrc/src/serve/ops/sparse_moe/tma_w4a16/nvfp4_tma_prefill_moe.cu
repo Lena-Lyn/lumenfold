@@ -212,21 +212,6 @@ __device__ __forceinline__ void tma_load_2d_gather4(void* dst, const CUtensorMap
 #endif
 }
 
-__device__ __forceinline__ void red_global_add_v4_f32(float* dst, float x, float y, float z,
-                                                      float w) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-    asm volatile("red.global.add.v4.f32 [%0], {%1, %2, %3, %4};"
-                 :
-                 : "l"(dst), "f"(x), "f"(y), "f"(z), "f"(w)
-                 : "memory");
-#else
-    atomicAdd(dst + 0, x);
-    atomicAdd(dst + 1, y);
-    atomicAdd(dst + 2, z);
-    atomicAdd(dst + 3, w);
-#endif
-}
-
 __device__ __forceinline__ void bar_sync(int id, int threads) {
     asm volatile("bar.sync %0, %1;" : : "r"(id), "r"(threads) : "memory");
 }
@@ -493,12 +478,11 @@ __global__ void pack_routes_kernel(const int* __restrict__ ids, Groups g, int to
     pdl::trigger_dependents();
 }
 
-// --- Stage 3: Dynamic 1x Per-Token BF16 -> NVFP4 Activation Quantization + Zero Routed Sum -----
+// --- Stage 3: Dynamic 1x Per-Token BF16 -> NVFP4 Activation Quantization -------------------------
 
 __global__ __launch_bounds__(kH / 16) void prepare_a4_input_kernel(
     const __nv_bfloat16* __restrict__ x, std::uint8_t* __restrict__ token_codes,
-    std::uint8_t* __restrict__ token_scales, float* __restrict__ token_inv_scales,
-    float* __restrict__ routed_sum, int tokens) {
+    std::uint8_t* __restrict__ token_scales, float* __restrict__ token_inv_scales, int tokens) {
     __shared__ float smem_warp_max[4];
     const int tok  = static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x); // 0..127 (each owns 16 elems)
@@ -506,13 +490,6 @@ __global__ __launch_bounds__(kH / 16) void prepare_a4_input_kernel(
     const int lane = tid & 31;
 
     pdl::wait_for_dependencies();
-
-    // Clear `routed_sum[tok, 0..kH-1]` (`512` uint4 stores across `128` threads = `4` ops/thread)
-    auto* rsum_u4 = reinterpret_cast<uint4*>(routed_sum + static_cast<std::int64_t>(tok) * kH);
-#pragma unroll
-    for (int v = 0; v < (kH / 4) / (kH / 16); ++v) {
-        rsum_u4[v * (kH / 16) + tid] = make_uint4(0u, 0u, 0u, 0u);
-    }
 
     const auto* src = x + static_cast<std::int64_t>(tok) * kH + tid * 16;
     const uint4 lo  = load_ldg<uint4>(src);
@@ -535,24 +512,23 @@ __global__ __launch_bounds__(kH / 16) void prepare_a4_input_kernel(
     for (int w = 1; w < 4; ++w) { tok_max = fmaxf(tok_max, smem_warp_max[w]); }
 
     const bool nonzero    = isfinite(tok_max) && (tok_max > 1.0e-20f);
-    const float ratio     = nonzero ? (448.0f / tok_max) : 0.0f;
-    const float act_scale = nonzero ? (2688.0f / tok_max) : 0.0f;
-    const float inv_scale = nonzero ? (tok_max * (1.0f / 2688.0f)) : 0.0f;
+    const float ratio     = nonzero ? __fdiv_rn(448.0f, tok_max) : 0.0f;
+    const float act_scale = nonzero ? __fdiv_rn(2688.0f, tok_max) : 0.0f;
+    const float inv_scale = nonzero ? __fdiv_rn(tok_max, 2688.0f) : 0.0f;
     if (tid == 0) { token_inv_scales[tok] = inv_scale; }
 
     std::uint8_t s_byte = 0u;
     std::uint32_t c_lo = 0u, c_hi = 0u;
-    if (nonzero) {
+    if (nonzero && block_max > 0.0f) {
         std::uint8_t sb = static_cast<std::uint8_t>(
             __nv_cvt_float_to_fp8(block_max * ratio, __NV_SATFINITE, __NV_E4M3));
         sb &= 0x7fu;
         if (sb == 0x7fu) { sb = 0x7eu; }
-        if (sb != 0u) {
-            s_byte          = sb;
-            const float sf  = decode_e4m3(sb);
-            const float fac = act_scale * __frcp_rn(sf);
-            pack_e2m1x16(vals, fac, c_lo, c_hi);
-        }
+        if (sb == 0u) { sb = 1u; }
+        s_byte          = sb;
+        const float sf  = decode_e4m3(sb);
+        const float fac = __fdiv_rn(act_scale, sf);
+        pack_e2m1x16(vals, fac, c_lo, c_hi);
     }
 
     *reinterpret_cast<uint2*>(token_codes + static_cast<std::int64_t>(tok) * (kH / 2) + tid * 8) =
@@ -574,7 +550,7 @@ struct alignas(128) Maps {
 
 template <bool Gate, int Columns, int Features, int Stages, int RowWarps, int TokenWarps,
           bool Persistent = false, int Step = 128, bool Coalesced = false,
-          int EpilogueCols = 16>
+          int EpilogueCols = 8>
 struct Shape {
     static constexpr bool gate            = Gate;
     static constexpr bool gather_input    = Gate;
@@ -589,6 +565,7 @@ struct Shape {
     static constexpr int producer_warps   = 1;
     static constexpr int consumer_threads = warps * 32;
     static constexpr int threads          = (warps + producer_warps) * 32;
+    static constexpr int min_cta_per_sm   = !Gate ? 2 : 1;
     static constexpr int k                = Gate ? kH : kI;
     static constexpr int rows             = Gate ? kI : kH;
     static constexpr int branches         = Gate ? 2 : 1;
@@ -604,7 +581,7 @@ struct Shape {
     static constexpr int mmas_tokens      = warp_columns / 16;
     static constexpr int mmas_rows        = warp_features / 8;
     static constexpr int epilogue_columns = EpilogueCols;
-    static constexpr int epilogue_stride  = warp_features + 4;
+    static constexpr int epilogue_stride  = warp_features + 8;
     static constexpr int epilogue_entries = epilogue_columns * epilogue_stride;
 
     static_assert(Step == 128 || Step == 256);
@@ -612,6 +589,7 @@ struct Shape {
     static_assert(rows % Features == 0 && warp_columns % 16 == 0);
     static_assert(warp_features % (Gate ? 16 : 8) == 0);
     static_assert(Features <= 128);
+    static_assert(Gate || !Coalesced || (epilogue_columns == 8 && epilogue_stride % 8 == 0));
 };
 
 template <class S>
@@ -624,8 +602,6 @@ struct Tile {
     alignas(16) std::uint64_t full[S::stages];
     alignas(16) std::uint64_t empty[S::stages];
     int gather_tokens[S::gather_input ? S::columns : 1];
-    int dest_tokens[!S::gate ? S::columns : 1];
-    float dest_coeffs[!S::gate ? S::columns : 1];
 };
 
 template <class S>
@@ -844,10 +820,9 @@ __device__ __forceinline__ QuantResult encode_product_k16(float2 a, float2 b, fl
             __nv_cvt_float_to_fp8(largest * act_scale * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3));
         sb &= 0x7fu;
         if (sb == 0x7fu) { sb = 0x7eu; }
-        if (sb != 0u) {
-            s_byte = sb;
-            fac    = act_scale * __frcp_rn(decode_e4m3(sb));
-        }
+        if (sb == 0u) { sb = 1u; }
+        s_byte = sb;
+        fac    = __fdiv_rn(act_scale, decode_e4m3(sb));
     }
 
     const unsigned ac = encode_e2m1x2(a.x * fac, a.y * fac);
@@ -920,8 +895,8 @@ __device__ __forceinline__ void emit_fc1_products(
 
 template <class S>
 __device__ __forceinline__ void emit_fc2_tile(
-    const Job& job, const Tile<S>& tile, const float* __restrict__ routed_down_alpha,
-    float* __restrict__ routed_sum, int lane, int warp,
+    const Job& job, const float* __restrict__ routed_down_alpha,
+    __nv_bfloat16* __restrict__ assignment_out, int lane, int warp,
     const float (&acc)[S::mmas_tokens][S::branches][S::mmas_rows][4]) {
     const int warp_m   = warp / S::row_warps;
     const int warp_n   = warp % S::row_warps;
@@ -933,21 +908,18 @@ __device__ __forceinline__ void emit_fc2_tile(
     for (int m = 0; m < S::mmas_tokens; ++m) {
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
-            const int col    = warp_col + m * 16 + p * 8 + (lane >> 2);
-            const bool live  = (col < job.columns);
-            const int tok    = live ? tile.dest_tokens[col] : 0;
-            const float w    = live ? (tile.dest_coeffs[col] * factor) : 0.0f;
+            const int col   = warp_col + m * 16 + p * 8 + (lane >> 2);
+            const bool live = (col < job.columns);
+            if (!live) { continue; }
+            const int packed = job.packed + col;
 #pragma unroll
             for (int n = 0; n < S::mmas_rows; ++n) {
-                const float x = acc[m][0][n][2 * p] * w;
-                const float y = acc[m][0][n][2 * p + 1] * w;
-                const float z = __shfl_xor_sync(kFullWarpMask, x, 1);
-                const float v = __shfl_xor_sync(kFullWarpMask, y, 1);
-                const int row = warp_row + n * 8 + (lane & 3) * 2;
-                if (live && ((lane & 1) == 0)) {
-                    red_global_add_v4_f32(routed_sum + static_cast<std::int64_t>(tok) * kH + row,
-                                          x, y, z, v);
-                }
+                const float x   = acc[m][0][n][2 * p] * factor;
+                const float y   = acc[m][0][n][2 * p + 1] * factor;
+                const int row   = warp_row + n * 8 + (lane & 3) * 2;
+                *reinterpret_cast<__nv_bfloat162*>(
+                    assignment_out + static_cast<std::int64_t>(packed) * kH + row) =
+                    __floats2bfloat162_rn(x, y);
             }
         }
     }
@@ -955,60 +927,57 @@ __device__ __forceinline__ void emit_fc2_tile(
 
 template <class S>
 __device__ __forceinline__ void emit_fc2_coalesced(
-    const Job& job, const Tile<S>& tile, const float* __restrict__ routed_down_alpha,
-    float* __restrict__ routed_sum, float* __restrict__ scratch, int lane, int warp,
-    const float (&acc)[S::mmas_tokens][S::branches][S::mmas_rows][4]) {
+    const Job& job, const float* __restrict__ routed_down_alpha,
+    __nv_bfloat16* __restrict__ assignment_out, __nv_bfloat16* __restrict__ scratch, int lane,
+    int warp, const float (&acc)[S::mmas_tokens][S::branches][S::mmas_rows][4]) {
     constexpr int kRows   = S::warp_features;
     constexpr int kStride = S::epilogue_stride;
     const int first_col   = (warp / S::row_warps) * S::warp_columns;
     const int first_row   = job.row_begin + (warp % S::row_warps) * kRows;
     if (first_col >= job.columns) { return; }
     const float factor = __ldg(routed_down_alpha + static_cast<int>(job.physical));
-    float* ws          = scratch + warp * S::epilogue_entries;
+    __nv_bfloat16* ws  = scratch + warp * S::epilogue_entries;
 
 #pragma unroll
     for (int m = 0; m < S::mmas_tokens; ++m) {
-        const int base = first_col + m * 16;
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
-            const int frag_col = (lane >> 2) + p * 8;
-            const int col      = base + frag_col;
-            const bool live    = (col < job.columns);
-            const float w      = live ? (tile.dest_coeffs[col] * factor) : 0.0f;
+            const int base = first_col + m * 16 + p * 8;
+            if (base >= job.columns) { break; }
+            const int frag_col = lane >> 2;
 #pragma unroll
             for (int n = 0; n < S::mmas_rows; ++n) {
-                const float x = acc[m][0][n][p * 2] * w;
-                const float y = acc[m][0][n][p * 2 + 1] * w;
-                *reinterpret_cast<float2*>(ws + frag_col * kStride + n * 8 + (lane & 3) * 2) =
-                    make_float2(x, y);
+                const float x = acc[m][0][n][p * 2] * factor;
+                const float y = acc[m][0][n][p * 2 + 1] * factor;
+                *reinterpret_cast<__nv_bfloat162*>(ws + frag_col * kStride + n * 8 + (lane & 3) * 2) =
+                    __floats2bfloat162_rn(x, y);
             }
-        }
-        __syncwarp();
+            __syncwarp();
 #pragma unroll
-        for (int idx = lane; idx < 16 * (kRows / 4); idx += 32) {
-            const int lcol = idx / (kRows / 4);
-            const int row  = (idx % (kRows / 4)) * 4;
-            const int col  = base + lcol;
-            if (col < job.columns) {
-                const auto val = load_vec<float4>(ws + lcol * kStride + row);
-                const int tok  = tile.dest_tokens[col];
-                red_global_add_v4_f32(
-                    routed_sum + static_cast<std::int64_t>(tok) * kH + first_row + row, val.x,
-                    val.y, val.z, val.w);
+            for (int idx = lane; idx < S::epilogue_columns * (kRows / 8); idx += 32) {
+                const int lcol = idx / (kRows / 8);
+                const int row  = (idx % (kRows / 8)) * 8;
+                const int col  = base + lcol;
+                if (col < job.columns) {
+                    const uint4 val = load_vec<uint4>(ws + lcol * kStride + row);
+                    store_vec(assignment_out + static_cast<std::int64_t>(job.packed + col) * kH +
+                                  first_row + row,
+                              val);
+                }
             }
+            __syncwarp();
         }
-        __syncwarp();
     }
 }
 
 template <class S>
-__global__ __launch_bounds__(S::threads, 1) void nvfp4_tma_grouped_kernel(
+__global__ __launch_bounds__(S::threads, S::min_cta_per_sm) void nvfp4_tma_grouped_kernel(
     const __grid_constant__ Maps maps, Groups groups, const int* __restrict__ slot_of_expert,
     const float* __restrict__ routed_gate_up_scale, const float* __restrict__ routed_down_act_scale,
-    const float* __restrict__ routed_down_alpha, const float* __restrict__ routed_alpha,
-    const std::uint8_t* __restrict__ token_scales, const float* __restrict__ token_inv_scales,
-    std::uint8_t* __restrict__ product_codes, std::uint8_t* __restrict__ product_scales,
-    float* __restrict__ routed_sum, int jobs_upper) {
+    const float* __restrict__ routed_down_alpha, const std::uint8_t* __restrict__ token_scales,
+    const float* __restrict__ token_inv_scales, std::uint8_t* __restrict__ product_codes,
+    std::uint8_t* __restrict__ product_scales, __nv_bfloat16* __restrict__ assignment_out,
+    int jobs_upper) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
     (void)maps;
     (void)groups;
@@ -1016,26 +985,17 @@ __global__ __launch_bounds__(S::threads, 1) void nvfp4_tma_grouped_kernel(
     (void)routed_gate_up_scale;
     (void)routed_down_act_scale;
     (void)routed_down_alpha;
-    (void)routed_alpha;
     (void)token_scales;
     (void)token_inv_scales;
     (void)product_codes;
     (void)product_scales;
-    (void)routed_sum;
+    (void)assignment_out;
     (void)jobs_upper;
     __trap();
     return;
 #else
     extern __shared__ __align__(1024) unsigned char shared_bytes[];
     auto& tile = *reinterpret_cast<Tile<S>*>(shared_bytes);
-
-    constexpr int kRowTiles = S::rows / S::features;
-    const int tasks         = *groups.job_count * kRowTiles;
-    const int stride        = static_cast<int>(gridDim.x);
-    auto task_at            = [&](int i) {
-        return S::persistent ? (static_cast<int>(blockIdx.x) + i * stride)
-                             : static_cast<int>(blockIdx.x);
-    };
 
     if (threadIdx.x == 0) {
 #pragma unroll
@@ -1048,6 +1008,14 @@ __global__ __launch_bounds__(S::threads, 1) void nvfp4_tma_grouped_kernel(
     __syncthreads();
 
     pdl::wait_for_dependencies();
+
+    constexpr int kRowTiles = S::rows / S::features;
+    const int tasks         = *groups.job_count * kRowTiles;
+    const int stride        = static_cast<int>(gridDim.x);
+    auto task_at            = [&](int i) {
+        return S::persistent ? (static_cast<int>(blockIdx.x) + i * stride)
+                             : static_cast<int>(blockIdx.x);
+    };
 
     if (threadIdx.x < S::producer_warps * 32) {
         if (threadIdx.x == 0) {
@@ -1070,15 +1038,6 @@ __global__ __launch_bounds__(S::threads, 1) void nvfp4_tma_grouped_kernel(
         const Job job = get_job<S>(groups, slot_of_expert, task);
         if (job.physical != UINT32_MAX) {
             float acc[S::mmas_tokens][S::branches][S::mmas_rows][4]{};
-            if constexpr (!S::gate) {
-                for (int col = cid; col < job.columns; col += S::consumer_threads) {
-                    const int a            = groups.assignments[job.packed + col];
-                    tile.dest_tokens[col]  = a / kK;
-                    tile.dest_coeffs[col]  = routed_alpha[a];
-                }
-                bar_sync(1, S::consumer_threads);
-            }
-
             consume_job<S>(tile, groups, job, token_scales, lane, warp, acc, epoch++);
 
             if constexpr (S::gate) {
@@ -1086,14 +1045,12 @@ __global__ __launch_bounds__(S::threads, 1) void nvfp4_tma_grouped_kernel(
                                      token_inv_scales, product_codes, product_scales, lane, warp,
                                      acc);
             } else if constexpr (S::coalesced) {
-                auto* ep = reinterpret_cast<float*>(
+                auto* ep = reinterpret_cast<__nv_bfloat16*>(
                     shared_bytes + ((sizeof(Tile<S>) + 15) & ~static_cast<std::size_t>(15)));
-                emit_fc2_coalesced<S>(job, tile, routed_down_alpha, routed_sum, ep, lane, warp, acc);
+                emit_fc2_coalesced<S>(job, routed_down_alpha, assignment_out, ep, lane, warp, acc);
             } else {
-                emit_fc2_tile<S>(job, tile, routed_down_alpha, routed_sum, lane, warp, acc);
+                emit_fc2_tile<S>(job, routed_down_alpha, assignment_out, lane, warp, acc);
             }
-
-            if constexpr (!S::gate && S::persistent) { bar_sync(1, S::consumer_threads); }
         } else if constexpr (S::gate) {
             for (int v = cid; v < job.columns * (S::features / 16); v += S::consumer_threads) {
                 const int c = job.packed + v / (S::features / 16);
@@ -1137,12 +1094,14 @@ template <class S>
 void launch_grouped_shape(const Maps& maps, const Groups& groups, const PreparedSparseMoeWeights& weights,
                           const std::uint8_t* token_scales, const float* token_inv_scales,
                           std::uint8_t* product_codes, std::uint8_t* product_scales,
-                          const float* routed_alpha, float* routed_sum, int jobs, cudaStream_t stream) {
+                          __nv_bfloat16* assignment_out, int jobs, cudaStream_t stream) {
     constexpr int kTileAlign = (sizeof(Tile<S>) + 15) & ~15;
     constexpr int kEpBytes =
-        (S::persistent && S::coalesced) ? (S::warps * S::epilogue_entries * sizeof(float)) : 0;
+        (!S::gate && S::coalesced) ? (S::warps * S::epilogue_entries * sizeof(__nv_bfloat16)) : 0;
     constexpr int kSmemBytes = static_cast<int>(kTileAlign + kEpBytes);
     static_assert(kSmemBytes <= 99 * 1024, "prefill TMA grouped SMEM exceeds 99 KB limit");
+    static_assert(S::min_cta_per_sm == 1 || kSmemBytes <= 49152,
+                  "2-CTA/SM grouped shape exceeds 48 KB SMEM limit");
 
     auto* kernel = nvfp4_tma_grouped_kernel<S>;
     CUDA_CHECK(
@@ -1153,82 +1112,119 @@ void launch_grouped_shape(const Maps& maps, const Groups& groups, const Prepared
     if constexpr (S::persistent) {
         int cap = cooperative_capacity_per_device(kernel, S::threads, kSmemBytes);
         if (cap <= 0) { cap = current_device_sm_count(170); }
-        blocks = std::max(1, std::min((tasks + 1) / 2, cap));
+        blocks = std::max(1, std::min(tasks, cap));
     }
 
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(blocks), dim3(S::threads), kSmemBytes, stream}, kernel, maps, groups,
         weights.slot_of_expert, weights.routed_gate_up_scale, weights.routed_down_act_scale,
-        weights.routed_down_alpha, routed_alpha, token_scales, token_inv_scales, product_codes,
-        product_scales, routed_sum, jobs));
+        weights.routed_down_alpha, token_scales, token_inv_scales, product_codes, product_scales,
+        assignment_out, jobs));
 }
 
 template <bool Overwrite, bool HasShared>
-__global__ void finish_combine_kernel(const float* __restrict__ routed_sum,
-                                      const float* __restrict__ shared_scale,
-                                      const __nv_bfloat16* __restrict__ shared_output,
-                                      __nv_bfloat16* __restrict__ destination, int total_vec8) {
+__global__ __launch_bounds__(256) void finish_combine_kernel(
+    const __nv_bfloat16* __restrict__ assignment_out, const int* __restrict__ ids,
+    const int* __restrict__ packed_index, const float* __restrict__ alpha,
+    const int* __restrict__ slot_of_expert, const float* __restrict__ shared_scale,
+    const __nv_bfloat16* __restrict__ shared_output, __nv_bfloat16* __restrict__ destination) {
+    __shared__ int sh_packed[kK];
+    __shared__ float sh_alpha[kK];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int tok = static_cast<int>(blockIdx.x);
+
     pdl::wait_for_dependencies();
-    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (idx < total_vec8) {
-        const std::int64_t base = static_cast<std::int64_t>(idx) * 8;
-        const int tok           = static_cast<int>(base / kH);
-        const float4 r0         = __ldcg(reinterpret_cast<const float4*>(routed_sum + base));
-        const float4 r1         = __ldcg(reinterpret_cast<const float4*>(routed_sum + base + 4));
-        float s0 = r0.x, s1 = r0.y, s2 = r0.z, s3 = r0.w;
-        float s4 = r1.x, s5 = r1.y, s6 = r1.z, s7 = r1.w;
 
-        if constexpr (!Overwrite) {
-            const uint4 dv  = load_vec<uint4>(destination + base);
-            const auto* dp  = reinterpret_cast<const __nv_bfloat162*>(&dv);
-            const float2 f0 = __bfloat1622float2(dp[0]);
-            const float2 f1 = __bfloat1622float2(dp[1]);
-            const float2 f2 = __bfloat1622float2(dp[2]);
-            const float2 f3 = __bfloat1622float2(dp[3]);
-            s0 += f0.x;
-            s1 += f0.y;
-            s2 += f1.x;
-            s3 += f1.y;
-            s4 += f2.x;
-            s5 += f2.y;
-            s6 += f3.x;
-            s7 += f3.y;
-        }
-        if constexpr (HasShared) {
-            if (shared_output != nullptr) {
-                const float sh_sc = __ldg(shared_scale + tok);
-                const uint4 sv    = load_ldg<uint4>(shared_output + base);
-                const auto* sp    = reinterpret_cast<const __nv_bfloat162*>(&sv);
-                const float2 f0   = __bfloat1622float2(sp[0]);
-                const float2 f1   = __bfloat1622float2(sp[1]);
-                const float2 f2   = __bfloat1622float2(sp[2]);
-                const float2 f3   = __bfloat1622float2(sp[3]);
-                s0                = fmaf(sh_sc, f0.x, s0);
-                s1                = fmaf(sh_sc, f0.y, s1);
-                s2                = fmaf(sh_sc, f1.x, s2);
-                s3                = fmaf(sh_sc, f1.y, s3);
-                s4                = fmaf(sh_sc, f2.x, s4);
-                s5                = fmaf(sh_sc, f2.y, s5);
-                s6                = fmaf(sh_sc, f3.x, s6);
-                s7                = fmaf(sh_sc, f3.y, s7);
-            }
-        }
-
-        uint4 out;
-        auto* op = reinterpret_cast<__nv_bfloat162*>(&out);
-        op[0]    = __floats2bfloat162_rn(s0, s1);
-        op[1]    = __floats2bfloat162_rn(s2, s3);
-        op[2]    = __floats2bfloat162_rn(s4, s5);
-        op[3]    = __floats2bfloat162_rn(s6, s7);
-        store_vec(destination + base, out);
+    if (tid < kK) {
+        const std::int64_t a = static_cast<std::int64_t>(tok) * kK + tid;
+        const int p          = packed_index[a];
+        const int e          = ids[a];
+        const bool active    = (p >= 0) &&
+                            (slot_of_expert == nullptr ||
+                             (e >= 0 && e < kE && __ldg(slot_of_expert + e) >= 0));
+        sh_packed[tid] = active ? p : -1;
+        sh_alpha[tid]  = active ? alpha[a] : 0.0f;
     }
+    __syncthreads();
+
+    const int col              = tid * 8;
+    const std::int64_t dst_off = static_cast<std::int64_t>(tok) * kH + col;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < kK; ++k) {
+        const int p = sh_packed[k];
+        if (p >= 0) {
+            const float w  = sh_alpha[k];
+            const uint4 av = __ldcg(reinterpret_cast<const uint4*>(
+                assignment_out + static_cast<std::int64_t>(p) * kH + col));
+            const auto* ap  = reinterpret_cast<const __nv_bfloat162*>(&av);
+            const float2 f0 = __bfloat1622float2(ap[0]);
+            const float2 f1 = __bfloat1622float2(ap[1]);
+            const float2 f2 = __bfloat1622float2(ap[2]);
+            const float2 f3 = __bfloat1622float2(ap[3]);
+            s0              = fmaf(w, f0.x, s0);
+            s1              = fmaf(w, f0.y, s1);
+            s2              = fmaf(w, f1.x, s2);
+            s3              = fmaf(w, f1.y, s3);
+            s4              = fmaf(w, f2.x, s4);
+            s5              = fmaf(w, f2.y, s5);
+            s6              = fmaf(w, f3.x, s6);
+            s7              = fmaf(w, f3.y, s7);
+        }
+    }
+
+    if constexpr (!Overwrite) {
+        const uint4 dv  = load_vec<uint4>(destination + dst_off);
+        const auto* dp  = reinterpret_cast<const __nv_bfloat162*>(&dv);
+        const float2 f0 = __bfloat1622float2(dp[0]);
+        const float2 f1 = __bfloat1622float2(dp[1]);
+        const float2 f2 = __bfloat1622float2(dp[2]);
+        const float2 f3 = __bfloat1622float2(dp[3]);
+        s0 += f0.x;
+        s1 += f0.y;
+        s2 += f1.x;
+        s3 += f1.y;
+        s4 += f2.x;
+        s5 += f2.y;
+        s6 += f3.x;
+        s7 += f3.y;
+    }
+    if constexpr (HasShared) {
+        if (shared_output != nullptr) {
+            const float sh_sc = __ldg(shared_scale + tok);
+            const uint4 sv    = load_ldg<uint4>(shared_output + dst_off);
+            const auto* sp    = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            const float2 f0   = __bfloat1622float2(sp[0]);
+            const float2 f1   = __bfloat1622float2(sp[1]);
+            const float2 f2   = __bfloat1622float2(sp[2]);
+            const float2 f3   = __bfloat1622float2(sp[3]);
+            s0                = fmaf(sh_sc, f0.x, s0);
+            s1                = fmaf(sh_sc, f0.y, s1);
+            s2                = fmaf(sh_sc, f1.x, s2);
+            s3                = fmaf(sh_sc, f1.y, s3);
+            s4                = fmaf(sh_sc, f2.x, s4);
+            s5                = fmaf(sh_sc, f2.y, s5);
+            s6                = fmaf(sh_sc, f3.x, s6);
+            s7                = fmaf(sh_sc, f3.y, s7);
+        }
+    }
+
+    uint4 out;
+    auto* op = reinterpret_cast<__nv_bfloat162*>(&out);
+    op[0]    = __floats2bfloat162_rn(s0, s1);
+    op[1]    = __floats2bfloat162_rn(s2, s3);
+    op[2]    = __floats2bfloat162_rn(s4, s5);
+    op[3]    = __floats2bfloat162_rn(s6, s7);
+    store_vec(destination + dst_off, out);
     pdl::trigger_dependents();
 }
 
 int select_columns(std::int32_t tokens) noexcept {
-    if (tokens >= 3840) { return 160; }
-    if (tokens >= 512) { return 128; }
-    if (tokens >= 128) { return 64; }
+    if (tokens >= 3072) { return 160; }
+    if (tokens >= 1024) { return 128; }
+    if (tokens >= 256) { return 64; }
     return 32;
 }
 
@@ -1239,7 +1235,7 @@ std::size_t align256(std::size_t bytes) noexcept { return (bytes + 255u) & ~std:
 bool available() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_SM120_TMA_PREFILL_MOE");
-        return raw != nullptr && std::strcmp(raw, "1") == 0;
+        return raw == nullptr || *raw == '\0' || std::strcmp(raw, "0") != 0;
     }();
     return enabled && tma_w4a16::current_device_fp4_supported();
 }
@@ -1277,7 +1273,7 @@ std::size_t workspace_bytes(const SparseMoeGeometry& geometry, std::int32_t max_
     total += align256(slice * sizeof(float));                                        // token_inv_scales
     total += align256(assignments * (kI / 2));                                       // product_codes
     total += align256(assignments * kProductScaleStride);                            // product_scales
-    total += align256(slice * kH * sizeof(float));                                   // routed_sum
+    total += align256(assignments * kH * sizeof(__nv_bfloat16));                     // assignment_out
     return total;
 }
 
@@ -1332,7 +1328,7 @@ void launch(const SparseMoeGeometry& geometry, const Tensor& x, const Tensor& ro
             workspace.alloc_bytes(static_cast<std::size_t>(assignments) * (kI / 2));
         DeviceSpan prod_scales_t =
             workspace.alloc_bytes(static_cast<std::size_t>(assignments) * kProductScaleStride);
-        Tensor routed_sum_t   = workspace.alloc(DType::FP32, {kH, tokens});
+        Tensor assign_out_t   = workspace.alloc(DType::BF16, {kH, assignments});
 
         auto* scores       = static_cast<float*>(scores_t.data);
         auto* ids          = static_cast<int*>(ids_t.data);
@@ -1343,7 +1339,7 @@ void launch(const SparseMoeGeometry& geometry, const Tensor& x, const Tensor& ro
         auto* tok_inv_sc   = static_cast<float*>(tok_inv_sc_t.data);
         auto* prod_codes   = static_cast<std::uint8_t*>(prod_codes_t.data);
         auto* prod_scales  = static_cast<std::uint8_t*>(prod_scales_t.data);
-        auto* routed_sum   = static_cast<float*>(routed_sum_t.data);
+        auto* assign_out   = static_cast<__nv_bfloat16*>(assign_out_t.data);
         const auto* x_ptr  = static_cast<const __nv_bfloat16*>(x_slice.data);
         const auto* rx_ptr = static_cast<const __nv_bfloat16*>(rx_slice.data);
         auto* out_ptr      = static_cast<__nv_bfloat16*>(dst_slice.data);
@@ -1398,12 +1394,12 @@ void launch(const SparseMoeGeometry& geometry, const Tensor& x, const Tensor& ro
             }
         }
 
-        // 3. 1x Dynamic BF16 -> NVFP4 Activation Quantization + Zero routed_sum
+        // 3. 1x Dynamic BF16 -> NVFP4 Activation Quantization
         CUDA_CHECK(pdl::launch_dependent({dim3(tokens), dim3(kH / 16), 0, stream},
                                          prepare_a4_input_kernel, x_ptr, tok_codes, tok_scales,
-                                         tok_inv_sc, routed_sum, tokens));
+                                         tok_inv_sc, tokens));
 
-        // 4. FC1 (TMA gather4 + SwiGLU + NVFP4 re-quant) & FC2 (TMA + coalesced scatter-add)
+        // 4. FC1 (TMA gather4 + SwiGLU + NVFP4 re-quant) & FC2 (TMA + coalesced lock-free writes)
         const int jobs_upper = assignments / columns + std::min(kE, assignments);
         auto launch_pair     = [&]<class GateS, class DownS>() {
             constexpr auto gate_swz =
@@ -1426,8 +1422,7 @@ void launch(const SparseMoeGeometry& geometry, const Tensor& x, const Tensor& ro
                                      CU_TENSOR_MAP_L2_PROMOTION_L2_128B),
             };
             launch_grouped_shape<GateS>(gate_maps, groups, weights, tok_scales, tok_inv_sc,
-                                        prod_codes, prod_scales, alpha, routed_sum, jobs_upper,
-                                        stream);
+                                        prod_codes, prod_scales, assign_out, jobs_upper, stream);
 
             const std::uint64_t dn_weight_scale_rows =
                 static_cast<std::uint64_t>(weights.routed_down.n) * (kI / 16) / 16;
@@ -1447,36 +1442,35 @@ void launch(const SparseMoeGeometry& geometry, const Tensor& x, const Tensor& ro
                                      DownS::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, dn_promo),
             };
             launch_grouped_shape<DownS>(down_maps, groups, weights, tok_scales, tok_inv_sc,
-                                        prod_codes, prod_scales, alpha, routed_sum, jobs_upper,
-                                        stream);
+                                        prod_codes, prod_scales, assign_out, jobs_upper, stream);
         };
 
         if (columns == 160) {
             launch_pair.template operator()<Shape<true, 160, 64, 2, 2, 5, true, 256, false>,
-                                          Shape<false, 160, 128, 2, 4, 2, true, 128, true, 16>>();
+                                          Shape<false, 160, 64, 2, 2, 5, true, 128, true, 8>>();
         } else if (columns == 128) {
             launch_pair.template operator()<Shape<true, 128, 64, 2, 2, 4, true, 256, false>,
-                                          Shape<false, 128, 128, 2, 4, 2, true, 256, true, 16>>();
+                                          Shape<false, 128, 64, 2, 2, 4, true, 128, true, 8>>();
         } else if (columns == 64) {
             launch_pair.template operator()<Shape<true, 64, 64, 3, 2, 2, true, 128, false>,
-                                          Shape<false, 64, 128, 2, 4, 2, true, 128, false>>();
+                                          Shape<false, 64, 128, 2, 4, 2, true, 128, true, 8>>();
         } else {
             launch_pair.template operator()<Shape<true, 32, 64, 2, 2, 1, false, 128, false>,
-                                          Shape<false, 32, 128, 2, 4, 1, false, 128, false>>();
+                                          Shape<false, 32, 128, 2, 4, 1, false, 128, true, 8>>();
         }
 
-        // 5. Join concurrent shared-expert stream & Combine FP32 routed sum + shared -> destination
+        // 5. Join concurrent shared-expert stream & deterministic top-k ordered FP32 combine
         if (token0 == 0 && shared_join != nullptr) { shared_join->wait_on(stream); }
-        const int total_vec8 = tokens * (kH / 8);
-        const int comb_grid  = (total_vec8 + 255) / 256;
         if (epilogue == SparseMoeEpilogue::Overwrite) {
             CUDA_CHECK(pdl::launch_dependent(
-                {dim3(comb_grid), dim3(256), 0, stream}, finish_combine_kernel<true, true>,
-                routed_sum, shared_scale, shared_out_slice, out_ptr, total_vec8));
+                {dim3(tokens), dim3(256), 0, stream}, finish_combine_kernel<true, true>, assign_out,
+                ids, groups.packed_index, alpha, weights.slot_of_expert, shared_scale,
+                shared_out_slice, out_ptr));
         } else {
             CUDA_CHECK(pdl::launch_dependent(
-                {dim3(comb_grid), dim3(256), 0, stream}, finish_combine_kernel<false, true>,
-                routed_sum, shared_scale, shared_out_slice, out_ptr, total_vec8));
+                {dim3(tokens), dim3(256), 0, stream}, finish_combine_kernel<false, true>, assign_out,
+                ids, groups.packed_index, alpha, weights.slot_of_expert, shared_scale,
+                shared_out_slice, out_ptr));
         }
     }
 }

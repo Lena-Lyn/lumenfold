@@ -1119,6 +1119,14 @@ void gqa_nvfp4_compact_small_t_opts(const Tensor& q, const Tensor& positions,
                                     GqaExecutionEnvelope envelope, const GqaBlockMask& selection,
                                     WorkspaceArena& workspace, Tensor& out, const Tensor* gate,
                                     bool q_fwht256, bool* gate_fused, cudaStream_t stream);
+bool gqa_nvfp4_compact_dense_tree_supported(std::int32_t head_dim, std::int32_t q_heads,
+                                            std::int32_t kv_heads, std::int32_t width,
+                                            const GqaBlockMask& selection,
+                                            GqaExecutionEnvelope envelope);
+void gqa_tree_generic_attend(const Tensor& q, const Tensor& positions, const Tensor& valid_columns,
+                             const Tensor& kv_table_rows, float scale,
+                             const PagedKVBatchLayerView& cache, GqaExecutionEnvelope envelope,
+                             GqaBlockMask selection, Tensor& out, cudaStream_t stream);
 } // namespace detail
 
 namespace {
@@ -1146,7 +1154,9 @@ void validate_optional_gate(const Tensor* gate, const Tensor& out, const char* o
 bool nvfp4_tuned_small_t(std::int32_t head_dim, std::int32_t q_heads, std::int32_t kv_heads,
                          std::int32_t width, std::int32_t batch, GqaExecutionEnvelope envelope,
                          const GqaBlockMask& selection) {
-    if (selection.image_end != 0 || selection.uses_compact_ids()) { return false; }
+    if (selection.image_end != 0 || selection.uses_compact_ids() || selection.has_tree_mask()) {
+        return false;
+    }
     if (selection.words != nullptr && selection.block != 4) { return false; }
     if (head_dim > 256 || !optimized_decode_shape(head_dim, q_heads, kv_heads, DType::NVFP4)) {
         return false;
@@ -1187,8 +1197,10 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
     require_contiguous_nonnull(v, op, "v");
     if (cache.dtype == DType::NVFP4) {
         detail::gqa_nvfp4_append(k, v, positions, valid_columns, kv_table_rows, cache, stream);
-        if (detail::gqa_nvfp4_compact_small_t_supported(head_dim, q.ne[1], kv_heads, width,
-                                                        selection) &&
+        if ((detail::gqa_nvfp4_compact_small_t_supported(head_dim, q.ne[1], kv_heads, width,
+                                                         selection) ||
+             detail::gqa_nvfp4_compact_dense_tree_supported(head_dim, q.ne[1], kv_heads, width,
+                                                            selection, envelope)) &&
             (!q_fwht256 || (width == 1 && head_dim == 256))) {
             detail::gqa_nvfp4_compact_small_t_opts(
                 q, positions, valid_columns, kv_table_rows, scale, cache, envelope, selection,
@@ -1226,6 +1238,13 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
     if (q_fwht256) {
         throw std::invalid_argument(
             "gqa_attention: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
+    }
+    if (selection.has_tree_mask()) {
+        detail::gqa_generic_kv_append_launch(k, v, positions, valid_columns, kv_table_rows, cache,
+                                             stream);
+        detail::gqa_tree_generic_attend(q, positions, valid_columns, kv_table_rows, scale, cache,
+                                        envelope, selection, out, stream);
+        return;
     }
     if (fa3_takes_rows(head_dim, q.ne[1], kv_heads, cache.dtype, width, batch, selection)) {
         detail::gqa_generic_kv_append_launch(k, v, positions, valid_columns, kv_table_rows, cache,
@@ -1358,8 +1377,10 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
     const std::int32_t batch = q.ne[3];
     require_registered_shape(q.ne[0], q.ne[1], cache.num_kv_heads, op);
     if (cache.dtype == DType::NVFP4) {
-        if (detail::gqa_nvfp4_compact_small_t_supported(q.ne[0], q.ne[1], cache.num_kv_heads, width,
-                                                        selection) &&
+        if ((detail::gqa_nvfp4_compact_small_t_supported(q.ne[0], q.ne[1], cache.num_kv_heads, width,
+                                                         selection) ||
+             detail::gqa_nvfp4_compact_dense_tree_supported(q.ne[0], q.ne[1], cache.num_kv_heads,
+                                                            width, selection, envelope)) &&
             (!q_fwht256 || (width == 1 && q.ne[0] == 256))) {
             detail::gqa_nvfp4_compact_small_t_opts(
                 q, positions, valid_columns, kv_table_rows, scale, cache, envelope, selection,
@@ -1398,6 +1419,11 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
     if (q_fwht256) {
         throw std::invalid_argument(
             "gqa_attention_cached: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
+    }
+    if (selection.has_tree_mask()) {
+        detail::gqa_tree_generic_attend(q, positions, valid_columns, kv_table_rows, scale, cache,
+                                        envelope, selection, out, stream);
+        return;
     }
     if (fa3_takes_rows(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype, width, batch, selection)) {
         launch_fa3_rows(q, positions, valid_columns, kv_table_rows, scale, envelope, cache,
@@ -1481,8 +1507,10 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
         .dtype = cache.dtype, .quant_group = cache.quant_group,
     };
     if (cache.dtype == DType::NVFP4) {
-        if (detail::gqa_nvfp4_compact_small_t_supported(q.ne[0], q.ne[1], cache.num_kv_heads,
-                                                        q.ne[2], selection) &&
+        if ((detail::gqa_nvfp4_compact_small_t_supported(q.ne[0], q.ne[1], cache.num_kv_heads,
+                                                         q.ne[2], selection) ||
+             detail::gqa_nvfp4_compact_dense_tree_supported(q.ne[0], q.ne[1], cache.num_kv_heads,
+                                                            q.ne[2], selection, envelope)) &&
             (!q_fwht256 || (q.ne[2] == 1 && q.ne[0] == 256))) {
             detail::gqa_nvfp4_compact_small_t_opts(
                 q, positions, Tensor{}, Tensor{}, scale, batch_cache, envelope, selection, workspace,
@@ -1519,6 +1547,11 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
     if (q_fwht256) {
         throw std::invalid_argument(
             "gqa_attention_cached: q_fwht256 requires compact NVFP4 width == 1, head_dim == 256");
+    }
+    if (selection.has_tree_mask()) {
+        detail::gqa_tree_generic_attend(q, positions, Tensor{}, Tensor{}, scale, batch_cache,
+                                        envelope, selection, out, stream);
+        return;
     }
     if (fa3_takes_rows(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype, q.ne[2], 1, selection)) {
         launch_fa3_rows(q, positions, Tensor{}, Tensor{}, scale, envelope, batch_cache, workspace,

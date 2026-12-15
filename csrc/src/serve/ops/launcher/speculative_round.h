@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "api/ops/sampling.h"
+#include "api/ops/speculative_round.h"
 
 #include <cuda_runtime.h>
 
@@ -41,5 +42,34 @@ void speculative_select_accepted_hidden_launch(const Tensor& hidden, const Tenso
 
 void proposal_remap_token_ids_launch(Tensor& proposal_tokens, const std::int32_t* id_map,
                                      std::int32_t n, cudaStream_t stream);
+
+void speculative_prepare_tree_positions_launch(const Tensor& tree_depths,
+                                               const Tensor& base_positions,
+                                               Tensor& cache_positions, Tensor& rope_positions,
+                                               cudaStream_t stream,
+                                               const Tensor* base_rope_positions,
+                                               Tensor* compact_rope_positions);
+
+void speculative_accept_tree_drafts_launch(const SpeculativeTreeSpec& tree,
+                                           const Tensor& target_tokens, const Tensor& logits,
+                                           const Tensor& current_extents, Tensor& lengths,
+                                           Tensor& anchors, Tensor& licensed_tokens,
+                                           Tensor& licensed_counts, Tensor& accepted,
+                                           std::int32_t token_domain, const SamplingConfig* configs,
+                                           DeviceSpan workspace, cudaStream_t stream);
+
+void speculative_compact_tree_state_launch(const std::int32_t* winning_nodes,
+                                           const std::int32_t* accepted_drafts,
+                                           const std::int32_t* base_positions,
+                                           const std::int32_t* kv_table_row,
+                                           const SpeculativeTreeKvLayerCompaction* kv_layers,
+                                           std::int32_t num_kv_layers,
+                                           const SpeculativeTreeGdnCompaction* gdn,
+                                           const SpeculativeTreeDFlashFeatureCompaction* dflash,
+                                           const SpeculativeTreeQsaRawKeysCompaction* qsa,
+                                           const std::int32_t* src_licensed_tokens,
+                                           std::int32_t* dst_licensed_tokens,
+                                           std::int32_t dst_licensed_width,
+                                           cudaStream_t stream);
 
 } // namespace sinfer::ops::detail

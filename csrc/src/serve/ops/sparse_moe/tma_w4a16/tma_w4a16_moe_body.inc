@@ -2386,8 +2386,8 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
                 stage_max = fmaxf(stage_max, __shfl_xor_sync(kFullWarpMask, stage_max, 2));
                 stage_max = fmaxf(stage_max, __shfl_xor_sync(kFullWarpMask, stage_max, 4));
                 const bool nonzero = isfinite(stage_max) && (stage_max > 1.0e-20f);
-                const float ps     = nonzero ? (2048.0f / stage_max) : 0.0f;
-                const float inv_ps = nonzero ? (stage_max * (1.0f / 2048.0f)) : 0.0f;
+                const float ps     = nonzero ? (2640.0f / stage_max) : 0.0f;
+                const float inv_ps = nonzero ? (stage_max * (1.0f / 2640.0f)) : 0.0f;
                 if (q == 0) { a_inv_ps[r] = inv_ps; }
                 if (nonzero) {
 #pragma unroll
@@ -3224,11 +3224,11 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
         using GateMmaCfg =
             std::conditional_t<(SmallT || TT == 8),
                                tma_w4a16::Nvfp4MmaStageConfig<kHidden, TT, true, 32, 2, 1, 3>,
-                               tma_w4a16::Nvfp4MmaStageConfig<kHidden, TT, true, 64, 4, 1, 2>>;
+                               tma_w4a16::Nvfp4MmaStageConfig<kHidden, TT, true, 64, 4, 1, 3>>;
         using DownMmaCfg =
             std::conditional_t<SmallT,
                                tma_w4a16::Nvfp4MmaStageConfig<kIntermediate, TT, false, 32, 2, 1, 3>,
-                               tma_w4a16::Nvfp4MmaStageConfig<kIntermediate, TT, false, 64, 4, 1, 2>>;
+                               tma_w4a16::Nvfp4MmaStageConfig<kIntermediate, TT, false, 64, 4, 1, 3>>;
 
         auto* gu_kernel = persistent_nvfp4_mma_kernel<GateMmaCfg, false, true>;
         const int gu_blocks =
@@ -3273,11 +3273,11 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
         using GateCfg =
             std::conditional_t<(SmallT || TT == 8),
                                tma_w4a16::W4A16StageConfig<kHidden, TT, true, 32, 2, 1, 3>,
-                               tma_w4a16::W4A16StageConfig<kHidden, TT, true, 64, 4, 2, 2>>;
+                               tma_w4a16::W4A16StageConfig<kHidden, TT, true, 64, 4, 2, 3>>;
         using DownCfg =
             std::conditional_t<SmallT,
                                tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 32, 2, 1, 3>,
-                               tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 64, 4, 2, 2>>;
+                               tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 64, 4, 2, 3>>;
 
         auto* gu_kernel = persistent_w4a16_kernel<GateCfg, false, true>;
         const int gu_blocks =
@@ -3371,13 +3371,14 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
 
     const auto* router = static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata);
     const bool hook_resolves = hook != nullptr && hook->resolve != nullptr;
-    const bool use_nvfp4_mma =
-        tma_w4a16::sm120_moe_nvfp4_mma_enabled() && tma_w4a16::current_device_fp4_supported();
-    const int sms = current_device_sm_count(170);
+    const bool fp4_supported = tma_w4a16::current_device_fp4_supported();
 
     for (std::int32_t offset = 0; offset < total_tokens; offset += kW4A16SliceMax) {
         const std::int32_t tokens = std::min(kW4A16SliceMax, total_tokens - offset);
-        auto slice_scope          = workspace.scope();
+        const bool use_nvfp4_mma =
+            fp4_supported &&
+            tma_w4a16::sm120_moe_nvfp4_mma_enabled_for(tokens, kExperts, kTopK);
+        auto slice_scope = workspace.scope();
 
         const Tensor x_slice      = x.slice(1, offset, tokens);
         const Tensor r_slice      = router_x.slice(1, offset, tokens);
@@ -3430,11 +3431,8 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         if (tokens == 1) {
             if constexpr (kHasShared) {
                 if (fused_shared_t1) {
-                    auto* shared_act_t1  = static_cast<__nv_bfloat16*>(weights.shared_output.data);
-                    const int total_work = kRouterRows + (kSharedIntermediate + 1) / 2;
-                    const int grid_work  = (total_work > 3 * sms && total_work <= 3 * sms + 32)
-                                               ? (3 * sms)
-                                               : total_work;
+                    auto* shared_act_t1 = static_cast<__nv_bfloat16*>(weights.shared_output.data);
+                    const int grid_work = kRouterRows + (kSharedIntermediate + 1) / 2;
                     CUDA_CHECK(pdl::launch_dependent(
                         {dim3(grid_work), dim3(128), 0, stream},
                         router_and_shared_gu_t1_kernel, x_ptr, rx_ptr, router,
@@ -3525,8 +3523,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             if (offset == 0 && shared_join != nullptr) { shared_join->wait_on(stream); }
 
             constexpr int kT1DownRows = 4;
-            const int total_d_rblks   = kHidden / kT1DownRows;
-            const dim3 d_grid((total_d_rblks > 2 * sms) ? (2 * sms) : total_d_rblks);
+            const dim3 d_grid(kHidden / kT1DownRows);
             const auto* shared_dn_codes =
                 kHasShared ? static_cast<const std::int8_t*>(weights.shared_down.qdata) : nullptr;
             const auto* shared_dn_scales =

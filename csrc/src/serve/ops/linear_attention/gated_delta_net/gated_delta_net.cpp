@@ -217,7 +217,7 @@ ChunkedWorkspace allocate_chunked_workspace(Allocator& allocator, std::int32_t q
         throw std::overflow_error("gated_delta_net: padded token count exceeds int32");
     }
     const auto padded = static_cast<std::int32_t>(padded64);
-    const bool fused  = detail::gated_delta_net::chunked_fused_enabled(value_heads);
+    const bool fused  = detail::gated_delta_net::chunked_fused_enabled(value_heads, padded);
     if (!fused && (normalize_qk || padded != tokens)) {
         out.normalized_q =
             allocator.alloc(DType::BF16, {detail::gated_delta_net::kStateDim, qk_heads, padded});
@@ -295,8 +295,10 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                                                         ssm_state_in, ssm_state_out, out, stream);
         return;
     }
+    const std::int32_t T_padded =
+        ((T - 1) / detail::gated_delta_net::kChunkSize + 1) * detail::gated_delta_net::kChunkSize;
     ChunkedWorkspace scratch = allocate_chunked_workspace(ws, q.ne[1], v.ne[1], T, normalize_qk);
-    if (detail::gated_delta_net::chunked_fused_enabled(v.ne[1])) {
+    if (detail::gated_delta_net::chunked_fused_enabled(v.ne[1], T_padded)) {
         // Striped fused prefill handles optional L2 normalization and valid_tokens tail masking
         // in SRAM/registers with zero HBM normalization/padding buffers.
         detail::gated_delta_net::launch_chunked(q, k, v, g, beta, scale, ssm_state_in,
@@ -427,7 +429,64 @@ bool mid_overlaps(const Tensor& a, const Tensor& b) {
     return a0 < b0 + b.bytes() && b0 < a0 + a.bytes();
 }
 
+void validate_mid_chain_tree_inputs(const Tensor& tree_parents, const Tensor& winning_leaf,
+                                    std::int32_t width, std::int32_t batch, const char* op) {
+    if (tree_parents.data != nullptr) {
+        require_dtype(tree_parents, DType::I8, "tree_parents must be I8");
+        require_contiguous_nonnull(tree_parents, "tree_parents");
+        if (width < 1 || width > 16) {
+            throw std::invalid_argument(std::string(op) + ": tree width must be in [1, 16]");
+        }
+        const bool ok_shape =
+            (tree_parents.ne[0] == width && tree_parents.ne[1] == 1 && tree_parents.ne[2] == 1 &&
+             tree_parents.ne[3] == 1) ||
+            (tree_parents.ne[0] == width && tree_parents.ne[1] == batch &&
+             tree_parents.ne[2] == 1 && tree_parents.ne[3] == 1);
+        if (!ok_shape) {
+            throw std::invalid_argument(std::string(op) + ": invalid tree_parents shape");
+        }
+    }
+    if (winning_leaf.data != nullptr) {
+        require_dtype(winning_leaf, DType::I32, "winning_leaf must be I32");
+        require_contiguous_nonnull(winning_leaf, "winning_leaf");
+        require_shape(winning_leaf, 1, 1, 1, 1, "winning_leaf");
+    }
+}
+
 } // namespace
+
+namespace detail::gated_delta_net {
+
+void launch_mid_chain_inplace_tree(const Tensor& qkv, const Tensor& conv_weight,
+                                   const Tensor& conv_state_in, Tensor& conv_state_out,
+                                   const Tensor& g, const Tensor& beta, float scale,
+                                   bool normalize_qk, const Tensor& ssm_state_in,
+                                   Tensor& ssm_state_out, const Tensor& norm_weight,
+                                   const Tensor& z, float rms_eps, GatedRmsGate gate,
+                                   const Tensor& valid_columns, Tensor& out,
+                                   const Tensor& tree_parents, const Tensor& winning_leaf,
+                                   cudaStream_t stream);
+
+void launch_mid_chain_snapshot_tree(const Tensor& qkv, const Tensor& conv_weight,
+                                    Tensor& conv_states, const Tensor& g, const Tensor& beta,
+                                    float scale, bool normalize_qk, Tensor& ssm_states,
+                                    const Tensor& norm_weight, const Tensor& z, float rms_eps,
+                                    GatedRmsGate gate, const Tensor& valid_columns,
+                                    const Tensor& initial_state_slots,
+                                    const Tensor& snapshot_base_slots, Tensor& out,
+                                    const Tensor& tree_parents, cudaStream_t stream);
+
+void launch_mid_chain_record_tree(const Tensor& qkv, const Tensor& conv_weight,
+                                  const Tensor& conv_states, const Tensor& g, const Tensor& beta,
+                                  float scale, bool normalize_qk, const Tensor& ssm_states,
+                                  const Tensor& norm_weight, const Tensor& z, float rms_eps,
+                                  GatedRmsGate gate, const Tensor& valid_columns,
+                                  const Tensor& initial_state_slots, Tensor& key_record,
+                                  Tensor& value_record, Tensor& gate_record,
+                                  const GdnPendingFoldLayer& pending, Tensor& out,
+                                  const Tensor& tree_parents, cudaStream_t stream);
+
+} // namespace detail::gated_delta_net
 
 void gdn_mid_chain_inplace(const Tensor& qkv, const Tensor& conv_weight,
                            const Tensor& conv_state_in, Tensor& conv_state_out, const Tensor& g,
@@ -435,7 +494,8 @@ void gdn_mid_chain_inplace(const Tensor& qkv, const Tensor& conv_weight,
                            const Tensor& ssm_state_in, Tensor& ssm_state_out,
                            const Tensor& norm_weight, const Tensor& z, float rms_eps,
                            GatedRmsGate gate, const Tensor& valid_columns, Tensor& out,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, const Tensor& tree_parents,
+                           const Tensor& winning_leaf) {
     std::int32_t qk_heads = 0, value_heads = 0, channels = 0;
     require_mid_chain_common(qkv, conv_weight, g, beta, scale, norm_weight, z, rms_eps, out,
                              qk_heads, value_heads, channels, qkv.ne[1], 1);
@@ -471,6 +531,15 @@ void gdn_mid_chain_inplace(const Tensor& qkv, const Tensor& conv_weight,
         require_shape(valid_columns, 1, 1, 1, 1, "valid_columns");
         require_contiguous_nonnull(valid_columns, "valid_columns");
     }
+    validate_mid_chain_tree_inputs(tree_parents, winning_leaf, qkv.ne[1], 1, "gdn_mid_chain_inplace");
+
+    if (tree_parents.data != nullptr && qkv.ne[1] > 1) {
+        detail::gated_delta_net::launch_mid_chain_inplace_tree(
+            qkv, conv_weight, conv_state_in, conv_state_out, g, beta, scale, normalize_qk,
+            ssm_state_in, ssm_state_out, norm_weight, z, rms_eps, gate, valid_columns, out,
+            tree_parents, winning_leaf, stream);
+        return;
+    }
 
     detail::gated_delta_net::launch_mid_chain_inplace(
         qkv, conv_weight, conv_state_in, conv_state_out, g, beta, scale, normalize_qk,
@@ -482,7 +551,7 @@ void gdn_mid_chain_snapshot(const Tensor& qkv, const Tensor& conv_weight, Tensor
                             Tensor& ssm_states, const Tensor& norm_weight, const Tensor& z,
                             float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
                             const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
-                            Tensor& out, cudaStream_t stream) {
+                            Tensor& out, cudaStream_t stream, const Tensor& tree_parents) {
     const std::int32_t width = qkv.ne[1];
     const std::int32_t batch = qkv.ne[2];
     std::int32_t qk_heads = 0, value_heads = 0, channels = 0;
@@ -517,6 +586,15 @@ void gdn_mid_chain_snapshot(const Tensor& qkv, const Tensor& conv_weight, Tensor
         require_shape(valid_columns, batch, 1, 1, 1, "valid_columns");
         require_contiguous_nonnull(valid_columns, "valid_columns");
     }
+    validate_mid_chain_tree_inputs(tree_parents, Tensor{}, width, batch, "gdn_mid_chain_snapshot");
+
+    if (tree_parents.data != nullptr && width > 1) {
+        detail::gated_delta_net::launch_mid_chain_snapshot_tree(
+            qkv, conv_weight, conv_states, g, beta, scale, normalize_qk, ssm_states, norm_weight,
+            z, rms_eps, gate, valid_columns, initial_state_slots, snapshot_base_slots, out,
+            tree_parents, stream);
+        return;
+    }
 
     detail::gated_delta_net::launch_mid_chain_snapshot(
         qkv, conv_weight, conv_states, g, beta, scale, normalize_qk, ssm_states, norm_weight, z,
@@ -529,7 +607,8 @@ void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Te
                           float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
                           const Tensor& initial_state_slots, Tensor& key_record,
                           Tensor& value_record, Tensor& gate_record,
-                          const GdnPendingFoldLayer& pending, Tensor& out, cudaStream_t stream) {
+                          const GdnPendingFoldLayer& pending, Tensor& out, cudaStream_t stream,
+                          const Tensor& tree_parents) {
     const std::int32_t width = qkv.ne[1];
     const std::int32_t batch = qkv.ne[2];
     std::int32_t qk_heads = 0, value_heads = 0, channels = 0;
@@ -576,7 +655,8 @@ void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Te
     if (pending.present()) {
         const std::int32_t pending_slots = pending.columns.ne[0];
         const std::int32_t pending_width = pending.key.ne[2];
-        if (pending_slots <= 0 || pending_slots > ssm_states.ne[3] || pending_width < width) {
+        if (pending_slots <= 0 || pending_slots > ssm_states.ne[3] ||
+            (tree_parents.data != nullptr ? pending_width <= 0 : pending_width < width)) {
             throw std::invalid_argument("gdn_mid_chain_record: invalid deferred fold geometry");
         }
         require_dtype(pending.columns, DType::I32, "pending.columns must be I32");
@@ -597,6 +677,16 @@ void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Te
             throw std::invalid_argument(
                 "gdn_mid_chain_record: pending key/gate must be 8-byte aligned");
         }
+    }
+
+    validate_mid_chain_tree_inputs(tree_parents, Tensor{}, width, batch, "gdn_mid_chain_record");
+
+    if (tree_parents.data != nullptr && width > 1) {
+        detail::gated_delta_net::launch_mid_chain_record_tree(
+            qkv, conv_weight, conv_states, g, beta, scale, normalize_qk, ssm_states, norm_weight,
+            z, rms_eps, gate, valid_columns, initial_state_slots, key_record, value_record,
+            gate_record, pending, out, tree_parents, stream);
+        return;
     }
 
     detail::gated_delta_net::launch_mid_chain_record(

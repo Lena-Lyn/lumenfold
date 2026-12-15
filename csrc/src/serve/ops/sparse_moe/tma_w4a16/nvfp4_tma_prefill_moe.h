@@ -37,7 +37,8 @@ inline constexpr std::int32_t kMaxSliceTokens = 4096;
                                           std::int32_t max_tokens);
 
 /// Executes router MMA, 1x activation quantization, FC1 (TMA gather4 + SwiGLU + NVFP4 re-quant),
-/// FC2 (TMA + coalesced `red.global.add.v4.f32`), and final BF16 combine into `destination`.
+/// FC2 (TMA + coalesced lock-free BF16 per-assignment writes), and deterministic top-k ordered
+/// FP32 combine into `destination`.
 void launch(const SparseMoeGeometry& geometry, const Tensor& x, const Tensor& router_x,
             const PreparedSparseMoeWeights& weights, Tensor& destination, WorkspaceArena& workspace,
             cudaStream_t stream, const SparseMoeRoundHook* hook = nullptr,

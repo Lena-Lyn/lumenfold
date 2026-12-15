@@ -5054,7 +5054,7 @@ private:
                 const long v = std::strtol(raw, nullptr, 10);
                 return std::chrono::seconds(v > 0 ? v : 0);
             }
-            return std::chrono::seconds(15);
+            return std::chrono::seconds(3);
         }();
         const auto offload_progress_count = [&]() noexcept -> std::uint64_t {
             if constexpr (requires(const typename Package::Program& p) { p.host_kv_stats(); }) {

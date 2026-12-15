@@ -3871,7 +3871,7 @@ void prewarm_hc_fused_device() { (void)ensure_hc_fused_device(nullptr, -1, -1, n
 bool hc_t1_fused_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_HC_T1_FUSED");
-        return raw == nullptr || *raw == '\0' || std::strcmp(raw, "0") != 0;
+        return raw != nullptr && std::strcmp(raw, "1") == 0;
     }();
     return enabled;
 }

@@ -635,6 +635,250 @@ int run_shortlist_gpu_decode(std::uint32_t seed) {
     return failures;
 }
 
+int run_walk_tree_proposal() {
+    constexpr int k       = 32;
+    constexpr int positions = 7;
+    constexpr int dims    = 64;
+    constexpr int vocab   = 128;
+    constexpr int max_m   = 16;
+
+    std::vector<float> predecessor(static_cast<std::size_t>(vocab) * dims, 0.0F);
+    std::vector<float> successor(static_cast<std::size_t>(vocab) * dims, 0.0F);
+    std::vector<float> hidden(static_cast<std::size_t>(dims) * positions, 0.0F);
+    std::vector<float> values(static_cast<std::size_t>(k) * positions, -10.0F);
+    std::vector<int> ids(static_cast<std::size_t>(k) * positions, 0);
+
+    // Activate feature dim 0 across all positions so bigram codebook steers branch continuations.
+    for (int p = 0; p < positions; ++p) {
+        hidden[static_cast<std::size_t>(p) * dims + 0] = 1.0F;
+        hidden[static_cast<std::size_t>(p) * dims + 1] = 1.0F;
+        for (int j = 0; j < k; ++j) {
+            const int tok = (p * 13 + j) % vocab;
+            ids[static_cast<std::size_t>(p) * k + j] = tok;
+            // Flat low-confidence pos 0 so p0 < 0.88 and tree activates cleanly.
+            values[static_cast<std::size_t>(p) * k + j] =
+                (j == 0) ? 0.4F : ((j == 1) ? 0.1F : ((j == 2) ? -0.2F : ((j == 3) ? -0.5F : -3.0F - 0.1F * j)));
+        }
+    }
+    // At pos 1, make secondary branch root `c1 = ids[0 * k + 1]` (= 1) prefer `ids[1 * k + 5]` (= 18) via strong bigram boost!
+    const int c0 = ids[0];
+    const int c1 = ids[1];
+    const int b1_target = ids[k + 5];
+    predecessor[static_cast<std::size_t>(c1) * dims + 1] = 3.0F;
+    successor[static_cast<std::size_t>(b1_target) * dims + 1] = 3.0F;
+    // Meanwhile along c0, keep `ids[1 * k + 0]` highest via dim 0 baseline scores.
+    predecessor[static_cast<std::size_t>(c0) * dims + 0] = 1.0F;
+
+    const std::vector<int> anchors{5};
+    const std::vector<int> frontiers{42};
+    ops::SamplingConfig cfg_stoch{};
+    cfg_stoch.temperature = 1.0F;
+    cfg_stoch.top_k       = 20;
+    cfg_stoch.top_p       = 0.95F;
+    cfg_stoch.seed        = 123U;
+
+    ops::SamplingConfig cfg_greedy{};
+    cfg_greedy.temperature = 0.0F;
+
+    DeviceBuffer anchors_d = to_device(anchors), frontiers_d = to_device(frontiers);
+    DeviceBuffer ids_d = to_device(ids), values_d = to_device(values);
+    DeviceBuffer hidden_d = to_device_bf16(hidden), pred_d = to_device_bf16(predecessor);
+    DeviceBuffer succ_d = to_device_bf16(successor);
+    DeviceBuffer sampling_stoch_d(sizeof(ops::SamplingConfig));
+    DeviceBuffer sampling_greedy_d(sizeof(ops::SamplingConfig));
+    CUDA_CHECK(cudaMemcpy(sampling_stoch_d.p, &cfg_stoch, sizeof(cfg_stoch), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(sampling_greedy_d.p, &cfg_greedy, sizeof(cfg_greedy), cudaMemcpyHostToDevice));
+
+    GuardedDeviceBuffer drafts(static_cast<std::size_t>(positions) * sizeof(std::int32_t));
+    GuardedDeviceBuffer dist_ids(static_cast<std::size_t>(k) * positions * sizeof(std::int32_t));
+    GuardedDeviceBuffer dist_probs(static_cast<std::size_t>(k) * positions * sizeof(float));
+    GuardedDeviceBuffer chosen_prob(static_cast<std::size_t>(positions) * sizeof(float));
+    GuardedDeviceBuffer conf(static_cast<std::size_t>(positions) * sizeof(float));
+
+    GuardedDeviceBuffer verify_ids(static_cast<std::size_t>(max_m) * sizeof(std::int32_t));
+    GuardedDeviceBuffer parents(static_cast<std::size_t>(max_m) * sizeof(std::int8_t));
+    GuardedDeviceBuffer depths(static_cast<std::size_t>(max_m) * sizeof(std::int8_t));
+    GuardedDeviceBuffer masks(static_cast<std::size_t>(max_m) * sizeof(std::uint16_t));
+    GuardedDeviceBuffer tree_active(sizeof(std::int32_t));
+    GuardedDeviceBuffer tree_width(sizeof(std::int32_t));
+    GuardedDeviceBuffer policy_ext(sizeof(std::int32_t));
+    GuardedDeviceBuffer policy_val(sizeof(std::int32_t));
+    GuardedDeviceBuffer tree_q_ids(static_cast<std::size_t>(max_m) * k * sizeof(std::int32_t));
+    GuardedDeviceBuffer tree_q_probs(static_cast<std::size_t>(max_m) * k * sizeof(float));
+
+    Tensor anchors_t(anchors_d.p, DType::I32, {1});
+    Tensor frontiers_t(frontiers_d.p, DType::I32, {1});
+    Tensor ids_t(ids_d.p, DType::I32, {k, positions});
+    Tensor values_t(values_d.p, DType::FP32, {k, positions});
+    Tensor hidden_t(hidden_d.p, DType::BF16, {dims, positions});
+    Tensor pred_t(pred_d.p, DType::BF16, {dims, vocab});
+    Tensor succ_t(succ_d.p, DType::BF16, {dims, vocab});
+    Tensor drafts_t(drafts.data(), DType::I32, {positions});
+    Tensor dist_ids_t(dist_ids.data(), DType::I32, {k, positions, 1});
+    Tensor dist_probs_t(dist_probs.data(), DType::FP32, {k, positions, 1});
+    Tensor chosen_prob_t(chosen_prob.data(), DType::FP32, {positions, 1});
+    Tensor conf_t(conf.data(), DType::FP32, {positions, 1});
+
+    ops::detail::DFlashTreeLaunchArgs tree{};
+    tree.verify_ids        = static_cast<std::int32_t*>(verify_ids.data());
+    tree.parents           = static_cast<std::int8_t*>(parents.data());
+    tree.depths            = static_cast<std::int8_t*>(depths.data());
+    tree.ancestor_masks    = static_cast<std::uint16_t*>(masks.data());
+    tree.active            = static_cast<std::int32_t*>(tree_active.data());
+    tree.width_out         = static_cast<std::int32_t*>(tree_width.data());
+    tree.policy_extents    = static_cast<std::int32_t*>(policy_ext.data());
+    tree.policy_valid_cols = static_cast<std::int32_t*>(policy_val.data());
+    tree.q_ids             = static_cast<std::int32_t*>(tree_q_ids.data());
+    tree.q_probs           = static_cast<float*>(tree_q_probs.data());
+    tree.q_top_k           = k;
+    tree.max_nodes         = max_m;
+    tree.conf_threshold    = 0.88F;
+
+    int failures = 0;
+
+    // 1. Stochastic low-confidence: must activate 16-node Sequoia DFS tree with bigram-steered branch.
+    ops::detail::dflash_select_walk_tree(
+        anchors_t, ids_t, values_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+        &frontiers_t, static_cast<const ops::SamplingConfig*>(sampling_stoch_d.p), &dist_ids_t,
+        &dist_probs_t, &chosen_prob_t, 1.0F, &conf_t, tree);
+    cuda_synchronize();
+
+    const auto got_active = from_device<std::int32_t>(tree_active.data(), 1);
+    const auto got_width  = from_device<std::int32_t>(tree_width.data(), 1);
+    const auto got_pext   = from_device<std::int32_t>(policy_ext.data(), 1);
+    const auto got_pval   = from_device<std::int32_t>(policy_val.data(), 1);
+    const auto got_vids   = from_device<std::int32_t>(verify_ids.data(), max_m);
+    const auto got_pars   = from_device<std::int8_t>(parents.data(), max_m);
+    const auto got_deps   = from_device<std::int8_t>(depths.data(), max_m);
+    const auto got_msks   = from_device<std::uint16_t>(masks.data(), max_m);
+    const auto got_qids   = from_device<std::int32_t>(tree_q_ids.data(), max_m * k);
+    const auto got_qprobs = from_device<float>(tree_q_probs.data(), max_m * k);
+
+    if (got_active[0] != 1 || got_width[0] != max_m || got_pext[0] != max_m - 1 ||
+        got_pval[0] != max_m || got_vids[0] != anchors[0] || got_pars[0] != -1 ||
+        got_deps[0] != 0 || got_msks[0] != 1U) {
+        std::cerr << "run_walk_tree_proposal invalid root/header: active=" << got_active[0]
+                  << " width=" << got_width[0] << '\n';
+        ++failures;
+    }
+    int b1_idx = -1;
+    bool found_b1_child = false;
+    for (int u = 0; u < got_width[0]; ++u) {
+        int child_cnt = 0;
+        for (int v = u + 1; v < got_width[0]; ++v) {
+            if (got_pars[static_cast<std::size_t>(v)] == u) { ++child_cnt; }
+        }
+        double qsum = 0.0;
+        for (int j = 0; j < k; ++j) {
+            qsum += got_qprobs[static_cast<std::size_t>(u) * k + j];
+        }
+        if (child_cnt > 0 && std::abs(qsum - 1.0) > 1e-4) {
+            std::cerr << "run_walk_tree_proposal parent " << u << " qsum=" << qsum << '\n';
+            ++failures;
+        }
+        if (child_cnt == 0 && std::abs(qsum) > 1e-6) {
+            std::cerr << "run_walk_tree_proposal leaf " << u << " expected qsum=0 got " << qsum
+                      << '\n';
+            ++failures;
+        }
+    }
+    for (int i = 1; i < got_width[0]; ++i) {
+        const int p = got_pars[static_cast<std::size_t>(i)];
+        if (p < 0 || p >= i) {
+            std::cerr << "run_walk_tree_proposal invalid parent order at i=" << i << " p=" << p << '\n';
+            ++failures;
+            break;
+        }
+        const int exp_d = got_deps[static_cast<std::size_t>(p)] + 1;
+        if (got_deps[static_cast<std::size_t>(i)] != exp_d || exp_d < 1 || exp_d > positions) {
+            std::cerr << "run_walk_tree_proposal depth mismatch at i=" << i << '\n';
+            ++failures;
+        }
+        const std::uint16_t exp_m = static_cast<std::uint16_t>(
+            got_msks[static_cast<std::size_t>(p)] | (1U << i));
+        if (got_msks[static_cast<std::size_t>(i)] != exp_m) {
+            std::cerr << "run_walk_tree_proposal ancestor mask mismatch at i=" << i << '\n';
+            ++failures;
+        }
+        bool in_parent_q = false;
+        for (int j = 0; j < k; ++j) {
+            if (got_qids[static_cast<std::size_t>(p) * k + j] == got_vids[static_cast<std::size_t>(i)] &&
+                got_qprobs[static_cast<std::size_t>(p) * k + j] > 0.0F) {
+                in_parent_q = true;
+                break;
+            }
+        }
+        if (!in_parent_q) {
+            std::cerr << "run_walk_tree_proposal child " << i << " missing positive q in parent " << p
+                      << '\n';
+            ++failures;
+        }
+        for (int j = 1; j < i; ++j) {
+            if (got_pars[static_cast<std::size_t>(j)] == p &&
+                got_vids[static_cast<std::size_t>(j)] == got_vids[static_cast<std::size_t>(i)]) {
+                std::cerr << "run_walk_tree_proposal duplicate child under parent " << p << '\n';
+                ++failures;
+            }
+        }
+        if (p == 0 && got_vids[static_cast<std::size_t>(i)] == c1) { b1_idx = i; }
+        if (b1_idx > 0 && p == b1_idx && got_vids[static_cast<std::size_t>(i)] == b1_target) {
+            found_b1_child = true;
+        }
+    }
+    if (b1_idx > 0 && !found_b1_child) {
+        std::cerr << "run_walk_tree_proposal expected bigram-steered child on branch 1\n";
+        ++failures;
+    }
+
+    // 2. Greedy T=0 must emit linear chain of width positions+1 with zero branching.
+    ops::detail::dflash_select_walk_tree(
+        anchors_t, ids_t, values_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+        &frontiers_t, static_cast<const ops::SamplingConfig*>(sampling_greedy_d.p), &dist_ids_t,
+        &dist_probs_t, &chosen_prob_t, 0.0F, &conf_t, tree);
+    cuda_synchronize();
+
+    const auto lin_active = from_device<std::int32_t>(tree_active.data(), 1);
+    const auto lin_width  = from_device<std::int32_t>(tree_width.data(), 1);
+    const auto lin_pars   = from_device<std::int8_t>(parents.data(), positions + 1);
+    const auto lin_msks   = from_device<std::uint16_t>(masks.data(), positions + 1);
+    if (lin_active[0] != 0 || lin_width[0] != positions + 1) {
+        std::cerr << "run_walk_tree_proposal greedy linear fallback failed\n";
+        ++failures;
+    }
+    for (int i = 0; i <= positions; ++i) {
+        if (lin_pars[static_cast<std::size_t>(i)] != i - 1 ||
+            lin_msks[static_cast<std::size_t>(i)] != static_cast<std::uint16_t>((1U << (i + 1)) - 1U)) {
+            std::cerr << "run_walk_tree_proposal linear topology mismatch at i=" << i << '\n';
+            ++failures;
+        }
+    }
+
+    // 3. High confidence p0 >= 0.88 on stochastic T=1.0 must also emit linear chain.
+    std::vector<float> hi_values(static_cast<std::size_t>(k) * positions, -10.0F);
+    for (int p = 0; p < positions; ++p) { hi_values[static_cast<std::size_t>(p) * k] = 10.0F; }
+    DeviceBuffer hi_val_d = to_device(hi_values);
+    Tensor hi_val_t(hi_val_d.p, DType::FP32, {k, positions});
+    ops::detail::dflash_select_walk_tree(
+        anchors_t, ids_t, hi_val_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+        &frontiers_t, static_cast<const ops::SamplingConfig*>(sampling_stoch_d.p), &dist_ids_t,
+        &dist_probs_t, &chosen_prob_t, 1.0F, &conf_t, tree);
+    cuda_synchronize();
+    const auto hiconf_active = from_device<std::int32_t>(tree_active.data(), 1);
+    const auto hiconf_width  = from_device<std::int32_t>(tree_width.data(), 1);
+    if (hiconf_active[0] != 0 || hiconf_width[0] != positions + 1) {
+        std::cerr << "run_walk_tree_proposal high-confidence linear fallback failed\n";
+        ++failures;
+    }
+
+    failures += verify_ids.verify_guards("walk_tree verify_ids");
+    failures += parents.verify_guards("walk_tree parents");
+    failures += depths.verify_guards("walk_tree depths");
+    failures += masks.verify_guards("walk_tree masks");
+    failures += tree_active.verify_guards("walk_tree active");
+    failures += tree_width.verify_guards("walk_tree width");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -655,6 +899,7 @@ int main() {
     failures += run_walk(32, 256);
     failures += run_walk(1, 32);
     failures += run_walk_stochastic(16, 64);
+    failures += run_walk_tree_proposal();
     failures += run_fused_topk(1400, 128, 1024, 7, 16, true, 101U);
     failures += run_fused_topk(1400, 128, 2560, 14, 16, true, 102U);
     failures += run_fused_topk(300, 300, 1024, 7, 16, false, 103U);

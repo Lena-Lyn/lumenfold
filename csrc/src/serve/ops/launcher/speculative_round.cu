@@ -4,14 +4,17 @@
 // or a two-launch partial/group pipeline without host reads of device config.
 #include "ops/launcher/speculative_round.h"
 
-#include "ops/common/math.h"
-#include "ops/kernel/speculative_round.cuh"
+#include "core/arena.h"
 #include "core/device.h"
+#include "ops/common/math.h"
+#include "ops/common/sampling_workspace.h"
+#include "ops/kernel/speculative_round.cuh"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
 
 namespace sinfer::ops::detail {
 
@@ -78,6 +81,326 @@ bool speculative_hist_filter_enabled() {
 }
 
 thread_local int g_speculative_round_tier_hint = 0;
+
+struct SpeculativeTreeTlsState {
+    bool active                 = false;
+    SpeculativeTreeSpec spec{};
+    const void* expected_hidden = nullptr;
+    const void* expected_selectors = nullptr;
+};
+
+thread_local SpeculativeTreeTlsState g_speculative_tree_tls{};
+
+template <typename LogitT>
+void speculative_accept_tree_drafts_launch_typed(
+    const SpeculativeTreeSpec& tree, const Tensor& target_tokens, const Tensor& logits,
+    const Tensor& current_extents, Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
+    Tensor& licensed_counts, Tensor& accepted, std::int32_t token_domain,
+    const SamplingConfig* configs, DeviceSpan workspace, cudaStream_t stream) {
+    const std::int32_t M             = tree.max_nodes;
+    const std::int32_t draft_count   = M - 1;
+    const std::int32_t physical_rows = logits.ne[0];
+    const int tier                   = g_speculative_round_tier_hint;
+    const Tensor dummy_drafts(const_cast<std::int32_t*>(tree.tree_ids) + 1, DType::I32,
+                              {std::max<std::int32_t>(1, draft_count), 1});
+
+    auto* const d_t_tokens   = static_cast<const std::int32_t*>(target_tokens.data);
+    auto* const d_logits     = static_cast<const LogitT*>(logits.data);
+    auto* const d_extents    = static_cast<const std::int32_t*>(current_extents.data);
+    auto* const d_lengths    = static_cast<std::int32_t*>(lengths.data);
+    auto* const d_anchors    = static_cast<std::int32_t*>(anchors.data);
+    auto* const d_lic_toks   = static_cast<std::int32_t*>(licensed_tokens.data);
+    auto* const d_lic_cnts   = static_cast<std::int32_t*>(licensed_counts.data);
+    auto* const d_accepted   = static_cast<std::int32_t*>(accepted.data);
+
+    const auto launch_walk = [&]() {
+        speculative_tree_walk_kernel<<<1, 32, 0, stream>>>(
+            tree.tree_ids, tree.tree_parents, tree.tree_count, d_extents, d_lengths, d_anchors,
+            d_lic_toks, d_lic_cnts, d_accepted, tree.winning_nodes, tree.winning_leaf, configs,
+            token_domain, M);
+        CUDA_CHECK(cudaGetLastError());
+    };
+
+    const bool use_sequoia = (tree.tree_q_ids != nullptr && tree.tree_q_probs != nullptr &&
+                              tree.tree_q_top_k > 0);
+    if (tier == 1) {
+        speculative_tree_greedy_node_kernel<LogitT>
+            <<<static_cast<unsigned int>(M), kSamplerBlock, 0, stream>>>(
+                d_logits, d_t_tokens, tree.tree_ids, tree.tree_parents, tree.tree_depths,
+                tree.tree_count, d_extents, configs, token_domain, physical_rows, M, d_lic_toks);
+        CUDA_CHECK(cudaGetLastError());
+        launch_walk();
+        return;
+    }
+
+    const SamplingWorkspaceLayout layout =
+        make_sampling_workspace_layout(token_domain, M, /*include_sort_buffers=*/false);
+    const SamplingWorkspace scratch = layout.bind(workspace);
+    const std::size_t partial_row_bytes = speculative_split_partial_row_bytes(token_domain, M);
+    const std::size_t base_bytes        = layout.bytes;
+    const bool split_mem_ok =
+        partial_row_bytes != 0 && workspace.bytes >= base_bytes + partial_row_bytes;
+    const std::int32_t chunks          = div_up(token_domain, kSamplerFullVocabChunkItems);
+    const std::size_t hist_col_bytes   = speculative_filtered_col_bytes(chunks);
+    const std::size_t hist_total_bytes = hist_col_bytes * static_cast<std::size_t>(M);
+    const bool try_hist = (tier == 0) && (token_domain > kSamplerSortTile) &&
+                          hist_col_bytes != 0 && speculative_hist_filter_enabled() &&
+                          speculative_exact_split();
+    const std::size_t split_plus_hist =
+        base_bytes + (split_mem_ok ? partial_row_bytes : 0) + hist_total_bytes;
+    const bool use_hist_wide = try_hist && workspace.bytes >= split_plus_hist;
+    const bool exact_split =
+        speculative_exact_split() && split_mem_ok && (tier == 3 || tier == 0);
+
+    if (use_sequoia) {
+        if (tier == 2 && layout.multiblock && token_domain > kSamplerTileItems &&
+            workspace.data != nullptr && workspace.bytes >= base_bytes) {
+            const std::int32_t spec_chunks  = div_up(token_domain, kSpecPartialTileItems);
+            const std::int32_t spec_groups  = sampler_group_count(spec_chunks);
+            const unsigned int partial_grid = sampling_resident_grid(
+                speculative_sampling_partial_topk_kernel<LogitT>,
+                static_cast<std::int64_t>(spec_chunks) * M);
+            speculative_sampling_partial_topk_kernel<LogitT>
+                <<<partial_grid, kSamplerBlock, 0, stream>>>(
+                    d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents,
+                    configs, token_domain, physical_rows, M, draft_count, 1, scratch, layout.bytes,
+                    tree.tree_ids, tree.tree_parents);
+            CUDA_CHECK(cudaGetLastError());
+            const dim3 build_grid(static_cast<unsigned int>(spec_groups),
+                                  static_cast<unsigned int>(M), 1U);
+            speculative_sampling_build_dist_kernel<<<build_grid, kSamplerGroupBlock, 0, stream>>>(
+                d_extents, configs, token_domain, M, spec_chunks, spec_groups, scratch,
+                layout.bytes);
+            CUDA_CHECK(cudaGetLastError());
+            speculative_tree_sequoia_walk_topk_kernel<<<1U, 32U, 0, stream>>>(
+                tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+                tree.tree_q_ids, tree.tree_q_probs, tree.tree_q_top_k, d_extents, d_lengths,
+                d_anchors, d_lic_toks, d_lic_cnts, d_accepted, tree.winning_nodes,
+                tree.winning_leaf, configs, token_domain, M, scratch);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (tier == 0 && use_hist_wide && token_domain > kSamplerTileItems &&
+            workspace.data != nullptr && workspace.bytes >= split_plus_hist) {
+            auto* const hist_base = static_cast<unsigned char*>(workspace.data) + base_bytes +
+                                    (split_mem_ok ? partial_row_bytes : 0);
+            const std::int64_t units     = static_cast<std::int64_t>(chunks) * M;
+            const std::int64_t col_units = static_cast<std::int64_t>(M);
+            speculative_filtered_max_kernel<LogitT>
+                <<<sampling_resident_grid(speculative_filtered_max_kernel<LogitT>, units),
+                   kSamplerBlock, 0, stream>>>(
+                    d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents,
+                    configs, token_domain, physical_rows, draft_count, 1, hist_base,
+                    hist_col_bytes, chunks, tree.tree_ids, tree.tree_parents);
+            CUDA_CHECK(cudaGetLastError());
+            speculative_filtered_hist_kernel<LogitT>
+                <<<sampling_resident_grid(speculative_filtered_hist_kernel<LogitT>, units),
+                   kSamplerBlock, 0, stream>>>(
+                    d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents,
+                    configs, token_domain, physical_rows, draft_count, 1, hist_base,
+                    hist_col_bytes, chunks, tree.tree_ids, tree.tree_parents);
+            CUDA_CHECK(cudaGetLastError());
+            speculative_filtered_cutoff_kernel
+                <<<sampling_resident_grid(speculative_filtered_cutoff_kernel, col_units),
+                   kSamplerBlock, 0, stream>>>(d_extents, configs, draft_count, 1, hist_base,
+                                               hist_col_bytes, chunks);
+            CUDA_CHECK(cudaGetLastError());
+            speculative_filtered_gather_kernel<LogitT>
+                <<<sampling_resident_grid(speculative_filtered_gather_kernel<LogitT>, units),
+                   kSamplerBlock, 0, stream>>>(
+                    d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents,
+                    configs, token_domain, physical_rows, draft_count, 1, hist_base,
+                    hist_col_bytes, chunks, tree.tree_ids, tree.tree_parents);
+            CUDA_CHECK(cudaGetLastError());
+            speculative_tree_sequoia_walk_filtered_kernel<LogitT>
+                <<<1U, kSamplerBlock, 0, stream>>>(
+                    d_logits, tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+                    tree.tree_q_ids, tree.tree_q_probs, tree.tree_q_top_k, d_extents, d_lengths,
+                    d_anchors, d_lic_toks, d_lic_cnts, d_accepted, tree.winning_nodes,
+                    tree.winning_leaf, configs, token_domain, physical_rows, M, hist_base,
+                    hist_col_bytes);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (tier == 3 && exact_split && token_domain > kSamplerTileItems &&
+            workspace.data != nullptr && workspace.bytes >= base_bytes + partial_row_bytes) {
+            auto* const partials = reinterpret_cast<unsigned long long*>(
+                static_cast<unsigned char*>(workspace.data) + base_bytes);
+            const std::int64_t units = static_cast<std::int64_t>(chunks) * M;
+            speculative_exact_max_kernel<LogitT>
+                <<<sampling_resident_grid(speculative_exact_max_kernel<LogitT>, units),
+                   kSamplerBlock, 0, stream>>>(
+                    d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents,
+                    configs, token_domain, physical_rows, draft_count, 1, partials,
+                    partial_row_bytes, chunks, tree.tree_ids, tree.tree_parents);
+            CUDA_CHECK(cudaGetLastError());
+            speculative_tree_sequoia_untruncated_partial_kernel<LogitT>
+                <<<sampling_resident_grid(
+                       speculative_tree_sequoia_untruncated_partial_kernel<LogitT>, units),
+                   kSamplerBlock, 0, stream>>>(
+                    d_logits, tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+                    tree.tree_q_ids, tree.tree_q_probs, tree.tree_q_top_k, d_extents, d_lengths,
+                    configs, token_domain, physical_rows, draft_count, partials, partial_row_bytes,
+                    chunks);
+            CUDA_CHECK(cudaGetLastError());
+            speculative_tree_sequoia_walk_untruncated_kernel<LogitT>
+                <<<1U, kSamplerBlock, 0, stream>>>(
+                    d_logits, tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+                    tree.tree_q_ids, tree.tree_q_probs, tree.tree_q_top_k, d_extents, d_lengths,
+                    d_anchors, d_lic_toks, d_lic_cnts, d_accepted, tree.winning_nodes,
+                    tree.winning_leaf, configs, token_domain, physical_rows, M, partials,
+                    partial_row_bytes, chunks);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        speculative_tree_sequoia_walk_local_kernel<LogitT><<<1U, kSamplerBlock, 0, stream>>>(
+            d_logits, tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+            tree.tree_q_ids, tree.tree_q_probs, tree.tree_q_top_k, d_extents, d_lengths,
+            d_anchors, d_lic_toks, d_lic_cnts, d_accepted, tree.winning_nodes, tree.winning_leaf,
+            configs, token_domain, physical_rows, M, true, true, true);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    speculative_tree_greedy_node_kernel<LogitT><<<static_cast<unsigned int>(M), kSamplerBlock, 0, stream>>>(
+        d_logits, d_t_tokens, tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+        d_extents, configs, token_domain, physical_rows, M, d_lic_toks);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (tier == 3 && exact_split) {
+        auto* const partials = reinterpret_cast<unsigned long long*>(
+            static_cast<unsigned char*>(workspace.data) + base_bytes);
+        const std::int64_t units = static_cast<std::int64_t>(chunks) * M;
+        speculative_exact_max_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_exact_max_kernel<LogitT>, units), kSamplerBlock, 0,
+               stream>>>(d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents,
+                         configs, token_domain, physical_rows, draft_count, 1, partials,
+                         partial_row_bytes, chunks, tree.tree_ids, tree.tree_parents);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_coupled_partial_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_coupled_partial_kernel<LogitT>, units),
+               kSamplerBlock, 0, stream>>>(
+                d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents, d_lengths,
+                configs, token_domain, physical_rows, draft_count, 1, partials, partial_row_bytes,
+                chunks, -std::numeric_limits<float>::infinity(), tree.tree_ids, tree.tree_parents,
+                tree.tree_depths);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_tree_coupled_finalize_nodes_kernel<<<static_cast<unsigned int>(M), kSamplerBlock,
+                                                         0, stream>>>(
+            tree.tree_count, d_extents, configs, M, partials, partial_row_bytes, chunks,
+            d_lic_toks);
+        CUDA_CHECK(cudaGetLastError());
+        launch_walk();
+        return;
+    }
+
+    if (token_domain <= kSamplerTileItems || workspace.data == nullptr ||
+        workspace.bytes < base_bytes) {
+        speculative_tree_small_or_local_draw_kernel<LogitT>
+            <<<static_cast<unsigned int>(M), kSamplerBlock, 0, stream>>>(
+                d_logits, tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+                d_extents, d_lengths, configs, token_domain, physical_rows, M, true, true, true,
+                d_lic_toks);
+        CUDA_CHECK(cudaGetLastError());
+        launch_walk();
+        return;
+    }
+
+    if (exact_split) {
+        auto* const partials = reinterpret_cast<unsigned long long*>(
+            static_cast<unsigned char*>(workspace.data) + base_bytes);
+        const std::int64_t units = static_cast<std::int64_t>(chunks) * M;
+        speculative_exact_max_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_exact_max_kernel<LogitT>, units), kSamplerBlock, 0,
+               stream>>>(d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents,
+                         configs, token_domain, physical_rows, draft_count, 1, partials,
+                         partial_row_bytes, chunks, tree.tree_ids, tree.tree_parents);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_coupled_partial_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_coupled_partial_kernel<LogitT>, units),
+               kSamplerBlock, 0, stream>>>(
+                d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents, d_lengths,
+                configs, token_domain, physical_rows, draft_count, 1, partials, partial_row_bytes,
+                chunks, -std::numeric_limits<float>::infinity(), tree.tree_ids, tree.tree_parents,
+                tree.tree_depths);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_tree_coupled_finalize_nodes_kernel<<<static_cast<unsigned int>(M), kSamplerBlock,
+                                                         0, stream>>>(
+            tree.tree_count, d_extents, configs, M, partials, partial_row_bytes, chunks,
+            d_lic_toks);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (use_hist_wide) {
+        auto* const hist_base = static_cast<unsigned char*>(workspace.data) + base_bytes +
+                                (split_mem_ok ? partial_row_bytes : 0);
+        const std::int64_t units     = static_cast<std::int64_t>(chunks) * M;
+        const std::int64_t col_units = static_cast<std::int64_t>(M);
+        speculative_filtered_max_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_filtered_max_kernel<LogitT>, units), kSamplerBlock,
+               0, stream>>>(d_logits, static_cast<const std::int32_t*>(dummy_drafts.data),
+                            d_extents, configs, token_domain, physical_rows, draft_count, 1,
+                            hist_base, hist_col_bytes, chunks, tree.tree_ids, tree.tree_parents);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_filtered_hist_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_filtered_hist_kernel<LogitT>, units),
+               kSamplerBlock, 0, stream>>>(
+                d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents, configs,
+                token_domain, physical_rows, draft_count, 1, hist_base, hist_col_bytes, chunks,
+                tree.tree_ids, tree.tree_parents);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_filtered_cutoff_kernel
+            <<<sampling_resident_grid(speculative_filtered_cutoff_kernel, col_units), kSamplerBlock,
+               0, stream>>>(d_extents, configs, draft_count, 1, hist_base, hist_col_bytes, chunks);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_filtered_gather_kernel<LogitT>
+            <<<sampling_resident_grid(speculative_filtered_gather_kernel<LogitT>, units),
+               kSamplerBlock, 0, stream>>>(
+                d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents, configs,
+                token_domain, physical_rows, draft_count, 1, hist_base, hist_col_bytes, chunks,
+                tree.tree_ids, tree.tree_parents);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_tree_filtered_draw_kernel<LogitT>
+            <<<static_cast<unsigned int>(M), kSamplerBlock, 0, stream>>>(
+                d_logits, tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+                d_extents, d_lengths, configs, token_domain, physical_rows, M, hist_base,
+                hist_col_bytes, d_lic_toks);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (layout.multiblock) {
+        const std::int32_t spec_chunks = div_up(token_domain, kSpecPartialTileItems);
+        const std::int32_t spec_groups = sampler_group_count(spec_chunks);
+        const unsigned int partial_grid = sampling_resident_grid(
+            speculative_sampling_partial_topk_kernel<LogitT>,
+            static_cast<std::int64_t>(spec_chunks) * M);
+        speculative_sampling_partial_topk_kernel<LogitT><<<partial_grid, kSamplerBlock, 0, stream>>>(
+            d_logits, static_cast<const std::int32_t*>(dummy_drafts.data), d_extents, configs,
+            token_domain, physical_rows, M, draft_count, 1, scratch, layout.bytes, tree.tree_ids,
+            tree.tree_parents);
+        CUDA_CHECK(cudaGetLastError());
+        const dim3 build_grid(static_cast<unsigned int>(spec_groups),
+                              static_cast<unsigned int>(M), 1U);
+        speculative_sampling_build_dist_kernel<<<build_grid, kSamplerGroupBlock, 0, stream>>>(
+            d_extents, configs, token_domain, M, spec_chunks, spec_groups, scratch, layout.bytes);
+        CUDA_CHECK(cudaGetLastError());
+        speculative_tree_draw_topk_nodes_kernel<<<static_cast<unsigned int>(M), 32, 0, stream>>>(
+            tree.tree_parents, tree.tree_depths, tree.tree_count, d_extents, d_lengths, configs,
+            token_domain, M, scratch, d_lic_toks);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (!exact_split || !use_hist_wide || !layout.multiblock) {
+        speculative_tree_small_or_local_draw_kernel<LogitT>
+            <<<static_cast<unsigned int>(M), kSamplerBlock, 0, stream>>>(
+                d_logits, tree.tree_ids, tree.tree_parents, tree.tree_depths, tree.tree_count,
+                d_extents, d_lengths, configs, token_domain, physical_rows, M, !exact_split,
+                !layout.multiblock, !use_hist_wide, d_lic_toks);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    launch_walk();
+}
 
 // One verification round for logits of element type LogitT (BF16 or FP32). The routes,
 // their launch order and the workspace are the same for both; only the logit loads differ.
@@ -381,6 +704,13 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
                                              const Tensor* draft_dist_ids,
                                              const Tensor* draft_dist_probs,
                                              const Tensor* draft_chosen_prob) {
+    if (g_speculative_tree_tls.active && drafts.ne[1] == 1 &&
+        g_speculative_tree_tls.spec.max_nodes == draft_count + 1) {
+        speculative_accept_tree_drafts_launch(
+            g_speculative_tree_tls.spec, target_tokens, logits, current_extents, lengths, anchors,
+            licensed_tokens, licensed_counts, accepted, token_domain, configs, workspace, stream);
+        return;
+    }
     if (logits.dtype == DType::FP32) {
         speculative_accept_greedy_drafts_launch_typed<float>(
             target_tokens, logits, drafts, current_extents, lengths, anchors, licensed_tokens,
@@ -399,12 +729,18 @@ void speculative_select_accepted_hidden_launch(const Tensor& hidden, const Tenso
     constexpr int kBlock = 256;
     const int rows       = hidden.ne[0];
     const int batch      = hidden.ne[2];
+    const std::int32_t* sel_ptr = static_cast<const std::int32_t*>(selectors.data);
+    if (g_speculative_tree_tls.active && batch == 1 &&
+        hidden.data == g_speculative_tree_tls.expected_hidden &&
+        selectors.data == g_speculative_tree_tls.expected_selectors &&
+        g_speculative_tree_tls.spec.winning_leaf != nullptr) {
+        sel_ptr = g_speculative_tree_tls.spec.winning_leaf;
+    }
     const dim3 grid(static_cast<unsigned int>(std::max(1, div_up(rows, kBlock))),
                     static_cast<unsigned int>(batch));
     speculative_select_accepted_hidden_kernel<<<grid, kBlock, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(hidden.data),
-        static_cast<const std::int32_t*>(selectors.data), static_cast<__nv_bfloat16*>(out.data),
-        rows, hidden.ne[1]);
+        static_cast<const __nv_bfloat16*>(hidden.data), sel_ptr,
+        static_cast<__nv_bfloat16*>(out.data), rows, hidden.ne[1]);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -418,4 +754,218 @@ void proposal_remap_token_ids_launch(Tensor& proposal_tokens, const std::int32_t
     CUDA_CHECK(cudaGetLastError());
 }
 
+void speculative_prepare_tree_positions_launch(const Tensor& tree_depths,
+                                               const Tensor& base_positions,
+                                               Tensor& cache_positions, Tensor& rope_positions,
+                                               cudaStream_t stream,
+                                               const Tensor* base_rope_positions,
+                                               Tensor* compact_rope_positions) {
+    const int M = cache_positions.ne[0];
+    speculative_prepare_tree_positions_kernel<<<1, 32, 0, stream>>>(
+        static_cast<const std::int8_t*>(tree_depths.data),
+        static_cast<const std::int32_t*>(base_positions.data),
+        base_rope_positions != nullptr ? static_cast<const std::int32_t*>(base_rope_positions->data)
+                                       : nullptr,
+        static_cast<std::int32_t*>(cache_positions.data),
+        static_cast<std::int32_t*>(rope_positions.data),
+        compact_rope_positions != nullptr
+            ? static_cast<std::int32_t*>(compact_rope_positions->data)
+            : nullptr,
+        M);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void speculative_accept_tree_drafts_launch(const SpeculativeTreeSpec& tree,
+                                           const Tensor& target_tokens, const Tensor& logits,
+                                           const Tensor& current_extents, Tensor& lengths,
+                                           Tensor& anchors, Tensor& licensed_tokens,
+                                           Tensor& licensed_counts, Tensor& accepted,
+                                           std::int32_t token_domain, const SamplingConfig* configs,
+                                           DeviceSpan workspace, cudaStream_t stream) {
+    if (logits.dtype == DType::FP32) {
+        speculative_accept_tree_drafts_launch_typed<float>(
+            tree, target_tokens, logits, current_extents, lengths, anchors, licensed_tokens,
+            licensed_counts, accepted, token_domain, configs, workspace, stream);
+    } else {
+        speculative_accept_tree_drafts_launch_typed<__nv_bfloat16>(
+            tree, target_tokens, logits, current_extents, lengths, anchors, licensed_tokens,
+            licensed_counts, accepted, token_domain, configs, workspace, stream);
+    }
+}
+
+void speculative_compact_tree_state_launch(const std::int32_t* winning_nodes,
+                                           const std::int32_t* accepted_drafts,
+                                           const std::int32_t* base_positions,
+                                           const std::int32_t* kv_table_row,
+                                           const SpeculativeTreeKvLayerCompaction* kv_layers,
+                                           std::int32_t num_kv_layers,
+                                           const SpeculativeTreeGdnCompaction* gdn,
+                                           const SpeculativeTreeDFlashFeatureCompaction* dflash,
+                                           const SpeculativeTreeQsaRawKeysCompaction* qsa,
+                                           const std::int32_t* src_licensed_tokens,
+                                           std::int32_t* dst_licensed_tokens,
+                                           std::int32_t dst_licensed_width,
+                                           cudaStream_t stream) {
+    if (kv_layers != nullptr && num_kv_layers > 0) {
+        for (std::int32_t off = 0; off < num_kv_layers; off += kSpeculativeTreeMaxCompactLayers) {
+            const std::int32_t chunk =
+                std::min(kSpeculativeTreeMaxCompactLayers, num_kv_layers - off);
+            SpeculativeTreeKvPack pack{};
+            pack.count              = chunk;
+            std::int32_t max_heads  = 1;
+            for (std::int32_t i = 0; i < chunk; ++i) {
+                pack.layers[i] = kv_layers[off + i];
+                max_heads      = std::max(max_heads, pack.layers[i].kv_heads);
+            }
+            const dim3 grid(static_cast<unsigned int>(chunk),
+                            static_cast<unsigned int>(max_heads), 1U);
+            speculative_compact_kv_layers_kernel<<<grid, 128, 0, stream>>>(
+                winning_nodes, accepted_drafts, base_positions, kv_table_row, pack);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+    if (gdn != nullptr && gdn->layers > 0) {
+        const dim3 grid(static_cast<unsigned int>(gdn->layers), 5U, 1U);
+        speculative_compact_gdn_records_kernel<<<grid, 256, 0, stream>>>(
+            winning_nodes, accepted_drafts, *gdn);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    const bool need_dflash =
+        dflash != nullptr && dflash->src_features != nullptr && dflash->dst_features != nullptr;
+    const bool need_qsa = qsa != nullptr && qsa->raw_keys != nullptr && qsa->num_layers > 0;
+    const bool need_tok =
+        src_licensed_tokens != nullptr && dst_licensed_tokens != nullptr && dst_licensed_width > 0;
+    if (need_dflash || need_qsa || need_tok) {
+        const int blocks = 2 + (need_qsa ? qsa->num_layers : 0);
+        speculative_compact_dflash_and_extras_kernel<<<static_cast<unsigned int>(blocks), 256, 0,
+                                                       stream>>>(
+            winning_nodes, accepted_drafts,
+            need_dflash ? *dflash : SpeculativeTreeDFlashFeatureCompaction{},
+            need_qsa ? *qsa : SpeculativeTreeQsaRawKeysCompaction{}, src_licensed_tokens,
+            dst_licensed_tokens, dst_licensed_width);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 } // namespace sinfer::ops::detail
+
+namespace sinfer::ops {
+
+ScopedSpeculativeTreeContext::ScopedSpeculativeTreeContext(const SpeculativeTreeSpec* spec,
+                                                           const void* expected_hidden,
+                                                           const void* expected_selectors) noexcept {
+    active_                    = detail::g_speculative_tree_tls.active;
+    prev_spec_                 = detail::g_speculative_tree_tls.spec;
+    prev_hidden_               = detail::g_speculative_tree_tls.expected_hidden;
+    prev_selectors_            = detail::g_speculative_tree_tls.expected_selectors;
+    if (spec != nullptr && spec->max_nodes > 0 && spec->max_nodes <= kSpeculativeTreeMaxNodes &&
+        spec->tree_ids != nullptr && spec->tree_parents != nullptr &&
+        spec->winning_nodes != nullptr && spec->winning_leaf != nullptr) {
+        detail::g_speculative_tree_tls.active             = true;
+        detail::g_speculative_tree_tls.spec               = *spec;
+        detail::g_speculative_tree_tls.expected_hidden    = expected_hidden;
+        detail::g_speculative_tree_tls.expected_selectors = expected_selectors;
+    } else {
+        detail::g_speculative_tree_tls.active = false;
+    }
+}
+
+ScopedSpeculativeTreeContext::~ScopedSpeculativeTreeContext() {
+    detail::g_speculative_tree_tls.active             = active_;
+    detail::g_speculative_tree_tls.spec               = prev_spec_;
+    detail::g_speculative_tree_tls.expected_hidden    = prev_hidden_;
+    detail::g_speculative_tree_tls.expected_selectors = prev_selectors_;
+}
+
+void speculative_prepare_tree_positions(const Tensor& tree_depths, const Tensor& base_positions,
+                                        Tensor& cache_positions, Tensor& rope_positions,
+                                        cudaStream_t stream, const Tensor* base_rope_positions,
+                                        Tensor* compact_rope_positions) {
+    if (tree_depths.dtype != DType::I8 || !tree_depths.is_contiguous() || tree_depths.data == nullptr ||
+        base_positions.dtype != DType::I32 || !base_positions.is_contiguous() ||
+        base_positions.data == nullptr || cache_positions.dtype != DType::I32 ||
+        !cache_positions.is_contiguous() || cache_positions.data == nullptr ||
+        rope_positions.dtype != DType::I32 || !rope_positions.is_contiguous() ||
+        rope_positions.data == nullptr) {
+        throw std::invalid_argument("speculative_prepare_tree_positions: invalid tensor inputs");
+    }
+    const std::int32_t M = cache_positions.ne[0];
+    if (M <= 0 || M > kSpeculativeTreeMaxNodes || tree_depths.ne[0] < M ||
+        rope_positions.ne[0] != M) {
+        throw std::invalid_argument("speculative_prepare_tree_positions: invalid tree width");
+    }
+    if (base_rope_positions != nullptr &&
+        (base_rope_positions->dtype != DType::I32 || !base_rope_positions->is_contiguous() ||
+         base_rope_positions->data == nullptr)) {
+        throw std::invalid_argument("speculative_prepare_tree_positions: invalid base_rope_positions");
+    }
+    if (compact_rope_positions != nullptr &&
+        (compact_rope_positions->dtype != DType::I32 || !compact_rope_positions->is_contiguous() ||
+         compact_rope_positions->data == nullptr || compact_rope_positions->ne[0] != M)) {
+        throw std::invalid_argument("speculative_prepare_tree_positions: invalid compact_rope_positions");
+    }
+    detail::speculative_prepare_tree_positions_launch(
+        tree_depths, base_positions, cache_positions, rope_positions, stream, base_rope_positions,
+        compact_rope_positions);
+}
+
+void speculative_accept_tree_drafts(const SpeculativeTreeSpec& tree, const Tensor& target_tokens,
+                                    const Tensor& logits, const Tensor& current_extents,
+                                    Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
+                                    Tensor& licensed_counts, Tensor& accepted,
+                                    std::int32_t token_domain, const SamplingConfig* configs,
+                                    WorkspaceArena& workspace, cudaStream_t stream) {
+    if (tree.max_nodes < 1 || tree.max_nodes > kSpeculativeTreeMaxNodes ||
+        tree.tree_ids == nullptr || tree.tree_parents == nullptr ||
+        tree.winning_nodes == nullptr || tree.winning_leaf == nullptr) {
+        throw std::invalid_argument("speculative_accept_tree_drafts: invalid SpeculativeTreeSpec");
+    }
+    const std::int32_t M = tree.max_nodes;
+    if ((logits.dtype != DType::BF16 && logits.dtype != DType::FP32) || !logits.is_contiguous() ||
+        logits.data == nullptr || logits.ne[1] != M || logits.ne[2] != 1 ||
+        token_domain <= 0 || token_domain > logits.ne[0] || configs == nullptr) {
+        throw std::invalid_argument("speculative_accept_tree_drafts: invalid logits or config");
+    }
+    if (target_tokens.dtype != DType::I32 || target_tokens.ne[0] != M ||
+        licensed_tokens.dtype != DType::I32 || licensed_tokens.ne[0] != M ||
+        current_extents.dtype != DType::I32 || lengths.dtype != DType::I32 ||
+        anchors.dtype != DType::I32 || licensed_counts.dtype != DType::I32 ||
+        accepted.dtype != DType::I32) {
+        throw std::invalid_argument("speculative_accept_tree_drafts: invalid I32 state tensors");
+    }
+    auto scratch_scope = workspace.scope();
+    const std::size_t bytes = speculative_accept_greedy_drafts_workspace_capacity_bytes(
+        token_domain, M - 1, M - 1, 1, 1, /*split_routes=*/true);
+    const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
+    detail::speculative_accept_tree_drafts_launch(
+        tree, target_tokens, logits, current_extents, lengths, anchors, licensed_tokens,
+        licensed_counts, accepted, token_domain, configs, scratch, stream);
+}
+
+void speculative_compact_tree_state(const std::int32_t* winning_nodes,
+                                    const std::int32_t* accepted_drafts,
+                                    const std::int32_t* base_positions,
+                                    const std::int32_t* kv_table_row,
+                                    const SpeculativeTreeKvLayerCompaction* kv_layers,
+                                    std::int32_t num_kv_layers,
+                                    const SpeculativeTreeGdnCompaction* gdn,
+                                    const SpeculativeTreeDFlashFeatureCompaction* dflash,
+                                    const SpeculativeTreeQsaRawKeysCompaction* qsa,
+                                    const std::int32_t* src_licensed_tokens,
+                                    std::int32_t* dst_licensed_tokens,
+                                    std::int32_t dst_licensed_width,
+                                    cudaStream_t stream) {
+    if (winning_nodes == nullptr || accepted_drafts == nullptr) {
+        throw std::invalid_argument(
+            "speculative_compact_tree_state: winning_nodes and accepted_drafts are required");
+    }
+    if (kv_layers != nullptr && num_kv_layers > 0 && base_positions == nullptr) {
+        throw std::invalid_argument(
+            "speculative_compact_tree_state: base_positions required for KV compaction");
+    }
+    detail::speculative_compact_tree_state_launch(
+        winning_nodes, accepted_drafts, base_positions, kv_table_row, kv_layers, num_kv_layers,
+        gdn, dflash, qsa, src_licensed_tokens, dst_licensed_tokens, dst_licensed_width, stream);
+}
+
+} // namespace sinfer::ops

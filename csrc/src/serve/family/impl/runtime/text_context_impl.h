@@ -329,6 +329,39 @@ inline void flush_pending_dflash_tap(int expected_layer, const Tensor& hidden,
     }
 }
 
+struct TextTreeVerifyContext {
+    bool active                         = false;
+    const std::int8_t* tree_parents     = nullptr; // I8 [M] device
+    const std::int8_t* tree_depths      = nullptr; // I8 [M] device
+    const std::uint16_t* ancestor_mask  = nullptr; // U16 [M] device
+    std::int32_t max_nodes              = 0;       // M in [2, 16]
+    const GdnReplayRecords* tree_replay = nullptr;
+    const Tensor* qsa_select_positions  = nullptr; // I32 [M] device holding [base_pos, ..., base_pos]
+    Tensor* qsa_raw_keys                = nullptr; // BF16 [qsa_head_dim, M, max_qsa_layers]
+    struct QsaLayerCapture {
+        const Tensor* key_norm = nullptr;
+        ops::QsaIndexerGeometry geometry{};
+        PagedKVBatchLayerView cache{};
+    };
+    QsaLayerCapture* qsa_captures   = nullptr;
+    std::int32_t max_qsa_captures   = 0;
+    std::int32_t* num_qsa_captures  = nullptr;
+};
+
+inline thread_local TextTreeVerifyContext g_text_tree_verify_ctx{};
+
+struct ScopedTextTreeVerifyContext {
+    TextTreeVerifyContext previous;
+    explicit ScopedTextTreeVerifyContext(const TextTreeVerifyContext& next) noexcept
+        : previous(g_text_tree_verify_ctx) {
+        g_text_tree_verify_ctx = next;
+        if (g_text_tree_verify_ctx.num_qsa_captures != nullptr) {
+            *g_text_tree_verify_ctx.num_qsa_captures = 0;
+        }
+    }
+    ~ScopedTextTreeVerifyContext() { g_text_tree_verify_ctx = previous; }
+};
+
 /// Slice row-0 GDN replay planes down to active verify `width` for solo dynamic-window verify
 /// while keeping the layer stride at `replay.spec.width` so `resolve_speculative_pending` folds
 /// and stashes match without changing `program_impl.h`.
@@ -1427,6 +1460,13 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &valid_columns);
         ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
+        const GdnReplayRecords* eff_replay =
+            (g_text_tree_verify_ctx.active && batch == 1 && width > 1 &&
+             gdn_state_action_ == GdnStateAction::RecordForReplay &&
+             g_text_tree_verify_ctx.tree_replay != nullptr)
+                ? g_text_tree_verify_ctx.tree_replay
+                : replay_records_;
+        ScopedValue<const GdnReplayRecords*> replay_binding(replay_records_, eff_replay);
 
         Tensor x        = work_.alloc(weights_.geometry.residual_dtype(), {cfg_.residual, columns});
         Tensor flat_ids = ids.view({columns});
@@ -1866,6 +1906,12 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
         selection.image_begin = image_attention_begin_;
         selection.image_end   = image_attention_end_;
     }
+    if (!mtp && active_sequence_batch_ == 1 && active_sequence_width_ > 1 &&
+        g_text_tree_verify_ctx.active && g_text_tree_verify_ctx.ancestor_mask != nullptr) {
+        selection.tree_ancestor_mask = g_text_tree_verify_ctx.ancestor_mask;
+        selection.tree_depths        = g_text_tree_verify_ctx.tree_depths;
+        selection.tree_base_pos      = -1;
+    }
     // The round binding says how many keys the launch must be sized for; the window
     // says how many of them this layer may look at. Stamp the layer's window onto a
     // copy -- widening the round binding could not express an alternating stack.
@@ -2226,6 +2272,13 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
                     on.view({cfg_.gdn_v_dim, cfg_.gdn_v_heads, width, active_sequence_batch_});
                 const Tensor valid =
                     active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+                Tensor tree_parents_t;
+                if (active_sequence_batch_ == 1 && width > 1 && g_text_tree_verify_ctx.active &&
+                    g_text_tree_verify_ctx.tree_parents != nullptr &&
+                    width <= g_text_tree_verify_ctx.max_nodes) {
+                    tree_parents_t = Tensor(const_cast<std::int8_t*>(g_text_tree_verify_ctx.tree_parents),
+                                            DType::I8, {width, 1});
+                }
                 if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
                     GdnReplayRecordLayer records =
                         slice_solo_replay_layer(*replay_records_, gidx, active_sequence_batch_, width);
@@ -2244,7 +2297,8 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
                         qkv_batch, *w.conv1d, conv_states, g_batch, beta_batch, cfg_.gdn_scale,
                         true, recurrent_states, *w.gdn_norm, z_batch, cfg_.rms_eps,
                         gdn_output_gate<Variant>(), valid, *active_linear_state_slots_,
-                        records.key, records.value, records.gate, records.pending, out_batch, s);
+                        records.key, records.value, records.gate, records.pending, out_batch, s,
+                        tree_parents_t);
                 } else {
                     Tensor qkv_batch =
                         work_.alloc(DType::BF16, {cfg_.conv_dim, width, active_sequence_batch_});
@@ -2254,7 +2308,7 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
                         qkv_batch, *w.conv1d, conv_states, g_batch, beta_batch, cfg_.gdn_scale,
                         true, recurrent_states, *w.gdn_norm, z_batch, cfg_.rms_eps,
                         gdn_output_gate<Variant>(), valid, *active_linear_state_slots_,
-                        *active_linear_state_slots_, out_batch, s);
+                        *active_linear_state_slots_, out_batch, s, tree_parents_t);
                 }
             } else {
                 Tensor qkv = work_.alloc(DType::BF16, {cfg_.conv_dim, T});
@@ -2275,6 +2329,11 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
                                            s);
             return;
         }
+    }
+    if (ph == Phase::Verify && active_sequence_batch_ == 1 && active_sequence_width_ > 1 &&
+        g_text_tree_verify_ctx.active) {
+        throw std::logic_error(
+            "tree verification requires gated delta net mid-chain execution");
     }
     const auto projection = workspace_recipe::gdn_projection(work_, cfg_geometry(), T);
     Tensor z              = projection.output_gate.view({cfg_.gdn_v_dim, cfg_.gdn_v_heads, T});
@@ -2856,19 +2915,49 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         // Only the mask and the lists survive selection. Its inputs and scores can be reused by
         // attention.
         auto scratch = work_.scope();
-        // The keys are cached raw for every column, whatever the history length: a later query
-        // pools them into a block key, so skipping the append below the budget would leave holes.
-        Tensor raw_keys = work_.alloc(DType::BF16, {geometry.head_dim, tokens});
+        const bool tree_defer =
+            g_text_tree_verify_ctx.active && columns_per_row == tokens && columns_per_row > 1;
+        bool deferred_qsa_append = false;
+        Tensor raw_keys;
+        if (tree_defer && g_text_tree_verify_ctx.qsa_raw_keys != nullptr &&
+            g_text_tree_verify_ctx.qsa_captures != nullptr &&
+            g_text_tree_verify_ctx.num_qsa_captures != nullptr) {
+            const std::int32_t cap_idx = *g_text_tree_verify_ctx.num_qsa_captures;
+            if (cap_idx >= 0 && cap_idx < g_text_tree_verify_ctx.max_qsa_captures &&
+                cap_idx < g_text_tree_verify_ctx.qsa_raw_keys->ne[2] &&
+                geometry.head_dim == g_text_tree_verify_ctx.qsa_raw_keys->ne[0] &&
+                tokens <= g_text_tree_verify_ctx.qsa_raw_keys->ne[1]) {
+                raw_keys = g_text_tree_verify_ctx.qsa_raw_keys->slice(2, cap_idx, 1).view(
+                    {geometry.head_dim, tokens});
+                g_text_tree_verify_ctx.qsa_captures[cap_idx] =
+                    TextTreeVerifyContext::QsaLayerCapture{&indexer.key_norm, geometry, cache};
+                *g_text_tree_verify_ctx.num_qsa_captures = cap_idx + 1;
+                deferred_qsa_append                      = true;
+            }
+        }
+        if (!deferred_qsa_append) {
+            raw_keys = work_.alloc(DType::BF16, {geometry.head_dim, tokens});
+        }
         ops::detail::bf16_cublaslt_gemm(indexer.key, hidden, raw_keys, s);
         Tensor indexer_positions = rope_positions.numel() == tokens ? rope_positions.view({tokens}) : rope_positions;
         // A batched verify round binds its positions as [width, batch]; the indexer reads one
         // per column.
         const Tensor column_positions =
             cache_positions.numel() == tokens ? cache_positions.view({tokens}) : cache_positions;
-        ops::qsa_indexer_append(raw_keys, column_positions, table_rows, columns_per_row,
-                                indexer.key_norm, geometry, cache, s, indexer_positions,
-                                valid_columns);
+        if (!deferred_qsa_append) {
+            ops::qsa_indexer_append(raw_keys, column_positions, table_rows, columns_per_row,
+                                    indexer.key_norm, geometry, cache, s, indexer_positions,
+                                    valid_columns);
+        }
         if (!sparse) { return ops::GqaBlockMask{}; }
+
+        const Tensor select_col_positions =
+            (deferred_qsa_append && g_text_tree_verify_ctx.qsa_select_positions != nullptr &&
+             g_text_tree_verify_ctx.qsa_select_positions->ne[0] >= tokens)
+                ? (g_text_tree_verify_ctx.qsa_select_positions->ne[0] == tokens
+                       ? *g_text_tree_verify_ctx.qsa_select_positions
+                       : g_text_tree_verify_ctx.qsa_select_positions->slice(0, 0, tokens))
+                : column_positions;
 
         const std::int32_t width = geometry.head_dim * geometry.heads;
         Tensor queries           = work_.alloc(DType::BF16, {width, tokens});
@@ -2877,7 +2966,7 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         ops::qsa_query_norm_rope(heads, indexer.query_norm, indexer_positions, geometry, heads, s);
 
         if (compact_nvfp4) {
-            ops::qsa_indexer_select_compact(heads, column_positions, table_rows,
+            ops::qsa_indexer_select_compact(heads, select_col_positions, table_rows,
                                             columns_per_row, geometry, cache, keys, work_,
                                             selected_blocks, selected_counts, s);
             return ops::GqaBlockMask{
@@ -2886,7 +2975,7 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
                 .selected_counts = static_cast<const std::int32_t*>(selected_counts.data),
                 .selected_stride = selected_blocks.ne[0]};
         }
-        ops::qsa_indexer_select(heads, column_positions, table_rows, columns_per_row, geometry,
+        ops::qsa_indexer_select(heads, select_col_positions, table_rows, columns_per_row, geometry,
                                 cache, keys, work_, mask, s);
         if (!tile_lists) {
             return ops::GqaBlockMask{.words  = static_cast<const std::uint32_t*>(mask.data),
@@ -4508,11 +4597,22 @@ void TextContext::precapture_prefill_graphs(std::int32_t effective_chunk) {
         }
     }
     std::uint32_t last_band = family.context_band_for(static_cast<std::uint32_t>(max_bucket));
-    for (const std::uint32_t target_ctx : {32768U, 131072U, 262144U}) {
-        const std::uint32_t band = family.context_band_for(target_ctx);
+    for (const std::uint32_t band : PrefillGraphFamily::precapture_context_bands(family.kv_capacity())) {
         if (band > last_band) {
             if (!capture_pair(max_bucket, band)) { break; }
             last_band = band;
+        }
+    }
+    if (family.kv_capacity() >= 32768U) {
+        for (const std::int32_t tail : {128, 256, 512, 1024}) {
+            if (tail <= max_bucket && !capture_pair(tail, 32768U)) { break; }
+        }
+    }
+    for (const std::uint32_t long_band : {65536U, 131072U, 524288U}) {
+        if (family.kv_capacity() >= long_band) {
+            for (const std::int32_t tail : {128, 256, 512}) {
+                if (tail <= max_bucket && !capture_pair(tail, long_band)) { break; }
+            }
         }
     }
 }

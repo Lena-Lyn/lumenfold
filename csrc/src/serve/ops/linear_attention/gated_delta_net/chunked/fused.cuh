@@ -272,11 +272,6 @@ __global__ void __launch_bounds__(kThreads, 2)
         {2, 0}, {2, 1}, {2, 2}, {2, 3}, {2, 4}, {2, 5},
         {3, 0}, {3, 1}, {3, 2}, {3, 3}, {3, 4}, {3, 5}, {3, 6}, {3, 7},
     };
-    constexpr int kUpperTiles[12][2] = {
-        {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}, {0, 7},
-        {1, 4}, {1, 5}, {1, 6}, {1, 7},
-        {2, 6}, {2, 7},
-    };
     extern __shared__ std::uint8_t smem_raw[];
     auto* slot0      = reinterpret_cast<__nv_bfloat16*>(smem_raw + smem_layout::kOffSlot0);
     auto* slot1      = reinterpret_cast<__nv_bfloat16*>(smem_raw + smem_layout::kOffSlot1);
@@ -425,20 +420,6 @@ __global__ void __launch_bounds__(kThreads, 2)
                 (r1 > c0) ? (c[2] * br1 * exp2_approx((gr1 - gc0) * kLog2E)) : 0.0f;
             t_fp32[swz64_fp32(r1, c1)] =
                 (r1 > c1) ? (c[3] * br1 * exp2_approx((gr1 - gc1) * kLog2E)) : 0.0f;
-        }
-        // Zero strict-upper 16x8 blocks so all 64x64 entries of t_fp32 are defined.
-        if (warp < 6) {
-            for (int t_idx = warp; t_idx < 12; t_idx += 6) {
-                const int m_blk = kUpperTiles[t_idx][0];
-                const int n_blk = kUpperTiles[t_idx][1];
-                const int r0    = 16 * m_blk + gid;
-                const int r1    = r0 + 8;
-                const int c0    = 8 * n_blk + 2 * lid;
-                t_fp32[swz64_fp32(r0, c0)]     = 0.0f;
-                t_fp32[swz64_fp32(r0, c0 + 1)] = 0.0f;
-                t_fp32[swz64_fp32(r1, c0)]     = 0.0f;
-                t_fp32[swz64_fp32(r1, c0 + 1)] = 0.0f;
-            }
         }
         __syncthreads();
 

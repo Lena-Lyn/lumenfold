@@ -914,14 +914,13 @@ bool dflash_shortlist_views(const Weight& output_head, const Tensor* base_token_
     return false;
 }
 
-} // namespace detail
-
-void dflash_select_walk(const Tensor& anchors, const Tensor& ids, const Tensor& values,
-                        const Tensor& hidden, const Tensor& predecessor, const Tensor& successor,
-                        std::int32_t positions, Tensor& drafts, cudaStream_t stream,
-                        const Tensor* frontiers, const SamplingConfig* sampling,
-                        Tensor* draft_dist_ids, Tensor* draft_dist_probs,
-                        Tensor* draft_chosen_prob) {
+void dflash_validate_walk_inputs(const Tensor& anchors, const Tensor& ids, const Tensor& values,
+                                 const Tensor& hidden, const Tensor& predecessor,
+                                 const Tensor& successor, std::int32_t positions,
+                                 const Tensor& drafts, const Tensor* frontiers,
+                                 const SamplingConfig* sampling, const Tensor* draft_dist_ids,
+                                 const Tensor* draft_dist_probs,
+                                 const Tensor* draft_chosen_prob) {
     constexpr const char* op = "dflash_select_walk";
     const std::int32_t k       = ids.ne[0];
     const std::int32_t columns = ids.ne[1];
@@ -967,6 +966,36 @@ void dflash_select_walk(const Tensor& anchors, const Tensor& ids, const Tensor& 
                      (draft_chosen_prob->ne[0] == positions && draft_chosen_prob->ne[1] == lanes)),
                 op, "draft_chosen_prob must be contiguous FP32 [P, B] or [P*B]");
     }
+}
+
+void dflash_select_walk_tree(const Tensor& anchors, const Tensor& ids, const Tensor& values,
+                             const Tensor& hidden, const Tensor& predecessor,
+                             const Tensor& successor, std::int32_t positions, Tensor& drafts,
+                             cudaStream_t stream, const Tensor* frontiers,
+                             const SamplingConfig* sampling, Tensor* draft_dist_ids,
+                             Tensor* draft_dist_probs, Tensor* draft_chosen_prob,
+                             float draw_temp_scale, Tensor* draft_conf,
+                             const DFlashTreeLaunchArgs& tree) {
+    dflash_validate_walk_inputs(anchors, ids, values, hidden, predecessor, successor, positions,
+                                drafts, frontiers, sampling, draft_dist_ids, draft_dist_probs,
+                                draft_chosen_prob);
+    dflash_select_walk_launch(anchors, ids, values, hidden, predecessor, successor, positions,
+                              drafts, stream, frontiers, sampling, draft_dist_ids,
+                              draft_dist_probs, draft_chosen_prob, draw_temp_scale, draft_conf,
+                              &tree);
+}
+
+} // namespace detail
+
+void dflash_select_walk(const Tensor& anchors, const Tensor& ids, const Tensor& values,
+                        const Tensor& hidden, const Tensor& predecessor, const Tensor& successor,
+                        std::int32_t positions, Tensor& drafts, cudaStream_t stream,
+                        const Tensor* frontiers, const SamplingConfig* sampling,
+                        Tensor* draft_dist_ids, Tensor* draft_dist_probs,
+                        Tensor* draft_chosen_prob) {
+    detail::dflash_validate_walk_inputs(anchors, ids, values, hidden, predecessor, successor,
+                                        positions, drafts, frontiers, sampling, draft_dist_ids,
+                                        draft_dist_probs, draft_chosen_prob);
     detail::dflash_select_walk_launch(anchors, ids, values, hidden, predecessor, successor,
                                       positions, drafts, stream, frontiers, sampling,
                                       draft_dist_ids, draft_dist_probs, draft_chosen_prob);

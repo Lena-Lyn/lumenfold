@@ -131,7 +131,8 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                cudaStream_t stream, const Tensor* frontiers,
                                const SamplingConfig* sampling, Tensor* draft_dist_ids,
                                Tensor* draft_dist_probs, Tensor* draft_chosen_prob,
-                               float draw_temp_scale, Tensor* draft_conf) {
+                               float draw_temp_scale, Tensor* draft_conf,
+                               const DFlashTreeLaunchArgs* tree) {
     const std::int32_t k       = ids.ne[0];
     const std::int32_t columns = ids.ne[1];
     const std::int32_t lanes   = columns / positions;
@@ -145,6 +146,31 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
             throw std::invalid_argument(
                 "dflash_select_walk_launch: draft_conf must be contiguous FP32 [P, B] or [P*B]");
         }
+    }
+    DFlashTreeKernelArgs tree_args{};
+    if (tree != nullptr && tree->verify_ids != nullptr) {
+        if (tree->parents == nullptr || tree->depths == nullptr || tree->ancestor_masks == nullptr ||
+            tree->max_nodes < 2 || tree->max_nodes > kDFlashTreeMaxNodes) {
+            throw std::invalid_argument(
+                "dflash_select_walk_launch: invalid DFlashTreeLaunchArgs buffers or max_nodes");
+        }
+        tree_args.verify_ids        = tree->verify_ids;
+        tree_args.parents           = tree->parents;
+        tree_args.depths            = tree->depths;
+        tree_args.ancestor_masks    = tree->ancestor_masks;
+        tree_args.active            = tree->active;
+        tree_args.width_out         = tree->width_out;
+        tree_args.policy_extents    = tree->policy_extents;
+        tree_args.policy_valid_cols = tree->policy_valid_cols;
+        tree_args.node_cap          = tree->node_cap;
+        tree_args.q_ids             = tree->q_ids;
+        tree_args.q_probs           = tree->q_probs;
+        tree_args.q_top_k           = (tree->q_ids != nullptr && tree->q_probs != nullptr)
+                                          ? (tree->q_top_k > 0 ? tree->q_top_k : k)
+                                          : 0;
+        tree_args.max_nodes         = tree->max_nodes;
+        tree_args.conf_threshold    = tree->conf_threshold;
+        tree_args.force_tree        = tree->force_tree;
     }
     const float temp_scale   = draw_temp_scale >= 0.0F ? draw_temp_scale : dflash_draw_temp_scale();
     const bool aligned_walk  = dflash_aligned_walk_enabled();
@@ -163,7 +189,8 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
         draft_chosen_prob != nullptr ? static_cast<float*>(draft_chosen_prob->data) : nullptr,
         temp_scale,
         draft_conf != nullptr ? static_cast<float*>(draft_conf->data) : nullptr,
-        aligned_walk));
+        aligned_walk,
+        tree_args));
     CUDA_CHECK(cudaGetLastError());
 }
 

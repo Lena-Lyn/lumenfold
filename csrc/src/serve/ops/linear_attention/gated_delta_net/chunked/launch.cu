@@ -19,7 +19,7 @@ int g_fused_forced = -1;
 // value-column stripes per head (H_v * 8 CTAs, zero HBM spill of W/U/v_new/h_chunk). Enable it
 // whenever the striped grid (`8 * value_heads`) reaches the device SM count (256 >= 170 on RTX 5090
 // as well as 32*8 on smaller GPUs). LUMENFOLD_GDN_PREFILL=fused or =staged overrides.
-bool fused_prefill(std::int32_t value_heads) {
+bool fused_prefill(std::int32_t value_heads, std::int32_t tokens) {
     if (g_fused_forced >= 0) { return g_fused_forced == 1; }
     static const int env_forced = [] {
         const char* text = std::getenv("LUMENFOLD_GDN_PREFILL");
@@ -28,6 +28,7 @@ bool fused_prefill(std::int32_t value_heads) {
         return mode == "fused" ? 1 : mode == "staged" ? 0 : -1;
     }();
     if (env_forced >= 0) { return env_forced == 1; }
+    if (tokens >= 512) { return false; }
     constexpr std::int32_t kFusedStripes = 8;
     return kFusedStripes * value_heads >= current_device_sm_count(170);
 }
@@ -36,15 +37,15 @@ bool fused_prefill(std::int32_t value_heads) {
 
 void chunked_fused_set_forced(int mode) noexcept { g_fused_forced = mode; }
 
-bool chunked_fused_enabled(std::int32_t value_heads) {
-    return fused_prefill(value_heads);
+bool chunked_fused_enabled(std::int32_t value_heads, std::int32_t tokens) {
+    return fused_prefill(value_heads, tokens);
 }
 
 std::size_t chunked_workspace_bytes(std::int32_t value_heads, std::int32_t tokens) {
     if (tokens <= 0) { return 0; }
     // The one-kernel prefill keeps intermediate states in registers/shared memory and touches
     // zero staged workspace; return one aligned block so DeviceArena::alloc_bytes(bytes) stays nonzero.
-    if (fused_prefill(value_heads)) { return chunked::kWorkspaceAlign; }
+    if (fused_prefill(value_heads, tokens)) { return chunked::kWorkspaceAlign; }
     return chunked::workspace_bytes(value_heads, tokens);
 }
 
@@ -53,7 +54,7 @@ void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
                     Tensor& ssm_state_out, Tensor& out, void* workspace,
                     std::size_t workspace_bytes, cudaStream_t stream,
                     bool normalize_qk) {
-    if (fused_prefill(v.ne[1])) {
+    if (fused_prefill(v.ne[1], q.ne[2])) {
         chunked::fused_config fused{};
         fused.H_qk         = q.ne[1];
         fused.H_v          = v.ne[1];

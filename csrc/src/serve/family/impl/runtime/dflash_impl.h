@@ -16,6 +16,8 @@
 #include <array>
 #include <atomic>
 #include "api/ops/kv_cache_append_prefix.h"
+#include "api/ops/qsa_indexer.h"
+#include "core/gdn_replay_records.h"
 #include "api/ops/linear.h"
 #include "api/ops/lora_store.h"
 #include "api/ops/linear_add.h"
@@ -113,6 +115,19 @@ bool dflash_sampled_drafts_enabled() {
         return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
     }();
     return value;
+}
+
+float dflash_runtime_draw_temp_scale() noexcept {
+    static const float scale = [] {
+        const float def = dflash_sampled_drafts_enabled() ? 1.0F : 0.0F;
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_DRAW_TEMP_SCALE");
+        if (raw == nullptr || raw[0] == '\0') { return def; }
+        char* end          = nullptr;
+        const float parsed = std::strtof(raw, &end);
+        if (end == raw || !std::isfinite(parsed) || parsed < 0.0F) { return def; }
+        return parsed;
+    }();
+    return scale;
 }
 
 /// Online GPU-timing-driven solo verify window adaptation (`SoloDraftPolicy`).
@@ -1000,7 +1015,8 @@ template <class V>
 bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& frame,
                         std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes,
                         Tensor* out_dist_ids = nullptr, Tensor* out_dist_probs = nullptr,
-                        Tensor* out_chosen_prob = nullptr, Tensor* out_draft_conf = nullptr) {
+                        Tensor* out_chosen_prob = nullptr, Tensor* out_draft_conf = nullptr,
+                        const ops::detail::DFlashTreeLaunchArgs* tree_args = nullptr) {
     if constexpr (!V::supports_dflash) {
         throw std::logic_error("DFlash proposal is unavailable for this target");
     } else {
@@ -1307,33 +1323,25 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             const bool have_conf =
                 out_draft_conf != nullptr && out_draft_conf->data != nullptr;
             if (dist.valid()) {
-                if (have_conf) {
-                    ops::detail::dflash_select_walk_launch(
-                        anchors, selector.ids, selector.values, selector.hidden,
-                        state.execution.model.dflash->predecessor_codebook,
-                        state.execution.model.dflash->successor_codebook,
-                        static_cast<std::int32_t>(k), flat_drafts, state.execution.device.stream,
-                        &frontiers, frame.sampling, &dist.ids, &dist.probs, &dist.chosen,
-                        -1.0F, out_draft_conf);
-                } else {
-                    ops::dflash_select_walk(anchors, selector.ids, selector.values, selector.hidden,
-                                            state.execution.model.dflash->predecessor_codebook,
-                                            state.execution.model.dflash->successor_codebook,
-                                            static_cast<std::int32_t>(k), flat_drafts,
-                                            state.execution.device.stream, &frontiers,
-                                            frame.sampling, &dist.ids, &dist.probs, &dist.chosen);
-                }
+                ops::detail::dflash_select_walk_launch(
+                    anchors, selector.ids, selector.values, selector.hidden,
+                    state.execution.model.dflash->predecessor_codebook,
+                    state.execution.model.dflash->successor_codebook,
+                    static_cast<std::int32_t>(k), flat_drafts, state.execution.device.stream,
+                    &frontiers, frame.sampling, &dist.ids, &dist.probs, &dist.chosen,
+                    dflash_runtime_draw_temp_scale(), have_conf ? out_draft_conf : nullptr,
+                    tree_args);
                 *out_dist_ids       = dist.ids;
                 *out_dist_probs     = dist.probs;
                 *out_chosen_prob    = dist.chosen;
                 produced_draft_dist = true;
-            } else if (have_conf) {
+            } else if (have_conf || tree_args != nullptr) {
                 ops::detail::dflash_select_walk_launch(
                     anchors, selector.ids, selector.values, selector.hidden,
                     state.execution.model.dflash->predecessor_codebook,
                     state.execution.model.dflash->successor_codebook, static_cast<std::int32_t>(k),
                     flat_drafts, state.execution.device.stream, nullptr, nullptr, nullptr,
-                    nullptr, nullptr, -1.0F, out_draft_conf);
+                    nullptr, nullptr, -1.0F, have_conf ? out_draft_conf : nullptr, tree_args);
             } else {
                 ops::dflash_select_walk(anchors, selector.ids, selector.values, selector.hidden,
                                         state.execution.model.dflash->predecessor_codebook,
@@ -1763,6 +1771,257 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
                std::move(built)};
 }
 
+inline bool dflash_tree_verify_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_VERIFY");
+        return raw != nullptr && std::strcmp(raw, "1") == 0;
+    }();
+    return enabled;
+}
+
+inline std::int32_t dflash_tree_verify_max_nodes() noexcept {
+    static const std::int32_t max_n = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_M");
+        if (raw != nullptr && *raw != '\0') {
+            char* end        = nullptr;
+            const long value = std::strtol(raw, &end, 10);
+            if (end != raw && *end == '\0' && value >= 4 && value <= ops::kSpeculativeTreeMaxNodes) {
+                return static_cast<std::int32_t>(value);
+            }
+        }
+        return std::int32_t{8};
+    }();
+    return max_n;
+}
+
+inline float dflash_tree_verify_conf_threshold() noexcept {
+    static const float thresh = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_CONF");
+        if (raw != nullptr && *raw != '\0') {
+            char* end         = nullptr;
+            const float value = std::strtof(raw, &end);
+            if (end != raw && *end == '\0' && value > 0.0F && value <= 1.0F) { return value; }
+        }
+        return 0.88F;
+    }();
+    return thresh;
+}
+
+struct DFlashTreeVerifySlab {
+    int device_id                      = -1;
+    std::int32_t max_nodes             = 0;
+    std::int32_t output_rows           = 0;
+    std::int32_t hidden_rows           = 0;
+    std::int32_t feature_rows          = 0;
+    std::int32_t indexer_head_dim      = 0;
+    std::int32_t full_layers           = 0;
+    std::int32_t q_top_k               = 0;
+    DType logits_dtype                 = DType::BF16;
+
+    void* backing                      = nullptr;
+    std::size_t backing_bytes          = 0;
+    void* replay_backing               = nullptr;
+    std::size_t replay_backing_bytes   = 0;
+    std::unique_ptr<DeviceBuffer> extra_work_buf;
+    std::unique_ptr<WorkspaceArena> extra_work_arena;
+
+    Tensor verify_ids;
+    Tensor drafts;
+    Tensor parents;
+    Tensor depths;
+    Tensor zero_depths;
+    Tensor ancestor_masks;
+    Tensor active;
+    Tensor width_out;
+    Tensor policy_extents;
+    Tensor policy_valid_cols;
+    Tensor node_cap;
+    Tensor lane_zero;
+    Tensor winning_nodes;
+    Tensor winning_leaf;
+    Tensor cache_positions;
+    Tensor rope_positions;
+    Tensor compact_rope_positions;
+    Tensor qsa_select_positions;
+    Tensor qsa_dummy_pos;
+    Tensor target_tokens;
+    Tensor licensed_tokens;
+    Tensor target_logits;
+    Tensor target_hidden;
+    Tensor pending_features;
+    Tensor qsa_raw_keys;
+    Tensor tree_q_ids;
+    Tensor tree_q_probs;
+
+    bool has_replay = false;
+    GdnReplayRecords replay_records;
+    std::vector<TextTreeVerifyContext::QsaLayerCapture> qsa_captures;
+    std::int32_t num_qsa_captures = 0;
+
+    ~DFlashTreeVerifySlab() { release(); }
+
+    void release() noexcept {
+        int cur = -1;
+        bool switched = false;
+        if (device_id >= 0 && cudaGetDevice(&cur) == cudaSuccess && cur != device_id) {
+            switched = (cudaSetDevice(device_id) == cudaSuccess);
+        }
+        extra_work_arena.reset();
+        extra_work_buf.reset();
+        if (replay_backing != nullptr) {
+            (void)cudaFree(replay_backing);
+            replay_backing       = nullptr;
+            replay_backing_bytes = 0;
+        }
+        if (backing != nullptr) {
+            (void)cudaFree(backing);
+            backing       = nullptr;
+            backing_bytes = 0;
+        }
+        if (switched) { (void)cudaSetDevice(cur); }
+    }
+
+    void ensure(const DFlashBatchContext& state, std::int32_t M) {
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        const auto& g            = state.execution.model.geometry;
+        const std::int32_t o_r   = state.frame.target_logits.ne[0];
+        const std::int32_t h_r   = state.frame.target_hidden.ne[0];
+        const std::int32_t f_r   = g.dflash.feature_rows;
+        const std::int32_t iq_d  = std::max<std::int32_t>(0, g.indexer_head_dim);
+        const std::int32_t n_fl =
+            std::max<std::int32_t>(1, static_cast<std::int32_t>(state.text_cache.layers()));
+        const std::int32_t q_k   = std::max<std::int32_t>(0, g.dflash.selector_top_k);
+        const DType l_dt         = state.frame.target_logits.dtype;
+        const bool want_replay   = state.execution.replay_records != nullptr;
+
+        if (backing != nullptr && device_id == dev && max_nodes == M && output_rows == o_r &&
+            hidden_rows == h_r && feature_rows == f_r && indexer_head_dim == iq_d &&
+            full_layers == n_fl && q_top_k == q_k && logits_dtype == l_dt &&
+            has_replay == want_replay) {
+            return;
+        }
+
+        release();
+        device_id        = dev;
+        max_nodes        = M;
+        output_rows      = o_r;
+        hidden_rows      = h_r;
+        feature_rows     = f_r;
+        indexer_head_dim = iq_d;
+        full_layers      = n_fl;
+        q_top_k          = q_k;
+        logits_dtype     = l_dt;
+        has_replay       = want_replay;
+
+        const auto align256 = [](std::size_t n) -> std::size_t {
+            return (n + 255U) & ~std::size_t{255U};
+        };
+        std::size_t total = 0;
+        const auto reserve = [&](std::size_t bytes) -> std::size_t {
+            const std::size_t off = total;
+            total += align256(std::max<std::size_t>(bytes, 16U));
+            return off;
+        };
+
+        const std::size_t off_logits =
+            reserve(static_cast<std::size_t>(o_r) * static_cast<std::size_t>(M) * dtype_size(l_dt));
+        const std::size_t off_hidden =
+            reserve(static_cast<std::size_t>(h_r) * static_cast<std::size_t>(M) * sizeof(std::uint16_t));
+        const std::size_t off_pending =
+            reserve(static_cast<std::size_t>(f_r) * static_cast<std::size_t>(M) * sizeof(std::uint16_t));
+        const std::size_t off_qsa =
+            iq_d > 0 ? reserve(static_cast<std::size_t>(iq_d) * static_cast<std::size_t>(M) *
+                               static_cast<std::size_t>(n_fl) * sizeof(std::uint16_t))
+                     : 0U;
+        const std::size_t off_vids   = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t off_par    = reserve(static_cast<std::size_t>(M) * sizeof(std::int8_t));
+        const std::size_t off_dep    = reserve(static_cast<std::size_t>(M) * sizeof(std::int8_t));
+        const std::size_t off_zdep   = reserve(static_cast<std::size_t>(M) * sizeof(std::int8_t));
+        const std::size_t off_msk    = reserve(static_cast<std::size_t>(M) * sizeof(std::uint16_t));
+        const std::size_t off_act    = reserve(sizeof(std::int32_t));
+        const std::size_t off_wout   = reserve(sizeof(std::int32_t));
+        const std::size_t off_ext    = reserve(sizeof(std::int32_t));
+        const std::size_t off_vcols  = reserve(sizeof(std::int32_t));
+        const std::size_t off_ncap   = reserve(sizeof(std::int32_t));
+        const std::size_t off_lzero  = reserve(sizeof(std::int32_t));
+        const std::size_t off_wnodes = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t off_wleaf  = reserve(sizeof(std::int32_t));
+        const std::size_t off_cpos   = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t off_rpos   = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t off_crpos  = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t off_qsapos = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t off_qsadum = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t off_ttok   = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t off_ltok   = reserve(static_cast<std::size_t>(M) * sizeof(std::int32_t));
+        const std::size_t q_elems =
+            static_cast<std::size_t>(M) * static_cast<std::size_t>(std::max<std::int32_t>(1, q_k));
+        const std::size_t off_qids   = reserve(q_elems * sizeof(std::int32_t));
+        const std::size_t off_qprobs = reserve(q_elems * sizeof(float));
+
+        CUDA_CHECK(cudaMalloc(&backing, total));
+        backing_bytes = total;
+        CUDA_CHECK(cudaMemset(backing, 0, total));
+
+        auto* base = static_cast<std::byte*>(backing);
+        target_logits         = Tensor(base + off_logits, l_dt, {o_r, M, 1});
+        target_hidden         = Tensor(base + off_hidden, DType::BF16, {h_r, M, 1});
+        pending_features      = Tensor(base + off_pending, DType::BF16, {f_r, M, 1});
+        qsa_raw_keys          = iq_d > 0 ? Tensor(base + off_qsa, DType::BF16, {iq_d, M, n_fl}) : Tensor{};
+        verify_ids            = Tensor(base + off_vids, DType::I32, {M, 1});
+        drafts                = Tensor(static_cast<std::int32_t*>(verify_ids.data) + 1, DType::I32,
+                                       {M - 1, 1});
+        parents               = Tensor(base + off_par, DType::I8, {M});
+        depths                = Tensor(base + off_dep, DType::I8, {M});
+        zero_depths           = Tensor(base + off_zdep, DType::I8, {M});
+        ancestor_masks        = Tensor(base + off_msk, DType::BF16, {M}); // U16 backing
+        active                = Tensor(base + off_act, DType::I32, {1});
+        width_out             = Tensor(base + off_wout, DType::I32, {1});
+        policy_extents        = Tensor(base + off_ext, DType::I32, {1});
+        policy_valid_cols     = Tensor(base + off_vcols, DType::I32, {1});
+        node_cap              = Tensor(base + off_ncap, DType::I32, {1});
+        lane_zero             = Tensor(base + off_lzero, DType::I32, {1});
+        winning_nodes         = Tensor(base + off_wnodes, DType::I32, {M});
+        winning_leaf          = Tensor(base + off_wleaf, DType::I32, {1});
+        cache_positions       = Tensor(base + off_cpos, DType::I32, {M, 1});
+        rope_positions        = Tensor(base + off_rpos, DType::I32, {M, 1});
+        compact_rope_positions = Tensor(base + off_crpos, DType::I32, {M, 1});
+        qsa_select_positions  = Tensor(base + off_qsapos, DType::I32, {M});
+        qsa_dummy_pos         = Tensor(base + off_qsadum, DType::I32, {M});
+        target_tokens         = Tensor(base + off_ttok, DType::I32, {M, 1});
+        licensed_tokens       = Tensor(base + off_ltok, DType::I32, {M, 1});
+        tree_q_ids            = q_k > 0 ? Tensor(base + off_qids, DType::I32, {q_k, M}) : Tensor{};
+        tree_q_probs          = q_k > 0 ? Tensor(base + off_qprobs, DType::FP32, {q_k, M}) : Tensor{};
+
+        qsa_captures.resize(static_cast<std::size_t>(n_fl));
+        num_qsa_captures = 0;
+
+        if (want_replay) {
+            GdnReplayRecordSpec rspec = state.execution.replay_records->spec;
+            rspec.record_capacity     = 1;
+            rspec.width               = M;
+            rspec.pending_slots       = 0;
+            LayoutBuilder builder;
+            const GdnReplayRecordLayout rlayout = plan_gdn_replay_records(builder, rspec);
+            replay_backing_bytes                = rlayout.payload_bytes();
+            CUDA_CHECK(cudaMalloc(&replay_backing, replay_backing_bytes));
+            replay_records = GdnReplayRecords(
+                DeviceSpan{replay_backing, replay_backing_bytes}, rlayout);
+        }
+
+        const std::size_t accept_bytes =
+            ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+                g.token_domain, M - 1, M - 1, 1, 1,
+                family::dspark_drafter<Variant>(g));
+        const std::size_t wanted_work = accept_bytes + (32ULL << 20);
+        if (state.execution.work.capacity() < wanted_work) {
+            extra_work_buf   = std::make_unique<DeviceBuffer>(wanted_work);
+            extra_work_arena = std::make_unique<WorkspaceArena>(
+                DeviceSpan{extra_work_buf->p, extra_work_buf->bytes});
+        }
+    }
+};
+
 struct DFlashSoloState {
     static constexpr std::size_t kMaxDrafts = kDFlashDecodeMaximumDrafts;
     int device_id                           = -1;
@@ -1795,6 +2054,10 @@ struct DFlashSoloState {
     std::uint32_t last_round_eff_extent     = 0;
     int prev_eff_k                          = 0;
     int prev_t                              = 0;
+    std::int32_t* h_tree_cap                = nullptr;
+    std::int32_t* d_tree_active             = nullptr;
+    std::int32_t* h_tree_active             = nullptr;
+    std::unique_ptr<DFlashTreeVerifySlab> tree_slab;
     std::array<float, kMaxDrafts> prev_conf{};
 
     void observe_chance_bins(int t, int n_accept, const float* conf, int k) noexcept {
@@ -1832,6 +2095,10 @@ struct DFlashSoloRegistry {
             if (entry->h_policy != nullptr) { (void)cudaFreeHost(entry->h_policy); }
             if (entry->d_chosen_t != nullptr) { (void)cudaFree(entry->d_chosen_t); }
             if (entry->h_chosen_t != nullptr) { (void)cudaFreeHost(entry->h_chosen_t); }
+            if (entry->h_tree_cap != nullptr) { (void)cudaFreeHost(entry->h_tree_cap); }
+            if (entry->d_tree_active != nullptr) { (void)cudaFree(entry->d_tree_active); }
+            if (entry->h_tree_active != nullptr) { (void)cudaFreeHost(entry->h_tree_active); }
+            entry->tree_slab.reset();
             if (cur != entry->device_id) { (void)cudaSetDevice(cur); }
         }
     }
@@ -1864,8 +2131,13 @@ inline DFlashSoloState* acquire_dflash_solo_state(const DFlashBatchContext& stat
     CUDA_CHECK(cudaMallocHost(&entry->h_policy, sizeof(ops::detail::DFlashSoloPolicyParams)));
     CUDA_CHECK(cudaMalloc(&entry->d_chosen_t, sizeof(std::int32_t)));
     CUDA_CHECK(cudaMallocHost(&entry->h_chosen_t, sizeof(std::int32_t)));
-    *entry->h_chosen_t = 0;
-    *entry->h_policy   = ops::detail::DFlashSoloPolicyParams{};
+    CUDA_CHECK(cudaMallocHost(&entry->h_tree_cap, sizeof(std::int32_t)));
+    CUDA_CHECK(cudaMalloc(&entry->d_tree_active, sizeof(std::int32_t)));
+    CUDA_CHECK(cudaMallocHost(&entry->h_tree_active, sizeof(std::int32_t)));
+    *entry->h_chosen_t    = 0;
+    *entry->h_tree_cap    = 0;
+    *entry->h_tree_active = 0;
+    *entry->h_policy      = ops::detail::DFlashSoloPolicyParams{};
     CUDA_CHECK(cudaEventCreate(&entry->ev_round_start));
     CUDA_CHECK(cudaEventCreate(&entry->ev_round_end));
     DFlashSoloState* raw = entry.get();
@@ -2454,7 +2726,8 @@ void execute_dflash_verify_and_commit(
     const Tensor& draft_dist_ids, const Tensor& draft_dist_probs, const Tensor& draft_chosen_prob,
     DFlashCommitDevice* commit_dev, std::int32_t batch_size, std::uint32_t k,
     std::uint32_t constraints_k, ops::GqaExecutionEnvelope target_envelope, int speculative_tier,
-    bool include_logprobs) {
+    bool include_logprobs, DFlashTreeVerifySlab* tree_slab = nullptr,
+    const Tensor* frame_licensed_tokens = nullptr, std::uint32_t frame_commit_width = 0U) {
     family::DFlashDecodeState& frame = state.frame;
     const auto& stage                = state.execution.stage;
     const auto stream                = state.execution.device.stream;
@@ -2466,14 +2739,46 @@ void execute_dflash_verify_and_commit(
                           static_cast<std::size_t>(state.execution.model.geometry.dflash.feature_rows) *
                               sizeof(std::uint16_t);
 
-    TextContext card(state.execution.device, state.execution.model, state.execution.work, {},
-                     state.execution.linear_attention, state.execution.io,
-                     state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
+    ExecutionCore verify_exec = [&]() -> ExecutionCore {
+        if (tree_slab != nullptr && tree_slab->extra_work_arena != nullptr) {
+            return ExecutionCore{
+                state.execution.device,
+                state.execution.model,
+                *tree_slab->extra_work_arena,
+                state.execution.linear_attention,
+                state.execution.replay_records,
+                state.execution.io,
+                state.execution.prefill_hidden,
+                state.execution.prefill_chunk,
+                state.execution.proposal_head,
+                state.execution.ple,
+                state.execution.stage,
+                state.execution.constraints,
+            };
+        }
+        return state.execution;
+    }();
+    verify_exec.work.reset();
+
+    TextContext card(verify_exec.device, verify_exec.model, verify_exec.work, {},
+                     verify_exec.linear_attention, verify_exec.io,
+                     verify_exec.prefill_hidden, verify_exec.prefill_chunk, 0, {},
                      &state.text_cache);
-    card.set_ple_state(state.execution.ple);
-    card.set_stage(state.execution.stage);
+    card.set_ple_state(verify_exec.ple);
+    card.set_stage(verify_exec.stage);
     DFlashFeatureSink sink =
-        batch_feature_sink_impl<V>(state, lanes, valid_columns, width, batch_size);
+        tree_slab != nullptr
+            ? DFlashFeatureSink{
+                  .batch_features      = &tree_slab->pending_features,
+                  .batch_lanes         = &tree_slab->lane_zero,
+                  .batch_valid_columns = &valid_columns,
+                  .batch_width         = tree_slab->max_nodes,
+                  .batch_size          = 1,
+                  .layers              = state.execution.model.geometry.dflash.target_layers(),
+                  .stage               = state.execution.stage,
+                  .stream              = stream,
+              }
+            : batch_feature_sink_impl<V>(state, lanes, valid_columns, width, batch_size);
     Tensor adapter_columns =
         ops::speculative_lora_columns(frame.lora_slots, frame.lora_columns, width, batch_size, stream);
     DFlashSideCommitPlan side_commit{};
@@ -2482,38 +2787,93 @@ void execute_dflash_verify_and_commit(
         side_commit.dev           = commit_dev;
         side_commit.lanes         = lanes;
         side_commit.frontiers     = frontiers;
-        side_commit.valid_columns = valid_columns;
+        side_commit.valid_columns = tree_slab != nullptr ? licensed_counts : valid_columns;
         side_commit.dflash_rows   = dflash_rows;
-        side_commit.width         = width;
-        side_commit.batch_size    = batch_size;
+        side_commit.width =
+            (tree_slab != nullptr && frame_commit_width > 0U)
+                ? static_cast<std::int32_t>(frame_commit_width)
+                : width;
+        side_commit.batch_size = batch_size;
     }
     {
         ScopedSpeculativeTierHint tier_scope(speculative_tier);
         std::optional<ScopedDFlashTapsReadyHook> taps_ready_scope;
-        if (commit_dev != nullptr &&
+        if (commit_dev != nullptr && tree_slab == nullptr &&
             can_overlap_dflash_commit_with_head<V>(state, width * batch_size)) {
             taps_ready_scope.emplace(&launch_dflash_side_stream_commit<V>, &side_commit);
         }
+        ops::SpeculativeTreeSpec tree_spec{};
+        GdnReplayRecords live_tree_replay{};
+        TextTreeVerifyContext text_tree_ctx{};
+        if (tree_slab != nullptr) {
+            tree_spec.tree_ids      = static_cast<const std::int32_t*>(verify_ids.data);
+            tree_spec.tree_parents  = static_cast<const std::int8_t*>(tree_slab->parents.data);
+            tree_spec.tree_depths   = static_cast<const std::int8_t*>(tree_slab->depths.data);
+            tree_spec.tree_count    = static_cast<const std::int32_t*>(tree_slab->width_out.data);
+            tree_spec.max_nodes     = tree_slab->max_nodes;
+            tree_spec.winning_nodes = static_cast<std::int32_t*>(tree_slab->winning_nodes.data);
+            tree_spec.winning_leaf  = static_cast<std::int32_t*>(tree_slab->winning_leaf.data);
+            tree_spec.tree_q_ids    = static_cast<const std::int32_t*>(tree_slab->tree_q_ids.data);
+            tree_spec.tree_q_probs  = static_cast<const float*>(tree_slab->tree_q_probs.data);
+            tree_spec.tree_q_top_k  = tree_slab->q_top_k;
+
+            const GdnReplayRecords* tree_replay_ptr = nullptr;
+            if (tree_slab->has_replay && state.execution.replay_records != nullptr) {
+                live_tree_replay                              = tree_slab->replay_records;
+                const auto& live                              = *state.execution.replay_records;
+                live_tree_replay.pending_key                  = live.pending_key;
+                live_tree_replay.pending_value                = live.pending_value;
+                live_tree_replay.pending_gate                 = live.pending_gate;
+                live_tree_replay.pending_columns              = live.pending_columns;
+                live_tree_replay.pending_key_layer_stride_bytes = live.pending_key_layer_stride_bytes;
+                live_tree_replay.pending_value_layer_stride_bytes =
+                    live.pending_value_layer_stride_bytes;
+                live_tree_replay.pending_gate_layer_stride_bytes =
+                    live.pending_gate_layer_stride_bytes;
+                live_tree_replay.spec.pending_slots = live.spec.pending_slots;
+                tree_replay_ptr                     = &live_tree_replay;
+            }
+            text_tree_ctx.active        = true;
+            text_tree_ctx.tree_parents  = static_cast<const std::int8_t*>(tree_slab->parents.data);
+            text_tree_ctx.tree_depths   = static_cast<const std::int8_t*>(tree_slab->depths.data);
+            text_tree_ctx.ancestor_mask =
+                static_cast<const std::uint16_t*>(tree_slab->ancestor_masks.data);
+            text_tree_ctx.max_nodes            = tree_slab->max_nodes;
+            text_tree_ctx.tree_replay          = tree_replay_ptr;
+            text_tree_ctx.qsa_select_positions = &tree_slab->qsa_select_positions;
+            text_tree_ctx.qsa_raw_keys =
+                tree_slab->qsa_raw_keys.data != nullptr ? &tree_slab->qsa_raw_keys : nullptr;
+            text_tree_ctx.qsa_captures     = tree_slab->qsa_captures.data();
+            text_tree_ctx.max_qsa_captures =
+                static_cast<std::int32_t>(tree_slab->qsa_captures.size());
+            text_tree_ctx.num_qsa_captures = &tree_slab->num_qsa_captures;
+        }
+        ScopedTextTreeVerifyContext text_tree_guard(text_tree_ctx);
+        ops::ScopedSpeculativeTreeContext spec_tree_guard(
+            tree_slab != nullptr ? &tree_spec : nullptr,
+            tree_slab != nullptr ? target_hidden.data : nullptr,
+            tree_slab != nullptr ? accepted.data : nullptr);
+
         const bool pre_enqueue_constraints =
             ops::cert_w8_head_enabled() && !include_logprobs &&
-            state.execution.constraints != nullptr &&
+            verify_exec.constraints != nullptr &&
             (stage.last < 0 || stage.last >= state.execution.model.geometry.layers);
-        auto* const saved_constraints = state.execution.constraints;
+        auto* const saved_constraints = verify_exec.constraints;
         if (pre_enqueue_constraints) {
             Tensor constraint_drafts =
                 (constraints_k != k && drafts.data != nullptr)
                     ? Tensor(drafts.data, DType::I32,
                              {static_cast<std::int32_t>(constraints_k), batch_size})
                     : drafts;
-            state.execution.constraints->enqueue(constraint_drafts, stream);
-            state.execution.constraints = nullptr;
+            verify_exec.constraints->enqueue(constraint_drafts, stream);
+            verify_exec.constraints = nullptr;
         }
         struct RestoreConstraints {
             ExecutionCore& exec;
             family::detail::SpeculativeConstraintRound* saved;
             ~RestoreConstraints() { exec.constraints = saved; }
-        } restore_constraints{state.execution, saved_constraints};
-        target_verify_accept(state.execution, state.continuation_hidden_store, card,
+        } restore_constraints{verify_exec, saved_constraints};
+        target_verify_accept(verify_exec, state.continuation_hidden_store, card,
                              TargetVerifyFrameView{
                                  .ids             = verify_ids,
                                  .cache_positions = target_positions,
@@ -2532,7 +2892,7 @@ void execute_dflash_verify_and_commit(
                                  .licensed_counts = licensed_counts,
                                  .accepted_drafts = accepted,
                                  .selected_hidden = selected_hidden,
-                                 .replay_records  = state.execution.replay_records,
+                                 .replay_records  = verify_exec.replay_records,
                                  .sampling        = frame.sampling,
                                  .feature_sink      = &sink,
                                  .lora_columns      = adapter_columns,
@@ -2542,17 +2902,194 @@ void execute_dflash_verify_and_commit(
                              },
                              target_envelope, state.mixed_target);
     }
+    if (tree_slab != nullptr) {
+        std::vector<ops::SpeculativeTreeKvLayerCompaction> kv_compacts;
+        const std::int32_t n_full = static_cast<std::int32_t>(state.text_cache.layers());
+        kv_compacts.reserve(static_cast<std::size_t>(n_full));
+        for (std::int32_t fidx = 0; fidx < n_full; ++fidx) {
+            const auto kv = state.text_cache.batch_layer_view(static_cast<std::uint32_t>(fidx));
+            if (kv.k_pages.data == nullptr || kv.v_pages.data == nullptr) { continue; }
+            const bool seen = std::any_of(kv_compacts.begin(), kv_compacts.end(),
+                                          [&](const auto& item) { return item.k_pages == kv.k_pages.data; });
+            if (seen) { continue; }
+            ops::SpeculativeTreeKvLayerCompaction entry{};
+            entry.k_pages      = kv.k_pages.data;
+            entry.v_pages      = kv.v_pages.data;
+            entry.k_scales     = kv.k_scale_pages.data;
+            entry.v_scales     = kv.v_scale_pages.data;
+            entry.block_tables = static_cast<const std::int32_t*>(kv.block_tables.data);
+            entry.table_stride = static_cast<std::int32_t>(kv.block_tables.ne[0]);
+            entry.kv_heads     = kv.num_kv_heads;
+            entry.head_dim     = kv.head_dim;
+            if (kv.dtype == DType::NVFP4) {
+                entry.code_bytes_per_cell  = kv.head_dim / 2;
+                entry.scale_bytes_per_cell = kv.head_dim / 16;
+            } else if (kv.dtype == DType::BF16) {
+                entry.code_bytes_per_cell  = kv.head_dim * 2;
+                entry.scale_bytes_per_cell = 0;
+            } else if (kv.dtype == DType::I8) {
+                entry.code_bytes_per_cell  = kv.head_dim;
+                entry.scale_bytes_per_cell = (kv.head_dim / 64) * 2;
+            } else {
+                entry.code_bytes_per_cell  = kv.head_dim;
+                entry.scale_bytes_per_cell = 0;
+            }
+            kv_compacts.push_back(entry);
+        }
+
+        ops::SpeculativeTreeGdnCompaction gdn_compact{};
+        const ops::SpeculativeTreeGdnCompaction* gdn_ptr = nullptr;
+        if (tree_slab->has_replay && state.execution.replay_records != nullptr) {
+            const auto& src_r = tree_slab->replay_records;
+            const auto& dst_r = *state.execution.replay_records;
+            const auto layer_stride_of = [](const auto& r, auto getter) -> std::size_t {
+                if (r.spec.layers <= 1) { return 0; }
+                const Tensor l0 = getter(r.layer(0, 1));
+                const Tensor l1 = getter(r.layer(1, 1));
+                if (l0.data == nullptr || l1.data == nullptr) { return 0; }
+                return static_cast<std::size_t>(
+                    reinterpret_cast<const std::byte*>(l1.data) -
+                    reinterpret_cast<const std::byte*>(l0.data));
+            };
+            const GdnReplayRecordLayer s0 = src_r.layer(0, 1);
+            const GdnReplayRecordLayer d0 = dst_r.layer(0, 1);
+            gdn_compact.layers            = src_r.spec.layers;
+            gdn_compact.src_conv          = s0.conv.data;
+            gdn_compact.dst_conv          = d0.conv.data;
+            gdn_compact.src_conv_layer_stride =
+                layer_stride_of(src_r, [](const GdnReplayRecordLayer& l) { return l.conv; });
+            gdn_compact.dst_conv_layer_stride =
+                layer_stride_of(dst_r, [](const GdnReplayRecordLayer& l) { return l.conv; });
+            gdn_compact.conv_col_bytes =
+                static_cast<std::size_t>(s0.conv.ne[0]) * dtype_size(s0.conv.dtype);
+
+            gdn_compact.src_key = s0.key.data;
+            gdn_compact.dst_key = d0.key.data;
+            gdn_compact.src_key_layer_stride =
+                layer_stride_of(src_r, [](const GdnReplayRecordLayer& l) { return l.key; });
+            gdn_compact.dst_key_layer_stride =
+                layer_stride_of(dst_r, [](const GdnReplayRecordLayer& l) { return l.key; });
+            gdn_compact.key_col_bytes = static_cast<std::size_t>(s0.key.ne[0]) *
+                                        static_cast<std::size_t>(s0.key.ne[1]) *
+                                        dtype_size(s0.key.dtype);
+
+            gdn_compact.src_value = s0.value.data;
+            gdn_compact.dst_value = d0.value.data;
+            gdn_compact.src_value_layer_stride =
+                layer_stride_of(src_r, [](const GdnReplayRecordLayer& l) { return l.value; });
+            gdn_compact.dst_value_layer_stride =
+                layer_stride_of(dst_r, [](const GdnReplayRecordLayer& l) { return l.value; });
+            gdn_compact.value_col_bytes = static_cast<std::size_t>(s0.value.ne[0]) *
+                                          static_cast<std::size_t>(s0.value.ne[1]) *
+                                          dtype_size(s0.value.dtype);
+
+            gdn_compact.src_gate = s0.gate.data;
+            gdn_compact.dst_gate = d0.gate.data;
+            gdn_compact.src_gate_layer_stride =
+                layer_stride_of(src_r, [](const GdnReplayRecordLayer& l) { return l.gate; });
+            gdn_compact.dst_gate_layer_stride =
+                layer_stride_of(dst_r, [](const GdnReplayRecordLayer& l) { return l.gate; });
+            gdn_compact.gate_col_bytes = static_cast<std::size_t>(s0.gate.ne[0]) *
+                                         static_cast<std::size_t>(s0.gate.ne[1]) *
+                                         dtype_size(s0.gate.dtype);
+
+            gdn_compact.src_beta = s0.beta.data;
+            gdn_compact.dst_beta = d0.beta.data;
+            if (s0.beta.data != nullptr && d0.beta.data != nullptr) {
+                gdn_compact.src_beta_layer_stride =
+                    layer_stride_of(src_r, [](const GdnReplayRecordLayer& l) { return l.beta; });
+                gdn_compact.dst_beta_layer_stride =
+                    layer_stride_of(dst_r, [](const GdnReplayRecordLayer& l) { return l.beta; });
+                gdn_compact.beta_col_bytes =
+                    static_cast<std::size_t>(s0.beta.ne[0]) * dtype_size(s0.beta.dtype);
+            }
+            gdn_ptr = &gdn_compact;
+        }
+
+        const ops::SpeculativeTreeDFlashFeatureCompaction dflash_compact{
+            .src_features = tree_slab->pending_features.data,
+            .dst_features = dflash_state(state).pending_features.data,
+            .feature_rows = tree_slab->feature_rows,
+            .src_width    = tree_slab->max_nodes,
+            .dst_width    = dflash_state(state).pending_features.ne[1],
+            .dst_lane     = static_cast<const std::int32_t*>(lanes.data),
+        };
+        const ops::SpeculativeTreeQsaRawKeysCompaction qsa_compact{
+            .raw_keys     = tree_slab->qsa_raw_keys.data,
+            .qsa_head_dim = tree_slab->qsa_raw_keys.ne[0],
+            .width        = tree_slab->max_nodes,
+            .num_layers   = tree_slab->num_qsa_captures,
+        };
+        ops::speculative_compact_tree_state(
+            static_cast<const std::int32_t*>(tree_slab->winning_nodes.data),
+            static_cast<const std::int32_t*>(accepted.data),
+            static_cast<const std::int32_t*>(frontiers.data),
+            static_cast<const std::int32_t*>(text_rows.data),
+            kv_compacts.empty() ? nullptr : kv_compacts.data(),
+            static_cast<std::int32_t>(kv_compacts.size()), gdn_ptr, &dflash_compact,
+            tree_slab->num_qsa_captures > 0 ? &qsa_compact : nullptr,
+            static_cast<const std::int32_t*>(licensed_tokens.data),
+            frame_licensed_tokens != nullptr
+                ? static_cast<std::int32_t*>(frame_licensed_tokens->data)
+                : nullptr,
+            frame_licensed_tokens != nullptr ? frame_licensed_tokens->ne[0] : 0, stream);
+
+        if (commit_dev != nullptr && !side_commit.started) {
+            launch_dflash_side_stream_commit<V>(&side_commit, stream);
+        }
+        if (side_commit.started) {
+            CUDA_CHECK(cudaEventRecord(commit_dev->accept_done, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(commit_dev->stream, commit_dev->accept_done, 0));
+            ops::detail::dflash_clamp_committed_counts_launch(
+                side_commit.raw_counts, accepted, side_commit.committed_counts, commit_dev->stream);
+            const auto& cfg = state.execution.model.geometry.dflash;
+            const ops::KVCacheAppendPrefixExecutionEnvelope commit_env{
+                0U, static_cast<std::uint32_t>(side_commit.width)};
+            for (int layer = 0; layer < cfg.layers; ++layer) {
+                const bool local_layer = layer < cfg.local_layers;
+                if (local_layer) {
+                    ops::kv_cache_append_prefix(
+                        side_commit.key_batches[static_cast<std::size_t>(layer)],
+                        side_commit.value_batches[static_cast<std::size_t>(layer)],
+                        side_commit.position_batch, side_commit.committed_counts, lanes, commit_env,
+                        dflash_state(state).local_layer(static_cast<std::uint32_t>(layer)),
+                        commit_dev->stream);
+                } else {
+                    ops::kv_cache_append_prefix(
+                        side_commit.key_batches[static_cast<std::size_t>(layer)],
+                        side_commit.value_batches[static_cast<std::size_t>(layer)],
+                        side_commit.position_batch, side_commit.committed_counts, dflash_rows,
+                        commit_env, dflash_state(state).full_batch_layer(0), commit_dev->stream);
+                }
+            }
+            CUDA_CHECK(cudaEventRecord(commit_dev->commit_done, commit_dev->stream));
+        }
+
+        if (tree_slab->num_qsa_captures > 0) {
+            const std::int32_t M = tree_slab->max_nodes;
+            Tensor cache_pos_vec = tree_slab->cache_positions.view({M});
+            Tensor rope_pos_vec  = tree_slab->compact_rope_positions.view({M});
+            for (std::int32_t qi = 0; qi < tree_slab->num_qsa_captures; ++qi) {
+                const auto& cap = tree_slab->qsa_captures[static_cast<std::size_t>(qi)];
+                Tensor layer_keys = tree_slab->qsa_raw_keys.slice(2, qi, 1).view(
+                    {cap.geometry.head_dim, M});
+                ops::qsa_indexer_append(layer_keys, cache_pos_vec, text_rows, M, *cap.key_norm,
+                                        cap.geometry, cap.cache, stream, rope_pos_vec,
+                                        licensed_counts);
+            }
+        }
+    }
     if (commit_dev != nullptr && !side_commit.started) {
         launch_dflash_side_stream_commit<V>(&side_commit, stream);
     }
-    if (side_commit.started) {
+    if (side_commit.started && tree_slab == nullptr) {
         CUDA_CHECK(cudaEventRecord(commit_dev->accept_done, stream));
         CUDA_CHECK(cudaStreamWaitEvent(commit_dev->stream, commit_dev->accept_done, 0));
         ops::detail::dflash_clamp_committed_counts_launch(
             side_commit.raw_counts, accepted, side_commit.committed_counts, commit_dev->stream);
         const auto& cfg = state.execution.model.geometry.dflash;
         const ops::KVCacheAppendPrefixExecutionEnvelope commit_env{
-            0U, static_cast<std::uint32_t>(width)};
+            0U, static_cast<std::uint32_t>(side_commit.width)};
         for (int layer = 0; layer < cfg.layers; ++layer) {
             const bool local_layer = layer < cfg.local_layers;
             if (local_layer) {
@@ -2598,9 +3135,11 @@ void execute_dflash_verify_and_commit(
     if (primary_stage && !dspark_split && k > 0 &&
         state.execution.proposal_head == ProposalHead::Optimized &&
         state.execution.model.optimized_proposal.has_value()) {
+        const Tensor& shortlist_tokens =
+            frame_licensed_tokens != nullptr ? *frame_licensed_tokens : licensed_tokens;
         ops::detail::dflash_shortlist_record_decode(
             state.execution.model.output_head,
-            &state.execution.model.optimized_proposal->token_ids, licensed_tokens, &licensed_counts,
+            &state.execution.model.optimized_proposal->token_ids, shortlist_tokens, &licensed_counts,
             stream);
     }
     CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, frame.egress.data, egress_bytes,
@@ -2849,11 +3388,44 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         (envelopes.full.max_context == 0U ? 2U : 0U) |
         ((k + 1U > 8U && envelopes.full.max_context > 65536U) ? 4U : 0U);
 
-    if (dflash_fusedblock_enabled()) {
+    const std::int32_t tree_max_nodes_cfg = dflash_tree_verify_max_nodes();
+    const std::uint32_t frontier_u =
+        static_cast<std::uint32_t>(std::max<std::int32_t>(0, state.host_ingress.execution_frontiers[0]));
+    const std::uint32_t orig_ext_u =
+        static_cast<std::uint32_t>(std::max<std::int32_t>(0, state.host_ingress.proposal_extents[0]));
+    const std::uint32_t mapped_end_inc = (frontier_u + orig_ext_u) | 63U;
+    const std::uint32_t mapped_room_u =
+        mapped_end_inc >= frontier_u ? (mapped_end_inc - frontier_u + 1U) : 1U;
+    const std::int32_t tree_eff_cap =
+        std::min<std::int32_t>(tree_max_nodes_cfg, static_cast<std::int32_t>(mapped_room_u));
+    const auto& scfg = state.host_ingress.sampling[0];
+    const bool use_tree_verify =
+        dflash_tree_verify_enabled() && dflash_sampled_drafts_enabled() &&
+        dflash_runtime_draw_temp_scale() > 0.0F &&
+        state.execution.model.geometry.dflash.selector_top_k > 0 &&
+        tree_max_nodes_cfg >= 4 && tree_max_nodes_cfg <= ops::kSpeculativeTreeMaxNodes &&
+        k >= 2U && orig_ext_u >= 2U && speculative_tier != 1 &&
+        scfg.temperature > 0.0F && scfg.top_k != 1 && scfg.speculative_coupled == 0 &&
+        scfg.phase_switch_armed == 0 && scfg.repetition_penalty == 1.0F &&
+        scfg.frequency_penalty == 0.0F && scfg.presence_penalty == 0.0F &&
+        scfg.logit_bias == nullptr && !include_logprobs &&
+        !state.execution.stage.features && state.execution.constraints == nullptr &&
+        executable != nullptr &&
+        target_envelope.max_visible_keys + static_cast<std::uint32_t>(tree_max_nodes_cfg) <=
+            ops::kGqaAttentionMaximumVisibleKeys;
+    if (use_tree_verify) {
+        if (!solo->tree_slab) { solo->tree_slab = std::make_unique<DFlashTreeVerifySlab>(); }
+        solo->tree_slab->ensure(state, tree_max_nodes_cfg);
+        *solo->h_tree_cap = std::max<std::int32_t>(2, tree_eff_cap);
+    }
+    DFlashTreeVerifySlab* const tree_slab = use_tree_verify ? solo->tree_slab.get() : nullptr;
+
+    if (dflash_fusedblock_enabled() || use_tree_verify) {
         const std::int32_t orig_extent = state.host_ingress.proposal_extents[0];
         const int extent_cap           = std::clamp<int>(orig_extent, 1, static_cast<int>(k));
         int chosen_t                   = extent_cap + 1;
-        if (can_adapt_inter_round) {
+        if (can_adapt_inter_round && !use_tree_verify && scfg.temperature > 0.0F &&
+            scfg.top_k != 1) {
             const int prev_eff = std::clamp<int>(solo->prev_eff_k, 1, static_cast<int>(k));
             std::copy_n(solo->h_conf, static_cast<std::size_t>(prev_eff), solo->prev_conf.data());
             if (prev_eff < extent_cap) {
@@ -2869,7 +3441,9 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
             chosen_t = solo->policy.window(solo->prev_conf.data(), extent_cap);
         }
         const std::uint32_t k_eff =
-            static_cast<std::uint32_t>(std::clamp(chosen_t - 1, 1, extent_cap));
+            use_tree_verify
+                ? std::min<std::uint32_t>(k, orig_ext_u)
+                : static_cast<std::uint32_t>(std::clamp(chosen_t - 1, 1, extent_cap));
         const std::int32_t width_eff = static_cast<std::int32_t>(k_eff) + 1;
         const std::int32_t eff_extent =
             std::min<std::int32_t>(orig_extent, static_cast<std::int32_t>(k_eff));
@@ -2890,23 +3464,42 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
             ((static_cast<std::uint32_t>(width_eff) > 8U && envelopes.full.max_context > 65536U)
                  ? 4U
                  : 0U);
+        const std::int32_t verify_topo_width =
+            use_tree_verify ? tree_slab->max_nodes : width_eff;
+        const ops::GqaExecutionEnvelope graph_target_env =
+            use_tree_verify
+                ? ops::GqaExecutionEnvelope{
+                      target_envelope.min_visible_keys,
+                      target_envelope.max_visible_keys +
+                          static_cast<std::uint32_t>(tree_slab->max_nodes),
+                      target_envelope.sliding_window}
+                : target_envelope;
         const std::uint32_t verify_topo = family::dflash_verify_topology_class(
-            envelopes.local.max_context, target_envelope.max_visible_keys,
-            static_cast<std::uint32_t>(width_eff), 1U);
+            envelopes.local.max_context, graph_target_env.max_visible_keys,
+            static_cast<std::uint32_t>(verify_topo_width), 1U);
         const std::uint32_t fused_topo = verify_topo | (draft_topo_eff << 16U);
-        const int fused_variant_key = draft_variant_key | (speculative_tier << 3) |
+        const bool eff_suffix          = use_suffix && !use_tree_verify;
+        const int eff_draft_vkey =
+            (eff_suffix ? 1 : 0) | (draft_needs_append ? 2 : 0) | (draft_shortlist ? 4 : 0);
+        const int fused_variant_key = eff_draft_vkey | (speculative_tier << 3) |
                                       (include_logprobs ? 64 : 0) |
-                                      (verify_overlap ? 128 : 0);
+                                      (verify_overlap ? 128 : 0) |
+                                      (use_tree_verify ? 256 : 0);
 
-        auto fused_body = [&state, solo, k_eff, envelopes, target_envelope, draft_needs_append,
-                           draft_shortlist, use_suffix, verify_commit_dev, speculative_tier,
-                           include_logprobs, d_conf = solo->d_conf, h_conf = solo->h_conf] {
+        auto fused_body = [&state, solo, tree_slab, k, k_eff, envelopes, graph_target_env,
+                           draft_needs_append, draft_shortlist, eff_suffix, verify_commit_dev,
+                           speculative_tier, include_logprobs, d_conf = solo->d_conf,
+                           h_conf = solo->h_conf] {
             family::DFlashDecodeState& frame = state.frame;
             const auto s                     = state.execution.device.stream;
             state.execution.work.reset();
             CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &solo->verify_ingress,
                                        sizeof(family::DFlashDecodeIngress), cudaMemcpyHostToDevice,
                                        s));
+            if (tree_slab != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(tree_slab->node_cap.data, solo->h_tree_cap,
+                                           sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
+            }
             Tensor anchors          = frame.anchors.slice(0, 0, 1);
             Tensor frontiers        = frame.execution_frontiers.slice(0, 0, 1);
             Tensor context_starts   = frame.context_frontiers.slice(0, 0, 1);
@@ -2949,13 +3542,33 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
             Tensor dist_ids;
             Tensor dist_probs;
             Tensor chosen_prob;
+            ops::detail::DFlashTreeLaunchArgs tree_args{};
+            if (tree_slab != nullptr) {
+                tree_args.verify_ids     = static_cast<std::int32_t*>(tree_slab->verify_ids.data);
+                tree_args.parents        = static_cast<std::int8_t*>(tree_slab->parents.data);
+                tree_args.depths         = static_cast<std::int8_t*>(tree_slab->depths.data);
+                tree_args.ancestor_masks = static_cast<std::uint16_t*>(tree_slab->ancestor_masks.data);
+                tree_args.active         = static_cast<std::int32_t*>(tree_slab->active.data);
+                tree_args.width_out      = static_cast<std::int32_t*>(tree_slab->width_out.data);
+                tree_args.policy_extents = static_cast<std::int32_t*>(tree_slab->policy_extents.data);
+                tree_args.policy_valid_cols =
+                    static_cast<std::int32_t*>(tree_slab->policy_valid_cols.data);
+                tree_args.node_cap       = static_cast<const std::int32_t*>(tree_slab->node_cap.data);
+                tree_args.q_ids          = static_cast<std::int32_t*>(tree_slab->tree_q_ids.data);
+                tree_args.q_probs        = static_cast<float*>(tree_slab->tree_q_probs.data);
+                tree_args.q_top_k        = tree_slab->q_top_k;
+                tree_args.max_nodes      = tree_slab->max_nodes;
+                tree_args.conf_threshold = dflash_tree_verify_conf_threshold();
+                tree_args.force_tree     = false;
+            }
             if (!propose_batch_impl<Variant>(state, frame, 1, k_eff, envelopes, &dist_ids,
-                                             &dist_probs, &chosen_prob, &conf_tensor)) {
+                                             &dist_probs, &chosen_prob, &conf_tensor,
+                                             tree_slab != nullptr ? &tree_args : nullptr)) {
                 dist_ids    = Tensor{};
                 dist_probs  = Tensor{};
                 chosen_prob = Tensor{};
             }
-            if (use_suffix) {
+            if (eff_suffix && tree_slab == nullptr) {
                 if (const SuffixRuntimeSlab* suffix = ensure_suffix_slab(state, false)) {
                     const std::size_t count = static_cast<std::size_t>(k_eff);
                     CUDA_CHECK(cudaMemcpyAsync(suffix->d_valid, suffix->h_valid,
@@ -2973,14 +3586,33 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                         static_cast<std::int32_t>(k_eff), 1, s);
                 }
             }
-            ops::speculative_prepare_verify_ids(anchors, drafts, extents, verify_ids, s,
-                                                frame.sampling);
-            execute_dflash_verify_and_commit<Variant>(
-                state, anchors, frontiers, valid_columns, text_rows, dflash_rows, lanes, extents,
-                drafts, verify_ids, target_positions, target_rope, target_tokens, target_logits,
-                target_hidden, selected_hidden, licensed_tokens, licensed_counts, accepted,
-                dist_ids, dist_probs, chosen_prob, verify_commit_dev, 1, k_eff, k_eff,
-                target_envelope, speculative_tier, include_logprobs);
+            if (tree_slab != nullptr) {
+                const Tensor base_rope(target_rope.data, DType::I32, {1});
+                ops::speculative_prepare_tree_positions(
+                    tree_slab->depths, frontiers, tree_slab->cache_positions,
+                    tree_slab->rope_positions, s, &base_rope, &tree_slab->compact_rope_positions);
+                ops::speculative_prepare_tree_positions(
+                    tree_slab->zero_depths, frontiers, tree_slab->qsa_dummy_pos,
+                    tree_slab->qsa_select_positions, s, nullptr, nullptr);
+                execute_dflash_verify_and_commit<Variant>(
+                    state, anchors, frontiers, tree_slab->policy_valid_cols, text_rows, dflash_rows,
+                    lanes, tree_slab->policy_extents, tree_slab->drafts, tree_slab->verify_ids,
+                    tree_slab->cache_positions, tree_slab->rope_positions, tree_slab->target_tokens,
+                    tree_slab->target_logits, tree_slab->target_hidden, selected_hidden,
+                    tree_slab->licensed_tokens, licensed_counts, accepted, Tensor{}, Tensor{},
+                    Tensor{}, verify_commit_dev, 1,
+                    static_cast<std::uint32_t>(tree_slab->max_nodes - 1), k_eff, graph_target_env,
+                    speculative_tier, include_logprobs, tree_slab, &licensed_tokens, k + 1U);
+            } else {
+                ops::speculative_prepare_verify_ids(anchors, drafts, extents, verify_ids, s,
+                                                    frame.sampling);
+                execute_dflash_verify_and_commit<Variant>(
+                    state, anchors, frontiers, valid_columns, text_rows, dflash_rows, lanes,
+                    extents, drafts, verify_ids, target_positions, target_rope, target_tokens,
+                    target_logits, target_hidden, selected_hidden, licensed_tokens, licensed_counts,
+                    accepted, dist_ids, dist_probs, chosen_prob, verify_commit_dev, 1, k_eff, k_eff,
+                    graph_target_env, speculative_tier, include_logprobs);
+            }
             CUDA_CHECK(cudaMemcpyAsync(h_conf, d_conf,
                                        static_cast<std::size_t>(k_eff) * sizeof(float),
                                        cudaMemcpyDeviceToHost, s));
@@ -2990,7 +3622,7 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         CUDA_CHECK(cudaEventRecord(solo->ev_round_start, stream));
         const bool warm_fused_hit = launch_or_update_solo_graph(
             state, executable, DFlashSoloStage::FusedBlock, fused_variant_key, k_eff, k, fused_topo,
-            envelopes, target_envelope, width_eff, fused_body);
+            envelopes, graph_target_env, width_eff, fused_body);
         CUDA_CHECK(cudaEventRecord(solo->ev_round_end, stream));
 
         solo->has_pending_obs       = true;
@@ -3492,7 +4124,10 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
 
     const std::int32_t orig_extent = state.host_ingress.proposal_extents[0];
     const int extent_cap           = std::clamp<int>(orig_extent, 1, static_cast<int>(k));
-    const int chosen_t             = solo->policy.window(solo->h_conf, extent_cap);
+    const auto& split_scfg         = state.host_ingress.sampling[0];
+    const int chosen_t             = (split_scfg.temperature > 0.0F && split_scfg.top_k != 1)
+                                         ? solo->policy.window(solo->h_conf, extent_cap)
+                                         : (extent_cap + 1);
     const std::uint32_t k_eff =
         static_cast<std::uint32_t>(std::clamp(chosen_t - 1, 1, extent_cap));
     const std::int32_t width_eff  = static_cast<std::int32_t>(k_eff) + 1;

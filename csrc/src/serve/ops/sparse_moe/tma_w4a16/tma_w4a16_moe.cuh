@@ -191,14 +191,40 @@ inline bool current_device_fp4_supported() noexcept {
     return sinfer::fp4_tensor_cores(major * 10 + minor);
 }
 
+/// Policy mode for SM120 block-scaled `mxf4nvf4` persistent decode MMA.
+enum class Nvfp4MmaGate : std::uint8_t { Off = 0, Auto = 1, ForceOn = 2 };
+
+/// Reads `LUMENFOLD_SM120_MOE_NVFP4_MMA`: `"0"` disables, `"1"` forces ON for `tokens >= 2`,
+/// unset/`"auto"` enables automatically only when `tokens * top_k >= experts * 16`.
+inline Nvfp4MmaGate sm120_moe_nvfp4_mma_gate() noexcept {
+    static const Nvfp4MmaGate gate = [] {
+        const char* raw = std::getenv("LUMENFOLD_SM120_MOE_NVFP4_MMA");
+        if (raw == nullptr || *raw == '\0' || std::strcmp(raw, "auto") == 0) {
+            return Nvfp4MmaGate::Auto;
+        }
+        if (std::strcmp(raw, "0") == 0) { return Nvfp4MmaGate::Off; }
+        return Nvfp4MmaGate::ForceOn;
+    }();
+    return gate;
+}
+
 /// Runtime gate for SM120 block-scaled `mxf4nvf4` persistent decode MMA
 /// (`LUMENFOLD_SM120_MOE_NVFP4_MMA=0` falls back to legacy W4A16 `mma_f16`).
 inline bool sm120_moe_nvfp4_mma_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("LUMENFOLD_SM120_MOE_NVFP4_MMA");
-        return raw == nullptr || std::strcmp(raw, "0") != 0;
-    }();
-    return enabled;
+    return sm120_moe_nvfp4_mma_gate() != Nvfp4MmaGate::Off;
+}
+
+/// Per-slice crossover: keeps weight-BW-bound / sparse small-T & C=8/32 decode on exact
+/// FP16-activation `mma_f16` (zero activation quantization loss and lower per-token latency),
+/// enabling tightened 3-term `mxf4nvf4` MMA once compute density reaches >= 16 tokens/expert.
+inline bool sm120_moe_nvfp4_mma_enabled_for(std::int32_t tokens, std::int32_t experts,
+                                              std::int32_t top_k) noexcept {
+    const Nvfp4MmaGate gate = sm120_moe_nvfp4_mma_gate();
+    if (gate == Nvfp4MmaGate::Off) { return false; }
+    if (gate == Nvfp4MmaGate::ForceOn) { return tokens >= 2; }
+    return tokens >= 17 &&
+           (static_cast<std::int64_t>(tokens) * top_k) >=
+               (static_cast<std::int64_t>(experts) * 16);
 }
 
 /// Runtime gate for fusing T<=8 combine directly into the persistent Down epilogue
@@ -272,10 +298,13 @@ __device__ __forceinline__ void quant_k16_e2m1_residual(float (&vals)[16],
         __nv_cvt_float_to_fp8(raw_sc, __NV_SATFINITE, __NV_E4M3));
     if ((sb & 0x7fu) == 0x7fu) { sb = 0x7eu; }
     if ((sb & 0x7fu) == 0u) {
-        s_byte   = 0;
-        codes_lo = 0;
-        codes_hi = 0;
-        return;
+        if (amax <= (1.0f / 2048.0f)) {
+            s_byte   = 0;
+            codes_lo = 0;
+            codes_hi = 0;
+            return;
+        }
+        sb = 0x01u;
     }
 
     s_byte            = sb & 0x7fu;

@@ -644,25 +644,41 @@ __global__ void __launch_bounds__(ScoreWarps * kWarp)
                       first_seq, seq_stride_groups, kMaxQTile, r_begin, r_end);
     if (r_begin >= r_end) { return; }
 
-    int max_scored = 0;
-    for (int r = r_begin; r < r_end; ++r) {
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int warp     = tid / kWarp;
+    const int lane     = tid % kWarp;
+    const int cta_rows = r_end - r_begin;
+
+    int local_max = 0;
+    for (int off = tid; off < cta_rows; off += ScoreWarps * kWarp) {
+        const int r = r_begin + off;
         if constexpr (!FilterMode) {
             if (overflow_tile_rows != nullptr && overflow_tile_rows[r] == 0) { continue; }
         }
         const int pos = positions[r];
         if (pos < 0) { continue; }
         const int scored_r = (pos + 1) / kBlock;
-        if (scored_r > budget_blocks) { max_scored = max(max_scored, scored_r); }
+        if (scored_r > budget_blocks) { local_max = max(local_max, scored_r); }
     }
-    const int begin = block_begin + static_cast<int>(blockIdx.x) * span;
-    const int upper = min(max_scored, block_end);
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        local_max = max(local_max, __shfl_xor_sync(kFullWarpMask, local_max, mask));
+    }
+    __shared__ int s_warp_max[ScoreWarps];
+    if (lane == 0) { s_warp_max[warp] = local_max; }
+    __syncthreads();
+    if (warp == 0) {
+        int wv = (lane < ScoreWarps) ? s_warp_max[lane] : 0;
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            wv = max(wv, __shfl_xor_sync(kFullWarpMask, wv, mask));
+        }
+        if (lane == 0) { s_warp_max[0] = wv; }
+    }
+    __syncthreads();
+    const int max_scored = s_warp_max[0];
+    const int begin      = block_begin + static_cast<int>(blockIdx.x) * span;
+    const int upper      = min(max_scored, block_end);
     if (max_scored <= budget_blocks || begin >= upper) { return; }
     const int end = min(begin + span, upper);
-
-    const int tid      = static_cast<int>(threadIdx.x);
-    const int warp     = tid / kWarp;
-    const int lane     = tid % kWarp;
-    const int cta_rows = r_end - r_begin;
     const std::int32_t* block_table =
         block_tables +
         static_cast<std::int64_t>(table_rows[(row_offset + r_begin) / columns_per_row]) *
@@ -1762,10 +1778,12 @@ void select_compact_impl(const Tensor& q, const Tensor& positions, const Tensor&
         }
     }
 
-    const bool mega_score   = rows > 32 && geometry.heads == 4;
-    const bool wide_score   = !mega_score && rows > 16;
-    const bool fine_small   = !mega_score && !wide_score && plan.blocks <= 16384;
-    const int max_q_tile    = mega_score ? 32 : ((wide_score ? 128 : 64) / geometry.heads);
+    const bool mega64_score = geometry.heads == 4 && rows > 32 && columns_per_row > 32;
+    const bool mega_score   = !mega64_score && rows > 32 && geometry.heads == 4;
+    const bool wide_score   = !mega64_score && !mega_score && rows > 16;
+    const bool fine_small   = !mega64_score && !mega_score && !wide_score && plan.blocks <= 16384;
+    const int max_q_tile    = mega64_score ? 64
+                            : (mega_score ? 32 : ((wide_score ? 128 : 64) / geometry.heads));
     const bool clamp_to_seq = columns_per_row > max_q_tile;
 
     const auto launch_tile = [&](auto heads, int first, int count) {
@@ -1786,7 +1804,7 @@ void select_compact_impl(const Tensor& q, const Tensor& positions, const Tensor&
         const int y_groups =
             seq_stride_groups == 0 ? ((count + max_q_tile - 1) / max_q_tile)
                                    : (last_seq - first_seq + 1);
-        const int score_step = wide_score ? 128 : (fine_small ? 32 : 64);
+        const int score_step = (mega64_score || wide_score) ? 128 : (fine_small ? 32 : 64);
 
         const bool fp8_mma = qsa_fp8_mma_enabled();
         const auto launch_score_base = [&](const dim3& grid, int span, float* dst_scores,
@@ -1794,6 +1812,15 @@ void select_compact_impl(const Tensor& q, const Tensor& positions, const Tensor&
                                            const std::int32_t* ov_rows,
                                            const std::int32_t* ov_any) {
             if constexpr (kHeads == 4) {
+                if (mega64_score) {
+                    launch_qsa_score<kHeads, 8, 8, 2, false>(
+                        grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr,
+                        columns_per_row, first, first_seq, seq_stride_groups, tables, table_stride,
+                        plane, count, plan.budget, span, dst_scores, score_stride, chunk_begin,
+                        chunk_end, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                        const_cast<std::int32_t*>(ov_rows), const_cast<std::int32_t*>(ov_any));
+                    return;
+                }
                 if (mega_score) {
                     launch_qsa_score<kHeads, 8, 4, 1, false>(
                         grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr,
@@ -1923,7 +1950,14 @@ void select_compact_impl(const Tensor& q, const Tensor& positions, const Tensor&
                 const int f_span = score_span(y_groups, mid_len, count, score_step);
                 const dim3 f_grid((mid_len + f_span - 1) / f_span, y_groups);
                 if constexpr (kHeads == 4) {
-                    if (mega_score) {
+                    if (mega64_score) {
+                        launch_qsa_score<kHeads, 8, 8, 2, true>(
+                            f_grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr,
+                            columns_per_row, first, first_seq, seq_stride_groups, tables,
+                            table_stride, plane, count, plan.budget, f_span, nullptr, 0,
+                            kSeedFront, seed_back_begin, tau_ptr, tau_id_ptr, f_keys, f_ids,
+                            fcnt_ptr, qsa_detail::kTopkCandCap, ov_ptr, any_ptr);
+                    } else if (mega_score) {
                         launch_qsa_score<kHeads, 8, 4, 1, true>(
                             f_grid, stream, fp8_mma, q_rows, row_positions, table_rows_ptr,
                             columns_per_row, first, first_seq, seq_stride_groups, tables,

@@ -37,7 +37,7 @@ namespace sinfer::ops::detail {
 
 inline constexpr int kNvfp4CompactVerifyMaxWidth = 16;
 inline constexpr int kNvfp4CompactMaxItemsW8     = 4608; // 8 * 513 = 4,104 <= 4,608
-inline constexpr int kNvfp4CompactMaxItemsW16    = 8704; // 16 * 513 = 8,208 <= 8,704
+inline constexpr int kNvfp4CompactMaxItemsW16    = 8800; // covers 16 * 544 + 80 tree blocks
 inline constexpr int kNvfp4CompactPrefillUnion4   = 2064; // 4 * 516 (4B/blk -> 8,256 B)
 inline constexpr int kNvfp4CompactPrefillUnion8   = 4128; // 8 * 516
 
@@ -739,7 +739,10 @@ __global__ void __launch_bounds__(512)
                                int selected_stride, const std::int32_t* __restrict__ valid_columns,
                                int width, int batch, std::int32_t* __restrict__ out_union_blocks,
                                std::uint16_t* __restrict__ out_union_masks,
-                               std::int32_t* __restrict__ out_union_counts, int union_stride) {
+                               std::int32_t* __restrict__ out_union_counts, int union_stride,
+                               const std::int32_t* __restrict__ tree_positions = nullptr,
+                               std::int32_t tree_base_pos = -1,
+                               std::int32_t tree_block_size = 0) {
     constexpr int kThreads   = 512;
     constexpr int kWarps     = kThreads >> 5;
     constexpr bool kSlot8    = (MaxItems <= kNvfp4CompactMaxItemsW8);
@@ -758,6 +761,8 @@ __global__ void __launch_bounds__(512)
     __shared__ unsigned long long s_win_mask;
     __shared__ int s_max_blk;
     __shared__ int s_oob;
+    __shared__ int s_force_b0;
+    __shared__ int s_force_cnt;
 
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -765,21 +770,37 @@ __global__ void __launch_bounds__(512)
 
     const int valid_w = valid_columns != nullptr ? min(width, max(0, valid_columns[b])) : width;
     if (tid == 0) {
-        int total  = 0;
-        s_offs[0]  = 0;
-        s_win_mask = 0ULL;
-        s_max_blk  = 0;
-        s_oob      = 0;
+        int f_b0  = 0;
+        int f_cnt = 0;
+        if (tree_block_size > 0 && valid_w > 0) {
+            const int tb = tree_base_pos >= 0
+                               ? tree_base_pos
+                               : (tree_positions != nullptr ? tree_positions[b * width] : -1);
+            if (tb >= 0) {
+                f_b0        = tb / tree_block_size;
+                const int f_b1 = (tb + valid_w - 1) / tree_block_size;
+                f_cnt       = max(0, f_b1 - f_b0 + 1);
+            }
+        }
+        s_force_b0  = f_b0;
+        s_force_cnt = f_cnt;
+        int total   = 0;
+        s_offs[0]   = 0;
+        s_win_mask  = 0ULL;
+        s_max_blk   = 0;
+        s_oob       = 0;
         for (int w = 0; w < valid_w; ++w) {
             const int row = b * width + w;
             const int c   = min(selected_stride, max(0, selected_counts[row]));
-            total += c;
+            total += c + f_cnt;
             s_offs[w + 1] = total;
         }
     }
     __syncthreads();
 
-    const int total = valid_w > 0 ? s_offs[valid_w] : 0;
+    const int total   = valid_w > 0 ? s_offs[valid_w] : 0;
+    const int f_b0    = s_force_b0;
+    const int f_cnt   = s_force_cnt;
     if (total <= 0) {
         if (tid == 0) { out_union_counts[b] = 0; }
         return;
@@ -789,13 +810,14 @@ __global__ void __launch_bounds__(512)
     int my_max                = 0;
     int my_oob                = 0;
     for (int w = 0; w < valid_w; ++w) {
-        const int row = b * width + w;
-        const int off = s_offs[w];
-        const int c   = s_offs[w + 1] - off;
+        const int row   = b * width + w;
+        const int off   = s_offs[w];
+        const int row_n = s_offs[w + 1] - off;
+        const int c     = row_n - f_cnt;
         const std::int32_t* src_row =
             selected_blocks + static_cast<std::int64_t>(row) * selected_stride;
-        for (int i = tid; i < c; i += kThreads) {
-            const int blk = __ldg(src_row + i);
+        for (int i = tid; i < row_n; i += kThreads) {
+            const int blk = (i < c) ? __ldg(src_row + i) : (f_b0 + (i - c));
             if (blk < 0 || blk >= 64 * kWinBlocks) {
                 my_oob = 1;
             } else {
@@ -1132,8 +1154,38 @@ constexpr int nvfp4_compact_verify_smem_bytes() {
     constexpr int kSBytes = 2 * kBc * L::kScaleStride;
     constexpr int kMeta =
         Br * 4 + 2 * kBc * 4 + 2 * kBc * 2 + 16 + 2 * kBc * 8 +
-        2 * kNvfp4CompactVerifyMaxWidth * 4 + 64;
+        2 * kNvfp4CompactVerifyMaxWidth * 4 + 2 * kNvfp4CompactVerifyMaxWidth + 64;
     return kQBytes + kKBytes + kVBytes + kSBytes + kMeta;
+}
+
+__global__ void __launch_bounds__(256)
+    nvfp4_dense_union_kernel(const std::int32_t* __restrict__ positions,
+                             const std::int32_t* __restrict__ valid_columns, int width, int batch,
+                             int block_size, std::int32_t tree_base_pos,
+                             std::int32_t* __restrict__ out_union_blocks,
+                             std::uint16_t* __restrict__ out_union_masks,
+                             std::int32_t* __restrict__ out_union_counts, int union_stride) {
+    const int b   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (b >= batch) { return; }
+    const int valid_w = valid_columns != nullptr ? min(width, max(0, valid_columns[b])) : width;
+    if (valid_w <= 0) {
+        if (tid == 0) { out_union_counts[b] = 0; }
+        return;
+    }
+    int max_pos = positions[b * width + valid_w - 1];
+    const int resolved_base = tree_base_pos >= 0 ? tree_base_pos : positions[b * width];
+    if (resolved_base >= 0 && resolved_base + valid_w - 1 > max_pos) {
+        max_pos = resolved_base + valid_w - 1;
+    }
+    const int num_blks = max_pos >= 0 ? min(union_stride, (max_pos / block_size) + 1) : 0;
+    std::int32_t* dst_blks  = out_union_blocks + static_cast<std::int64_t>(b) * union_stride;
+    std::uint16_t* dst_msks = out_union_masks + static_cast<std::int64_t>(b) * union_stride;
+    for (int i = tid; i < num_blks; i += static_cast<int>(blockDim.x)) {
+        dst_blks[i] = i;
+        dst_msks[i] = 0xFFFFU;
+    }
+    if (tid == 0) { out_union_counts[b] = num_blks; }
 }
 
 template <int HeadDim, int Br>
@@ -1219,11 +1271,22 @@ __global__ void __launch_bounds__((Br / 16) * 32)
         ((reinterpret_cast<std::uintptr_t>(s_key_msk + 2 * kBc) + 7U) & ~std::uintptr_t{7}));
     std::int32_t* s_q_first = reinterpret_cast<std::int32_t*>(s_cell + 2 * kBc);
     std::int32_t* s_q_last  = s_q_first + kNvfp4CompactVerifyMaxWidth;
+    std::uint16_t* s_q_tree =
+        reinterpret_cast<std::uint16_t*>(s_q_last + kNvfp4CompactVerifyMaxWidth);
 
+    const bool has_tree = selection.has_tree_mask();
+    const int tree_base =
+        has_tree ? (selection.tree_base_pos >= 0 ? selection.tree_base_pos : positions[b * width])
+                 : 0;
     if (tid < valid_w) {
         const int q_abs = positions[b * width + tid];
-        s_q_first[tid]  = (q_abs >= 0 && sliding_window > 0) ? max(0, q_abs + 1 - sliding_window) : 0;
-        s_q_last[tid]   = q_abs >= 0 ? selection.last_key(q_abs) : -1;
+        const int q_log =
+            (has_tree && selection.tree_depths != nullptr && tree_base >= 0)
+                ? (tree_base + static_cast<int>(selection.tree_depths[tid]))
+                : q_abs;
+        s_q_first[tid] = (q_log >= 0 && sliding_window > 0) ? max(0, q_log + 1 - sliding_window) : 0;
+        s_q_last[tid]  = q_abs >= 0 ? selection.last_key(q_abs) : -1;
+        s_q_tree[tid]  = has_tree ? selection.tree_ancestor_mask[b * width + tid] : 0xFFFFU;
     }
 
     nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads, (HeadDim == 256)>(
@@ -1319,6 +1382,8 @@ __global__ void __launch_bounds__((Br / 16) * 32)
         nvfp4_warp_qk_f16<HeadDim, kQKNt, 0>(q_lane_base, q_as, q_r, k_codes_s, k_scales_s, lane,
                                              score);
 
+        const std::uint16_t tm0 = (has_tree && w0 >= 0 && w0 < valid_w) ? s_q_tree[w0] : 0xFFFFU;
+        const std::uint16_t tm1 = (has_tree && w1 >= 0 && w1 < valid_w) ? s_q_tree[w1] : 0xFFFFU;
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
 #pragma unroll
         for (int nt = 0; nt < kQKNt; ++nt) {
@@ -1329,13 +1394,17 @@ __global__ void __launch_bounds__((Br / 16) * 32)
             const std::uint16_t km0 = cur_msk[c0];
             const std::uint16_t km1 = cur_msk[c1];
             const bool v00 =
-                (c0 < tk) && (w0 >= 0) && (((km0 >> w0) & 1U) != 0U) && p0 >= qf0 && p0 <= ql0;
+                (c0 < tk) && (w0 >= 0) && (((km0 >> w0) & 1U) != 0U) && p0 >= qf0 && p0 <= ql0 &&
+                selection.tree_allows(p0, tree_base, valid_w, tm0);
             const bool v01 =
-                (c1 < tk) && (w0 >= 0) && (((km1 >> w0) & 1U) != 0U) && p1 >= qf0 && p1 <= ql0;
+                (c1 < tk) && (w0 >= 0) && (((km1 >> w0) & 1U) != 0U) && p1 >= qf0 && p1 <= ql0 &&
+                selection.tree_allows(p1, tree_base, valid_w, tm0);
             const bool v10 =
-                (c0 < tk) && (w1 >= 0) && (((km0 >> w1) & 1U) != 0U) && p0 >= qf1 && p0 <= ql1;
+                (c0 < tk) && (w1 >= 0) && (((km0 >> w1) & 1U) != 0U) && p0 >= qf1 && p0 <= ql1 &&
+                selection.tree_allows(p0, tree_base, valid_w, tm1);
             const bool v11 =
-                (c1 < tk) && (w1 >= 0) && (((km1 >> w1) & 1U) != 0U) && p1 >= qf1 && p1 <= ql1;
+                (c1 < tk) && (w1 >= 0) && (((km1 >> w1) & 1U) != 0U) && p1 >= qf1 && p1 <= ql1 &&
+                selection.tree_allows(p1, tree_base, valid_w, tm1);
             score[nt][0] = v00 ? (score[nt][0] * qsc0) : -CUDART_INF_F;
             score[nt][1] = v01 ? (score[nt][1] * qsc0) : -CUDART_INF_F;
             score[nt][2] = v10 ? (score[nt][2] * qsc1) : -CUDART_INF_F;
@@ -2278,8 +2347,20 @@ __global__ void __launch_bounds__(128, 2)
     const std::int32_t* sel_row =
         selected_blocks +
         (static_cast<std::int64_t>(b) * width + t) * static_cast<std::int64_t>(selected_stride);
-    const int first_key = sliding_window > 0 ? max(0, q_abs + 1 - sliding_window) : 0;
+    const bool has_tree = selection.has_tree_mask();
+    const int tree_base =
+        has_tree
+            ? (selection.tree_base_pos >= 0 ? selection.tree_base_pos
+                                            : positions[static_cast<std::int64_t>(b) * width])
+            : 0;
+    const int q_log =
+        (has_tree && selection.tree_depths != nullptr && tree_base >= 0)
+            ? (tree_base + static_cast<int>(selection.tree_depths[t]))
+            : q_abs;
+    const int first_key = sliding_window > 0 ? max(0, q_log + 1 - sliding_window) : 0;
     const int last_key  = selection.last_key(q_abs);
+    const std::uint16_t q_tree_mask =
+        has_tree ? selection.tree_ancestor_mask[static_cast<std::int64_t>(b) * width + t] : 0xFFFFU;
 
     const int gid      = lane >> 2;
     const int lid      = lane & 3;
@@ -2321,7 +2402,8 @@ __global__ void __launch_bounds__(128, 2)
             if (gk < n_keys) {
                 const int blk_id  = __ldg(sel_row + (gk / block_size));
                 const int abs_pos = blk_id * block_size + (gk % block_size);
-                if (blk_id >= 0 && abs_pos >= first_key && abs_pos <= last_key) {
+                if (blk_id >= 0 && abs_pos >= first_key && abs_pos <= last_key &&
+                    selection.tree_allows(abs_pos, tree_base, valid_w, q_tree_mask)) {
                     const int page = paged_kv_physical_page(block_table, abs_pos);
                     out_cell = (static_cast<std::int64_t>(page) * kv_heads + kv_head) *
                                    kPagedKVPageSize +

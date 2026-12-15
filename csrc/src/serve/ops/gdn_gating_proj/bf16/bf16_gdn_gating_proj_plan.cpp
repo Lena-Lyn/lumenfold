@@ -48,7 +48,7 @@ constexpr std::array<RouteSpec, 8> k35Routes{{
     // The same progression keeps the long-range cooperative routes near 256 CTAs.
     {{128, 1024}, Bf16GdnGatingScheduleId::MmaCooperativeSplit8},
     {{1025, 2048}, Bf16GdnGatingScheduleId::MmaCooperativeSplit4},
-    {{2049, 4096}, Bf16GdnGatingScheduleId::MmaCooperativeSplit2},
+    {{2049, 4096}, Bf16GdnGatingScheduleId::MmaUnsplit},
     {{4097, kAnyCols}, Bf16GdnGatingScheduleId::MmaUnsplit},
 }};
 

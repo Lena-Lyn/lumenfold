@@ -408,16 +408,22 @@ aligned_prefix_ranges_bytes(const std::vector<ElasticPrefixRange>& ranges,
 void reclaim_kv_reserves_for(family::DecoderState& decoder) noexcept {
     const auto reclaim_pool = [](family::PagedKVCache* cache) noexcept {
         if (cache == nullptr) { return; }
+        cache->pool().release_reserve();
         if (ElasticKvRegion* r = cache->pool().elastic_region(); r != nullptr) {
             r->release_reserve();
-            r->flush_reserve_release();
-            try { r->wait_idle(); } catch (...) {}
         }
         if (ElasticKvRegion* wr = cache->pool().window_elastic_region(); wr != nullptr) {
             wr->release_reserve();
-            wr->flush_reserve_release();
-            try { wr->wait_idle(); } catch (...) {}
         }
+        cache->pool().wait_idle();
+        cache->pool().flush_reserve_release();
+        if (ElasticKvRegion* r = cache->pool().elastic_region(); r != nullptr) {
+            r->flush_reserve_release();
+        }
+        if (ElasticKvRegion* wr = cache->pool().window_elastic_region(); wr != nullptr) {
+            wr->flush_reserve_release();
+        }
+        cache->pool().wait_idle();
     };
     reclaim_pool(&decoder.text_kv);
     reclaim_pool(decoder.mtp_cache());
@@ -527,28 +533,50 @@ bool ProgramImplCore::reclaim_wide_graphs_and_excess_pools(std::uint32_t max_kee
                                                            bool evict_prefill) noexcept {
     bool synced    = false;
     bool reclaimed = false;
-    reclaimed |= evict_wide_decode_graphs_flavors(ordinary_graphs, max_keep_batch, device, synced);
-    reclaimed |=
-        evict_wide_decode_graphs_flavors(ordinary_chained_graphs, max_keep_batch, device, synced);
-    reclaimed |= evict_wide_decode_graphs_flavors(mtp_graphs, max_keep_batch, device, synced);
-    reclaimed |=
-        evict_wide_decode_graphs_flavors(mtp_narrow_graphs, max_keep_batch, device, synced);
-    for (DecodeGraphFlavors& df : dflash_graphs) {
-        reclaimed |= evict_wide_decode_graphs_flavors(df, max_keep_batch, device, synced);
+    bool any_lane_active = false;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        const Lifecycle st = requests[lane].lifecycle;
+        if (st == Lifecycle::Prefilling || st == Lifecycle::Active || st == Lifecycle::Pending) {
+            any_lane_active = true;
+            break;
+        }
     }
-    if (schedule::has_wide_dflash_graphs(device.device, max_keep_batch)) {
+    const bool idle_zero_pools =
+        (max_keep_batch == 0U) ||
+        (!any_lane_active && in_flight_.rows == 0 && !mixed_in_flight_.valid && evict_prefill);
+    const std::uint32_t graph_keep_batch =
+        (max_keep_batch == 0U) ? std::min<std::uint32_t>(1U, eager_decode_graph_batch_limit_)
+                               : max_keep_batch;
+
+    reclaimed |= evict_wide_decode_graphs_flavors(ordinary_graphs, graph_keep_batch, device, synced);
+    reclaimed |= evict_wide_decode_graphs_flavors(ordinary_chained_graphs, graph_keep_batch,
+                                                  device, synced);
+    reclaimed |= evict_wide_decode_graphs_flavors(mtp_graphs, graph_keep_batch, device, synced);
+    reclaimed |= evict_wide_decode_graphs_flavors(mtp_narrow_graphs, graph_keep_batch, device,
+                                                  synced);
+    for (DecodeGraphFlavors& df : dflash_graphs) {
+        reclaimed |= evict_wide_decode_graphs_flavors(df, graph_keep_batch, device, synced);
+    }
+    lazy_warmed_batches_.erase(
+        std::remove_if(lazy_warmed_batches_.begin(), lazy_warmed_batches_.end(),
+                       [&](const LazyGraphWarmKey& k) {
+                           return k.batch_size > graph_keep_batch;
+                       }),
+        lazy_warmed_batches_.end());
+    if (schedule::has_wide_dflash_graphs(device.device, graph_keep_batch)) {
         if (!synced) {
             try { device.synchronize(); } catch (...) {}
             synced = true;
         }
-        reclaimed |= schedule::evict_wide_dflash_graphs(device.device, max_keep_batch);
+        reclaimed |= schedule::evict_wide_dflash_graphs(device.device, graph_keep_batch);
     }
     if (evict_prefill && prefill_graphs && prefill_graphs->evict_under_pressure() != 0) {
         reclaimed = true;
     }
     if (release_empty_unretained_lane_slots()) { reclaimed = true; }
     if (in_flight_.rows == 0 && !mixed_in_flight_.valid) {
-        const std::uint32_t clamped = std::min<std::uint32_t>(max_keep_batch, batch_capacity);
+        const std::uint32_t clamped =
+            idle_zero_pools ? 0U : std::min<std::uint32_t>(max_keep_batch, batch_capacity);
         if (gdn_replay_pool_ && gdn_replay_pool_->mapped_bytes() > 0) {
             bool shrunk_replay = false;
             for (std::uint32_t r = clamped; r < gdn_replay_pool_->slot_count(); ++r) {
@@ -586,10 +614,28 @@ bool ProgramImplCore::reclaim_wide_graphs_and_excess_pools(std::uint32_t max_kee
                 }
             }
         }
-        if (dflash && clamped <= 2U &&
-            schedule::dflash_commit_mapped_bytes(&*dflash) > (32ULL << 20)) {
-            schedule::release_dflash_commit_elastic_pool(&*dflash);
-            reclaimed = true;
+        if (dflash) {
+            const std::size_t commit_mapped = schedule::dflash_commit_mapped_bytes(&*dflash);
+            if ((clamped == 0U && commit_mapped > 0ULL) ||
+                (clamped <= 2U && commit_mapped > (32ULL << 20))) {
+                schedule::release_dflash_commit_elastic_pool(&*dflash);
+                reclaimed = true;
+            }
+        }
+        if (clamped == 0U && workspace_prefix_pool_ && workspace_prefix_pool_->mapped_bytes() > 0) {
+            bool any_vision = false;
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                if (requests[lane].prefill &&
+                    (requests[lane].prefill->vision || requests[lane].prefill->media_workspace)) {
+                    any_vision = true;
+                    break;
+                }
+            }
+            if (!any_vision) {
+                workspace_prefix_pool_->release_all();
+                workspace_mapped_high_water_ = 0;
+                reclaimed                    = true;
+            }
         }
     }
     if (reclaimed) {
@@ -739,7 +785,7 @@ DecodeGraphExecutable*
 ProgramImplCore::prepare_decode_graph_for_round(DecodeGraphFamily& family,
                                                 DecodeGraphProfile& profile, const char* label,
                                                 bool can_lazy_capture, CaptureFn&& capture_fn) {
-    if (profile.batch_size <= eager_decode_graph_batch_limit_ || profile.definition.ready()) {
+    if (profile.definition.ready()) {
         return install_decode_graph(family, profile, label);
     }
     if (!lazy_batch_warmed(family, profile.batch_size)) {
@@ -1240,7 +1286,6 @@ void ProgramImplCore::release_transient_elastic_pools_if_idle(bool release_empty
 }
 
 void ProgramImplCore::reclaim_idle_transient_vram() noexcept {
-    release_transient_elastic_pools_if_idle(/*release_empty_lanes=*/true);
     if (in_flight_.rows != 0 || mixed_in_flight_.valid) { return; }
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         const Lifecycle state = requests[lane].lifecycle;
@@ -1249,11 +1294,16 @@ void ProgramImplCore::reclaim_idle_transient_vram() noexcept {
             return;
         }
     }
+    try { device.synchronize(); } catch (...) {}
+    release_transient_elastic_pools_if_idle(/*release_empty_lanes=*/true);
+    if (shared_prefixes.empty()) { shared_prefix_storage.reset(); }
     if (decoder->text_kv.pool().occupancy().pages_in_use == 0) {
         reclaim_kv_reserves_for(*decoder);
     }
     (void)reclaim_wide_graphs_and_excess_pools(
         std::min<std::uint32_t>(1U, eager_decode_graph_batch_limit_), /*evict_prefill=*/true);
+    try { flush_lane_slot_releases(); } catch (...) {}
+    try { device.synchronize(); } catch (...) {}
     trim_default_cuda_mem_pool(device.device);
 }
 
@@ -4576,6 +4626,7 @@ void ProgramImplCore::prepare_graphs() {
         device.synchronize();
         work.reset();
         prefill_graphs->set_startup_dflash_sink(nullptr);
+        prefill_graphs->prewarm_cublaslt();
         prefill_graphs->finish_startup();
         if (use_dflash_startup_sink) {
             CUDA_CHECK(cudaMemsetAsync(dflash->prefill_features.data, 0,

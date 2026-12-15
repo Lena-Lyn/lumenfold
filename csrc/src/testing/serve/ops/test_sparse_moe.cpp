@@ -46,7 +46,7 @@ inline std::int32_t effective_trtllm_min_tokens() noexcept {
 
 inline bool tma_prefill_moe_enabled() noexcept {
     const char* raw = std::getenv("LUMENFOLD_SM120_TMA_PREFILL_MOE");
-    return raw == nullptr || std::strcmp(raw, "0") != 0;
+    return raw == nullptr || *raw == '\0' || std::strcmp(raw, "0") != 0;
 }
 
 struct CodecProfile {
@@ -296,6 +296,210 @@ int run_small_t_overwrite_and_replays() {
     return failures;
 }
 
+int run_nvfp4_tma_determinism() {
+    using namespace qwen36;
+    const std::vector<float> router         = make_router();
+    const std::vector<std::uint16_t> r_bits = bf16_bits(router);
+    DeviceBuffer device_router              = to_device(r_bits);
+    DeviceRowSplit routed_gate(QType::NVFP4, kRoutedGateRows, kHidden);
+    DeviceRowSplit routed_down(QType::NVFP4, kRoutedDownRows, kIntermediate);
+    DeviceRowSplit shared_gate(QType::W8G32_F16S, kSharedGateRows, kHidden);
+    DeviceRowSplit shared_down(QType::W8G32_F16S, kHidden, kIntermediate);
+
+    std::vector<float> gu_scales(static_cast<std::size_t>(kExperts) * 2, 1.0f);
+    std::vector<float> dn_scales(static_cast<std::size_t>(kExperts), 1.0f);
+    std::vector<int> expert_ids;
+    for (const RoutePattern& route : kRoutePatterns) {
+        for (int expert : route.selected) {
+            if (std::find(expert_ids.begin(), expert_ids.end(), expert) == expert_ids.end()) {
+                expert_ids.push_back(expert);
+            }
+        }
+    }
+    std::sort(expert_ids.begin(), expert_ids.end());
+
+    std::vector<HostExpert> experts;
+    for (int expert : expert_ids) {
+        const float factor = 0.8f + static_cast<float>((expert * 3) % 11) * 0.045f;
+        const auto gu_src  = make_gate_up(kExpertGateRows, kHidden, 100U + expert, factor);
+        const auto dn_src  = make_down(kHidden, kIntermediate, 300U + expert, factor);
+        const float g_sc   = 0.55f + static_cast<float>((expert * 7) % 13) * 0.07f;
+        const float d_sc   = 0.71f + static_cast<float>((expert * 3) % 17) * 0.05f;
+        gu_scales[static_cast<std::size_t>(expert) * 2]     = g_sc;
+        gu_scales[static_cast<std::size_t>(expert) * 2 + 1] = g_sc;
+        dn_scales[static_cast<std::size_t>(expert)]         = d_sc;
+        auto gu = swap_halves_of_dequant(
+            pack_nvfp4(swap_halves(gu_src, kHidden), kExpertGateRows, kHidden, {g_sc, g_sc}),
+            kHidden);
+        auto dn = pack_nvfp4(dn_src, kHidden, kIntermediate, {d_sc});
+        routed_gate.copy_rows(gu, expert * kExpertGateRows);
+        routed_down.copy_rows(dn, expert * kHidden);
+        experts.push_back({expert, std::move(gu), std::move(dn)});
+    }
+    const auto sg_host = quantized_weight::pack_w8g32_row_split(
+        make_gate_up(kSharedGateRows, kHidden, 0x512U, 0.93f), kSharedGateRows, kHidden);
+    const auto sd_host = quantized_weight::pack_w8g32_row_split(
+        make_down(kHidden, kIntermediate, 0x731U, 0.87f), kHidden, kIntermediate);
+    shared_gate.copy_rows(sg_host, 0);
+    shared_down.copy_rows(sd_host, 0);
+
+    std::vector<std::vector<float>> inputs;
+    std::vector<std::vector<float>> residuals;
+    for (int p = 0; p < static_cast<int>(kRoutePatterns.size()); ++p) {
+        inputs.push_back(make_input(p));
+        residuals.push_back(make_residual(p));
+    }
+
+    constexpr float kFp4Max = 6.0f;
+    constexpr float kFp8Max = 448.0f;
+    double input_amax       = 0.0;
+    for (const std::vector<float>& input : inputs) {
+        for (float value : input) {
+            input_amax = std::max(input_amax, static_cast<double>(std::fabs(value)));
+        }
+    }
+    double activation_amax = 0.0;
+    for (const std::vector<float>& input : inputs) {
+        const std::vector<double> x(input.begin(), input.end());
+        for (const HostExpert& expert : experts) {
+            std::vector<double> row_max(kIntermediate, 0.0);
+            sinfer::test::parallel_rows(kIntermediate, [&](std::int32_t row) {
+                const double gate = dot_fp64(expert.gate_up.dequant, row, kHidden, x);
+                const double up =
+                    dot_fp64(expert.gate_up.dequant, kIntermediate + row, kHidden, x);
+                row_max[static_cast<std::size_t>(row)] =
+                    std::fabs((gate / (1.0 + std::exp(-gate))) * up);
+            });
+            for (double value : row_max) { activation_amax = std::max(activation_amax, value); }
+        }
+    }
+
+    std::vector<float> gu_act_host(kExperts, 1.0f);
+    std::vector<float> gu_alpha_host(kExperts, 1.0f);
+    std::vector<float> dn_act_host(kExperts, 1.0f);
+    std::vector<float> dn_alpha_host(kExperts, 1.0f);
+    for (const HostExpert& expert : experts) {
+        const auto slot   = static_cast<std::size_t>(expert.id);
+        const float jitter = 0.85f + static_cast<float>((expert.id * 5) % 7) * 0.05f;
+        const float g_act  = jitter * static_cast<float>(kFp8Max * kFp4Max / std::max(input_amax, 1e-6));
+        const float d_act =
+            jitter * static_cast<float>(kFp8Max * kFp4Max / std::max(activation_amax, 1e-6));
+        gu_act_host[slot]   = g_act;
+        dn_act_host[slot]   = d_act;
+        gu_alpha_host[slot] = gu_scales[slot * 2] / g_act;
+        dn_alpha_host[slot] = dn_scales[slot] / d_act;
+    }
+
+    DeviceBuffer gu_sc_dev    = to_device(gu_scales);
+    DeviceBuffer dn_sc_dev    = to_device(dn_scales);
+    DeviceBuffer gu_act_dev   = to_device(gu_act_host);
+    DeviceBuffer gu_alpha_dev = to_device(gu_alpha_host);
+    DeviceBuffer dn_act_dev   = to_device(dn_act_host);
+    DeviceBuffer dn_alpha_dev = to_device(dn_alpha_host);
+
+    const Nvfp4ActivationModel a4_model{&gu_act_host, &dn_act_host, true};
+    const std::vector<float> zero_res(kHidden, 0.0f);
+    std::vector<std::vector<double>> refs_add_a16, refs_add_a4, refs_ow_a16, refs_ow_a4;
+    for (int p = 0; p < static_cast<int>(kRoutePatterns.size()); ++p) {
+        refs_add_a16.push_back(sparse_moe_oracle(inputs[p], residuals[p], router, {}, experts,
+                                                 sg_host, sd_host, kRoutePatterns[p]));
+        refs_add_a4.push_back(sparse_moe_oracle(inputs[p], residuals[p], router, {}, experts,
+                                                sg_host, sd_host, kRoutePatterns[p], {}, a4_model));
+        refs_ow_a16.push_back(sparse_moe_oracle(inputs[p], zero_res, router, {}, experts, sg_host,
+                                                sd_host, kRoutePatterns[p]));
+        refs_ow_a4.push_back(sparse_moe_oracle(inputs[p], zero_res, router, {}, experts, sg_host,
+                                               sd_host, kRoutePatterns[p], {}, a4_model));
+    }
+
+    ops::SparseMoeWeights weights{
+        .router_shared_gate      = dense_bf16_weight(device_router.p, kGeometry.router_rows(),
+                                                     kHidden),
+        .routed_scale            = kRoutedScale,
+        .shared_gated            = kSharedGated,
+        .swiglu_limit            = kSwigluLimit,
+        .activation              = kActivation,
+        .routed_gate_up          = routed_gate.weight(),
+        .routed_down             = routed_down.weight(),
+        .shared_gate_up          = shared_gate.weight(),
+        .shared_down             = shared_down.weight(),
+        .experts_per_token       = kTopK,
+        .routed_gate_up_scale    = static_cast<const float*>(gu_sc_dev.p),
+        .routed_down_scale       = static_cast<const float*>(dn_sc_dev.p),
+        .routed_gate_up_act_scale = static_cast<const float*>(gu_act_dev.p),
+        .routed_gate_up_alpha     = static_cast<const float*>(gu_alpha_dev.p),
+        .routed_down_act_scale    = static_cast<const float*>(dn_act_dev.p),
+        .routed_down_alpha        = static_cast<const float*>(dn_alpha_dev.p),
+    };
+
+    const std::int32_t runner_min = effective_trtllm_min_tokens();
+    int failures                  = 0;
+    for (const std::int32_t tokens : {256, 512, 2048, 3072}) {
+        const bool is_a4        = tokens >= runner_min;
+        const std::size_t elems = static_cast<std::size_t>(kHidden) * tokens;
+        std::vector<float> in_vals(elems);
+        std::vector<float> res_vals(elems);
+        std::vector<double> ref_add(elems);
+        std::vector<double> ref_ow(elems);
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            const int pat       = (tokens + t) % static_cast<int>(kRoutePatterns.size());
+            const auto& r_add   = is_a4 ? refs_add_a4[pat] : refs_add_a16[pat];
+            const auto& r_ow    = is_a4 ? refs_ow_a4[pat] : refs_ow_a16[pat];
+            const auto off      = static_cast<std::size_t>(t) * kHidden;
+            std::copy(inputs[pat].begin(), inputs[pat].end(), in_vals.begin() + off);
+            std::copy(residuals[pat].begin(), residuals[pat].end(), res_vals.begin() + off);
+            std::copy(r_add.begin(), r_add.end(), ref_add.begin() + off);
+            std::copy(r_ow.begin(), r_ow.end(), ref_ow.begin() + off);
+        }
+
+        const auto in_bits     = bf16_bits(in_vals);
+        DeviceBuffer dev_x     = to_device(in_bits);
+        DeviceBuffer dev_res   = to_device(bf16_bits(res_vals));
+        DeviceBuffer dev_pois  = to_device(bf16_bits(std::vector<float>(elems, -7.25f)));
+        GuardedBf16Output dst(elems);
+        Tensor x(dev_x.p, DType::BF16, {kHidden, tokens});
+        Tensor destination(dst.data(), DType::BF16, {kHidden, tokens});
+        const std::size_t cap = ops::sparse_moe_workspace_capacity_bytes(
+            kGeometry, QType::NVFP4, QType::NVFP4, tokens, tokens);
+        WorkspaceArena workspace(cap);
+        const auto& tol = is_a4 ? kSparseMoeA4Tolerance : kSparseMoeA16Tolerance;
+
+        for (const ops::SparseMoeEpilogue epilogue :
+             {ops::SparseMoeEpilogue::AddResidual, ops::SparseMoeEpilogue::Overwrite}) {
+            const bool overwrite  = (epilogue == ops::SparseMoeEpilogue::Overwrite);
+            const DeviceBuffer& seed = overwrite ? dev_pois : dev_res;
+            const auto& ref       = overwrite ? ref_ow : ref_add;
+            const std::string tag =
+                "nvfp4-tma-det " + std::string(overwrite ? "overwrite" : "add") + " T=" +
+                std::to_string(tokens);
+
+            std::vector<std::uint16_t> baseline;
+            for (int rep = 0; rep < 3; ++rep) {
+                cuda_check(cudaMemcpy(dst.data(), seed.p, destination.bytes(),
+                                      cudaMemcpyDeviceToDevice),
+                           "seed nvfp4 tma det destination");
+                ops::sparse_moe(x, weights, epilogue, destination, workspace, nullptr);
+                cuda_synchronize();
+
+                std::vector<std::uint16_t> cur = from_device<std::uint16_t>(dst.data(), elems);
+                if (rep == 0) {
+                    failures += compare_output(tag, dst.values(), ref, tol);
+                    baseline = std::move(cur);
+                } else if (std::memcmp(baseline.data(), cur.data(),
+                                       elems * sizeof(std::uint16_t)) != 0) {
+                    failures += verify_exact((tag + " rep" + std::to_string(rep)).c_str(), cur,
+                                             baseline);
+                }
+                failures += dst.verify_guards(tag);
+                if (workspace.used() != 0 || workspace.peak_used() > cap) {
+                    std::cerr << tag << ": workspace usage out of bounds\n";
+                    ++failures;
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -319,6 +523,17 @@ int main(int argc, char** argv) {
         }
         failures += run_small_t_overwrite_and_replays();
         return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--nvfp4-tma-determinism") {
+        if (!nvfp4_device("sparse_moe nvfp4 tma determinism")) { return 77; }
+        if (!tma_prefill_moe_enabled()) {
+            std::printf(
+                "SKIP sparse_moe nvfp4 tma determinism: LUMENFOLD_SM120_TMA_PREFILL_MOE=0\n");
+            return 77;
+        }
+        const int failures = run_nvfp4_tma_determinism();
+        std::cout << (failures == 0 ? "OK" : "FAIL") << " sparse_moe nvfp4 tma determinism\n";
+        return failures == 0 ? 0 : 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--prefill-warp-skew") {
         // The prefill route's scan and gather each replaced block-shared state (the scan's
@@ -457,6 +672,7 @@ int main(int argc, char** argv) {
 
     const bool nvfp4 = nvfp4_device("sparse_moe nvfp4 w4a4");
     int failures = run_lfm2();
+    if (nvfp4 && tma_prefill_moe_enabled()) { failures += run_nvfp4_tma_determinism(); }
     for (const CodecProfile& profile : profiles) {
         if (profile.routed_gate_up == QType::NVFP4 && !nvfp4) { continue; }
         failures += qwen36::run_profile(profile);

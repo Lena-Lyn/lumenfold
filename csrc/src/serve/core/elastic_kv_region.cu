@@ -764,9 +764,13 @@ struct ElasticKvRegion::Impl {
                         if (cuMemSetAccess(tmp_va, sub_bytes, &access, 1) == CUDA_SUCCESS) {
                             const void* src_ptr = reinterpret_cast<const void*>(
                                 va + spec.planes[p].offset + unit * ss.first_g);
-                            if (cudaMemcpy(reinterpret_cast<void*>(tmp_va), src_ptr, sub_bytes,
-                                           cudaMemcpyDeviceToDevice) == cudaSuccess) {
+                            if (cudaMemcpyAsync(reinterpret_cast<void*>(tmp_va), src_ptr, sub_bytes,
+                                                cudaMemcpyDeviceToDevice, spec.fence_stream) ==
+                                    cudaSuccess &&
+                                cudaStreamSynchronize(spec.fence_stream) == cudaSuccess) {
                                 copied = true;
+                            } else {
+                                (void)cudaGetLastError();
                             }
                         }
                         (void)cuMemUnmap(tmp_va, sub_bytes);
@@ -1026,6 +1030,15 @@ struct ElasticKvRegion::Impl {
             busy = false;
             cv.notify_all();
         }
+    }
+
+    void cancel_queued_alloc_jobs_locked() noexcept {
+        jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
+                                  [](const Job& job) noexcept {
+                                      return job.kind == Job::Kind::Prefetch ||
+                                             job.kind == Job::Kind::Trim;
+                                  }),
+                   jobs.end());
     }
 
     void post(Job job) {
@@ -1466,6 +1479,7 @@ void ElasticKvRegion::release_reserve() noexcept {
     Impl& impl = *impl_;
     const std::lock_guard<std::mutex> lock(impl.mutex);
     impl.release_requested = true;
+    impl.cancel_queued_alloc_jobs_locked();
 }
 
 void ElasticKvRegion::flush_reserve_release() noexcept try {
@@ -1476,8 +1490,9 @@ void ElasticKvRegion::flush_reserve_release() noexcept try {
     // A foreign region's overshoot lowers the limit without telling this one: past it, the free
     // spans above the limit go back, highest first (only those: the overshoot is usually
     // transient, and giving back the whole reserve would only map it again a round later).
-    std::uint32_t at_most = ~std::uint32_t{0};
-    if (!impl.release_requested) {
+    std::uint32_t at_most       = ~std::uint32_t{0};
+    const bool explicit_release = impl.release_requested;
+    if (!explicit_release) {
         if (impl.foreign_region.load(std::memory_order_relaxed) == nullptr) { return; }
         const std::uint32_t count = impl.mapped_granule_count();
         const std::uint32_t limit = impl.mapped_granule_limit();
@@ -1494,6 +1509,7 @@ void ElasticKvRegion::flush_reserve_release() noexcept try {
         return;
     }
     impl.release_requested = false;
+    if (explicit_release) { impl.cancel_queued_alloc_jobs_locked(); }
     std::vector<std::uint32_t> spans_to_unmap;
     std::uint32_t posted = 0;
     std::uint32_t g      = impl.granules;
