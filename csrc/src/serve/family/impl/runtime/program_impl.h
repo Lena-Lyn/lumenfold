@@ -7363,11 +7363,13 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
                         dflash_profile->definition, /*runtime_lazy=*/true);
                 });
         }
-        for (std::size_t row = 0; row < lanes.size(); ++row) {
-            const SequenceState& seq = sequences[lanes[row]];
-            schedule::dflash_stage_suffix_ledger(
-                *io.dflash_decode, static_cast<std::int32_t>(row),
-                static_cast<std::int32_t>(lanes.size()), seq.ledger.data(), seq.ledger.size());
+        if (sinfer::family::detail::dflash_suffix_spec_enabled()) {
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const SequenceState& seq = sequences[lanes[row]];
+                schedule::dflash_stage_suffix_ledger(
+                    *io.dflash_decode, static_cast<std::int32_t>(row),
+                    static_cast<std::int32_t>(lanes.size()), seq.ledger.data(), seq.ledger.size());
+            }
         }
         schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                       active_dflash_window, envelopes, target_envelope, executable);

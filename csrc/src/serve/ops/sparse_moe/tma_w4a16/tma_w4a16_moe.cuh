@@ -202,11 +202,11 @@ inline bool sm120_moe_nvfp4_mma_enabled() noexcept {
 }
 
 /// Runtime gate for fusing T<=8 combine directly into the persistent Down epilogue
-/// (`LUMENFOLD_MOE_FUSED_COMBINE=0` falls back to separate `combine_w4a16_kernel`).
+/// (default OFF; set `LUMENFOLD_MOE_FUSED_COMBINE=1` to opt in).
 inline bool fused_combine_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_MOE_FUSED_COMBINE");
-        return raw == nullptr || std::strcmp(raw, "0") != 0;
+        return raw != nullptr && std::strcmp(raw, "1") == 0;
     }();
     return enabled;
 }

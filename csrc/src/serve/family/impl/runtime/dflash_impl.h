@@ -2066,7 +2066,7 @@ inline DFlashTlsSoloCondCache& dflash_tls_solo_cond_cache() {
 inline bool dflash_fusedblock_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_FUSEDBLOCK");
-        return raw == nullptr || std::atoi(raw) != 0;
+        return raw != nullptr && std::atoi(raw) != 0;
     }();
     return enabled;
 }
