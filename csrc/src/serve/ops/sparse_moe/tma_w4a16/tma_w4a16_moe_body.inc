@@ -2113,7 +2113,7 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
     const int* __restrict__ group_start, const int* __restrict__ dst_slot,
     const int* __restrict__ tok_of, const std::uint8_t* __restrict__ scales,
     const float* __restrict__ weight_scales, const float* __restrict__ alpha,
-    const __nv_bfloat16* __restrict__ x_bf16, __nv_bfloat16* __restrict__ h_act_bf16,
+    const __nv_bfloat16* __restrict__ x_bf16, __half* __restrict__ h_act_f16,
     float* __restrict__ partials, int* __restrict__ rblk_done = nullptr,
     const float* __restrict__ shared_scale = nullptr,
     const __nv_bfloat16* __restrict__ shared_output = nullptr,
@@ -2130,7 +2130,7 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
     (void)weight_scales;
     (void)alpha;
     (void)x_bf16;
-    (void)h_act_bf16;
+    (void)h_act_f16;
     (void)partials;
     (void)rblk_done;
     (void)shared_scale;
@@ -2262,7 +2262,7 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
                         cp_async_zfill<16, Cache::ca>(dst, src, ok ? 16 : 0);
                     } else {
                         const int entry = ok ? (entry0 + e) : 0;
-                        const auto* src = h_act_bf16 +
+                        const auto* src = h_act_f16 +
                                           static_cast<std::int64_t>(entry) * Cfg::kK +
                                           (ok ? k0 : 0);
                         cp_async_zfill<16, Cache::ca>(dst, src, ok ? 16 : 0);
@@ -2333,19 +2333,36 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
                 float vals[16];
                 float block_max = 0.0f;
                 if (r < n_entries) {
-                    const auto* src_row = reinterpret_cast<const __nv_bfloat16*>(
-                                              A_s + r * Cfg::kAStride) +
-                                          q * 16;
-                    const uint4 lo             = *reinterpret_cast<const uint4*>(src_row);
-                    const uint4 hi             = *reinterpret_cast<const uint4*>(src_row + 8);
-                    const std::uint32_t w[8]   = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                    if constexpr (Cfg::kIsGateUp) {
+                        const auto* src_row = reinterpret_cast<const __nv_bfloat16*>(
+                                                  A_s + r * Cfg::kAStride) +
+                                              q * 16;
+                        const uint4 lo             = *reinterpret_cast<const uint4*>(src_row);
+                        const uint4 hi             = *reinterpret_cast<const uint4*>(src_row + 8);
+                        const std::uint32_t w[8]   = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const float2 f = __bfloat1622float2(
-                            *reinterpret_cast<const __nv_bfloat162*>(&w[i]));
-                        vals[2 * i]     = f.x;
-                        vals[2 * i + 1] = f.y;
-                        block_max       = fmaxf(block_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+                        for (int i = 0; i < 8; ++i) {
+                            const float2 f = __bfloat1622float2(
+                                *reinterpret_cast<const __nv_bfloat162*>(&w[i]));
+                            vals[2 * i]     = f.x;
+                            vals[2 * i + 1] = f.y;
+                            block_max       = fmaxf(block_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+                        }
+                    } else {
+                        const auto* src_row = reinterpret_cast<const __half*>(
+                                                  A_s + r * Cfg::kAStride) +
+                                              q * 16;
+                        const uint4 lo             = *reinterpret_cast<const uint4*>(src_row);
+                        const uint4 hi             = *reinterpret_cast<const uint4*>(src_row + 8);
+                        const std::uint32_t w[8]   = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float2 f = __half22float2(
+                                *reinterpret_cast<const __half2*>(&w[i]));
+                            vals[2 * i]     = f.x;
+                            vals[2 * i + 1] = f.y;
+                            block_max       = fmaxf(block_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+                        }
                     }
                 } else {
 #pragma unroll
@@ -2357,8 +2374,8 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
                 stage_max = fmaxf(stage_max, __shfl_xor_sync(kFullWarpMask, stage_max, 2));
                 stage_max = fmaxf(stage_max, __shfl_xor_sync(kFullWarpMask, stage_max, 4));
                 const bool nonzero = isfinite(stage_max) && (stage_max > 1.0e-20f);
-                const float ps     = nonzero ? (256.0f / stage_max) : 0.0f;
-                const float inv_ps = nonzero ? (stage_max / 256.0f) : 0.0f;
+                const float ps     = nonzero ? (2048.0f / stage_max) : 0.0f;
+                const float inv_ps = nonzero ? (stage_max * (1.0f / 2048.0f)) : 0.0f;
                 if (q == 0) { a_inv_ps[r] = inv_ps; }
                 if (nonzero) {
 #pragma unroll
@@ -2483,14 +2500,14 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
                 if (col0 < n_entries) {
                     const float act0 = gated_clamped(acc[nb][2] * gate_sc, acc[nb][0] * up_scale,
                                                      kSwigluLimit, kActivation);
-                    h_act_bf16[static_cast<std::int64_t>(entry0 + col0) * kIntermediate + ch] =
-                        __float2bfloat16_rn(act0);
+                    h_act_f16[static_cast<std::int64_t>(entry0 + col0) * kIntermediate + ch] =
+                        __float2half_rn(act0);
                 }
                 if (col1 < n_entries) {
                     const float act1 = gated_clamped(acc[nb][3] * gate_sc, acc[nb][1] * up_scale,
                                                      kSwigluLimit, kActivation);
-                    h_act_bf16[static_cast<std::int64_t>(entry0 + col1) * kIntermediate + ch] =
-                        __float2bfloat16_rn(act1);
+                    h_act_f16[static_cast<std::int64_t>(entry0 + col1) * kIntermediate + ch] =
+                        __float2half_rn(act1);
                 }
             }
         } else {
@@ -3159,7 +3176,6 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
                                    const std::int8_t* fused_shared_down_codes = nullptr,
                                    const __half* fused_shared_down_scales     = nullptr) {
     auto* h_act_f16  = static_cast<__half*>(h_act_raw);
-    auto* h_act_bf16 = static_cast<__nv_bfloat16*>(h_act_raw);
 
     constexpr int kDownRows = SmallT ? 32 : 64;
     const int clear_floats  = tokens * kHidden;
@@ -3215,7 +3231,7 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(gu_blocks), dim3(GateMmaCfg::kThreads), GateMmaCfg::kSmemBytes, stream},
             gu_kernel, gu_map, n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of,
-            gu_scales, weights.routed_gate_up_scale, alpha, x_ptr, h_act_bf16, partials,
+            gu_scales, weights.routed_gate_up_scale, alpha, x_ptr, h_act_f16, partials,
             nullptr, nullptr, nullptr, nullptr, tokens));
 
         if (use_fused_combine && shared_join != nullptr) { shared_join->wait_on(stream); }
@@ -3231,7 +3247,7 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(dn_blks), dim3(DownMmaCfg::kThreads), smem, stream}, down_kernel, dn_map,
                 n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of, dn_scales,
-                weights.routed_down_scale, alpha, x_ptr, h_act_bf16, partials, rblk_done,
+                weights.routed_down_scale, alpha, x_ptr, h_act_f16, partials, rblk_done,
                 shared_scale, shared_output, destination, tokens));
         };
         if (use_fused_combine) {

@@ -153,6 +153,9 @@ __device__ __forceinline__ __nv_bfloat16* ring_tail_slot_ptr(
 // coordinates into `idx_tail` (or the page fallback slot) when needed, and if the column
 // completed a 4-cell block, folds all 4 keys (using intra-batch `keys` or prior-step `idx_tail`)
 // into a quantized FP8 pooled block key + group-32 BF16 scales.
+// When `DoTail` and `DoFold` are separated for wide chunks with a ring tail buffer, the tail
+// pass completes before any folding warp reads prior tail slots, preventing modular ring collisions.
+template <bool DoTail, bool DoFold>
 __global__ void qsa_append_fold_kernel(const __nv_bfloat16* __restrict__ keys,
                                        const std::int32_t* __restrict__ positions,
                                        const std::int32_t* __restrict__ table_rows,
@@ -189,10 +192,10 @@ __global__ void qsa_append_fold_kernel(const __nv_bfloat16* __restrict__ keys,
     const bool is_open_partial =
         (position % kBlock) < (kBlock - 1) && (col + rem_in_block >= seq_len);
     const bool write_ring =
-        tail_plane != nullptr &&
+        DoTail && tail_plane != nullptr &&
         !(seq_len > kQsaIndexerTailRingTokens && col < seq_len - kQsaIndexerTailRingTokens);
-    const bool write_page = is_open_partial;
-    const bool do_fold    = (position + 1) % kBlock == 0;
+    const bool write_page = DoTail && is_open_partial;
+    const bool do_fold    = DoFold && ((position + 1) % kBlock == 0);
     if (!write_ring && !write_page && !do_fold) { return; }
 
     const uint2 cur_k2 = *reinterpret_cast<const uint2*>(
@@ -2285,18 +2288,29 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
     }
     const auto rope_axis_stride =
         static_cast<std::int64_t>(rope.nb[1] / sizeof(std::int32_t));
-    qsa_append_fold_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(keys.data),
-        static_cast<const std::int32_t*>(positions.data),
-        static_cast<const std::int32_t*>(table_rows.data), columns_per_row, valid_ptr,
-        static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-        static_cast<const __nv_bfloat16*>(key_norm.data),
-        static_cast<std::uint8_t*>(cache.indexer_pages.data), tail_ptr, tail_stride,
-        tail_slot_stride, tokens,
-        static_cast<const std::int32_t*>(rope.data), rope_axis_stride, rope.ne[1],
-        geometry.rotary_dim, geometry.rope_theta, geometry.rms_eps, geometry.mrope_height,
-        geometry.mrope_width, geometry.yarn != nullptr ? *geometry.yarn : RopeYarn{},
-        geometry.yarn != nullptr);
+    const RopeYarn yarn_val = geometry.yarn != nullptr ? *geometry.yarn : RopeYarn{};
+    const bool use_yarn     = geometry.yarn != nullptr;
+    const bool split_tail_fold =
+        tail_ptr != nullptr && columns_per_row > (kQsaIndexerTailRingTokens - kBlock);
+    auto launch_append_fold = [&]<bool DoTail, bool DoFold>() {
+        qsa_append_fold_kernel<DoTail, DoFold><<<blocks, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(keys.data),
+            static_cast<const std::int32_t*>(positions.data),
+            static_cast<const std::int32_t*>(table_rows.data), columns_per_row, valid_ptr,
+            static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
+            static_cast<const __nv_bfloat16*>(key_norm.data),
+            static_cast<std::uint8_t*>(cache.indexer_pages.data), tail_ptr, tail_stride,
+            tail_slot_stride, tokens,
+            static_cast<const std::int32_t*>(rope.data), rope_axis_stride, rope.ne[1],
+            geometry.rotary_dim, geometry.rope_theta, geometry.rms_eps, geometry.mrope_height,
+            geometry.mrope_width, yarn_val, use_yarn);
+    };
+    if (split_tail_fold) {
+        launch_append_fold.template operator()<true, false>();
+        launch_append_fold.template operator()<false, true>();
+    } else {
+        launch_append_fold.template operator()<true, true>();
+    }
 }
 
 void qsa_query_norm_rope(const Tensor& queries, const Tensor& query_norm,

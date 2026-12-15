@@ -795,28 +795,53 @@ std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeGeometry& geometr
             detail::sparse_moe_prefill_routing_admitted_pair(routed_gate_up, routed_down);
         // Adapted rounds execute their columns concurrently in one set of launches; a wide one runs
         // the expert-major kernels in slices of at most kSparseMoeAdapterSlice.
-        std::size_t required = detail::sparse_moe_decode_workspace_bytes(geometry, max_tokens);
+        std::size_t decode_req = detail::sparse_moe_decode_workspace_bytes(geometry, max_tokens);
         if (max_tokens >= detail::kSparseMoeAdapterGroupedMin) {
-            required = std::max(required, detail::sparse_moe_decode_workspace_bytes(
-                                              geometry, std::min(max_tokens, detail::kSparseMoeAdapterSlice),
-                                              true));
+            decode_req = std::max(
+                decode_req, detail::sparse_moe_decode_workspace_bytes(
+                                geometry, std::min(max_tokens, detail::kSparseMoeAdapterSlice),
+                                true));
         }
         const bool use_tma =
             nvfp4_profile && tma_w4a16_enabled() &&
             detail::sparse_moe_tma_w4a16_supported(geometry, routed_gate_up, routed_down);
+        const std::int32_t prefill_interval_first =
+            width_invariant ? min_tokens : std::max(min_tokens, prefill_first);
+        const bool use_tma_prefill =
+            detail::nvfp4_tma_prefill_moe::supports(geometry, routed_gate_up, routed_down,
+                                                    width_invariant);
+        const bool allocate_w8_shared_planes =
+            nvfp4_profile && geometry.has_shared() &&
+            (concurrent_shared_enabled() || use_tma || use_tma_prefill);
+        const auto shared_for = [&](std::int32_t first_t, std::int32_t last_t) -> std::size_t {
+            if (native_shared) { return native_shared_capacity(geometry, first_t, last_t); }
+            if (nvfp4_profile && geometry.has_shared()) {
+                return std::max(
+                    allocate_w8_shared_planes ? shared_plane_capacity(geometry, last_t)
+                                              : std::size_t(0),
+                    fp8_shared_capacity(geometry, first_t, last_t));
+            }
+            return 0;
+        };
+
+        // Sum routed + shared capacity per token-width regime before taking the max so crossing
+        // from a larger small-T workspace to a leaner prefill workspace keeps `interval == witness`.
+        std::size_t total = decode_req + shared_for(min_tokens, max_tokens);
+        const std::int32_t small_band_last = std::min(max_tokens, prefill_first - 1);
         if (use_tma) {
-            const std::int32_t tma_last = std::min(max_tokens, prefill_first - 1);
-            if (min_tokens <= tma_last) {
-                required = std::max(required,
-                                    detail::sparse_moe_tma_w4a16_workspace_bytes(geometry, tma_last));
+            if (min_tokens <= small_band_last) {
+                total = std::max(
+                    total, detail::sparse_moe_tma_w4a16_workspace_bytes(geometry, small_band_last) +
+                               shared_for(min_tokens, small_band_last));
             }
         } else {
             const std::int32_t small_first = std::max(min_tokens, detail::kSparseMoeSmallTMin);
             const std::int32_t small_last =
                 std::min({max_tokens, detail::kSparseMoeSmallTMax, prefill_first - 1});
             if (small_first <= small_last) {
-                required =
-                    std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, small_last));
+                total = std::max(
+                    total, detail::sparse_moe_small_t_workspace_bytes(geometry, small_last) +
+                               shared_for(small_first, small_last));
             }
             if (nvfp4_profile && small_last >= detail::kSparseMoeSmallTMin) {
                 // Between the small-T bound and the runner's first width, an NVFP4 round still walks the
@@ -824,40 +849,24 @@ std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeGeometry& geometr
                 // requirement.
                 const std::int32_t slice =
                     small_t_widest_slice(std::max(min_tokens, detail::kSparseMoeSmallTMin),
-                                         std::min(max_tokens, prefill_first - 1));
-                required = std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, slice));
+                                         small_band_last);
+                total = std::max(
+                    total, detail::sparse_moe_small_t_workspace_bytes(geometry, slice) +
+                               shared_for(std::max(min_tokens, detail::kSparseMoeSmallTMin),
+                                          small_band_last));
             }
         }
-        const std::int32_t prefill_interval_first =
-            width_invariant ? min_tokens : std::max(min_tokens, prefill_first);
-        const bool use_tma_prefill =
-            detail::nvfp4_tma_prefill_moe::supports(geometry, routed_gate_up, routed_down,
-                                                    width_invariant);
         if (prefill_interval_first <= max_tokens) {
-            if (use_tma_prefill) {
-                required = std::max(
-                    required, detail::nvfp4_tma_prefill_moe::workspace_bytes(geometry, max_tokens));
-            } else {
-                required = std::max(
-                    required, detail::sparse_moe_prefill_workspace_bytes(
-                                  geometry, max_tokens, nvfp4_profile,
-                                  detail::sparse_moe_routed_int8_profile(routed_gate_up, routed_down),
-                                  fp8_profile));
-            }
+            const std::size_t prefill_req =
+                use_tma_prefill
+                    ? detail::nvfp4_tma_prefill_moe::workspace_bytes(geometry, max_tokens)
+                    : detail::sparse_moe_prefill_workspace_bytes(
+                          geometry, max_tokens, nvfp4_profile,
+                          detail::sparse_moe_routed_int8_profile(routed_gate_up, routed_down),
+                          fp8_profile);
+            total = std::max(total, prefill_req + shared_for(prefill_interval_first, max_tokens));
         }
-        const bool allocate_w8_shared_planes =
-            nvfp4_profile && geometry.has_shared() &&
-            (concurrent_shared_enabled() || use_tma || use_tma_prefill);
-        const std::size_t shared_bytes =
-            native_shared
-                ? native_shared_capacity(geometry, min_tokens, max_tokens)
-                : (nvfp4_profile && geometry.has_shared()
-                       ? std::max(allocate_w8_shared_planes
-                                      ? shared_plane_capacity(geometry, max_tokens)
-                                      : 0,
-                                  fp8_shared_capacity(geometry, min_tokens, max_tokens))
-                       : 0);
-        return required + shared_bytes;
+        return total;
     };
     // --moe-route marlin rewrites an NVFP4 checkpoint's routed experts into that profile at load,
     // after the plan has read their stored format: hold either (the draft head keeps its own).

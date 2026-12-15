@@ -44,6 +44,11 @@ inline std::int32_t effective_trtllm_min_tokens() noexcept {
     return parsed > 0 ? static_cast<std::int32_t>(parsed) : ops::kSparseMoeTrtllmMinTokens;
 }
 
+inline bool tma_prefill_moe_enabled() noexcept {
+    const char* raw = std::getenv("LUMENFOLD_SM120_TMA_PREFILL_MOE");
+    return raw == nullptr || std::strcmp(raw, "0") != 0;
+}
+
 struct CodecProfile {
     const char* name;
     QType routed_gate_up;

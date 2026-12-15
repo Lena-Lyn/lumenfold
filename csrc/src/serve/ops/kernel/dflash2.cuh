@@ -867,6 +867,7 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                                 (zt > 0.0F) ? (walk_ed[chosen] / zt) : 1.0F;
                         }
                     }
+                    __syncwarp();
                     chosen_slot        = __shfl_sync(0xffffffffu, chosen_slot, 0);
                     const float zt_val = walk_zt;
                     const float qp     = (zt_val > 0.0F)
