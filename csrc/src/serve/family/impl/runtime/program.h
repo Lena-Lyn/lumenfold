@@ -1051,6 +1051,7 @@ public:
     [[nodiscard]] std::uint32_t shared_prefix_pages() const noexcept;
     void drop_shared_prefixes() noexcept;
     [[nodiscard]] bool drop_oldest_shared_prefix() noexcept;
+    [[nodiscard]] bool drop_oldest_shared_prefix_impl(bool allow_borrowed_pages) noexcept;
     [[nodiscard]] std::uint32_t shared_prefix_min_tokens() const noexcept;
     [[nodiscard]] std::optional<family::InFlightPrefillPrefix>
     prefill_prefix_state(std::uint32_t lane) const noexcept;

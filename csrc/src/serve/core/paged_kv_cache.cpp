@@ -1780,7 +1780,14 @@ void PagedKVAllocation::release() noexcept {
     }
     pool_->return_pages(std::span<const std::int32_t>(page_ids_).subspan(borrowed_pages_));
     pool_->replace_entitlement(owned_entitlement(), 0);
-    prefix_.reset();
+    // Iteratively unlink singly-owned prefix ancestors so dropping a deep shared chain never overflows the stack.
+    auto next = std::move(prefix_);
+    while (next && next.use_count() == 1) {
+        auto* raw  = const_cast<PagedKVAllocation*>(next.get());
+        auto grand = std::move(raw->prefix_);
+        next.reset();
+        next = std::move(grand);
+    }
     borrowed_pages_ = 0;
     page_ids_.clear();
     page_entitlement_ = 0;
