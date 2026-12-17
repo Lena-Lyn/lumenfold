@@ -949,6 +949,7 @@ public:
     struct HostTier;
     std::unique_ptr<HostTier> host_tier_state;
     bool host_tier = false;
+    family::detail::VisionOutputCache vision_output_cache;
     void configure_host_tier(const std::optional<std::size_t>& budget, std::uint64_t weights_identity,
                              const std::optional<std::size_t>& disk_budget = std::nullopt,
                              const std::string& disk_dir = {});

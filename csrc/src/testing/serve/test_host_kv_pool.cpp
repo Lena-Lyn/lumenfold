@@ -3,6 +3,10 @@
 // abandoned writes, and the C back-end table (api/kv_tier.h) driven through CBackend.
 #include "family/impl/kv_tier/host_pool.h"
 #include "family/impl/kv_tier/keys.h"
+#include "family/impl/runtime/prefix_identity.h"
+#include "family/impl/runtime/vision_output_cache.h"
+
+#include <cuda_runtime.h>
 
 #include <cassert>
 #include <cstring>
@@ -57,6 +61,37 @@ void keys() {
     const auto tail = std::span<const std::int32_t>(tokens).subspan(2048, 100);
     assert(!(kvkeys::boundary_key(chain[1], tail, kvkeys::BoundaryKind::AppendFrontier, 2148) ==
              kvkeys::boundary_key(chain[1], tail, kvkeys::BoundaryKind::RewriteCheckpoint, 2148)));
+
+    // Multimodal chunk salts leave earlier pure-text chunk keys unchanged and separate distinct
+    // image payloads that happen to share token IDs.
+    assert(kvkeys::chunk_chain(root, tokens, 2, {}) == chain);
+    kvkeys::Digest saltA{}, saltB{};
+    saltA.fill(0xAA);
+    saltB.fill(0xBB);
+    const std::array<std::optional<kvkeys::Digest>, 2> mmA{std::nullopt, saltA};
+    const std::array<std::optional<kvkeys::Digest>, 2> mmB{std::nullopt, saltB};
+    const auto chainA = kvkeys::chunk_chain(root, tokens, 2, mmA);
+    const auto chainB = kvkeys::chunk_chain(root, tokens, 2, mmB);
+    assert(chainA[0] == chain[0]);
+    assert(chainA[1] != chain[1]);
+    assert(chainA[1] != chainB[1]);
+    assert(kvkeys::boundary_key(chain[1], tail, kvkeys::BoundaryKind::AppendFrontier, 2148, std::nullopt) ==
+           kvkeys::boundary_key(chain[1], tail, kvkeys::BoundaryKind::AppendFrontier, 2148));
+    assert(!(kvkeys::boundary_key(chain[1], tail, kvkeys::BoundaryKind::AppendFrontier, 2148, saltA) ==
+             kvkeys::boundary_key(chain[1], tail, kvkeys::BoundaryKind::AppendFrontier, 2148, saltB)));
+
+    // Vision boundary safety guard matches prefix truncation rules.
+    sinfer::family::VisionItem item;
+    item.modality = sinfer::family::PromptModality::Image;
+    item.grid     = {1, 8, 16};
+    item.token_spans = {{64, 128}}; // [64, 192)
+    assert(sinfer::family::detail::vision_boundary_valid(std::span(&item, 1), 0));
+    assert(sinfer::family::detail::vision_boundary_valid(std::span(&item, 1), 64));
+    assert(!sinfer::family::detail::vision_boundary_valid(std::span(&item, 1), 65));
+    assert(!sinfer::family::detail::vision_boundary_valid(std::span(&item, 1), 128));
+    assert(!sinfer::family::detail::vision_boundary_valid(std::span(&item, 1), 191));
+    assert(sinfer::family::detail::vision_boundary_valid(std::span(&item, 1), 192));
+    assert(sinfer::family::detail::vision_boundary_valid(std::span(&item, 1), 256));
     std::cout << "keys: OK\n";
 }
 
@@ -184,6 +219,50 @@ void concurrent_tickets() {
     std::cout << "concurrent tickets: OK\n";
 }
 
+void vision_output_cache_test() {
+    sinfer::family::detail::VisionOutputCache disabled(0);
+    assert(!disabled.enabled());
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        std::cout << "vision_output_cache: SKIP (no CUDA device)\n";
+        return;
+    }
+    sinfer::family::detail::VisionOutputCache cache(4096); // max single entry = 1024 B
+    void* d_src = nullptr;
+    void* d_dst = nullptr;
+    assert(cudaMalloc(&d_src, 1024) == cudaSuccess);
+    assert(cudaMalloc(&d_dst, 1024) == cudaSuccess);
+    std::vector<std::uint8_t> host_in(512, 0x3C), host_out(512, 0);
+    assert(cudaMemcpy(d_src, host_in.data(), 512, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    sinfer::family::detail::VisionOutputCacheKey k1{};
+    k1.content_digest.fill(1);
+    k1.patch_count = 64;
+    k1.merged_count = 16;
+    k1.output_hidden = 16;
+    assert(!cache.lookup(k1, d_dst, 512, nullptr));
+    cache.insert(k1, d_src, 512, nullptr);
+    assert(cache.used_bytes() == 512);
+    auto pin = cache.lookup(k1, d_dst, 512, nullptr);
+    assert(pin != nullptr);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(cudaMemcpy(host_out.data(), d_dst, 512, cudaMemcpyDeviceToHost) == cudaSuccess);
+    assert(host_in == host_out);
+
+    // LRU eviction respects 4096-byte cap when 5 entries of 1024 bytes are inserted.
+    for (std::uint8_t i = 2; i <= 6; ++i) {
+        sinfer::family::detail::VisionOutputCacheKey ki = k1;
+        ki.content_digest[0] = i;
+        cache.insert(ki, d_src, 1024, nullptr);
+    }
+    assert(cache.used_bytes() <= 4096);
+    assert(!cache.lookup(k1, d_dst, 512, nullptr));
+    cudaFree(d_src);
+    cudaFree(d_dst);
+    std::cout << "vision_output_cache: OK\n";
+}
+
 } // namespace
 
 int main() {
@@ -191,6 +270,7 @@ int main() {
     pool();
     backend();
     concurrent_tickets();
+    vision_output_cache_test();
     std::cout << "host KV pool: OK\n";
     return 0;
 }

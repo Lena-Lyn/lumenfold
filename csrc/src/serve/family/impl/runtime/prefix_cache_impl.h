@@ -464,11 +464,51 @@ ProgramImplCore::shared_prefix_hashes(const PreparedPromptData& prompt, std::int
     hashes->reserve(pages);
     // Chained, so a page's hash names the whole prefix through it; seeded by the adapter,
     // whose KV is its own. A collision costs at most a capture: lookups compare the tokens.
+    const bool has_media = prompt.has_media();
+    const std::size_t total_tokens = prompt.token_ids.size();
+    const auto mix_u64 = [](std::uint64_t& state, std::uint64_t value) noexcept {
+        state ^= value;
+        state *= 0x100000001b3ULL;
+    };
     std::uint64_t h = 0xcbf29ce484222325ULL ^ (static_cast<std::uint64_t>(lora_slot + 2) << 32);
     for (std::size_t p = 0; p < pages; ++p) {
+        const std::size_t p_begin = p * page;
+        const std::size_t p_end   = p_begin + page;
         for (std::size_t i = 0; i < page; ++i) {
-            h ^= static_cast<std::uint32_t>(prompt.token_ids[p * page + i]);
+            const std::size_t idx = p_begin + i;
+            h ^= static_cast<std::uint32_t>(prompt.token_ids[idx]);
             h *= 0x100000001b3ULL;
+            if (has_media) {
+                mix_u64(h, static_cast<std::uint64_t>(prompt.token_types[idx]));
+                mix_u64(h, static_cast<std::uint32_t>(prompt.positions[idx]));
+                mix_u64(h, static_cast<std::uint32_t>(prompt.positions[total_tokens + idx]));
+                mix_u64(h, static_cast<std::uint32_t>(prompt.positions[2 * total_tokens + idx]));
+            }
+        }
+        if (has_media) {
+            for (const auto& item : prompt.vision_items) {
+                const bool overlaps = item.token_spans.empty()
+                                          ? (p == 0)
+                                          : (item.token_spans.back().begin + item.token_spans.back().count > p_begin &&
+                                             item.token_spans.front().begin < p_end);
+                if (!overlaps) { continue; }
+                mix_u64(h, 0x9e3779b185ebca87ULL);
+                mix_u64(h, static_cast<std::uint64_t>(item.modality));
+                mix_u64(h, static_cast<std::uint32_t>(item.grid.temporal));
+                mix_u64(h, static_cast<std::uint32_t>(item.grid.height));
+                mix_u64(h, static_cast<std::uint32_t>(item.grid.width));
+                mix_u64(h, static_cast<std::uint64_t>(item.patch_begin));
+                mix_u64(h, static_cast<std::uint64_t>(item.patch_count));
+                for (std::size_t d = 0; d < 4; ++d) {
+                    std::uint64_t word = 0;
+                    std::memcpy(&word, item.content_digest.data() + d * 8, sizeof(word));
+                    mix_u64(h, word);
+                }
+                for (const auto& sp : item.token_spans) {
+                    mix_u64(h, static_cast<std::uint64_t>(sp.begin));
+                    mix_u64(h, static_cast<std::uint64_t>(sp.count));
+                }
+            }
         }
         h ^= h >> 31;
         h *= 0x9e3779b97f4a7c15ULL;
@@ -533,6 +573,7 @@ void ProgramImplCore::plan_shared_prefix_capture(RequestControl::Prefill& staged
 
     const auto can_schedule = [&](std::uint32_t tok, std::uint64_t h) noexcept {
         if (tok < threshold || tok <= staged.cursor || tok >= staged.prompt_tokens ||
+            !family::detail::vision_boundary_valid(staged.prompt.vision_items, tok) ||
             shared_prefixes.contains(h)) {
             return false;
         }
@@ -572,13 +613,34 @@ void ProgramImplCore::plan_shared_prefix_capture(RequestControl::Prefill& staged
         captured_branch = branch_tokens;
     }
     if (eager && !hashes.empty()) {
-        const std::uint32_t full_tokens =
+        std::uint32_t full_tokens =
             static_cast<std::uint32_t>(hashes.size() * static_cast<std::size_t>(kPagedKVPageSize));
-        const std::uint32_t base_frontier = std::max(staged.cursor, captured_branch);
-        if ((base_frontier == 0 ||
-             (full_tokens > base_frontier && full_tokens - base_frontier >= eager_min_advance)) &&
-            can_schedule(full_tokens, hashes.back())) {
-            enqueue(full_tokens, hashes.back());
+        // If the final page splits a VisionItem, step down to the highest page boundary at or
+        // before that item so multimodal prompts still eagerly capture prior images & turns.
+        for (bool adjusted = true; adjusted && full_tokens >= kPagedKVPageSize;) {
+            adjusted = false;
+            for (const auto& item : staged.prompt.vision_items) {
+                if (item.token_spans.empty()) {
+                    full_tokens = 0;
+                    break;
+                }
+                const std::size_t ibegin = item.token_spans.front().begin;
+                const std::size_t iend   = item.token_spans.back().begin + item.token_spans.back().count;
+                if (ibegin < full_tokens && iend > full_tokens) {
+                    full_tokens = static_cast<std::uint32_t>((ibegin / kPagedKVPageSize) * kPagedKVPageSize);
+                    adjusted = true;
+                    break;
+                }
+            }
+        }
+        if (full_tokens >= kPagedKVPageSize) {
+            const std::size_t page_idx = full_tokens / kPagedKVPageSize;
+            const std::uint32_t base_frontier = std::max(staged.cursor, captured_branch);
+            if ((base_frontier == 0 ||
+                 (full_tokens > base_frontier && full_tokens - base_frontier >= eager_min_advance)) &&
+                can_schedule(full_tokens, hashes[page_idx - 1])) {
+                enqueue(full_tokens, hashes[page_idx - 1]);
+            }
         }
     }
 }
@@ -591,11 +653,11 @@ ProgramImplCore::prefill_prefix_state(std::uint32_t lane) const noexcept {
         return std::nullopt;
     }
     const RequestControl::Prefill& staged = *request.prefill;
-    if (staged.vision_plan || !staged.page_hashes || staged.page_hashes->empty()) {
+    if (!staged.page_hashes || staged.page_hashes->empty()) {
         return std::nullopt;
     }
     const SequenceState& sequence = sequences[lane];
-    if (!sequence.prefix_identity.text_only() || !adapter_kv_current(sequence.prefix_identity)) {
+    if (!adapter_kv_current(sequence.prefix_identity)) {
         return std::nullopt;
     }
     return family::InFlightPrefillPrefix{
@@ -620,7 +682,8 @@ bool ProgramImplCore::promote_shared_prefix_capture(std::uint32_t lane, std::uin
         return false;
     }
     RequestControl::Prefill& staged = *request.prefill;
-    if (staged.vision_plan || !staged.page_hashes || !adapter_kv_current(sequences[lane].prefix_identity)) {
+    if (!staged.page_hashes || !adapter_kv_current(sequences[lane].prefix_identity) ||
+        !family::detail::vision_boundary_valid(staged.prompt.vision_items, boundary_tokens)) {
         return false;
     }
     if (boundary_tokens < threshold || (boundary_tokens % static_cast<std::uint32_t>(kPagedKVPageSize)) != 0 ||
@@ -838,6 +901,7 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
     if (shared_prefix_slots == 0) { return; }
     // A prefill an in-place adapter swap overtook: its KV mixes the old and the new bytes.
     if (!adapter_kv_current(sequence.prefix_identity)) { return; }
+    if (!family::detail::vision_boundary_valid(sequence.prefix_identity.vision_items(), tokens)) { return; }
     const auto pages = tokens / static_cast<std::uint32_t>(kPagedKVPageSize);
     const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
     if (!sequence.kv || sequence.kv->backend.has_value() != mtp || sequence.text_kv_valid != tokens ||

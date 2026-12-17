@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace sinfer::family::detail {
@@ -32,6 +33,9 @@ public:
     [[nodiscard]] bool is_prefix_of(const ResidentPrefixIdentity& longer) const;
     [[nodiscard]] std::int32_t lora_slot() const noexcept { return lora_slot_; }
     [[nodiscard]] std::uint64_t lora_generation() const noexcept { return lora_generation_; }
+    [[nodiscard]] const std::vector<VisionItem>& vision_items() const noexcept { return vision_items_; }
+    [[nodiscard]] const std::vector<std::uint8_t>& token_types() const noexcept { return token_types_; }
+    [[nodiscard]] const std::array<std::vector<std::int32_t>, 3>& positions() const noexcept { return positions_; }
     /// Text tokens only, at their plain positions' token types: no media items.
     [[nodiscard]] bool text_only() const noexcept {
         return vision_items_.empty() &&
@@ -54,6 +58,8 @@ private:
     std::array<std::vector<std::int32_t>, 3> positions_;
     std::vector<VisionItem> vision_items_;
 };
+
+[[nodiscard]] bool vision_boundary_valid(std::span<const VisionItem> items, std::size_t tokens) noexcept;
 
 [[nodiscard]] bool prefix_matches(const PreparedPromptData& prompt,
                                   const std::vector<TokenId>& resident_tokens,

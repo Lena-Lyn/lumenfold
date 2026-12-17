@@ -304,7 +304,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     base->capture_routing = options.capture_routing;
     base->allow_prefix_reuse = options.allow_prefix_reuse;
     if (shared_prefix_slots != 0 && options.allow_prefix_reuse && prompt.identity.reusable &&
-        !prompt.has_media() && !base->target_only && !gpu_prefix_readout && options.prompt_logprobs < 0) {
+        !base->target_only && !gpu_prefix_readout && options.prompt_logprobs < 0) {
         base->page_hashes = shared_prefix_hashes(prompt, options.lora_slot);
     }
     base->lora_slot                      = options.lora_slot;

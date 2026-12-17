@@ -37,11 +37,21 @@ enum class BoundaryKind : std::uint8_t { AppendFrontier = 0, RewriteCheckpoint =
 [[nodiscard]] std::vector<Digest> chunk_chain(const Digest& root, std::span<const std::int32_t> tokens,
                                               std::size_t chunks);
 
+/// Multimodal variant: mixes optional per-chunk media digests whenever non-text metadata exists.
+/// Chunks with `std::nullopt` (or past `chunk_salts.size()`) hash bit-identically to the text form.
+[[nodiscard]] std::vector<Digest> chunk_chain(const Digest& root, std::span<const std::int32_t> tokens,
+                                              std::size_t chunks,
+                                              std::span<const std::optional<Digest>> chunk_salts);
+
 [[nodiscard]] kvtier::Key chunk_key(const Digest& chain, std::optional<std::int32_t> next_token);
 
 /// `chain` is d_n of the last whole chunk before the boundary (the root when there is none).
 [[nodiscard]] kvtier::Key boundary_key(const Digest& chain, std::span<const std::int32_t> tail, BoundaryKind kind,
                                        std::uint32_t frontier);
+
+/// Multimodal variant of `boundary_key`, appending `tail_salt` when present.
+[[nodiscard]] kvtier::Key boundary_key(const Digest& chain, std::span<const std::int32_t> tail, BoundaryKind kind,
+                                       std::uint32_t frontier, const std::optional<Digest>& tail_salt);
 
 /// The adapter digest the namespace takes: the first 16 bytes of SHA-256 over the bytes given.
 [[nodiscard]] AdapterDigest adapter_digest(std::span<const std::uint8_t> content);

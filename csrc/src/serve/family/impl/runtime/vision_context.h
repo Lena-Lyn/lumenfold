@@ -10,6 +10,7 @@
 #include <api/family/vision_control.h>
 #include <api/family/vision_geometry.h>
 #include "runtime/contract/transient_region.h"
+#include "family/impl/runtime/vision_output_cache.h"
 #include "family/impl/runtime/vision_prefill.h"
 #include "family/vision_tower.h"
 
@@ -49,7 +50,8 @@ class VisionPrefillSession {
 public:
     VisionPrefillSession(DeviceContext& device, const LoadedModelData& model,
                          WorkspaceArena& workspace, family::PreparedPromptData& prompt,
-                         const VisionPrefillPlan& plan, runtime::TransientRegion transient);
+                         const VisionPrefillPlan& plan, runtime::TransientRegion transient,
+                         family::detail::VisionOutputCache* output_cache = nullptr);
 
     [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
     [[nodiscard]] std::uint32_t chunk_length(std::uint32_t begin, std::uint32_t nominal_length) const;
@@ -77,6 +79,9 @@ private:
     std::optional<ImageTextPrefillState> text_;
     std::vector<std::uint32_t> encoded_payloads_pending_release_;
     std::vector<CudaEventTimer> timers_;
+    family::detail::VisionOutputCache* output_cache_ = nullptr;
+    // Pin cached host payloads through this session's lifetime so async H2D copies remain valid.
+    std::vector<family::detail::VisionOutputCache::Payload> cached_outputs_;
 };
 
 } // namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS::schedule

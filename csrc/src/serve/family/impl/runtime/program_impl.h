@@ -2528,8 +2528,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         auto& staged = *request.prefill;
         staged.shared_restore = request_plan.shared_prefix != nullptr;
         staged.page_hashes    = request_plan.page_hashes;
-        if (request_plan.page_hashes && shared_prefix_slots != 0 && !request_plan.target_only &&
-            !staged.vision_plan) {
+        if (request_plan.page_hashes && shared_prefix_slots != 0 && !request_plan.target_only) {
             plan_shared_prefix_capture(staged, *request_plan.page_hashes);
         }
         if (request_plan.media_budget && !staged.vision_plan) {
@@ -2561,7 +2560,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                     std::max(workspace_logical_peak_bytes, workspace_plan.vision_encode);
             }
             staged.vision = std::make_unique<schedule::VisionPrefillSession>(
-                device, model, *encode_workspace, staged.prompt, *staged.vision_plan, region);
+                device, model, *encode_workspace, staged.prompt, *staged.vision_plan, region,
+                &vision_output_cache);
         }
         staged.elapsed_seconds = std::chrono::duration<double>(Clock::now() - started).count();
         // lumenfold vendor patch (PATCHES.md #23): segment timing probe.
@@ -3041,6 +3041,20 @@ void ProgramImplCore::release_anonymous_completed_lane(std::uint32_t lane) noexc
         (requests[lane].lifecycle != Lifecycle::Empty &&
          requests[lane].lifecycle != Lifecycle::Complete)) {
         return;
+    }
+    // Archive anonymous completed conversations to the host/archived prefix tier before
+    // freeing GPU slot resources so multi-turn harnesses (like DSH without session_id) hit
+    // cached prefixes across turns while preserving 0-lane idle VRAM when cleared.
+    if (has_retained_lane(lane) && sequences[lane].cacheable && !sequences[lane].target_only &&
+        sequences[lane].kv && !sequences[lane].ledger.empty()) {
+        try {
+            if (!host_tier || !lane_has_current_snapshot(lane)) {
+                archive_sequence(sequences[lane]);
+            }
+            if (host_tier) { finish_lane_host_copies(lane); }
+        } catch (...) {
+            (void)cudaGetLastError();
+        }
     }
     const bool keep_warm_slot = (lane == 0);
     const bool any_lane_held =
