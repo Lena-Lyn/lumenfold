@@ -1,6 +1,6 @@
 # Lumenfold
 
-**面向 NVIDIA Blackwell（`sm_120a`）、Hopper（`sm_90a`）与 Ada（`sm_89`）GPU 的原生 C++20 / CUDA 推理引擎——零 Python 热路径单二进制文件，统一集成原生 `NVFP4` 算子、零保底 `2 MiB` CUDA VMM `1M` 纯显存池、`DFlash-2` + 反事实 `AdaptiveDFlash` 投机解码、按需卸载视觉塔、FP32 定向消融与物理隔离 HTTP 控制面。**
+**面向 NVIDIA Blackwell（`sm_120a`）、Hopper（`sm_90a`）与 Ada（`sm_89`）GPU 的原生 C++20 / CUDA 推理引擎——零 Python 热路径单二进制文件，内置 `15` 个编译模型家族（2 个 RTX 5090 实测主力模型 + 13 个注册架构目标），统一集成原生 `NVFP4` 算子、零保底 `2 MiB` CUDA VMM 弹性显存池、`DFlash-2` / `MTP` / `DSpark` 投机解码、按需卸载视觉塔、FP32 定向消融与物理隔离 HTTP 控制面。**
 
 [English](README.md) | 简体中文 · **Commit:** `86e4f60`
 
@@ -12,10 +12,11 @@
 
 Lumenfold 将单张 32 GiB 工作站显卡与主机 DDR5、NVMe 视为单一弹性推理节点，在热路径上消除 Python 调度开销与启动期静态槽位上下文切分。
 
-- **Commit `86e4f60` 双主力模型实测验证（单张 RTX 5090，32 GiB，WSL2）：**
-  - **`Muse-Glimmer-1.5-30B-Uncensored-NVFP4`**：52 层稠密混合架构（`39` 层 `2,048` 滑动窗口 + `13` 层全局全注意力，`hidden=6,656`，`intermediate=19,968`，词表 `202,048` 零填充对齐至 `202,112`），5 层 `DFlash-2` 草稿模型，可卸载 Vision 1.5 视觉塔（`MXFP8 → BF16`），内置 `104` 个 FP32 定向消融向量（权重总计 `16.15 GiB`；`auto` 模式下全局 KV 容量达 **`2,883,584` token**，每 64-token 页 `234 KiB`）。
-  - **`Qwen4-35B-A3B-UNCENSORED-NVFP4`**：48 层稀疏 MoE 混合架构（`36` 层 Gated DeltaNet + `12` 层 QSA 全注意力，`512` 选 `10` 路由专家 + 共享专家），1 层局部 `DFlash-2` 草稿头，可卸载 `MXFP8` 视觉塔（权重总计 `21.19 GiB`；`auto` 模式下 KV 容量为 **`1,179,648` token**，每 64-token 页 `390 KiB`——物理上完整装下原生 `1M` 上下文，但单卡 32 GiB 余量较紧凑）。
-- **零保底弹性 CUDA VMM（`--elastic-kv --max-num-seqs auto`）：** 按需映射 `2 MiB` 物理颗粒（`floor_slots = 0`），同一进程无需重启即可在 `1,048,576` token（`1M`，`YaRN = OFF`）单路长文与多路并发间动态伸缩。
+- **已编译注册 `15` 个模型家族（`csrc/src/serve/targets/registry.cpp`），Commit `86e4f60` 双主力模型完成 RTX 5090 实测（32 GiB，WSL2）：**
+  - **`Muse-Glimmer-1.5-30B-Uncensored-NVFP4`**：52 层稠密混合架构（`39` 层 `2,048` 滑动窗口 + `13` 层全局全注意力，`hidden=6,656`，`intermediate=19,968`，词表 `202,048` 零填充对齐至 `202,112`），5 层 `DFlash-2` 草稿模型，可卸载 Vision 1.5 视觉塔（`MXFP8 → BF16`），内置 `104` 个 FP32 定向消融向量（权重总计 `16.15 GiB`；`auto` 模式下全局 KV 容量达 **`2,883,584` token**，每 64-token 页 `234 KiB`，原生 `1M` 余量充裕）。
+  - **`Qwen4-35B-A3B-UNCENSORED-NVFP4`**（`qwen4exp` 目标）：48 层稀疏 MoE 混合架构（`36` 层 Gated DeltaNet + `12` 层 QSA 全注意力，`512` 选 `10` 路由专家 + 共享专家），1 层局部 `DFlash-2` 草稿头，可卸载 `MXFP8` 视觉塔（权重总计 `21.19 GiB`；空闲 `auto` 报告 `kv_cap = 1,179,648` token，每 64-token 页 `390 KiB`——**但并不保证 `86e4f60`/`3e9b41c` 下端到端 `1M` 预填充可通过**：`998,976` token + `text_prefill_b1` 工作区 + `512 MiB` 保护余量已超过 `32 GiB`；而早期 `b652922` `NVFP4`（`kv_cap = 1,343,488`）曾以 `1,274 MiB` 剩余显存完整通过 `1,048,576`-token 预填充）。
+  - **其余 13 个同二进制注册 LLM/VLM 家族**：`qwen3`、`qwen3_moe`、`qwen3_5`、`qwen3_5_moe`、`gemma3`、`gemma4`、`gemma4_e`、`gemma4_moe`、`llama`、`lfm2`、`glm5_next`、`spark2_5`、`inkling2`（完整矩阵见 2.1 节）。
+- **零保底弹性 CUDA VMM（`--elastic-kv --max-num-seqs auto`）：** 按需映射 `2 MiB` 物理颗粒（`floor_slots = 0`），同一进程无需重启即可在超长单路上下文（`Muse-Glimmer-1.5` 原生 `1,048,576` token / `YaRN = OFF`；`Qwen4-35B-A3B` 在 `86e4f60` 下实测 `131K` 通过、空闲池 `1.18M`）与多路并发间动态伸缩。
 - **物理端口隔离（`:5094` / `:5095`）：** 推理端口（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`）与控制面端口（`/v1/control/*` 遥测、显式 `park`/`thaw`/`DELETE`、零饿死 VIP QoS）彻底隔离线程池与调度队列。
 - **诚实基准原则：** 下文每一行数据均明确标注 `model`、`temp`、`top_p`、`top_k`、`reasoning_effort`、`max_tokens`、`kv_dtype`、`cache=0`（`reuse=full_reset`）及样本量（`mean / median / p10 / p90 / min / max`）。不使用任何 `k=0` 作为头条指标，如实披露随机投机波动以及与上游 `Basalt` 对比时的功率/精度/长度差异。
 
@@ -37,11 +38,39 @@ Lumenfold 将单张 32 GiB 工作站显卡与主机 DDR5、NVMe 视为单一弹�
 | **三级弹性内存矩阵** | **L1 GPU VRAM：** `2 MiB` CUDA VMM 弹性页（`Muse-Glimmer-1.5`：全局页 `239,616 B` + `39` 层 SWA 环 `468.0 MiB` 弹性保底；`Qwen4-35B-A3B`：页 `399,360 B`）。**L2 DDR5：** `16 GiB` 锁页 `HostKvPool`。**L3 NVMe：** `16 GiB` `4 KiB` 对齐 `O_DIRECT` `FileKvStore`（`xxHash64` 校验与 LRU）。计算内核仅直读 L1 VRAM；**需注意 `FileKvStore` 不会在进程冷重启后自动重建/回灌 Radix 索引。** |
 | **按需卸载视觉塔** | `--vision --offload-vision` 仅在编码瞬间按需流式加载视觉权重，并将图像特征缓存在 `VisionOutputCache` 中，避免请求间隔期永久占用显存。`Muse-Glimmer-1.5` 在转换期将视觉 `MXFP8` 无损扩宽至 `BF16`；`Qwen4-35B-A3B` 支持 `--vision-fp8`（`MXFP8`）。 |
 
+### 2.1 支持架构矩阵——全部 15 个编译注册目标（`registry.cpp`）
+
+![Lumenfold 15-Target Model Matrix](docs/assets/model-matrix.svg)
+
+下表全部 15 个目标均编入同一个 `lumenfold-engine` 单二进制文件，同时接入单卡调度（`construct_target`，`registry.cpp:796-811`）与多卡流水线调度（`construct_pipeline_target`，`registry.cpp:1297-1313`）。每一格能力均直接核对于 `csrc/src/serve/targets/` 与 `csrc/src/serve/api/targets/` 源码。
+
+| # | `target_key` | 接受架构 / `model_ids` | 家族 | 结构（Dense vs MoE / 混合注意力） | 视觉 | 投机解码 | 源码核实备注 |
+|---:|---|---|---|---|---|---|---|
+| 1 | **`muse_glimmer`** ★ | `muse_glimmer`（`muse-glimmer`） | Muse | **Dense** 混合：`52L`（`39` SWA `2,048` + `13` 全局），门控注意力输出 | 支持（`bind_muse_vision`，可卸载） | **DFlash-2**（`5L`，`k≤15`） | **RTX 5090 主力 #1**；`NVFP4` KV（原生 `1M`）、FP32 消融（`×104`）、`M3-C` 弹性 SWA |
+| 2 | **`qwen4exp`** ★ | `qwen4exp`（`qwen3.8-flash-next`，含 `Qwen4-35B-A3B`） | Qwen | **MoE** 混合：`48L`（`36` GDN + `12` QSA 全注意力），`512E` 选 `10` + 共享 | 支持（`has_vision`，`--vision-fp8` MXFP8） | **DFlash-2**（`1L`，`k≤15`）+ **MTP**（`1L`，`k≤5`） | **RTX 5090 主力 #2**；4 流超连接残差、n-gram PLE（`320M` 行）、`YaRN` `--rope-scaling` |
+| 3 | `qwen3` | `qwen3`、`qwen3_vl`（`qwen3-0.6b`） | Qwen | **Dense** 全注意力 GQA（默认 `28L`，`40K`） | 支持（`qwen3_vl`，`bind_qwen3_vl_vision`） | 无 | 纯文本 + `Qwen3-VL` 多模态权重 |
+| 4 | `qwen3_moe` | `qwen3_moe`、`qwen3_vl_moe`（`qwen3-moe`） | Qwen | **MoE** 全注意力 GQA（默认 `48L`），`128E` 选 `8`，无共享专家 | 支持（`qwen3_vl_moe`，`bind_qwen3_vl_vision`） | 无 | 已注册 `30B-A3B` 与 `235B-A22B` 几何 |
+| 5 | `qwen3_5` | `qwen3_5`（`0.8b/2b/4b`、`3.6-27b`、`3.8-27b`） | Qwen | **Dense** 混合：`3:1` GDN + 全注意力（默认 `24L`，`262K`） | 支持（`has_vision` 可选） | **DFlash**（`k≤15`）+ **MTP**（`1L`，`k≤5`） | 支持 `NVFP4`、`FP8` 块、`BF16`、`GroupwiseInt` |
+| 6 | `qwen3_5_moe` | `qwen3_5_moe`（`qwen3.6-35b-a3b`） | Qwen | **MoE** 混合：`3:1` GDN + 全注意力（`40L`：`30` GDN + `10` 全局），`256E` 选 `8` + 共享 | 支持（`has_vision` 可选） | **DFlash**（`k≤15`）+ **MTP**（`1L`，`k≤5`） | 已注册 `35B-A3B` 与 `122B-A10B`；支持 `YaRN` |
+| 7 | `gemma3` | `gemma3`（`gemma3-270m`） | Gemma | **Dense** 混合：SWA `512` + 全局（默认 `18L`，`32K`），GELU 门控 | 支持（`bind_gemma_vision`，`gemma_vl` GGUF） | 无（拒绝 `--spec`） | 4 处 sandwich norm；`muse_glimmer` 复用其包基类 |
+| 8 | `gemma4` | `gemma4`（`gemma-4-12B / 31B-it`） | Gemma | **Dense** 混合：`5:1` SWA `1,024` + 全局（`48L`/`60L`），双头维（`256`/`512`） | 支持（`bind_gemma_vision`） | 无（拒绝 `--spec`） | 原生 `262K`；`A16Only`，QK-norm `scale=1.0` |
+| 9 | `gemma4_e` | `gemma4_e`（`gemma-4-E2B / E4B-it`） | Gemma | **Dense** 混合：SWA `512` + 全局 + 逐层输入与 KV 共享（`35L`/`42L`） | 支持（`bind_gemma_vision`） | 无（拒绝 `--spec`） | 原生 `262K`；`A16Only`；E2B 共享 `20/35`、E4B 共享 `18/42` 层 KV |
+| 10 | `gemma4_moe` | `gemma4_moe`（`gemma-4-26B-A4B`） | Gemma | **MoE** 混合：SWA `1,024` + 全局（`30L`），`128E` GELU 选 `8` + 并行稠密 FFN | 支持（`bind_gemma_vision`，`--gemma-image-tokens`） | **DFlash**（`k≤15`） | 原生 `262K`；`A16Only`；逐专家路由缩放、`±30` softcap |
+| 11 | `llama` | `llama`（`tinyllama-1.1b`） | 其他 | **Dense** 全注意力 GQA（默认 `22L`，无 QK-norm、无门控） | 不支持（纯文本） | 无 | 编译默认 `2K`；通用权重几何 |
+| 12 | `lfm2` | `lfm2`、`lfm2_moe`、`lfm2_vl` | 其他 | **Dense / MoE** 混合：短卷积（`k=3`）+ 全注意力（`16L`：`10` 卷积 + `6` 注意力）；`32/64E` 选 `4` | 支持（`lfm2_vl`，含 `vision/patch_embedding`） | 无 | 原生 `128K`；MoE 采用 sigmoid-bias 路由 |
+| 13 | `glm5_next` | `glm5_next`（`glm5-next`，GLM-5.3-Flash） | 其他 | **MoE** 混合：`45L`（`34` Kimi Delta Attn + `11` 吸收型 MLA NoPE），`288E` 选 `8` + 共享 | 不支持（纯文本） | **MTP**（`k≤5`，无 DFlash） | 原生 `1M`；4 流超连接残差、池化稀疏注意力、`A16Only` |
+| 14 | `spark2_5` | `spark2_5`（`Spark-X2.5`） | 其他 | **Dense** 混合：SWA + 全局纯注意力（权重声明几何，FP32 残差） | 不支持（纯文本） | 无 | 按注意力类型配置旋转元数据 |
+| 15 | `inkling2` | `inkling2`（`inkling-2-mini`） | 其他 | **MoE** 循环：SWA `1,024` + 全局（`24` 物理层 → `48` 次访问），`128E` 选 `8`，AttnRes | 支持（`bind_inkling_vision`） | **DSpark**（复用 `dflash` 运行时，`k≤7`） | 原生 `1M`；需 `sm_120`；3 遍循环核 + 决策头 |
+
+> *说明：第 3 节仅对 `muse_glimmer` 与 `qwen4exp` 给出 RTX 5090 实测基准，其余 13 个目标均仅依据目标头文件与绑定代码核实。此外，`lumenfold/serve/convert/` 另提供 2 个独立嵌入模型转换器（`gemma_embedding`、`harrier`），不计入上述 15 个 LLM/VLM 服务目标。*
+
 ---
 
-## 3. RTX 5090 单卡实测基准（Commit `86e4f60`，32 GiB，WSL2）
+## 3. RTX 5090 单卡实测基准——双主力模型（`Muse-Glimmer-1.5-30B` 与 `Qwen4-35B-A3B`，Commit `86e4f60`）
 
-所有 Lumenfold 数据均采集自同一张 **NVIDIA GeForce RTX 5090（32 GiB GDDR7，`sm_120a`，CUDA 13.0+）**（WSL2 环境）。全部条目均为冷提示词（`cache=0`，`reuse=full_reset`），并标注完整采样参数。
+![RTX 5090 Dual-Flagship Comparison](docs/assets/dual-model-5090.svg)
+
+所有 `86e4f60` 数据均采集自同一张 **NVIDIA GeForce RTX 5090（32 GiB GDDR7，`sm_120a`，CUDA 13.0+）**（WSL2 环境）。全部条目均为冷提示词（`cache=0`，`reuse=full_reset`），并标注完整采样参数。请注意 `Muse-Glimmer-1.5` 与 `Qwen4-35B-A3B` 的并发/单路基准采用了**不同采样设定**（`T=1.0 xhigh 512t` 对比 `T=0.0 struct greedy 256t`）——对比前请务必核对每行采样标签，避免跨设定误读。
 
 ### 3.1 `Muse-Glimmer-1.5-30B-Uncensored-NVFP4` 单路解码与 `n=15` `TREE_VERIFY` 审计
 
@@ -74,7 +103,7 @@ Lumenfold 将单张 32 GiB 工作站显卡与主机 DDR5、NVMe 视为单一弹�
 | `prose`（`T=0.6, top_p=0.95, top_k=20, low, max_tokens=1200`） | 5 | **167.0** | 167.6 | 163.4 | 170.5 | 162.1 | 172.1 | 2.29 (2.29) | 26.0 (25.7) | 13.70 (13.68) | 1052–1200 |
 | `prose`（`T=1.0, top_p=0.95, top_k=64, xhigh, max_tokens=1200`） | 5 | **188.3** | 184.8 | 182.3 | 195.9 | 182.0 | 195.9 | 2.61 (2.55) | 25.8 (25.6) | 13.84 (13.80) | 1200–1200 |
 
-### 3.2 单一 Commit `86e4f60` 并发吞吐（`C=1..32`）对比 `Basalt` 官方 5090
+### 3.2 `Muse-Glimmer-1.5-30B` 单一 Commit `86e4f60` 并发吞吐（`C=1..32`）对比 `Basalt` 官方 5090
 
 ![Concurrent Throughput Comparison](docs/assets/concurrent-throughput.svg)
 
@@ -93,7 +122,7 @@ Lumenfold 将单张 32 GiB 工作站显卡与主机 DDR5、NVMe 视为单一弹�
 
 > **公平对比说明（`Basalt` 官方 5090 @ 400 W）：** 上游 `jesdga95/basalt` [`docs/models/museglimmer.md`](https://github.com/jesdga95/basalt) 公布的 `tools/batch_identity.py` 并发数据为 **`236 / 388 / 476 / 635 / 921 / 1,276 / 1,545 tok/s`**（`C=1 / 2 / 4 / 8 / 16 / 32 / 64`，`--spec 16 --kv int8`，每槽位 `256` token；关闭投机 `--spec 0` 为 `90 / 176 / 336 / 620 / 985 / 1,277 / 1,433`）。本项目 `86e4f60` 矩阵存在三点客观差异：**（1）** 使用 `--kv-cache-dtype nvfp4`（全局 NVFP4 + SWA 环 FP16）而非 `--kv int8`；**（2）** 每请求生成 `512` token，显式启用 `T=1.0, top_p=0.95, top_k=64, reasoning_effort=xhigh` 及 `104` 个 FP32 消融向量；**（3）** WSL2 驱动/功耗包络不同于 Basalt 官方 400 W 裸机（社区 500–600 W Basalt 单路跑分在 16K prefill 可达 `12.3–13.9K tok/s`）。
 
-### 3.3 冷提示词 Prefill 曲线（`2K–128K`，`cache=0`）
+### 3.3 `Muse-Glimmer-1.5-30B` 冷提示词 Prefill 曲线（`2K–128K`，`cache=0`）
 
 ![Muse-Glimmer-1.5 Cold Prompt Prefill Curve](docs/assets/prefill-curve.svg)
 
@@ -109,7 +138,7 @@ Lumenfold 将单张 32 GiB 工作站显卡与主机 DDR5、NVMe 视为单一弹�
 | `64K` (`65,536`) | **12,206**（`12,220 / 12,193`） | 12,019 | 5,448.0 | 7,409 | **1.65×** |
 | `128K` (`131,072`) | **9,238**（`9,240 / 9,235`） | 9,162 | 14,298.0 | 5,295 | **1.74×** |
 
-### 3.4 解码轮次解剖（`CUPTI-13`：`0aa30fe → 86e4f60`）
+### 3.4 `Muse-Glimmer-1.5-30B` 解码轮次解剖（`CUPTI-13`：`0aa30fe → 86e4f60`）
 
 ![CUPTI-13 Decode Round Anatomy](docs/assets/round-anatomy.svg)
 
@@ -141,9 +170,9 @@ Lumenfold 将单张 32 GiB 工作站显卡与主机 DDR5、NVMe 视为单一弹�
 | 视觉（`3/3`） | PNG 图片输入，`T=0.0`，`thinking=on`，`VisionOutputCache` | 冷 `TTFT=51.0 ms`（`682.3 tok/s`）· 重复 `30.1 ms`（`546.8 tok/s`）/ `28.4 ms`（`690.7 tok/s`） |
 | 控制面（`:5095`） | `12,652`-token `park`/`thaw` + VIP QoS（`priority>=50`，`stride=4`，`chunk_cap=256`） | 冷 `486.4 ms` → 内存恢复 **`20.9 ms`** / 磁盘恢复 **`22.4 ms`** · VIP **`49.5 ms / 474.0 tok/s`**（`bg avg 296.3 tok/s`） |
 
-> **`Qwen4-35B-A3B` 的 `32 GiB` 物理 `1M` 边界说明：** `Qwen4` 常驻权重为 `21.19 GiB`（加载后剩余 `7.96 GiB`，启动后剩余 `6.56 GiB`），`auto` 自动解析出 `KV capacity = 1,179,648 tokens`（`18,432` 页 × `399,360 B` = `390 KiB/页`，`runtime=7.42 GiB`，`slack=557.18 MiB`，`headroom=512.00 MiB`）。单张 32 GiB 显卡物理上确实能装下完整 `1M`（`1,048,576`）上下文，但并发突发余量明显紧于 `Muse-Glimmer-1.5`（`2,883,584` 全局 token，`234 KiB/页`）。
+> **`Qwen4-35B-A3B` 的 `32 GiB` 物理 `1M` 诚实边界（`86e4f60`/`3e9b41c` 对比 `b652922`）：** `Qwen4` 常驻权重为 `21.19 GiB`（加载后剩余 `7.96 GiB`，启动后剩余 `6.56 GiB`），空闲 `auto` 自动解析出 `kv_cap = 1,179,648 tokens`（`18,432` 页 × `399,360 B` = `390 KiB/页`，`runtime=7.42 GiB`，`slack=557.18 MiB`，`headroom=512.00 MiB`）。**但空闲 `auto` `kv_cap` 并不等于 `86e4f60`/`3e9b41c` 下保证可跑完端到端 `1M` 预填充**：`998,976` token + `text_prefill_b1` 工作区 + `512 MiB` 保护余量已超过 `32 GiB`。相比之下，早期提交 `b652922`（`NVFP4`，未在 `86e4f60` 上重跑）的 `kv_cap = 1,343,488`，完整通过了 `1,048,576`-token 端到端预填充（`15,730 tok/s` PP / `279.9 tok/s` TG，剩余 `1,274 MiB`，见 [`docs/architecture.zh-CN.md`](docs/architecture.zh-CN.md)）。
 
-### 3.6 混合混沌压测、动态负载切换与缓存字节一致性审计（`86e4f60`）
+### 3.6 `Muse-Glimmer-1.5-30B` 混合混沌压测、动态负载切换与缓存字节一致性审计（`86e4f60`）
 
 原始记录位于 `logs/readme_86e4f60/chaos_audit.{txt,json}`，同一 `86e4f60` 二进制（`Muse-Glimmer-1.5-30B-Uncensored-NVFP4`，`--kv-cache-dtype nvfp4 --elastic-kv --kv-admission ondemand --vision --offload-vision --spec dflash --spec-adaptive --prefix-cache-host-gb 16 --prefix-cache-disk-gb 16`，QoS 默认关闭）：
 
@@ -161,7 +190,7 @@ Lumenfold 将单张 32 GiB 工作站显卡与主机 DDR5、NVMe 视为单一弹�
    - **4/4 字节完全一致（`SHA-256 前缀 cf75bb410e2f3369`，`content_exact=True, full_exact=True`）：** 冷启动（`api_cached=0, ttft=359.0 ms`）、VRAM 前缀命中（`api_cached=4,160, reuse=shared_prefix, ttft=86.0 ms`）、L2 DDR5 `park`/`thaw`（`200/200, thaw=506.54 ms, host_restores_delta=1, api_cached=4,182`）及 L3 NVMe `park`/`thaw`（`200/200, thaw=644.68 ms, disk_restores_delta=1, api_cached=4,182`）。*边界说明：`host_tier_impl.h` **不会**在进程冷重启后自动从 `FileKvStore` 回灌内存 Radix 索引。*
    - **`C=4` 同图冷突发**（全新未见 `512×512` PNG，4 个不同问题，日志字段 `media_cache=hits/misses/singleflight_waits`）：`req 47` `0/1/0`（`2,441 ms`，`'Green'`）、`req 48` **`0/0/1`**（`2,296 ms`，`'Red'`，单飞等待合并到在飞编码）、`req 49` **`1/0/0`**（`2,523 ms`，`'Blue'`）、`req 50` **`1/0/0`**（`2,602 ms`，`'Yellow'`）；热跟进 `req 51`：**`media_cache=1/0/0`，`ttft=55.0 ms`**（`gen=64` 全部用于推理，故 `content=''`）。
 
-### 3.7 原始终端输出摘录（`86e4f60`）
+### 3.7 原始终端输出摘录（`Muse-Glimmer-1.5-30B`，`86e4f60`）
 
 逐字节复制自 `logs/readme_86e4f60/terminal_capture.txt`：
 
@@ -203,7 +232,7 @@ disk prefix cache: 16.0 GiB at /home/lena/lumenfold/spill/kv_disk (O_DIRECT=on, 
 
 ## 4. 已知局限与客观边界
 
-- **`Qwen4-35B-A3B` 单卡 32 GiB 余量紧凑：** `21.19 GiB` 权重下 `auto` 总 KV 容量为 `1,179,648` token（约单路 `1M` 的 `1.12×`），而 `Muse-Glimmer-1.5`（`16.15 GiB`）为 `2,883,584` 全局 token。多路并发深上下文 `Qwen4` 会话需搭配主机/磁盘换出或适当调小 `--max-model-len`。
+- **`Qwen4-35B-A3B` 单卡 `32 GiB` `1M` 预填充限制（`86e4f60`/`3e9b41c`）：** 尽管空闲 `auto` 报告 `kv_cap = 1,179,648` token（`21.19 GiB` 权重），但 `998,976` token + `text_prefill_b1` 工作区 + `512 MiB` 保护余量已超过 `32 GiB`——因此在 `86e4f60`/`3e9b41c` 下**不保证端到端 `1M` 预填充**（早期 `b652922` `NVFP4` 的 `kv_cap = 1,343,488`，曾余 `1,274 MiB` 通过完整 `1M`）。多路深上下文 `Qwen4` 会话需搭配主机/磁盘换出或适当调小 `--max-model-len`；相比之下 `Muse-Glimmer-1.5`（`16.15 GiB`）拥有 `2,883,584` 全局 KV token。
 - **`FileKvStore` 不跨冷重启自动回灌索引：** L3 NVMe（`--prefix-cache-disk-gb`）仅承担进程内显式 `park`/`thaw` 与溢出缓存，**进程冷重启后不会自动重建 Radix 前缀索引**。
 - **GDN 混合架构 `park`/`thaw` 固定底噪：** `Qwen4` 的 36 层 GDN 每会话带约 ~50+ MiB BF16 固定循环态开销；`<2K` 短空闲会话直接 `DELETE` 后冷重算成本更低。
 - **`Muse-Glimmer-1.5` 转换前提：** `lumenfold.serve.convert.muse_glimmer.convert --model ...` 严格要求标准 ModelOpt `MIXED_PRECISION` safetensors（包含静态校准 `input_scale` 的 `NVFP4` MLP 与 `W4A16_NVFP4` 注意力/嵌入/词头），不提供 BF16→NVFP4 量化回退。
@@ -315,7 +344,7 @@ curl -sS -X POST http://127.0.0.1:5095/v1/control/qos \
 | `--kv-cache-dtype bf16\|fp8\|fp8_e4m3\|int8\|nvfp4\|auto` | KV 存储精度（32 GiB 单卡原生 `1M` 纯显存需使用 `nvfp4`） |
 | `--elastic-kv` / `--no-elastic-kv` | `2 MiB` CUDA VMM 弹性池（硬件支持时默认开启） |
 | `--kv-capacity N\|auto`、`--kv-admission reserve\|ondemand` | KV Token 总容量与准入策略（支持 `--kv-admission-headroom N`） |
-| `--max-model-len N\|auto`、`--max-num-seqs N\|auto` | 最大上下文（`auto` 解析为原生 `1,048,576`，`YaRN=OFF`）与虚拟并发槽位数 |
+| `--max-model-len N\|auto`、`--max-num-seqs N\|auto` | 最大上下文（`auto` 钳位至原生 `1,048,576`，`YaRN=OFF`，实际可用长度受运行时预填充工作区约束）与虚拟并发槽位数 |
 | `--spec mtp\|dflash`、`--draft-tokens N\|auto`、`--spec-adaptive`、`--spec-max-lanes N\|all` | 投机解码后端、草稿宽度、反事实自适应控制器与最大并发草稿路数 |
 | `--ablation-file PATH`、`--ablation-scale F`、`--no-ablation` | 加载外置 FP32 定向消融向量、调整强度系数 `s` 或禁用内置向量 |
 | `--vision`、`--vision-fp8`、`--offload-vision`、`--media-cache-mib N`、`--media-live-mib N` | 视觉塔开关、`MXFP8` 视觉权重（`Qwen4`）、动态卸载与媒体预算 |

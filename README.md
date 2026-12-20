@@ -1,6 +1,6 @@
 # Lumenfold
 
-**Native C++20 / CUDA inference engine for NVIDIA Blackwell (`sm_120a`), Hopper (`sm_90a`), and Ada (`sm_89`) GPUs — a single zero-Python binary combining native `NVFP4` compute, zero-floor `2 MiB` CUDA VMM `1M`-context residency, `DFlash-2` speculative decoding with counterfactual adaptive control, offloaded Vision, FP32 directional ablation, and a physically isolated HTTP control plane.**
+**Native C++20 / CUDA inference engine for NVIDIA Blackwell (`sm_120a`), Hopper (`sm_90a`), and Ada (`sm_89`) GPUs — a single zero-Python binary compiling `15` model families (2 RTX 5090 benchmarked flagships + 13 additional targets), combining native `NVFP4` compute, zero-floor `2 MiB` CUDA VMM elastic residency, `DFlash-2` / `MTP` / `DSpark` speculative decoding, offloaded Vision, FP32 directional ablation, and a physically isolated HTTP control plane.**
 
 English | [简体中文](README.zh-CN.md) · **Commit:** `86e4f60`
 
@@ -12,10 +12,11 @@ English | [简体中文](README.zh-CN.md) · **Commit:** `86e4f60`
 
 Lumenfold treats a single 32 GiB workstation GPU plus host DDR5 and NVMe as one elastic serving node — avoiding both static per-slot context slicing and Python scheduling overhead on the hot path.
 
-- **Two flagship models verified on `86e4f60` (single RTX 5090, 32 GiB, WSL2):**
-  - **`Muse-Glimmer-1.5-30B-Uncensored-NVFP4`**: 52-layer dense hybrid (`39` sliding-window `2,048` + `13` global full-attention layers, `hidden=6,656`, `intermediate=19,968`, `vocab=202,048` zero-padded to `202,112`), 5-layer `DFlash-2` drafter, offloaded Vision 1.5 tower (`MXFP8 → BF16`), and `104` bundled FP32 directional ablation vectors (`16.15 GiB` weights total; **`2,883,584` global KV tokens** auto-capacity at `234 KiB` per 64-token page).
-  - **`Qwen4-35B-A3B-UNCENSORED-NVFP4`**: 48-layer hybrid sparse MoE (`36` Gated DeltaNet + `12` QSA full-attention layers, `512` routed experts top-10 + shared), 1-layer local `DFlash-2` drafter, offloaded `MXFP8` Vision tower (`21.19 GiB` weights total; **`1,179,648` KV tokens** auto-capacity at `390 KiB` per 64-token page — `1M` native context physically fits, with tight headroom on 32 GiB).
-- **Zero-floor elastic CUDA VMM (`--elastic-kv --max-num-seqs auto`):** Maps `2 MiB` physical granules on demand (`floor_slots = 0`) so one process serves `1,048,576`-token (`1M`, `YaRN = OFF`) single-stream sessions and high-concurrency bursts without restarts or static slot partitioning.
+- **15 compiled model families (`csrc/src/serve/targets/registry.cpp`), with two flagship models benchmarked on `86e4f60` (single RTX 5090, 32 GiB, WSL2):**
+  - **`Muse-Glimmer-1.5-30B-Uncensored-NVFP4`**: 52-layer dense hybrid (`39` sliding-window `2,048` + `13` global full-attention layers, `hidden=6,656`, `intermediate=19,968`, `vocab=202,048` zero-padded to `202,112`), 5-layer `DFlash-2` drafter, offloaded Vision 1.5 tower (`MXFP8 → BF16`), and `104` bundled FP32 directional ablation vectors (`16.15 GiB` weights total; **`2,883,584` global KV tokens** auto-capacity at `234 KiB` per 64-token page — `1M` native context fits comfortably).
+  - **`Qwen4-35B-A3B-UNCENSORED-NVFP4`** (`qwen4exp` target): 48-layer hybrid sparse MoE (`36` Gated DeltaNet + `12` QSA full-attention layers, `512` routed experts top-10 + shared), 1-layer local `DFlash-2` drafter, offloaded `MXFP8` Vision tower (`21.19 GiB` weights total; idle `auto` reports `kv_cap = 1,179,648` tokens at `390 KiB` per 64-token page — **NOT guaranteed `1M` end-to-end prefill on `86e4f60`/`3e9b41c`:** `998,976` tokens + `text_prefill_b1` workspace + `512 MiB` headroom exceeds `32 GiB`, whereas earlier commit `b652922` `NVFP4` with `kv_cap = 1,343,488` passed full `1,048,576`-token prefill with `1,274 MiB` free).
+  - **+13 additional registered LLM/VLM families** in the same binary (`qwen3`, `qwen3_moe`, `qwen3_5`, `qwen3_5_moe`, `gemma3`, `gemma4`, `gemma4_e`, `gemma4_moe`, `llama`, `lfm2`, `glm5_next`, `spark2_5`, `inkling2` — see Section 2.1).
+- **Zero-floor elastic CUDA VMM (`--elastic-kv --max-num-seqs auto`):** Maps `2 MiB` physical granules on demand (`floor_slots = 0`) so one process serves deep single-stream contexts (full `1,048,576`-token `1M`, `YaRN = OFF` on `Muse-Glimmer-1.5`; `131K` verified and idle `1.18M` pool on `Qwen4-35B-A3B` at `86e4f60`) and high-concurrency bursts without restarts or static slot partitioning.
 - **Physical port isolation (`:5094` / `:5095`):** Inference endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) never share threads or queues with `/v1/control/*` telemetry, explicit `park`/`thaw`/`DELETE` tiering, or zero-starvation VIP QoS isolation (`/v1/control/qos`).
 - **Editorial honesty contract:** Every benchmark row below states exact `model`, `temp`, `top_p`, `top_k`, `reasoning_effort`, `max_tokens`, `kv_dtype`, `cache=0` (`reuse=full_reset`), and sample count (`mean / median / p10 / p90 / min / max`). No synthetic `k=0` headline numbers are used; stochastic speculative-decoding variance and hardware/power differences against upstream `Basalt` runs are documented plainly.
 
@@ -37,11 +38,39 @@ Lumenfold treats a single 32 GiB workstation GPU plus host DDR5 and NVMe as one 
 | **3-Tier Memory Fabric** | **L1 GPU VRAM:** `2 MiB` CUDA VMM elastic pages (`Muse-Glimmer-1.5`: `239,616 B` / 64-tok global page + `39` SWA rings `468.0 MiB` elastic floor; `Qwen4-35B-A3B`: `399,360 B` / 64-tok page). **L2 DDR5:** `16 GiB` pinned `HostKvPool`. **L3 NVMe:** `16 GiB` `4 KiB`-aligned `O_DIRECT` `FileKvStore` (`xxHash64` checksum, LRU). Active kernels read L1 VRAM only; **note that `FileKvStore` does not auto-hydrate the Radix index across cold process restarts.** |
 | **Offloaded Vision Tower** | `--vision --offload-vision` streams vision weights on demand and caches encoded embeddings in `VisionOutputCache`, avoiding permanent idle VRAM cost between multimodal requests. `Muse-Glimmer-1.5` widens `MXFP8` vision projections to `BF16` at conversion; `Qwen4-35B-A3B` supports `--vision-fp8` (`MXFP8`). |
 
+### 2.1 Supported Architectures — All 15 Compiled Targets (`registry.cpp`)
+
+![Lumenfold 15-Target Model Matrix](docs/assets/model-matrix.svg)
+
+Every target below is compiled into the single `lumenfold-engine` binary and wired into both single-GPU (`construct_target`, `registry.cpp:796-811`) and multi-GPU pipeline-parallel dispatch (`construct_pipeline_target`, `registry.cpp:1297-1313`). Capability cells reflect code directly audited under `csrc/src/serve/targets/` and `csrc/src/serve/api/targets/`.
+
+| # | `target_key` | Accepted Arch / `model_ids` | Group | Structure (Dense vs MoE / Hybrid) | Vision | Speculative Decoding | Verified Code Notes |
+|---:|---|---|---|---|---|---|---|
+| 1 | **`muse_glimmer`** ★ | `muse_glimmer` (`muse-glimmer`) | Muse | **Dense** hybrid: `52L` (`39` SWA `2,048` + `13` global), gated attn out | Yes (`bind_muse_vision`, offloaded) | **DFlash-2** (`5L`, `k≤15`) | **RTX 5090 flagship #1**; `NVFP4` KV (`1M` native), FP32 ablation (`×104`), `M3-C` elastic SWA |
+| 2 | **`qwen4exp`** ★ | `qwen4exp` (`qwen3.8-flash-next`, incl. `Qwen4-35B-A3B`) | Qwen | **MoE** hybrid: `48L` (`36` GDN + `12` QSA full-attn), `512E` top-`10` + shared | Yes (`has_vision`, `--vision-fp8` MXFP8) | **DFlash-2** (`1L`, `k≤15`) + **MTP** (`1L`, `k≤5`) | **RTX 5090 flagship #2**; 4-stream HC residual, n-gram PLE (`320M` rows), `YaRN` `--rope-scaling` |
+| 3 | `qwen3` | `qwen3`, `qwen3_vl` (`qwen3-0.6b`) | Qwen | **Dense** full-attn GQA (`28L` default, `40K` ctx) | Yes (`qwen3_vl` via `bind_qwen3_vl_vision`) | None | Text + `Qwen3-VL` multimodal checkpoints |
+| 4 | `qwen3_moe` | `qwen3_moe`, `qwen3_vl_moe` (`qwen3-moe`) | Qwen | **MoE** full-attn GQA (`48L` default), `128E` top-`8`, no shared | Yes (`qwen3_vl_moe` via `bind_qwen3_vl_vision`) | None | `30B-A3B` & `235B-A22B` geometries registered |
+| 5 | `qwen3_5` | `qwen3_5` (`0.8b/2b/4b`, `3.6-27b`, `3.8-27b`) | Qwen | **Dense** hybrid: `3:1` GDN + full-attn (`24L` default, `262K` ctx) | Yes (`has_vision` optional) | **DFlash** (`k≤15`) + **MTP** (`1L`, `k≤5`) | `NVFP4`, `FP8` block, `BF16`, `GroupwiseInt` profiles |
+| 6 | `qwen3_5_moe` | `qwen3_5_moe` (`qwen3.6-35b-a3b`) | Qwen | **MoE** hybrid: `3:1` GDN + full-attn (`40L`: `30` GDN + `10` full), `256E` top-`8` + shared | Yes (`has_vision` optional) | **DFlash** (`k≤15`) + **MTP** (`1L`, `k≤5`) | `35B-A3B` & `122B-A10B` registered; `YaRN` `--rope-scaling` |
+| 7 | `gemma3` | `gemma3` (`gemma3-270m`) | Gemma | **Dense** hybrid: SWA `512` + global (`18L` default, `32K` ctx), GELU-gated | Yes (`bind_gemma_vision`, `gemma_vl` GGUF) | None (`--spec` refused) | 4 sandwich norms; shared package base for `muse_glimmer` |
+| 8 | `gemma4` | `gemma4` (`gemma-4-12B / 31B-it`) | Gemma | **Dense** hybrid: `5:1` SWA `1,024` + global (`48L`/`60L`), dual head dim (`256`/`512`) | Yes (`bind_gemma_vision`) | None (`--spec` refused) | `262K` native ctx; `A16Only`, QK-norm `scale=1.0` |
+| 9 | `gemma4_e` | `gemma4_e` (`gemma-4-E2B / E4B-it`) | Gemma | **Dense** hybrid: SWA `512` + global + per-layer inputs & KV sharing (`35L`/`42L`) | Yes (`bind_gemma_vision`) | None (`--spec` refused) | `262K` native ctx; `A16Only`; `20/35` (E2B) or `18/42` (E4B) KV-shared layers |
+| 10 | `gemma4_moe` | `gemma4_moe` (`gemma-4-26B-A4B`) | Gemma | **MoE** hybrid: SWA `1,024` + global (`30L`), `128E` GELU top-`8` + parallel dense FFN | Yes (`bind_gemma_vision`, `--gemma-image-tokens`) | **DFlash** (`k≤15`) | `262K` native ctx; `A16Only`; per-expert router scale, `±30` softcap |
+| 11 | `llama` | `llama` (`tinyllama-1.1b`) | Other | **Dense** full-attn GQA (`22L` default, no QK-norm, no attn gate) | No (text-only) | None | `2K` compiled default; generic artifact geometry |
+| 12 | `lfm2` | `lfm2`, `lfm2_moe`, `lfm2_vl` | Other | **Dense / MoE** hybrid: short-conv (`k=3`) + full-attn (`16L`: `10` conv + `6` attn); `32/64E` top-`4` | Yes (`lfm2_vl` w/ `vision/patch_embedding`) | None | `128K` native ctx; sigmoid-bias MoE router |
+| 13 | `glm5_next` | `glm5_next` (`glm5-next`, GLM-5.3-Flash) | Other | **MoE** hybrid: `45L` (`34` Kimi Delta Attn + `11` absorbed MLA NoPE), `288E` top-`8` + shared | No (text-only) | **MTP** (`k≤5`, no DFlash) | `1M` native ctx; 4-stream HC residual, pooled sparse attn, `A16Only` |
+| 14 | `spark2_5` | `spark2_5` (`Spark-X2.5`) | Other | **Dense** hybrid: SWA + global attn-only (artifact-driven, FP32 residual) | No (text-only) | None | Per-type rotary metadata; attention-only layers |
+| 15 | `inkling2` | `inkling2` (`inkling-2-mini`) | Other | **MoE** looped: SWA `1,024` + global (`24` physical → `48` visits), `128E` top-`8`, AttnRes | Yes (`bind_inkling_vision`) | **DSpark** (`dflash` runtime, `k≤7`) | `1M` native ctx; requires `sm_120`; `3`-pass core + decision heads |
+
+> *Notes: Only `muse_glimmer` and `qwen4exp` are benchmarked on RTX 5090 in Section 3 below; the remaining 13 targets are verified from compiled target headers and bindings only. Separately, `lumenfold/serve/convert/` ships two dedicated embedding converters (`gemma_embedding`, `harrier`) outside these 15 LLM/VLM serving targets.*
+
 ---
 
-## 3. Verified Benchmarks (Commit `86e4f60`, Single RTX 5090 32 GiB, WSL2)
+## 3. Verified RTX 5090 Benchmarks — Dual Flagships (`Muse-Glimmer-1.5-30B` & `Qwen4-35B-A3B`, Commit `86e4f60`)
 
-All Lumenfold measurements below run on one **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, `sm_120a`, CUDA 13.0+)** under WSL2. Every row reports cold-prompt execution (`cache=0`, `reuse=full_reset`) with exact sampling parameters.
+![RTX 5090 Dual-Flagship Comparison](docs/assets/dual-model-5090.svg)
+
+All `86e4f60` measurements below run on one **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, `sm_120a`, CUDA 13.0+)** under WSL2. Every row reports cold-prompt execution (`cache=0`, `reuse=full_reset`) with exact sampling parameters. Notice that `Muse-Glimmer-1.5` and `Qwen4-35B-A3B` concurrent/single-stream benchmarks use **different** sampling settings (`T=1.0 xhigh 512t` vs `T=0.0 struct greedy 256t`) — always read the exact sampling label next to each row rather than comparing raw numbers apples-to-oranges.
 
 ### 3.1 `Muse-Glimmer-1.5-30B-Uncensored-NVFP4` — Single-Request Decode & `n=15` `TREE_VERIFY` Audit
 
@@ -74,7 +103,7 @@ Binary: `/home/lena/lumenfold/build/lumenfold-engine` (`86e4f60`, `--kv-cache-dt
 | `prose` (`T=0.6, top_p=0.95, top_k=20, low, max_tokens=1200`) | 5 | **167.0** | 167.6 | 163.4 | 170.5 | 162.1 | 172.1 | 2.29 (2.29) | 26.0 (25.7) | 13.70 (13.68) | 1052–1200 |
 | `prose` (`T=1.0, top_p=0.95, top_k=64, xhigh, max_tokens=1200`) | 5 | **188.3** | 184.8 | 182.3 | 195.9 | 182.0 | 195.9 | 2.61 (2.55) | 25.8 (25.6) | 13.84 (13.80) | 1200–1200 |
 
-### 3.2 Concurrent Throughput (`C=1..32`, Single Commit `86e4f60`) vs `Basalt` Official 5090
+### 3.2 `Muse-Glimmer-1.5-30B` Concurrent Throughput (`C=1..32`, Single Commit `86e4f60`) vs `Basalt` Official 5090
 
 ![Concurrent Throughput Comparison](docs/assets/concurrent-throughput.svg)
 
@@ -93,7 +122,7 @@ Binary: `/home/lena/lumenfold/build/lumenfold-engine` (`86e4f60`, `--kv-cache-dt
 
 > **Fair comparison footnote (`Basalt` official 5090 @ 400 W):** Upstream `jesdga95/basalt` [`docs/models/museglimmer.md`](https://github.com/jesdga95/basalt) reports `tools/batch_identity.py` at **`236 / 388 / 476 / 635 / 921 / 1,276 / 1,545 tok/s`** (`C=1 / 2 / 4 / 8 / 16 / 32 / 64`, `--spec 16 --kv int8`, `256` tokens/slot; undrafted `--spec 0`: `90 / 176 / 336 / 620 / 985 / 1,277 / 1,433`). Our `86e4f60` matrix differs in three material ways disclosed plainly: **(1)** `--kv-cache-dtype nvfp4` (hybrid global NVFP4 + FP16 SWA rings) instead of `--kv int8`; **(2)** `512` completion tokens/request at explicit `T=1.0, top_p=0.95, top_k=64, reasoning_effort=xhigh` with `104` FP32 ablation vectors enabled; **(3)** WSL2 driver/power envelope vs. Basalt's 400 W official box (community 500–600 W Basalt single-stream runs hit `12.3–13.9K tok/s` at 16K prefill).
 
-### 3.3 Cold Prompt Prefill Curve (`2K–128K`, `cache=0`)
+### 3.3 `Muse-Glimmer-1.5-30B` Cold Prompt Prefill Curve (`2K–128K`, `cache=0`)
 
 ![Muse-Glimmer-1.5 Cold Prompt Prefill Curve](docs/assets/prefill-curve.svg)
 
@@ -109,7 +138,7 @@ Exact values from `logs/opt11_truth/prefill_adapt.json` (`n=2` mean per depth, `
 | `64K` (`65,536`) | **12,206** (`12,220 / 12,193`) | 12,019 | 5,448.0 | 7,409 | **1.65×** |
 | `128K` (`131,072`) | **9,238** (`9,240 / 9,235`) | 9,162 | 14,298.0 | 5,295 | **1.74×** |
 
-### 3.4 Decode Round Anatomy (`CUPTI-13`: `0aa30fe → 86e4f60`)
+### 3.4 `Muse-Glimmer-1.5-30B` Decode Round Anatomy (`CUPTI-13`: `0aa30fe → 86e4f60`)
 
 ![CUPTI-13 Decode Round Anatomy](docs/assets/round-anatomy.svg)
 
@@ -141,9 +170,9 @@ From `logs/opt11_v2/qab_v2_tree1.json` & `qab_v2_tree1.log` (`--kv-cache-dtype n
 | Vision (`3/3`) | PNG prompt, `T=0.0`, `thinking=on`, `VisionOutputCache` | Cold `TTFT=51.0 ms` (`682.3 tok/s`) · repeat `30.1 ms` (`546.8 tok/s`) / `28.4 ms` (`690.7 tok/s`) |
 | Control plane (`:5095`) | `12,652`-tok `park`/`thaw` + VIP QoS (`priority>=50`, `stride=4`, `chunk_cap=256`) | Cold `486.4 ms` → host thaw **`20.9 ms`** / disk thaw **`22.4 ms`** · VIP **`49.5 ms / 474.0 tok/s`** (`bg avg 296.3 tok/s`) |
 
-> **Physical `32 GiB` `1M` limit on `Qwen4-35B-A3B`:** With `21.19 GiB` weights resident (`free-after-weights=7.96 GiB`, `free-after-startup=6.56 GiB`), `auto` resolves `KV capacity = 1,179,648 tokens` (`18,432` pages × `399,360 B` = `390 KiB/page`, `runtime=7.42 GiB`, `slack=557.18 MiB`, `headroom=512.00 MiB`). Native `1M` (`1,048,576`) context physically fits on one 32 GiB card, but leaves far tighter headroom for concurrent burst pages than `Muse-Glimmer-1.5` (`2,883,584` global tokens at `234 KiB/page`).
+> **Honest `32 GiB` `1M` limit on `Qwen4-35B-A3B` (`86e4f60`/`3e9b41c` vs `b652922`):** With `21.19 GiB` weights resident (`free-after-weights=7.96 GiB`, `free-after-startup=6.56 GiB`), idle `auto` resolves `kv_cap = 1,179,648 tokens` (`18,432` pages × `399,360 B` = `390 KiB/page`, `runtime=7.42 GiB`, `slack=557.18 MiB`, `headroom=512.00 MiB`). **Idle `auto` `kv_cap` does NOT guarantee end-to-end `1M` prefill on `86e4f60`/`3e9b41c`:** `998,976` tokens + `text_prefill_b1` workspace + `512 MiB` headroom exceeds `32 GiB`. By contrast, earlier commit `b652922` (`NVFP4`, not re-run on `86e4f60`) had `kv_cap = 1,343,488` and passed full `1,048,576`-token end-to-end prefill (`15,730 tok/s` PP / `279.9 tok/s` TG) with `1,274 MiB` free (see [`docs/architecture.md`](docs/architecture.md)).
 
-### 3.6 Mixed Chaos Storm, Dynamic Regime Shift & Cache-Exactness Audit (`86e4f60`)
+### 3.6 `Muse-Glimmer-1.5-30B` Mixed Chaos Storm, Dynamic Regime Shift & Cache-Exactness Audit (`86e4f60`)
 
 Saved at `logs/readme_86e4f60/chaos_audit.{txt,json}` on the same `86e4f60` binary (`Muse-Glimmer-1.5-30B-Uncensored-NVFP4`, `--kv-cache-dtype nvfp4 --elastic-kv --kv-admission ondemand --vision --offload-vision --spec dflash --spec-adaptive --prefix-cache-host-gb 16 --prefix-cache-disk-gb 16`, QoS default OFF):
 
@@ -161,7 +190,7 @@ Saved at `logs/readme_86e4f60/chaos_audit.{txt,json}` on the same `86e4f60` bina
    - **4/4 byte-exact match (`SHA-256 prefix cf75bb410e2f3369`, `content_exact=True, full_exact=True`):** cold (`api_cached=0, ttft=359.0 ms`), VRAM hit (`api_cached=4,160, reuse=shared_prefix, ttft=86.0 ms`), L2 DDR5 `park`/`thaw` (`200/200, thaw=506.54 ms, host_restores_delta=1, api_cached=4,182`), and L3 NVMe `park`/`thaw` (`200/200, thaw=644.68 ms, disk_restores_delta=1, api_cached=4,182`). *Caveat: `host_tier_impl.h` does **not** auto-hydrate the in-memory Radix index from `FileKvStore` across cold process restarts.*
    - **`C=4` same-image cold burst** (fresh unseen `512×512` PNG, 4 distinct questions, log field `media_cache=hits/misses/singleflight_waits`): `req 47` `0/1/0` (`2,441 ms`, `'Green'`), `req 48` **`0/0/1`** (`2,296 ms`, `'Red'`, singleflight wait coalesced onto in-flight encode), `req 49` **`1/0/0`** (`2,523 ms`, `'Blue'`), `req 50` **`1/0/0`** (`2,602 ms`, `'Yellow'`); warm follow-up `req 51`: **`media_cache=1/0/0`, `ttft=55.0 ms`** (all `gen=64` spent in reasoning, `content=''`).
 
-### 3.7 Verbatim Terminal Capture (`86e4f60`)
+### 3.7 Verbatim Terminal Capture (`Muse-Glimmer-1.5-30B`, `86e4f60`)
 
 Copied verbatim from `logs/readme_86e4f60/terminal_capture.txt`:
 
@@ -203,7 +232,7 @@ disk prefix cache: 16.0 GiB at /home/lena/lumenfold/spill/kv_disk (O_DIRECT=on, 
 
 ## 4. Known Limitations & Honest Caveats
 
-- **`Qwen4-35B-A3B` tight 32 GiB headroom:** `21.19 GiB` weights leave `1,179,648` total KV tokens under `auto` (about `1.12×` a single `1M` context), whereas `Muse-Glimmer-1.5` (`16.15 GiB`) fits `2,883,584` global KV tokens. Running multiple concurrent deep-context `Qwen4` sessions requires host/disk tiering or reducing `--max-model-len`.
+- **`Qwen4-35B-A3B` `1M` prefill limit on `32 GiB` (`86e4f60`/`3e9b41c`):** Although idle `auto` reports `kv_cap = 1,179,648` tokens (`21.19 GiB` weights), `998,976` tokens + `text_prefill_b1` workspace + `512 MiB` headroom exceeds `32 GiB` — so **`1M` end-to-end prefill is NOT guaranteed on `86e4f60`/`3e9b41c`** (earlier `b652922` `NVFP4`, `kv_cap = 1,343,488`, passed full `1M` with `1,274 MiB` free). For deep-context or multi-tenant `Qwen4` sessions on 32 GiB, use host/disk tiering or cap `--max-model-len`. By comparison, `Muse-Glimmer-1.5` (`16.15 GiB`) holds `2,883,584` global KV tokens.
 - **`FileKvStore` does not persist the Radix index:** L3 NVMe (`--prefix-cache-disk-gb`) serves explicit session `park`/`thaw` and within-process spill/LRU. It **does not auto-hydrate** prefix-cache indices across cold engine restarts.
 - **GDN state floor on `park`/`thaw`:** `Qwen4` carries a fixed ~50+ MiB BF16 recurrent/conv state per session across 36 GDN layers; for short `<2K`-token idle sessions, `DELETE` + cold recompute is cheaper than `park`/`thaw`.
 - **`Muse-Glimmer-1.5` conversion contract:** `lumenfold.serve.convert.muse_glimmer.convert --model ...` expects clean ModelOpt `MIXED_PRECISION` safetensors (`NVFP4` MLPs with calibrated static `input_scale` + `W4A16_NVFP4` attention/embeddings/head) — there is no BF16→NVFP4 quantization fallback.
@@ -315,7 +344,7 @@ curl -sS -X POST http://127.0.0.1:5095/v1/control/qos \
 | `--kv-cache-dtype bf16\|fp8\|fp8_e4m3\|int8\|nvfp4\|auto` | KV cache format (`nvfp4` required for `1M` native pure VRAM on 32 GiB) |
 | `--elastic-kv` / `--no-elastic-kv` | `2 MiB` CUDA VMM elastic pool (`--elastic-kv` is on by default when supported) |
 | `--kv-capacity N\|auto`, `--kv-admission reserve\|ondemand` | Total KV token pool and admission policy (`--kv-admission-headroom N`) |
-| `--max-model-len N\|auto`, `--max-num-seqs N\|auto` | Context ceiling (`auto` → native `1,048,576`, `YaRN=OFF`) and virtual concurrency lanes |
+| `--max-model-len N\|auto`, `--max-num-seqs N\|auto` | Context ceiling (`auto` clamps to native `1,048,576`, `YaRN=OFF`; subject to runtime prefill workspace) and virtual concurrency lanes |
 | `--spec mtp\|dflash`, `--draft-tokens N\|auto`, `--spec-adaptive`, `--spec-max-lanes N\|all` | Speculative decoding backend, draft width, counterfactual adaptive controller, and max active draft lanes |
 | `--ablation-file PATH`, `--ablation-scale F`, `--no-ablation` | Load external FP32 directional ablation vectors, scale strength `s`, or disable bundled vectors |
 | `--vision`, `--vision-fp8`, `--offload-vision`, `--media-cache-mib N`, `--media-live-mib N` | Vision tower enablement, `MXFP8` vision projections (`Qwen4`), dynamic offload, and media budgets |

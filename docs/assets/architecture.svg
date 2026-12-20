@@ -31,7 +31,7 @@
 
   <!-- Title centered on content center x=490 -->
   <text x="490" y="34" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Architecture — Single Native C++20 / CUDA Binary (commit 86e4f60)</text>
-  <text x="490" y="52" font-size="10.5" fill="#475569" text-anchor="middle">Blackwell sm_120a · Zero Python on Hot Path · Dual-Port Isolation · Zero-Floor 2 MiB CUDA VMM 1M Native Context</text>
+  <text x="490" y="52" font-size="10.5" fill="#475569" text-anchor="middle">Blackwell sm_120a · 15 Compiled Targets · Zero Python Hot Path · Dual-Port Isolation · 2 MiB CUDA VMM</text>
 
   <!-- ==================== LAYER 1: BACKGROUND CONTAINERS ==================== -->
   <rect x="24" y="68" width="932" height="86" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
@@ -113,9 +113,9 @@
 
   <!-- Right column boxes -->
   <rect x="326" y="224" width="294" height="64" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
-  <text x="473" y="243" font-size="11.5" font-weight="700" fill="#b45309" text-anchor="middle">Dual-Family Model Trunks</text>
-  <text x="473" y="260" font-size="9.2" fill="#78350f" text-anchor="middle">Muse-Glimmer-1.5-30B: 52L Dense (39 SWA + 13 Global)</text>
-  <text x="473" y="275" font-size="9.2" fill="#78350f" text-anchor="middle">Qwen4-35B-A3B: 48L Hybrid (36 GDN + 12 QSA MoE)</text>
+  <text x="473" y="242" font-size="11.0" font-weight="700" fill="#b45309" text-anchor="middle">15 Compiled Targets (2 × 5090 Flagships)</text>
+  <text x="473" y="258" font-size="9.0" fill="#78350f" text-anchor="middle">Glimmer-1.5 (52L SWA) · Qwen4-35B (48L MoE)</text>
+  <text x="473" y="273" font-size="8.6" fill="#92400e" text-anchor="middle">+13 in registry.cpp (see model-matrix.svg)</text>
 
   <rect x="648" y="224" width="290" height="64" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
   <text x="793" y="243" font-size="11.5" font-weight="700" fill="#6b21a8" text-anchor="middle">DFlash-2 + AdaptiveDFlash + TreeVerify</text>
@@ -138,8 +138,8 @@
   <!-- Layer 3: Memory Tier Boxes -->
   <rect x="42" y="498" width="332" height="58" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
   <text x="208" y="519" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">L1 GPU VRAM — Zero-Floor 2 MiB CUDA VMM</text>
-  <text x="208" y="535" font-size="9.5" fill="#14532d" text-anchor="middle">1M native (YaRN=OFF) · floor_slots=0 · NVFP4 KV</text>
-  <text x="208" y="548" font-size="9" fill="#15803d" text-anchor="middle">Glimmer: 2.88M cap (234 KiB/p) · Qwen4: 1.18M cap (390 KiB/p)</text>
+  <text x="208" y="535" font-size="9.5" fill="#14532d" text-anchor="middle">floor_slots=0 · NVFP4 KV · YaRN=OFF</text>
+  <text x="208" y="548" font-size="8.6" fill="#15803d" text-anchor="middle">Glimmer: 2.88M (1M native) · Qwen4: 1.18M idle cap*</text>
 
   <rect x="404" y="498" width="254" height="58" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
   <text x="531" y="519" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">L2 DDR5 Host Tier (16 GiB)</text>
