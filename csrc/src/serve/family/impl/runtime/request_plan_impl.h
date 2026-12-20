@@ -477,9 +477,23 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
             // prompt pages this request will take when it is admitted. A hole the whole pool cannot
             // hold is a refusal before the language model runs. A hole the free pages cannot hold
             // yet does not admit this request and does not preempt a lane that is running.
-            if (ws_bytes != 0 || base->vision_transient_bytes != 0) {
+            const std::size_t encode_bytes = ws_bytes + base->vision_transient_bytes;
+            if (encode_bytes != 0) {
+                // Hold only the GPU KV pages required for this prompt's largest single-item
+                // Vision encode workspace + transient (+64 MiB CUDA allocator slack), capped at
+                // media_live_bytes_. Keeps large host --media-live-mib budgets (e.g. 8 GiB DDR5
+                // for 30-150+ image conversations) from over-reserving GPU KV pages.
+                constexpr std::size_t kEncodeHoleSlackBytes = 64ULL << 20;
+                const std::size_t max_without_slack =
+                    media_live_bytes_ > kEncodeHoleSlackBytes
+                        ? media_live_bytes_ - kEncodeHoleSlackBytes
+                        : 0;
+                const std::size_t hold_bytes =
+                    encode_bytes > max_without_slack
+                        ? media_live_bytes_
+                        : encode_bytes + kEncodeHoleSlackBytes;
                 base->media_budget = hold_image_encode(
-                    decoder->text_kv.pool(), device.device, media_live_bytes_, ws_bytes,
+                    decoder->text_kv.pool(), device.device, hold_bytes, ws_bytes,
                     base->vision_transient_bytes, base->summary.admission.main_kv_pages);
             }
         }
