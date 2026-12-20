@@ -73,7 +73,8 @@ __global__ void kv_cache_append_prefix_cyclic_kernel(
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ counts,
     const std::int32_t* __restrict__ lanes, CacheT* __restrict__ cache_k,
     CacheT* __restrict__ cache_v, int min_count, int max_count, int width, int padded_capacity,
-    int window, std::int64_t cache_lane_stride = 0) {
+    int window, std::int64_t cache_lane_stride = 0,
+    const std::int32_t* __restrict__ winning_nodes = nullptr) {
     constexpr int UnitsPerToken  = KVHeads * 8;
     constexpr int TokensPerBlock = 256 / UnitsPerToken;
     static_assert(TokensPerBlock * UnitsPerToken == 256);
@@ -101,8 +102,9 @@ __global__ void kv_cache_append_prefix_cyclic_kernel(
     if (token >= count) return;
     const int position = positions[token];
     const int slot     = position & (window - 1);
+    const int src_token = (winning_nodes != nullptr) ? winning_nodes[token] : token;
     kv_cache_append_prefix_copy_cyclic_unit<CacheT, KVHeads>(
-        k, v, cache_k, cache_v, token, unit_in_token, slot, padded_capacity);
+        k, v, cache_k, cache_v, src_token, unit_in_token, slot, padded_capacity);
 }
 
 template <typename CacheT, int KVHeads = kKVCacheAppendPrefixHeads>
@@ -111,7 +113,8 @@ __global__ void kv_cache_append_prefix_paged_kernel(
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ counts,
     const std::int32_t* __restrict__ table_rows, CacheT* __restrict__ cache_k,
     CacheT* __restrict__ cache_v, const std::int32_t* __restrict__ block_tables, int physical_pages,
-    int logical_pages, int min_count, int max_count, int width) {
+    int logical_pages, int min_count, int max_count, int width,
+    const std::int32_t* __restrict__ winning_nodes = nullptr) {
     constexpr int UnitsPerToken  = KVHeads * 8;
     constexpr int TokensPerBlock = 256 / UnitsPerToken;
     static_assert(TokensPerBlock * UnitsPerToken == 256);
@@ -146,8 +149,9 @@ __global__ void kv_cache_append_prefix_paged_kernel(
     position      = __shfl_sync(0xffffffffu, position, leader_lane);
     physical_page = __shfl_sync(0xffffffffu, physical_page, leader_lane);
     if (token < count) {
+        const int src_token = (winning_nodes != nullptr) ? winning_nodes[token] : token;
         kv_cache_append_prefix_copy_paged_unit<CacheT, KVHeads>(
-            k, v, cache_k, cache_v, token, unit_in_token,
+            k, v, cache_k, cache_v, src_token, unit_in_token,
             position & (kKVCacheAppendPrefixPage - 1), physical_page, physical_pages);
     }
 }

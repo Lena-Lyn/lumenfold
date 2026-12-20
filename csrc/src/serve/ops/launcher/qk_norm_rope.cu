@@ -223,13 +223,15 @@ void launch(const QkNormRope& a, int k_heads, cudaStream_t stream) {
     const auto bf2  = [](const Tensor* t) { return t == nullptr ? nullptr : static_cast<const __nv_bfloat162*>(t->data); };
     const auto out2 = [](Tensor* t) { return t == nullptr ? nullptr : static_cast<__nv_bfloat162*>(t->data); };
     const bool interleaved = a.sections[0] != 0;
-    qk_norm_rope_kernel<Epilogue, Form, Angles><<<grid, kQkNormRopeWarps * 32, 0, stream>>>(
+    CUDA_CHECK(sinfer::pdl::launch_dependent(
+        {grid, dim3(kQkNormRopeWarps * 32), 0, stream},
+        qk_norm_rope_kernel<Epilogue, Form, Angles>,
         bf2(a.q), bf2(a.k), bf2(a.q_norm), bf2(a.k_norm), out2(a.q_out), out2(a.k_out),
         static_cast<const std::int32_t*>(a.positions->data), a.positions->ne[1], q.ne[0],
         a.rotary_dim, a.active_pairs, a.theta, interleaved ? a.sections[1] : -1,
         interleaved ? a.sections[2] : -1, q.ne[1], k_heads, tokens, a.eps,
         a.table == nullptr ? nullptr : static_cast<const float2*>(a.table->data),
-        a.yarn == nullptr ? RopeYarn{} : *a.yarn);
+        a.yarn == nullptr ? RopeYarn{} : *a.yarn));
 }
 
 template <RmsEpilogue Epilogue, QkNormForm Form>

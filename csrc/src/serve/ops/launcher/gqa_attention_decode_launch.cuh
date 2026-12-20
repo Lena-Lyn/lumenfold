@@ -100,6 +100,14 @@ inline std::int32_t gqa_attn_target_waves() {
     return kWaves;
 }
 
+inline bool gqa_nvfp4_uniform_splits_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_UNIFORM_SPLITS");
+        return !(raw != nullptr && *raw != '\0' && std::strcmp(raw, "0") == 0);
+    }();
+    return enabled;
+}
+
 template <typename Geometry>
 std::int32_t gqa_small_t_launch_capacity(GqaExecutionEnvelope envelope, std::int32_t tokens,
                                          DType dtype) {
@@ -108,16 +116,22 @@ std::int32_t gqa_small_t_launch_capacity(GqaExecutionEnvelope envelope, std::int
             ? std::min(envelope.max_visible_keys,
                        static_cast<std::uint32_t>(envelope.sliding_window + tokens - 1 + 127))
             : envelope.max_visible_keys;
-        auto cap = std::min(gqa_key_partition(envelope.max_visible_keys - 1) + 1,
-                            div_up(static_cast<std::int32_t>(span), 128));
         if (dtype == DType::NVFP4) {
-            // Keep NVFP4 splits within one SM wave (75 KB sparse SMEM allows 1 CTA/SM); the
-            // partial kernel folds strided partitions per CTA so capacity and reducer match.
+            // Dense NVFP4 partitions evenly in 64-key pages up to one full SM wave (75 KB SMEM
+            // allows 1 CTA/SM), avoiding the 2048-key tail-straggler cliff past 16K.
             const std::int32_t sm_cap =
                 std::max<std::int32_t>(64, div_up(current_device_sm_count(170), Geometry::KVHeads));
-            cap = std::min(cap, sm_cap);
+            return std::min(div_up(static_cast<std::int32_t>(span), kPagedKVPageSize), sm_cap);
         }
-        return cap;
+        const std::int32_t span_pages = div_up(static_cast<std::int32_t>(span), kPagedKVPageSize);
+        if (envelope.sliding_window > 0) {
+            // Keep SWA FP8/BF16 <= 32 splits so the zero-barrier warp reducer runs AND every CTA
+            // stays at 1-2 pages (64-128 keys) even past 16K where gqa_key_partition collapses to 1-2.
+            return std::min(span_pages, 32);
+        }
+        const std::int32_t sm_cap =
+            std::max<std::int32_t>(64, div_up(current_device_sm_count(170), Geometry::KVHeads));
+        return std::min(span_pages, sm_cap);
     }
     std::int32_t capacity = 0;
     const auto include    = [&](std::uint32_t window) {
@@ -187,7 +201,9 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
             false, kSparseOutChunk, false, Nvfp4>;
         CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
             kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSparseSmem));
-        kernel<<<grid, 32 * kSparseWarps, kSparseSmem, stream>>>(
+        CUDA_CHECK(sinfer::pdl::launch_dependent(
+            {grid, dim3(32 * kSparseWarps), static_cast<std::size_t>(kSparseSmem), stream},
+            kernel,
             static_cast<const __nv_bfloat16*>(q.data), input,
             static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
             static_cast<CacheT*>(cache_v.data),
@@ -202,7 +218,7 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
             invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
             static_cast<float*>(partial_acc.data),
             static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-            invocation.selection, nullptr, scale_k, scale_v);
+            invocation.selection, static_cast<const std::int32_t*>(nullptr), scale_k, scale_v));
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -232,14 +248,17 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                 static_assert(kSmem <= 99 * 1024, "a resident tile must fit a block's shared memory");
                 const dim3 resident_grid(Geometry::KVHeads * kRowParts, splits,
                                          invocation.batch_size);
-                const auto run_res = [&](auto tree_tag) {
-                    constexpr bool kTree = decltype(tree_tag)::value;
+                const auto run_res = [&](auto tree_tag, auto uniform_tag) {
+                    constexpr bool kTree    = decltype(tree_tag)::value;
+                    constexpr bool kUniform = decltype(uniform_tag)::value;
                     const auto kernel = gqa_attention_small_t_tc_partial_bf16_kernel<
                         Geometry, TokenTile, kWarps, MultiBatch, Masked, CacheInput, CacheT, false, 4,
-                        LaneColumns, kOutputChunk, true, Nvfp4, kTree>;
+                        LaneColumns, kOutputChunk, true, Nvfp4, kTree, kUniform>;
                     CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
                         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-                    kernel<<<resident_grid, 32 * kWarps, kSmem, stream>>>(
+                    CUDA_CHECK(sinfer::pdl::launch_dependent(
+                        {resident_grid, dim3(32 * kWarps), static_cast<std::size_t>(kSmem), stream},
+                        kernel,
                         static_cast<const __nv_bfloat16*>(q.data), input,
                         static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
                         static_cast<CacheT*>(cache_v.data),
@@ -254,16 +273,25 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                         invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
                         static_cast<float*>(partial_acc.data),
                         static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-                        invocation.selection, lane_columns_of(invocation), scale_k, scale_v);
+                        invocation.selection, lane_columns_of(invocation), scale_k, scale_v));
                 };
-                if constexpr (!MultiBatch && !Nvfp4 && Geometry::HeadDim == 128 && Geometry::GroupSize == 16 && Geometry::KVHeads == 2) {
+                const bool want_uniform = gqa_nvfp4_uniform_splits_enabled();
+                if constexpr (!LaneColumns && Geometry::HeadDim == 128 && Geometry::GroupSize == 16 && Geometry::KVHeads == 2) {
                     if (invocation.selection.tree_ancestor_mask != nullptr) {
-                        run_res(std::true_type{});
+                        if (want_uniform) {
+                            run_res(std::true_type{}, std::true_type{});
+                        } else {
+                            run_res(std::true_type{}, std::false_type{});
+                        }
+                    } else if (want_uniform) {
+                        run_res(std::false_type{}, std::true_type{});
                     } else {
-                        run_res(std::false_type{});
+                        run_res(std::false_type{}, std::false_type{});
                     }
+                } else if (want_uniform) {
+                    run_res(std::false_type{}, std::true_type{});
                 } else {
-                    run_res(std::false_type{});
+                    run_res(std::false_type{}, std::false_type{});
                 }
                 CUDA_CHECK(cudaGetLastError());
                 return;
@@ -275,14 +303,17 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
         constexpr int kOutputChunk  = kSplitOutput ? 256 : (kSplit256 ? 128 : Geometry::HeadDim);
         constexpr int kDenseSmem    = GqaSmallTTcSmem<Geometry, kDenseWarps>::kBytes;
         static_assert(kDenseSmem <= 99 * 1024, "a dense tile must fit a block's shared memory");
-        const auto run_dense = [&](auto tree_tag) {
-            constexpr bool kTree = decltype(tree_tag)::value;
+        const auto run_dense = [&](auto tree_tag, auto uniform_tag) {
+            constexpr bool kTree    = decltype(tree_tag)::value;
+            constexpr bool kUniform = decltype(uniform_tag)::value;
             const auto kernel = gqa_attention_small_t_tc_partial_bf16_kernel<
                 Geometry, TokenTile, kDenseWarps, MultiBatch, Masked, CacheInput, CacheT, false, 4,
-                LaneColumns, kOutputChunk, false, Nvfp4, kTree>;
+                LaneColumns, kOutputChunk, false, Nvfp4, kTree, kUniform>;
             CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
                 kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDenseSmem));
-            kernel<<<grid, 32 * kDenseWarps, kDenseSmem, stream>>>(
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(32 * kDenseWarps), static_cast<std::size_t>(kDenseSmem), stream},
+                kernel,
                 static_cast<const __nv_bfloat16*>(q.data), input,
                 static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
                 static_cast<CacheT*>(cache_v.data),
@@ -297,16 +328,25 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                 invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
                 static_cast<float*>(partial_acc.data),
                 static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-                invocation.selection, lane_columns_of(invocation), scale_k, scale_v);
+                invocation.selection, lane_columns_of(invocation), scale_k, scale_v));
         };
-        if constexpr (!MultiBatch && !Nvfp4 && Geometry::HeadDim == 128 && Geometry::GroupSize == 16 && Geometry::KVHeads == 2) {
+        const bool want_uniform = gqa_nvfp4_uniform_splits_enabled();
+        if constexpr (!LaneColumns && Geometry::HeadDim == 128 && Geometry::GroupSize == 16 && Geometry::KVHeads == 2) {
             if (invocation.selection.tree_ancestor_mask != nullptr) {
-                run_dense(std::true_type{});
+                if (want_uniform) {
+                    run_dense(std::true_type{}, std::true_type{});
+                } else {
+                    run_dense(std::true_type{}, std::false_type{});
+                }
+            } else if (want_uniform) {
+                run_dense(std::false_type{}, std::true_type{});
             } else {
-                run_dense(std::false_type{});
+                run_dense(std::false_type{}, std::false_type{});
             }
+        } else if (want_uniform) {
+            run_dense(std::false_type{}, std::true_type{});
         } else {
-            run_dense(std::false_type{});
+            run_dense(std::false_type{}, std::false_type{});
         }
     };
     if (invocation.lane_columns != nullptr) {
@@ -459,7 +499,18 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                                       cudaStream_t stream) {
     const auto logical_capacity      = static_cast<std::int32_t>(envelope.max_visible_keys);
     const auto implementation_window = static_cast<std::int32_t>(envelope.max_visible_keys);
+    const bool uniform_pages = cache.dtype != DType::I8 &&
+                               invocation.selection.words == nullptr &&
+                               gqa_nvfp4_uniform_splits_enabled();
     auto splits = gqa_small_t_launch_capacity<Geometry>(envelope, invocation.width, cache.dtype);
+    if (cache.dtype != DType::I8 && !uniform_pages) {
+        const auto span = envelope.sliding_window > 0
+            ? std::min(envelope.max_visible_keys,
+                       static_cast<std::uint32_t>(envelope.sliding_window + invocation.width - 1 + 127))
+            : envelope.max_visible_keys;
+        splits = std::min(splits, std::min(gqa_key_partition(envelope.max_visible_keys - 1) + 1,
+                                           div_up(static_cast<std::int32_t>(span), 128)));
+    }
     if (invocation.lane_columns != nullptr &&
         (cache.dtype == DType::I8 || invocation.batch_size < 2 || CacheInput::writes_cache ||
          invocation.selection.words != nullptr || invocation.column_begin != 0 ||
@@ -623,43 +674,55 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
 
     constexpr int kReduceBlock = 256;
     const auto launch_reduce = [&]<bool Int8, bool MultiBatch, bool Masked, bool Offset,
-                                   bool LaneColumns = false>() {
+                                   bool LaneColumns = false, bool UniformPages = false>() {
       if constexpr (!Int8 && (Geometry::HeadDim % 128 == 0)) {
           if (splits <= 32) {
               const dim3 reduce_grid(Geometry::QHeads, Geometry::HeadDim / 128,
                                      invocation.width * invocation.batch_size);
-              gqa_attention_small_t_reduce_128_w32_kernel<Geometry, MultiBatch, Masked, Offset,
-                                                          LaneColumns>
-                  <<<reduce_grid, 32, 0, stream>>>(
-                      static_cast<const float*>(partial_acc.data),
-                      static_cast<const float*>(partial_m.data),
-                      static_cast<const float*>(partial_l.data),
-                      static_cast<const std::int32_t*>(pos.data),
-                      invocation.valid_columns == nullptr
-                          ? nullptr
-                          : static_cast<const std::int32_t*>(invocation.valid_columns->data),
-                      invocation.width, invocation.full_width, invocation.column_begin,
-                      invocation.batch_size, splits, invocation.sliding_window,
-                      static_cast<__nv_bfloat16*>(out.data), lane_columns_of(invocation));
+              const auto* gate_ptr = invocation.gate == nullptr
+                  ? nullptr
+                  : static_cast<const __nv_bfloat16*>(invocation.gate->data);
+              const bool tree_mode = invocation.selection.has_tree_mask();
+              CUDA_CHECK(sinfer::pdl::launch_dependent(
+                  {reduce_grid, dim3(32), 0, stream},
+                  gqa_attention_small_t_reduce_128_w32_kernel<Geometry, MultiBatch, Masked, Offset,
+                                                              LaneColumns, UniformPages>,
+                  static_cast<const float*>(partial_acc.data),
+                  static_cast<const float*>(partial_m.data),
+                  static_cast<const float*>(partial_l.data),
+                  static_cast<const std::int32_t*>(pos.data),
+                  invocation.valid_columns == nullptr
+                      ? nullptr
+                      : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+                  invocation.width, invocation.full_width, invocation.column_begin,
+                  invocation.batch_size, splits, invocation.sliding_window,
+                  static_cast<__nv_bfloat16*>(out.data), lane_columns_of(invocation),
+                  gate_ptr, tree_mode));
               return;
           }
       }
       const auto launch_chunk = [&]<int DChunk>() {
         const dim3 reduce_grid(Geometry::QHeads, div_up(Geometry::HeadDim, DChunk),
                                invocation.width * invocation.batch_size);
-        gqa_attention_small_t_reduce_output_kernel<Geometry, DChunk, Int8, MultiBatch, Masked,
-                                                   Offset, LaneColumns>
-            <<<reduce_grid, kReduceBlock, 0, stream>>>(
-                static_cast<const float*>(partial_acc.data),
-                static_cast<const float*>(partial_m.data),
-                static_cast<const float*>(partial_l.data),
-                static_cast<const std::int32_t*>(pos.data),
-                invocation.valid_columns == nullptr
-                    ? nullptr
-                    : static_cast<const std::int32_t*>(invocation.valid_columns->data),
-                invocation.width, invocation.full_width, invocation.column_begin,
-                invocation.batch_size, splits, invocation.sliding_window,
-                static_cast<__nv_bfloat16*>(out.data), lane_columns_of(invocation));
+        const auto* gate_ptr = invocation.gate == nullptr
+            ? nullptr
+            : static_cast<const __nv_bfloat16*>(invocation.gate->data);
+        const bool tree_mode = invocation.selection.has_tree_mask();
+        CUDA_CHECK(sinfer::pdl::launch_dependent(
+            {reduce_grid, dim3(kReduceBlock), 0, stream},
+            gqa_attention_small_t_reduce_output_kernel<Geometry, DChunk, Int8, MultiBatch, Masked,
+                                                       Offset, LaneColumns, UniformPages>,
+            static_cast<const float*>(partial_acc.data),
+            static_cast<const float*>(partial_m.data),
+            static_cast<const float*>(partial_l.data),
+            static_cast<const std::int32_t*>(pos.data),
+            invocation.valid_columns == nullptr
+                ? nullptr
+                : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+            invocation.width, invocation.full_width, invocation.column_begin,
+            invocation.batch_size, splits, invocation.sliding_window,
+            static_cast<__nv_bfloat16*>(out.data), lane_columns_of(invocation),
+            gate_ptr, tree_mode));
       };
       // Prompt tiles supply enough query parallelism to give every reducer thread an
       // output value. Four 64-value blocks otherwise repeat the same maximum and ordered
@@ -677,15 +740,31 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
     const auto launch_profile = [&]<bool Int8, bool MultiBatch, bool Masked>() {
         if (invocation.lane_columns != nullptr) {
             if constexpr (!Int8 && MultiBatch && Masked) {
-                launch_reduce.template operator()<Int8, MultiBatch, Masked, false, true>();
+                if (uniform_pages) {
+                    launch_reduce.template operator()<Int8, MultiBatch, Masked, false, true, true>();
+                } else {
+                    launch_reduce.template operator()<Int8, MultiBatch, Masked, false, true, false>();
+                }
                 return;
             }
             throw std::invalid_argument("gqa_attention: lane columns need a masked batched launch");
         }
         if (invocation.column_begin == 0) {
-            launch_reduce.template operator()<Int8, MultiBatch, Masked, false>();
+            if constexpr (!Int8) {
+                if (uniform_pages) {
+                    launch_reduce.template operator()<Int8, MultiBatch, Masked, false, false, true>();
+                    return;
+                }
+            }
+            launch_reduce.template operator()<Int8, MultiBatch, Masked, false, false, false>();
         } else {
-            launch_reduce.template operator()<Int8, MultiBatch, Masked, true>();
+            if constexpr (!Int8) {
+                if (uniform_pages) {
+                    launch_reduce.template operator()<Int8, MultiBatch, Masked, true, false, true>();
+                    return;
+                }
+            }
+            launch_reduce.template operator()<Int8, MultiBatch, Masked, true, false, false>();
         }
     };
     const auto launch_for_dtype = [&]<bool Int8>() {

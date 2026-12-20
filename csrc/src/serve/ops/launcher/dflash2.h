@@ -25,7 +25,7 @@ struct DFlashTreeLaunchArgs {
     std::int32_t* verify_ids        = nullptr; // [max_nodes * batch] I32
     std::int8_t* parents            = nullptr; // [max_nodes * batch] I8
     std::int8_t* depths             = nullptr; // [max_nodes * batch] I8
-    std::uint16_t* ancestor_masks   = nullptr; // [max_nodes * batch] U16
+    std::uint32_t* ancestor_masks   = nullptr; // [max_nodes * batch] U32
     std::int32_t* active            = nullptr; // [batch] I32 (0 = linear, 1 = branched tree)
     std::int32_t* width_out         = nullptr; // [batch] I32
     std::int32_t* policy_extents    = nullptr; // optional [batch] I32 (width_out - 1)
@@ -36,6 +36,7 @@ struct DFlashTreeLaunchArgs {
     std::int32_t q_top_k            = 0;       // <= 32, selector top-k for Sequoia exact walk
     std::int32_t max_nodes          = 0;       // <= 16
     float conf_threshold            = 0.88F;
+    float edge_scale                = 0.60F;
     bool force_tree                 = false;
 };
 

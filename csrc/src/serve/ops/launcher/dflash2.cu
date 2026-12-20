@@ -226,12 +226,13 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                           : 0;
         tree_args.max_nodes         = tree->max_nodes;
         tree_args.conf_threshold    = tree->conf_threshold;
+        tree_args.edge_scale        = tree->edge_scale;
         tree_args.force_tree        = tree->force_tree;
     }
     const float temp_scale   = draw_temp_scale >= 0.0F ? draw_temp_scale : dflash_draw_temp_scale();
     const bool aligned_walk  = dflash_aligned_walk_enabled();
     const int dims           = hidden.ne[0];
-    if (tree_args.verify_ids == nullptr && dflash_parallel_walk_enabled() && k >= 2 &&
+    if ((tree_args.verify_ids == nullptr || lanes == 1) && dflash_parallel_walk_enabled() && k >= 2 &&
         k <= dflash2::kWalkMaxK && positions >= 2 && positions <= dflash2::kWalkMaxPos &&
         lanes >= 1 && lanes <= dflash2::kWalkMaxLanes && (dims & 7) == 0 && dims > 0 &&
         dims <= 512) {
@@ -258,7 +259,7 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                              : nullptr,
                 temp_scale,
                 draft_conf != nullptr ? static_cast<float*>(draft_conf->data) : nullptr,
-                aligned_walk));
+                aligned_walk, tree_args));
         } else {
             CUDA_CHECK(pdl::launch_dependent(
                 {grid, dim3(512), 0, stream},
@@ -279,7 +280,7 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                              : nullptr,
                 temp_scale,
                 draft_conf != nullptr ? static_cast<float*>(draft_conf->data) : nullptr,
-                aligned_walk));
+                aligned_walk, tree_args));
         }
         CUDA_CHECK(cudaGetLastError());
         return;

@@ -422,7 +422,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_exact_max_kernel(
     const std::int32_t* tree_ids = nullptr, const std::int8_t* tree_parents = nullptr) {
     __shared__ SamplingRowAdmission rows;
     __shared__ ExactSamplingScratch scratch;
-    __shared__ std::int32_t sh_tree_ov[16];
+    __shared__ std::int32_t sh_tree_ov[kSpeculativeTreeMaxNodes];
     __shared__ int sh_tree_ov_len;
     const int width = k + 1;
     // the exact route's rows, and the coupled rows that need a min_p floor
@@ -434,10 +434,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_exact_max_kernel(
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (threadIdx.x == 0) {
-                std::int32_t rev[16];
+                std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
-                while (cur > 0 && cur < width && len < 16) {
+                while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
                     rev[len++] = tree_ids[cur];
                     const int p = static_cast<int>(tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
@@ -664,7 +664,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_coupled_partial_ker
     __shared__ ExactSamplingScratch scratch;
     __shared__ float red_val[kSamplerBlock];
     __shared__ int red_idx[kSamplerBlock];
-    __shared__ std::int32_t sh_tree_ov[16];
+    __shared__ std::int32_t sh_tree_ov[kSpeculativeTreeMaxNodes];
     __shared__ int sh_tree_ov_len;
     const int width = k + 1;
     const int tid   = static_cast<int>(threadIdx.x);
@@ -675,10 +675,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_coupled_partial_ker
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
-                std::int32_t rev[16];
+                std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
-                while (cur > 0 && cur < width && len < 16) {
+                while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
                     rev[len++] = tree_ids[cur];
                     const int p = static_cast<int>(tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
@@ -975,7 +975,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     __shared__ unsigned long long sh_best[kSamplerCandidateCap];
     __shared__ unsigned long long sh_cand[kSamplerPartialTileItems];
     __shared__ int sh_hits;
-    __shared__ std::int32_t sh_tree_ov[16];
+    __shared__ std::int32_t sh_tree_ov[kSpeculativeTreeMaxNodes];
     __shared__ int sh_tree_ov_len;
     const auto candidate_route = [&](int row) {
         const SamplingConfig& cfg = configs[row];
@@ -988,10 +988,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         const int tid                         = static_cast<int>(threadIdx.x);
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
-                std::int32_t rev[16];
+                std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
-                while (cur > 0 && cur < cols && len < 16) {
+                while (cur > 0 && cur < cols && len < kSpeculativeTreeMaxNodes) {
                     rev[len++] = tree_ids[cur];
                     const int p = static_cast<int>(tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
@@ -1788,7 +1788,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_max_kernel
     const std::int32_t* tree_ids = nullptr, const std::int8_t* tree_parents = nullptr) {
     __shared__ SamplingRowAdmission rows;
     __shared__ ExactSamplingScratch scratch;
-    __shared__ std::int32_t sh_tree_ov[16];
+    __shared__ std::int32_t sh_tree_ov[kSpeculativeTreeMaxNodes];
     __shared__ int sh_tree_ov_len;
     const int width = k + 1;
     const int tid   = static_cast<int>(threadIdx.x);
@@ -1796,10 +1796,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_max_kernel
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
-                std::int32_t rev[16];
+                std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
-                while (cur > 0 && cur < width && len < 16) {
+                while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
                     rev[len++] = tree_ids[cur];
                     const int p = static_cast<int>(tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
@@ -1851,7 +1851,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_hist_kerne
     __shared__ ExactSamplingScratch scratch;
     __shared__ unsigned int sh_cnt[kSpecFilteredHistBins];
     __shared__ unsigned long long sh_sum_u64[kSpecFilteredHistBins];
-    __shared__ std::int32_t sh_tree_ov[16];
+    __shared__ std::int32_t sh_tree_ov[kSpeculativeTreeMaxNodes];
     __shared__ int sh_tree_ov_len;
     const int width = k + 1;
     const int tid   = static_cast<int>(threadIdx.x);
@@ -1859,10 +1859,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_hist_kerne
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
-                std::int32_t rev[16];
+                std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
-                while (cur > 0 && cur < width && len < 16) {
+                while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
                     rev[len++] = tree_ids[cur];
                     const int p = static_cast<int>(tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
@@ -2008,7 +2008,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_gather_ker
     unsigned char* hist_base, std::size_t col_bytes, int chunks,
     const std::int32_t* tree_ids = nullptr, const std::int8_t* tree_parents = nullptr) {
     __shared__ SamplingRowAdmission rows;
-    __shared__ std::int32_t sh_tree_ov[16];
+    __shared__ std::int32_t sh_tree_ov[kSpeculativeTreeMaxNodes];
     __shared__ int sh_tree_ov_len;
     const int width = k + 1;
     const int tid   = static_cast<int>(threadIdx.x);
@@ -2016,10 +2016,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_gather_ker
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
-                std::int32_t rev[16];
+                std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
-                while (cur > 0 && cur < width && len < 16) {
+                while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
                     rev[len++] = tree_ids[cur];
                     const int p = static_cast<int>(tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
@@ -2490,14 +2490,23 @@ __global__ void speculative_prepare_tree_positions_kernel(
     const std::int8_t* __restrict__ tree_depths, const std::int32_t* __restrict__ base_positions,
     const std::int32_t* __restrict__ base_rope_positions,
     std::int32_t* __restrict__ cache_positions, std::int32_t* __restrict__ rope_positions,
-    std::int32_t* __restrict__ compact_rope_positions, int max_nodes) {
+    std::int32_t* __restrict__ compact_rope_positions, int max_nodes,
+    const std::int32_t* __restrict__ tree_count = nullptr,
+    std::int32_t* __restrict__ dflash_rope_positions = nullptr) {
     const int i = static_cast<int>(threadIdx.x);
     if (i >= max_nodes) { return; }
+    const int active_n =
+        (tree_count != nullptr) ? max(1, min(max_nodes, tree_count[0])) : max_nodes;
     const int base_c = base_positions[0];
     const int base_r = base_rope_positions != nullptr ? base_rope_positions[0] : base_c;
-    cache_positions[i] = base_c + i;
-    rope_positions[i]  = base_r + (tree_depths != nullptr ? static_cast<int>(tree_depths[i]) : i);
+    const int depth_i =
+        (tree_depths != nullptr)
+            ? (i < active_n ? static_cast<int>(tree_depths[i]) : 0)
+            : min(i, active_n - 1);
+    cache_positions[i] = base_c + min(i, active_n - 1);
+    rope_positions[i]  = base_r + depth_i;
     if (compact_rope_positions != nullptr) { compact_rope_positions[i] = base_r + i; }
+    if (dflash_rope_positions != nullptr) { dflash_rope_positions[i] = base_c + depth_i; }
 }
 
 template <typename LogitT>

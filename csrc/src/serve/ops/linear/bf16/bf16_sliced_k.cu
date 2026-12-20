@@ -30,17 +30,19 @@ void launch_bf16_sliced_k(const Tensor& x, const Weight& weight, Tensor& out, cu
         if (t <= 8) {
             constexpr int kSmem = 2 * 4 * (kRows * 64 + 8 * 64) * 2;
             const auto kern = bf16_sliced_k_mma_kernel<8, 1, 2>;
-            kern<<<grid, 128, kSmem, stream>>>(
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(128), static_cast<std::size_t>(kSmem), stream}, kern,
                 static_cast<const __nv_bfloat16*>(x.data),
                 static_cast<const __nv_bfloat16*>(weight.qdata),
-                n, k, t, static_cast<__nv_bfloat16*>(out.data));
+                n, k, t, static_cast<__nv_bfloat16*>(out.data)));
         } else {
             constexpr int kSmem = 2 * 4 * (kRows * 64 + 16 * 64) * 2;
             const auto kern = bf16_sliced_k_mma_kernel<16, 1, 2>;
-            kern<<<grid, 128, kSmem, stream>>>(
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(128), static_cast<std::size_t>(kSmem), stream}, kern,
                 static_cast<const __nv_bfloat16*>(x.data),
                 static_cast<const __nv_bfloat16*>(weight.qdata),
-                n, k, t, static_cast<__nv_bfloat16*>(out.data));
+                n, k, t, static_cast<__nv_bfloat16*>(out.data)));
         }
     } else {
         constexpr int kRows = 32;
@@ -48,19 +50,21 @@ void launch_bf16_sliced_k(const Tensor& x, const Weight& weight, Tensor& out, cu
         if (t <= 8) {
             constexpr int kSmem = 2 * 4 * (kRows * 64 + 8 * 64) * 2;
             const auto kern = bf16_sliced_k_mma_kernel<8, 2, 2>;
-            kern<<<grid, 128, kSmem, stream>>>(
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(128), static_cast<std::size_t>(kSmem), stream}, kern,
                 static_cast<const __nv_bfloat16*>(x.data),
                 static_cast<const __nv_bfloat16*>(weight.qdata),
-                n, k, t, static_cast<__nv_bfloat16*>(out.data));
+                n, k, t, static_cast<__nv_bfloat16*>(out.data)));
         } else {
             constexpr int kSmem = 2 * 4 * (kRows * 64 + 16 * 64) * 2;
             const auto kern = bf16_sliced_k_mma_kernel<16, 2, 2>;
             CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
                 kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-            kern<<<grid, 128, kSmem, stream>>>(
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(128), static_cast<std::size_t>(kSmem), stream}, kern,
                 static_cast<const __nv_bfloat16*>(x.data),
                 static_cast<const __nv_bfloat16*>(weight.qdata),
-                n, k, t, static_cast<__nv_bfloat16*>(out.data));
+                n, k, t, static_cast<__nv_bfloat16*>(out.data)));
         }
     }
     CUDA_CHECK(cudaGetLastError());

@@ -10,7 +10,7 @@
 
 namespace sinfer::ops {
 
-inline constexpr std::int32_t kSpeculativeTreeMaxNodes         = 16;
+inline constexpr std::int32_t kSpeculativeTreeMaxNodes         = 32;
 inline constexpr std::int32_t kSpeculativeTreeMaxCompactLayers = 32;
 
 struct SpeculativeTreeSpec {
@@ -252,7 +252,9 @@ void speculative_prepare_tree_positions(const Tensor& tree_depths, const Tensor&
                                         Tensor& cache_positions, Tensor& rope_positions,
                                         cudaStream_t stream,
                                         const Tensor* base_rope_positions = nullptr,
-                                        Tensor* compact_rope_positions    = nullptr);
+                                        Tensor* compact_rope_positions    = nullptr,
+                                        const Tensor* tree_count          = nullptr,
+                                        Tensor* dflash_rope_positions     = nullptr);
 
 /**
  * Lossless coupled multi-branch tree verification (`batch == 1`, `M <= 16`).

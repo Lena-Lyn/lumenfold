@@ -46,9 +46,10 @@ void launch_fused_typed(const Tensor& x, const Tensor& w, const Tensor* dir, flo
                                aligned_ptr(r_ptr, sizeof(ResT) == 2 ? 16 : 8) &&
                                (!HasDir || aligned_ptr(v_ptr, 16));
         if (aligned16 && d <= 8192) {
-            directional_ablate_rmsnorm_add_1pass_vec8_kernel<ResT, UnitOffset, HasDir, 512, 2>
-                <<<static_cast<unsigned>(rows), 512, 0, stream>>>(x_ptr, w_ptr, v_ptr, strength, eps,
-                                                                  r_ptr, d, rows);
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {dim3(static_cast<unsigned>(rows)), dim3(512), 0, stream},
+                directional_ablate_rmsnorm_add_1pass_vec8_kernel<ResT, UnitOffset, HasDir, 512, 2>,
+                x_ptr, w_ptr, v_ptr, strength, eps, r_ptr, d, rows));
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -134,22 +135,26 @@ void directional_ablate_rmsnorm_add_and_norm_launch(const Tensor& x, const Tenso
     if (fast_ok) {
         if (unit_offset) {
             if (has_dir) {
-                directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<true, true, 512, 2>
-                    <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-                        x_ptr, w_ptr, v_ptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows);
+                CUDA_CHECK(sinfer::pdl::launch_dependent(
+                    {dim3(static_cast<unsigned>(rows)), dim3(512), 0, stream},
+                    directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<true, true, 512, 2>,
+                    x_ptr, w_ptr, v_ptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows));
             } else {
-                directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<true, false, 512, 2>
-                    <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-                        x_ptr, w_ptr, nullptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows);
+                CUDA_CHECK(sinfer::pdl::launch_dependent(
+                    {dim3(static_cast<unsigned>(rows)), dim3(512), 0, stream},
+                    directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<true, false, 512, 2>,
+                    x_ptr, w_ptr, static_cast<const float*>(nullptr), strength, eps, r_ptr, nw_ptr, o_ptr, d, rows));
             }
         } else if (has_dir) {
-            directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<false, true, 512, 2>
-                <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-                    x_ptr, w_ptr, v_ptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows);
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                    {dim3(static_cast<unsigned>(rows)), dim3(512), 0, stream},
+                    directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<false, true, 512, 2>,
+                    x_ptr, w_ptr, v_ptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows));
         } else {
-            directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<false, false, 512, 2>
-                <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-                    x_ptr, w_ptr, nullptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows);
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                    {dim3(static_cast<unsigned>(rows)), dim3(512), 0, stream},
+                    directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<false, false, 512, 2>,
+                    x_ptr, w_ptr, static_cast<const float*>(nullptr), strength, eps, r_ptr, nw_ptr, o_ptr, d, rows));
         }
         CUDA_CHECK(cudaGetLastError());
         return;

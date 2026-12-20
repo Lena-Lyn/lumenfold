@@ -1154,7 +1154,7 @@ constexpr int nvfp4_compact_verify_smem_bytes() {
     constexpr int kSBytes = 2 * kBc * L::kScaleStride;
     constexpr int kMeta =
         Br * 4 + 2 * kBc * 4 + 2 * kBc * 2 + 16 + 2 * kBc * 8 +
-        2 * kNvfp4CompactVerifyMaxWidth * 4 + 2 * kNvfp4CompactVerifyMaxWidth + 64;
+        3 * kNvfp4CompactVerifyMaxWidth * 4 + 64;
     return kQBytes + kKBytes + kVBytes + kSBytes + kMeta;
 }
 
@@ -1271,8 +1271,8 @@ __global__ void __launch_bounds__((Br / 16) * 32)
         ((reinterpret_cast<std::uintptr_t>(s_key_msk + 2 * kBc) + 7U) & ~std::uintptr_t{7}));
     std::int32_t* s_q_first = reinterpret_cast<std::int32_t*>(s_cell + 2 * kBc);
     std::int32_t* s_q_last  = s_q_first + kNvfp4CompactVerifyMaxWidth;
-    std::uint16_t* s_q_tree =
-        reinterpret_cast<std::uint16_t*>(s_q_last + kNvfp4CompactVerifyMaxWidth);
+    std::uint32_t* s_q_tree =
+        reinterpret_cast<std::uint32_t*>(s_q_last + kNvfp4CompactVerifyMaxWidth);
 
     const bool has_tree = selection.has_tree_mask();
     const int tree_base =
@@ -1286,7 +1286,7 @@ __global__ void __launch_bounds__((Br / 16) * 32)
                 : q_abs;
         s_q_first[tid] = (q_log >= 0 && sliding_window > 0) ? max(0, q_log + 1 - sliding_window) : 0;
         s_q_last[tid]  = q_abs >= 0 ? selection.last_key(q_abs) : -1;
-        s_q_tree[tid]  = has_tree ? selection.tree_ancestor_mask[b * width + tid] : 0xFFFFU;
+        s_q_tree[tid]  = has_tree ? selection.tree_ancestor_mask[b * width + tid] : 0xFFFFFFFFU;
     }
 
     nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads, (HeadDim == 256)>(
@@ -1382,8 +1382,8 @@ __global__ void __launch_bounds__((Br / 16) * 32)
         nvfp4_warp_qk_f16<HeadDim, kQKNt, 0>(q_lane_base, q_as, q_r, k_codes_s, k_scales_s, lane,
                                              score);
 
-        const std::uint16_t tm0 = (has_tree && w0 >= 0 && w0 < valid_w) ? s_q_tree[w0] : 0xFFFFU;
-        const std::uint16_t tm1 = (has_tree && w1 >= 0 && w1 < valid_w) ? s_q_tree[w1] : 0xFFFFU;
+        const std::uint32_t tm0 = (has_tree && w0 >= 0 && w0 < valid_w) ? s_q_tree[w0] : 0xFFFFFFFFU;
+        const std::uint32_t tm1 = (has_tree && w1 >= 0 && w1 < valid_w) ? s_q_tree[w1] : 0xFFFFFFFFU;
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
 #pragma unroll
         for (int nt = 0; nt < kQKNt; ++nt) {
@@ -2359,8 +2359,8 @@ __global__ void __launch_bounds__(128, 2)
             : q_abs;
     const int first_key = sliding_window > 0 ? max(0, q_log + 1 - sliding_window) : 0;
     const int last_key  = selection.last_key(q_abs);
-    const std::uint16_t q_tree_mask =
-        has_tree ? selection.tree_ancestor_mask[static_cast<std::int64_t>(b) * width + t] : 0xFFFFU;
+    const std::uint32_t q_tree_mask =
+        has_tree ? selection.tree_ancestor_mask[static_cast<std::int64_t>(b) * width + t] : 0xFFFFFFFFU;
 
     const int gid      = lane >> 2;
     const int lid      = lane & 3;

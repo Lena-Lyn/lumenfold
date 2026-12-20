@@ -360,8 +360,8 @@ struct TextTreeVerifyContext {
     bool active                         = false;
     const std::int8_t* tree_parents     = nullptr; // I8 [M] device
     const std::int8_t* tree_depths      = nullptr; // I8 [M] device
-    const std::uint16_t* ancestor_mask  = nullptr; // U16 [M] device
-    std::int32_t max_nodes              = 0;       // M in [2, 16]
+    const std::uint32_t* ancestor_mask  = nullptr; // U32 [M] device
+    std::int32_t max_nodes              = 0;       // M in [2, 32]
     const GdnReplayRecords* tree_replay = nullptr;
     const Tensor* qsa_select_positions  = nullptr; // I32 [M] device holding [base_pos, ..., base_pos]
     Tensor* qsa_raw_keys                = nullptr; // BF16 [qsa_head_dim, M, max_qsa_layers]
@@ -1456,7 +1456,12 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                                            Tensor& logits, Tensor& target_tokens, Tap& tap) {
     const std::int32_t width = ids.ne[0];
     const std::int32_t batch = ids.ne[1];
-    if (width <= 0 || width > static_cast<std::int32_t>(kDFlashDecodeMaximumWidth) || batch <= 0 ||
+    const std::int32_t max_verify_width =
+        (batch == 1 && g_text_tree_verify_ctx.active)
+            ? std::max<std::int32_t>(static_cast<std::int32_t>(kDFlashDecodeMaximumWidth),
+                                     ops::kSpeculativeTreeMaxNodes)
+            : static_cast<std::int32_t>(kDFlashDecodeMaximumWidth);
+    if (width <= 0 || width > max_verify_width || batch <= 0 ||
         batch > static_cast<std::int32_t>(kMaximumBatchColumns)) {
         throw std::invalid_argument("target verify batch shape is outside the supported domain");
     }

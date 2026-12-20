@@ -48,7 +48,9 @@ void speculative_prepare_tree_positions_launch(const Tensor& tree_depths,
                                                Tensor& cache_positions, Tensor& rope_positions,
                                                cudaStream_t stream,
                                                const Tensor* base_rope_positions,
-                                               Tensor* compact_rope_positions);
+                                               Tensor* compact_rope_positions,
+                                               const Tensor* tree_count          = nullptr,
+                                               Tensor* dflash_rope_positions     = nullptr);
 
 void speculative_accept_tree_drafts_launch(const SpeculativeTreeSpec& tree,
                                            const Tensor& target_tokens, const Tensor& logits,

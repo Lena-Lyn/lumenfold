@@ -169,11 +169,12 @@ Nvfp4LinearRoute resolve_route(std::int32_t output_rows, std::int32_t input_rows
 }
 
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    constexpr std::int32_t kChunk = 16;
-    const std::int32_t step = is_nvfp4_generic_problem(weight.n, weight.k) &&
-                                      nvfp4_generic_sliced_k(weight.k)
-                                  ? kChunk
-                                  : kNvfp4LastSmallT;
+    const std::int32_t step = nvfp4_window_gemm_admits(weight, std::min<std::int32_t>(x.ne[1], 32))
+                                  ? 32
+                                  : (is_nvfp4_generic_problem(weight.n, weight.k) &&
+                                             nvfp4_generic_sliced_k(weight.k)
+                                         ? 16
+                                         : kNvfp4LastSmallT);
     for (std::int32_t token_begin = 0; token_begin < x.ne[1]; token_begin += step) {
         const std::int32_t active = std::min(step, x.ne[1] - token_begin);
         auto* input               = static_cast<std::uint8_t*>(x.data) +
@@ -468,6 +469,7 @@ bool try_nvfp4_fused_sliced_k_projections(const Tensor& x,
         launch_nvfp4_window_fused_split(x, e.weight, ptrs, e.offsets, e.rows, e.count, stream);
         return true;
     }
+    if (tokens > 16) { return false; }
     Tensor fused_out(tmp_out, DType::BF16, {e.total_n, tokens});
     launch_nvfp4_generic_small_t(x, e.weight, fused_out, stream);
     launch_nvfp4_split_rows_bf16(tmp_out, e.total_n, tokens, ptrs, e.offsets, e.rows, e.count,

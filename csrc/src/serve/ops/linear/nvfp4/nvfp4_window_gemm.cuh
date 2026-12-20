@@ -12,6 +12,7 @@
 //   - SwiGLU uses KS=1 (624 -> 312 CTAs at RS=64, 2 CTAs/SM) fusing SiLU*mul in shared memory
 //     with zero partials buffer and zero intermediate activation traffic.
 
+#include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
@@ -142,7 +143,7 @@ struct Nvfp4WgCfg {
     static_assert(ST >= 2 && ST <= 4);
     static_assert(NT == 1 || NT == 2);
     static_assert(CS == 1 || CS == 2);
-    static_assert(kCols <= 16);
+    static_assert(kCols <= 32);
     static_assert(kSmemBytes <= 99 * 1024);
 };
 
@@ -219,6 +220,8 @@ void nvfp4_window_gemm_tma_kernel(
     for (int s = 0; s < ST - 1; ++s) {
         if (s < nchunks) { issue(s, s); }
     }
+    sinfer::pdl::wait_for_dependencies();
+    sinfer::pdl::trigger_dependents();
 
     const int wl  = warp % (C::kNM * C::kWarpsPerM);
     const int ct0 = (warp / (C::kNM * C::kWarpsPerM)) * NT * 8;
@@ -395,6 +398,8 @@ void nvfp4_window_reduce_ks_kernel(
     int T,
     __nv_bfloat16* __restrict__ out,
     const __grid_constant__ Nvfp4WgSplitDest4 dst) {
+    sinfer::pdl::wait_for_dependencies();
+    sinfer::pdl::trigger_dependents();
     const int idx   = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                        static_cast<int>(threadIdx.x)) * 4;
     const int total = out_rows * T;

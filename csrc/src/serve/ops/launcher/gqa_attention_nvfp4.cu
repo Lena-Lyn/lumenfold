@@ -224,7 +224,7 @@ constexpr int nvfp4_flash_smem_bytes() {
     constexpr int RawCodeBytes  = 2 * Bc * L::kCodeStride;
     constexpr int RawScaleBytes = 2 * Bc * L::kScaleStride;
     constexpr int kMetaI32s =
-        3 * (Br / GPack) + ((Br / GPack + 1) / 2) + 4 + 64 + ((Gather && GPack > 1) ? 128 : 0);
+        4 * (Br / GPack) + 4 + 64 + ((Gather && GPack > 1) ? 128 : 0);
     constexpr int MetaBytes =
         Br * static_cast<int>(sizeof(float)) +
         ((kMetaI32s * static_cast<int>(sizeof(std::int32_t)) + 15) & ~15);
@@ -260,10 +260,10 @@ __global__ void __launch_bounds__(Br * 2) nvfp4_flash_attend_kernel(Nvfp4AttendA
     std::int32_t* s_q_abs       = meta_i32;                  // [BrTok]
     std::int32_t* s_q_first     = s_q_abs + BrTok;           // [BrTok]
     std::int32_t* s_q_last      = s_q_first + BrTok;         // [BrTok]
-    std::uint16_t* s_q_tree =
-        reinterpret_cast<std::uint16_t*>(s_q_last + BrTok); // [BrTok]
+    std::uint32_t* s_q_tree =
+        reinterpret_cast<std::uint32_t*>(s_q_last + BrTok); // [BrTok]
     std::int32_t* s_warp_cnt =
-        s_q_last + BrTok + ((BrTok + 1) / 2);                // [4]
+        s_q_last + 2 * BrTok;                               // [4]
     std::int32_t* s_kb_blocks   = s_warp_cnt + 4;            // [4 * 16]
     std::int32_t* s_filt        = s_kb_blocks + 64;          // [128]
 
@@ -328,7 +328,7 @@ __global__ void __launch_bounds__(Br * 2) nvfp4_flash_attend_kernel(Nvfp4AttendA
             s_q_first[tid]  = args.sliding_window > 0 ? max(0, q_log + 1 - args.sliding_window) : 0;
             s_q_last[tid]   = args.selection.last_key(q_abs);
             s_q_tree[tid] =
-                has_tree ? args.selection.tree_ancestor_mask[width * batch_row + t0 + tid] : 0xFFFFU;
+                has_tree ? args.selection.tree_ancestor_mask[width * batch_row + t0 + tid] : 0xFFFFFFFFU;
         } else {
             s_q_abs[tid]   = -1;
             s_q_first[tid] = INT_MAX;
@@ -664,8 +664,8 @@ __global__ void __launch_bounds__(Br * 2) nvfp4_flash_attend_kernel(Nvfp4AttendA
         (Sparse && lt1 < tile_tok_count)
             ? args.selection.words + (static_cast<std::int64_t>(batch_row) * width + qrow1) * args.selection.stride
             : nullptr;
-    const std::uint16_t tm0 = (has_tree && lt0 < tile_tok_count) ? s_q_tree[lt0] : 0xFFFFU;
-    const std::uint16_t tm1 = (has_tree && lt1 < tile_tok_count) ? s_q_tree[lt1] : 0xFFFFU;
+    const std::uint32_t tm0 = (has_tree && lt0 < tile_tok_count) ? s_q_tree[lt0] : 0xFFFFFFFFU;
+    const std::uint32_t tm1 = (has_tree && lt1 < tile_tok_count) ? s_q_tree[lt1] : 0xFFFFFFFFU;
     (void)qabs0;
     (void)qabs1;
 
@@ -925,8 +925,8 @@ __global__ void nvfp4_kv_attend_kernel(Nvfp4AttendArgs args) {
         (has_tree && args.selection.tree_depths != nullptr && tree_base >= 0)
             ? (tree_base + static_cast<int>(args.selection.tree_depths[token]))
             : query_pos;
-    const std::uint16_t q_tree_mask =
-        has_tree ? args.selection.tree_ancestor_mask[args.width * row + token] : 0xFFFFU;
+    const std::uint32_t q_tree_mask =
+        has_tree ? args.selection.tree_ancestor_mask[args.width * row + token] : 0xFFFFFFFFU;
     const int end             = args.selection.last_key(query_pos);
     const int first           = args.sliding_window > 0 ? max(0, query_log + 1 - args.sliding_window) : 0;
     const std::int32_t* table = nvfp4_table(args, row);
@@ -1758,8 +1758,8 @@ __global__ void gqa_tree_generic_attend_kernel(
         (has_tree && selection.tree_depths != nullptr && tree_base >= 0)
             ? (tree_base + static_cast<int>(selection.tree_depths[token]))
             : query_pos;
-    const std::uint16_t q_tree_mask =
-        has_tree ? selection.tree_ancestor_mask[width * row + token] : 0xFFFFU;
+    const std::uint32_t q_tree_mask =
+        has_tree ? selection.tree_ancestor_mask[width * row + token] : 0xFFFFFFFFU;
     const int end   = selection.last_key(query_pos);
     const int first = sliding_window > 0 ? max(0, query_log + 1 - sliding_window) : 0;
     const int table_row = table_rows != nullptr ? table_rows[row] : 0;

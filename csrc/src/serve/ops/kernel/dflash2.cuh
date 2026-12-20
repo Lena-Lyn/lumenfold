@@ -557,13 +557,13 @@ __global__ void dflash_apply_suffix_overrides_kernel(std::int32_t* __restrict__ 
     }
 }
 
-inline constexpr int kDFlashTreeMaxNodes = 16;
+inline constexpr int kDFlashTreeMaxNodes = 32;
 
 struct DFlashTreeKernelArgs {
     std::int32_t* verify_ids        = nullptr; // [max_nodes * batch]
     std::int8_t* parents            = nullptr; // [max_nodes * batch]
     std::int8_t* depths             = nullptr; // [max_nodes * batch]
-    std::uint16_t* ancestor_masks   = nullptr; // [max_nodes * batch]
+    std::uint32_t* ancestor_masks   = nullptr; // [max_nodes * batch]
     std::int32_t* active            = nullptr; // [batch]: 1 if branched tree, 0 if linear chain
     std::int32_t* width_out         = nullptr; // [batch]: emitted verify width <= max_nodes
     std::int32_t* policy_extents    = nullptr; // optional [batch]: width_out - 1
@@ -574,6 +574,7 @@ struct DFlashTreeKernelArgs {
     std::int32_t q_top_k            = 0;       // <= 32, selector top-k for Sequoia exact walk
     std::int32_t max_nodes          = 0;       // M in [2, kDFlashTreeMaxNodes]
     float conf_threshold            = 0.88F;
+    float edge_scale                = 0.60F;
     bool force_tree                 = false;
 };
 
@@ -945,7 +946,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
     __shared__ std::int32_t sh_tree_tok[kDFlashTreeMaxNodes];
     __shared__ std::int8_t sh_tree_par[kDFlashTreeMaxNodes];
     __shared__ std::int8_t sh_tree_dep[kDFlashTreeMaxNodes];
-    __shared__ std::uint16_t sh_tree_msk[kDFlashTreeMaxNodes];
+    __shared__ std::uint32_t sh_tree_msk[kDFlashTreeMaxNodes];
     __shared__ int sh_tree_n;
     __shared__ int sh_tree_branched;
 
@@ -1316,7 +1317,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                                  : drafts[lane_index * positions + (i - 1)];
                     tree.parents[tree_off + i]        = static_cast<std::int8_t>(i - 1);
                     tree.depths[tree_off + i]         = static_cast<std::int8_t>(i);
-                    tree.ancestor_masks[tree_off + i] = static_cast<std::uint16_t>((1U << (i + 1)) - 1U);
+                    tree.ancestor_masks[tree_off + i] = (i + 1 >= 32) ? 0xFFFFFFFFU : ((1U << (i + 1)) - 1U);
                 } else {
                     tree.verify_ids[tree_off + i]     = 0;
                     tree.parents[tree_off + i]        = -1;
@@ -1390,7 +1391,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                 sh_tree_par[idx] = par;
                 sh_tree_dep[idx] = dep;
                 sh_tree_msk[idx] =
-                    (par < 0) ? 1U : static_cast<std::uint16_t>(sh_tree_msk[par] | (1U << idx));
+                    (par < 0) ? 1U : static_cast<std::uint32_t>(sh_tree_msk[par] | (1U << idx));
                 return idx;
             };
             push_node(clamp(anchors[lane_index]), -1, 0);
@@ -1444,7 +1445,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                 sh_tree_tok[r_idx] = sh_root_toks[b];
                 sh_tree_par[r_idx] = 0;
                 sh_tree_dep[r_idx] = 1;
-                sh_tree_msk[r_idx] = static_cast<std::uint16_t>(sh_tree_msk[0] | (1U << r_idx));
+                sh_tree_msk[r_idx] = static_cast<std::uint32_t>(sh_tree_msk[0] | (1U << r_idx));
                 sh_branch_root_node = r_idx;
                 const int rem_roots = sh_actual_b1 - 1 - b;
                 const int room      = max(0, cap_m - sh_tree_n - rem_roots);
@@ -1495,7 +1496,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                     sh_tree_par[ch0_idx] = static_cast<std::int8_t>(r_node);
                     sh_tree_dep[ch0_idx] = 2;
                     sh_tree_msk[ch0_idx] =
-                        static_cast<std::uint16_t>(sh_tree_msk[r_node] | (1U << ch0_idx));
+                        static_cast<std::uint32_t>(sh_tree_msk[r_node] | (1U << ch0_idx));
                     sh_cur_node    = ch0_idx;
                     sh_eval_before = sh_d2_toks[0];
                 }
@@ -1526,7 +1527,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                         sh_tree_par[child_idx] = static_cast<std::int8_t>(par);
                         sh_tree_dep[child_idx] = static_cast<std::int8_t>(pos + 1);
                         sh_tree_msk[child_idx] =
-                            static_cast<std::uint16_t>(sh_tree_msk[par] | (1U << child_idx));
+                            static_cast<std::uint32_t>(sh_tree_msk[par] | (1U << child_idx));
                         sh_cur_node    = child_idx;
                         sh_eval_before = next_tok;
                     }
@@ -1541,7 +1542,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                         sh_tree_par[ch1_idx] = static_cast<std::int8_t>(r_node);
                         sh_tree_dep[ch1_idx] = 2;
                         sh_tree_msk[ch1_idx] =
-                            static_cast<std::uint16_t>(sh_tree_msk[r_node] | (1U << ch1_idx));
+                            static_cast<std::uint32_t>(sh_tree_msk[r_node] | (1U << ch1_idx));
                         sh_cur_node    = ch1_idx;
                         sh_eval_before = sh_d2_toks[1];
                     }
@@ -1572,7 +1573,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                             sh_tree_par[child_idx] = static_cast<std::int8_t>(par);
                             sh_tree_dep[child_idx] = static_cast<std::int8_t>(pos + 1);
                             sh_tree_msk[child_idx] =
-                                static_cast<std::uint16_t>(sh_tree_msk[par] | (1U << child_idx));
+                                static_cast<std::uint32_t>(sh_tree_msk[par] | (1U << child_idx));
                             sh_cur_node    = child_idx;
                             sh_eval_before = next_tok;
                         }
@@ -2649,7 +2650,7 @@ __global__ void __launch_bounds__(512) dflash_walk_parallel_kernel(
     const std::int32_t* __restrict__ frontiers, const SamplingConfig* __restrict__ sampling,
     std::int32_t* __restrict__ draft_dist_ids, float* __restrict__ draft_dist_probs,
     float* __restrict__ draft_chosen_prob, float draw_temp_scale, float* __restrict__ draft_conf,
-    bool aligned_walk) {
+    bool aligned_walk, DFlashTreeKernelArgs tree = {}) {
     __shared__ uint4 pred_shared[MaxK][MaxDvec];
     __shared__ uint4 h_shared[MaxDvec];
     __shared__ int is_last;
@@ -2831,7 +2832,325 @@ __global__ void __launch_bounds__(512) dflash_walk_parallel_kernel(
     }
     __syncthreads();
 
-    if (warp == 0) {
+    if (warp == 0 && tree.verify_ids != nullptr && tree.parents != nullptr &&
+        tree.depths != nullptr && tree.ancestor_masks != nullptr &&
+        tree.max_nodes >= 2 && tree.max_nodes <= kDFlashTreeMaxNodes) {
+        // Fast in-SMEM Best-First Tree (T==0 / top_k==1 exact Basalt candidate_tree;
+        // T>0 exact zero-bias dynamic-degree Sequoia without-replacement tree).
+        const bool has_sampling   = sampling != nullptr && frontiers != nullptr;
+        const SamplingConfig cfg  = sampling != nullptr ? sampling[lane_index] : SamplingConfig{};
+        const bool use_stochastic =
+            has_sampling && cfg.temperature > 0.0F && cfg.top_k != 1 && draw_temp_scale > 0.0F &&
+            tree.q_ids != nullptr && tree.q_probs != nullptr && tree.q_top_k > 0;
+        const int base_frontier   = frontiers != nullptr ? frontiers[lane_index] : 0;
+        const int cap_m =
+            (tree.node_cap != nullptr)
+                ? min(tree.max_nodes, max(2, tree.node_cap[lane_index]))
+                : tree.max_nodes;
+        const long long tree_off = static_cast<long long>(lane_index) * tree.max_nodes;
+
+        __shared__ std::int32_t t_tok[kDFlashTreeMaxNodes];
+        __shared__ std::int8_t t_par[kDFlashTreeMaxNodes];
+        __shared__ std::int8_t t_dep[kDFlashTreeMaxNodes];
+        __shared__ std::int8_t t_slot[kDFlashTreeMaxNodes];
+        __shared__ std::uint32_t t_msk[kDFlashTreeMaxNodes];
+        __shared__ float t_score[kDFlashTreeMaxNodes];
+        __shared__ std::int8_t t_exp[kDFlashTreeMaxNodes];
+        __shared__ float p_score[kDFlashTreeMaxNodes * MaxK];
+        __shared__ std::int32_t p_tok[kDFlashTreeMaxNodes * MaxK];
+        __shared__ std::int8_t p_slot[kDFlashTreeMaxNodes * MaxK];
+        __shared__ std::int8_t p_act[kDFlashTreeMaxNodes * MaxK];
+        __shared__ std::int32_t q_ids_tmp[32];
+        __shared__ float q_probs_tmp[32];
+
+        const int pool_total = kDFlashTreeMaxNodes * MaxK;
+        for (int idx = lane; idx < pool_total; idx += 32) { p_act[idx] = 0; }
+        if (lane < kDFlashTreeMaxNodes) {
+            t_exp[lane] = 0;
+            t_par[lane] = -1;
+            t_dep[lane] = 0;
+            t_msk[lane] = 1U;
+        }
+        if (tree.q_ids != nullptr && tree.q_probs != nullptr && tree.q_top_k > 0) {
+            const int q_total = tree.max_nodes * tree.q_top_k;
+            const long long q_base =
+                static_cast<long long>(lane_index) * tree.max_nodes * tree.q_top_k;
+            for (int idx = lane; idx < q_total; idx += 32) {
+                tree.q_ids[q_base + idx]   = -1;
+                tree.q_probs[q_base + idx] = 0.0F;
+            }
+        }
+        __syncwarp();
+
+        int tree_n = 1;
+        if (lane == 0) {
+            t_tok[0]   = clamp(anchors[lane_index]);
+            t_par[0]   = -1;
+            t_dep[0]   = 0;
+            t_slot[0]  = 0;
+            t_msk[0]   = 1U;
+            t_score[0] = 0.0F;
+        }
+        __syncwarp();
+
+        if (!use_stochastic) {
+            // Greedy / top_k==1: Exact Basalt best-first cumulative log-prob candidate tree.
+            auto expand_greedy = [&](int u) {
+                const int p = static_cast<int>(t_dep[u]);
+                if (p >= positions) { return; }
+                const int prev_s         = static_cast<int>(t_slot[u]);
+                const int column         = lane_index * positions + p;
+                const long long wcol_off = static_cast<long long>(column) * k;
+                const int cid            = (lane < k) ? ids[wcol_off + lane] : -1;
+                const float raw_sv =
+                    (lane < k)
+                        ? smem_ws[(p * dflash2::kWalkMaxK + prev_s) * dflash2::kWalkMaxK + lane]
+                        : -CUDART_INF_F;
+                const float sv =
+                    (lane < k && isfinite(raw_sv)) ? (raw_sv * tree.edge_scale) : raw_sv;
+                scores[lane] = sv;
+                __syncwarp();
+                const bool valid = (lane < k) && (cid >= 0) && isfinite(sv);
+                float max_s      = valid ? sv : -CUDART_INF_F;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    max_s = fmaxf(max_s, __shfl_xor_sync(0xffffffffu, max_s, off));
+                }
+                const float e_v = (valid && isfinite(max_s))
+                                      ? ((sv == max_s) ? 1.0F : __expf(sv - max_s))
+                                      : 0.0F;
+                float z_v = e_v;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    z_v += __shfl_xor_sync(0xffffffffu, z_v, off);
+                }
+                const float lse = (isfinite(max_s) && z_v > 0.0F) ? (max_s + logf(z_v)) : 0.0F;
+                if (lane < k) {
+                    const int pidx = u * MaxK + lane;
+                    if (valid && isfinite(max_s) && z_v > 0.0F) {
+                        bool dup = false;
+                        for (int q = 0; q < lane; ++q) {
+                            if (ids[wcol_off + q] == cid && isfinite(scores[q])) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            p_score[pidx] = t_score[u] + (sv - lse);
+                            p_tok[pidx]   = cid;
+                            p_slot[pidx]  = static_cast<std::int8_t>(lane);
+                            p_act[pidx]   = 1;
+                        }
+                    }
+                }
+                if (u == 0 && lane == 0 && draft_conf != nullptr) {
+                    draft_conf[lane_index * positions] = (z_v > 0.0F) ? (1.0F / z_v) : 0.0F;
+                }
+                __syncwarp();
+            };
+
+            if (positions > 0 && cap_m > 1) { expand_greedy(0); }
+            for (int node = 1; node < cap_m; ++node) {
+                float best_s  = -CUDART_INF_F;
+                int best_idx  = -1;
+                const int lim = node * MaxK;
+                for (int idx = lane; idx < lim; idx += 32) {
+                    if (p_act[idx] != 0) {
+                        const float sc = p_score[idx];
+                        if (sc > best_s || (sc == best_s && (best_idx < 0 || idx < best_idx))) {
+                            best_s   = sc;
+                            best_idx = idx;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float os = __shfl_xor_sync(0xffffffffu, best_s, off);
+                    const int oi   = __shfl_xor_sync(0xffffffffu, best_idx, off);
+                    if (oi >= 0 && (os > best_s || (os == best_s && (best_idx < 0 || oi < best_idx)))) {
+                        best_s   = os;
+                        best_idx = oi;
+                    }
+                }
+                if (best_idx < 0) { break; }
+                if (lane == 0) {
+                    p_act[best_idx] = 0;
+                    const int par   = best_idx / MaxK;
+                    t_tok[node]     = p_tok[best_idx];
+                    t_par[node]     = static_cast<std::int8_t>(par);
+                    t_dep[node]     = static_cast<std::int8_t>(t_dep[par] + 1);
+                    t_slot[node]    = p_slot[best_idx];
+                    t_score[node]   = best_s;
+                    t_msk[node]     = static_cast<std::uint32_t>(t_msk[par] | (1U << node));
+                }
+                __syncwarp();
+                tree_n = node + 1;
+                if (node + 1 < cap_m && static_cast<int>(t_dep[node]) < positions) {
+                    expand_greedy(node);
+                }
+            }
+        } else {
+            // Stochastic (T > 0): Zero-bias dynamic-degree Best-First Sequoia tree.
+            // At each expanded node u, degree b(u) depends ONLY on deterministic q(.|u) & remaining
+            // budget, and all b(u) children are drawn without replacement from q(.|u).
+            if (lane == 0) {
+                const float eff_temp            = cfg.temperature * draw_temp_scale;
+                const bool apply_target_filters = aligned_walk && (cfg.temperature > 0.0F);
+                while (tree_n < cap_m) {
+                    int best_u   = -1;
+                    float best_s = -CUDART_INF_F;
+                    for (int u = 0; u < tree_n; ++u) {
+                        if (t_exp[u] == 0 && static_cast<int>(t_dep[u]) < positions) {
+                            if (t_score[u] > best_s) {
+                                best_s = t_score[u];
+                                best_u = u;
+                            }
+                        }
+                    }
+                    if (best_u < 0) { break; }
+                    t_exp[best_u] = 1;
+                    const int p              = static_cast<int>(t_dep[best_u]);
+                    const int prev_s         = static_cast<int>(t_slot[best_u]);
+                    const int column         = lane_index * positions + p;
+                    const long long wcol_off = static_cast<long long>(column) * k;
+                    for (int j = 0; j < k; ++j) {
+                        scores[j] =
+                            smem_ws[(p * dflash2::kWalkMaxK + prev_s) * dflash2::kWalkMaxK + j];
+                    }
+                    float uncooled_conf = 0.0F;
+                    const int supp      = dflash_build_aligned_q(
+                        scores, ids + wcol_off, k, cfg, eff_temp, apply_target_filters, q_ids_tmp,
+                        q_probs_tmp, uncooled_conf, sh_ord);
+                    if (tree.q_ids != nullptr && tree.q_probs != nullptr && tree.q_top_k > 0) {
+                        const long long q_off =
+                            (static_cast<long long>(lane_index) * tree.max_nodes + best_u) *
+                            tree.q_top_k;
+                        const int q_lim = min(k, tree.q_top_k);
+                        for (int j = 0; j < q_lim; ++j) {
+                            tree.q_ids[q_off + j]   = (j < supp) ? q_ids_tmp[j] : -1;
+                            tree.q_probs[q_off + j] = (j < supp) ? q_probs_tmp[j] : 0.0F;
+                        }
+                    }
+                    if (best_u == 0 && draft_conf != nullptr) {
+                        draft_conf[lane_index * positions] = uncooled_conf;
+                    }
+                    const int rem      = cap_m - tree_n;
+                    const float p_top1 = supp > 0 ? q_probs_tmp[0] : 1.0F;
+                    int want_b         = 1;
+                    if (best_u == 0) {
+                        if (p_top1 >= 0.82F)      { want_b = 1; }
+                        else if (p_top1 >= 0.45F) { want_b = 2; }
+                        else                      { want_b = 3; }
+                    } else if (p == 1) {
+                        want_b = (p_top1 >= 0.68F) ? 1 : 2;
+                    } else if (p <= 3) {
+                        want_b = (p_top1 >= 0.55F) ? 1 : 2;
+                    } else {
+                        want_b = 1;
+                    }
+                    want_b = max(1, min(want_b, min(supp, rem)));
+                    bool used[32];
+                    for (int j = 0; j < supp; ++j) { used[j] = false; }
+                    float q_rem = 0.0F;
+                    for (int j = 0; j < supp; ++j) { q_rem += q_probs_tmp[j]; }
+                    for (int m = 0; m < want_b && tree_n < cap_m; ++m) {
+                        int pick_j = -1;
+                        if (q_rem > 0.0F) {
+                            const float u01 = sampling_uniform(
+                                cfg.seed, base_frontier + p + 1, kDFlashSamplePurposeDraft,
+                                static_cast<unsigned int>((best_u << 5) | m)) * q_rem;
+                            float acc = 0.0F;
+                            for (int j = 0; j < supp; ++j) {
+                                if (used[j] || q_probs_tmp[j] <= 0.0F) { continue; }
+                                if (pick_j < 0) { pick_j = j; }
+                                acc += q_probs_tmp[j];
+                                if (u01 < acc) {
+                                    pick_j = j;
+                                    break;
+                                }
+                            }
+                        }
+                        if (pick_j < 0) {
+                            for (int j = 0; j < supp; ++j) {
+                                if (!used[j]) {
+                                    pick_j = j;
+                                    break;
+                                }
+                            }
+                        }
+                        if (pick_j < 0) { break; }
+                        used[pick_j]    = true;
+                        q_rem           = fmaxf(0.0F, q_rem - q_probs_tmp[pick_j]);
+                        const int tok_m = q_ids_tmp[pick_j];
+                        int orig_s      = 0;
+                        for (int j = 0; j < k; ++j) {
+                            if (ids[wcol_off + j] == tok_m) {
+                                orig_s = j;
+                                break;
+                            }
+                        }
+                        const int v = tree_n++;
+                        t_tok[v]    = tok_m;
+                        t_par[v]    = static_cast<std::int8_t>(best_u);
+                        t_dep[v]    = static_cast<std::int8_t>(p + 1);
+                        t_slot[v]   = static_cast<std::int8_t>(orig_s);
+                        t_msk[v]    = static_cast<std::uint32_t>(t_msk[best_u] | (1U << v));
+                        t_score[v]  = t_score[best_u] + logf(fmaxf(q_probs_tmp[pick_j], 1e-7F));
+                    }
+                }
+            }
+            __syncwarp();
+            tree_n = __shfl_sync(0xffffffffu, tree_n, 0);
+        }
+
+        if (lane < tree.max_nodes) {
+            if (lane < tree_n) {
+                tree.verify_ids[tree_off + lane]     = t_tok[lane];
+                tree.parents[tree_off + lane]        = t_par[lane];
+                tree.depths[tree_off + lane]         = t_dep[lane];
+                tree.ancestor_masks[tree_off + lane] = t_msk[lane];
+            } else {
+                tree.verify_ids[tree_off + lane]     = 0;
+                tree.parents[tree_off + lane]        = -1;
+                tree.depths[tree_off + lane]         = 0;
+                tree.ancestor_masks[tree_off + lane] = 1U;
+            }
+        }
+        if (lane == 0) {
+            bool branched = false;
+            for (int i = 1; i < tree_n; ++i) {
+                if (static_cast<int>(t_par[i]) != i - 1) {
+                    branched = true;
+                    break;
+                }
+            }
+            if (tree.active != nullptr) { tree.active[lane_index] = branched ? 1 : 0; }
+            if (tree.width_out != nullptr) { tree.width_out[lane_index] = tree_n; }
+            if (tree.policy_extents != nullptr) {
+                tree.policy_extents[lane_index] = max(1, tree_n - 1);
+            }
+            if (tree.policy_valid_cols != nullptr) {
+                tree.policy_valid_cols[lane_index] = tree_n;
+            }
+            int cur = 0;
+            for (int pos_i = 0; pos_i < positions; ++pos_i) {
+                int nxt = -1;
+                for (int v = cur + 1; v < tree_n; ++v) {
+                    if (static_cast<int>(t_par[v]) == cur) {
+                        nxt = v;
+                        break;
+                    }
+                }
+                if (nxt >= 0) {
+                    drafts[lane_index * positions + pos_i] = t_tok[nxt];
+                    cur                                    = nxt;
+                } else {
+                    drafts[lane_index * positions + pos_i] =
+                        ids[(lane_index * positions + pos_i) * k];
+                }
+            }
+        }
+    } else if (warp == 0) {
         const bool has_sampling   = sampling != nullptr && frontiers != nullptr;
         const SamplingConfig cfg  = sampling != nullptr ? sampling[lane_index] : SamplingConfig{};
         const bool use_stochastic = has_sampling && cfg.temperature > 0.0F && draw_temp_scale > 0.0F;

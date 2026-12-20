@@ -21,7 +21,8 @@ void validate_plan(const Tensor& k, const KVCacheAppendPrefixPlan& plan) {
 template <typename CacheT, int KVHeads>
 void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, const Tensor& counts,
                   const Tensor& table_rows, PagedKVBatchLayerView cache,
-                  const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
+                  const KVCacheAppendPrefixPlan& plan, cudaStream_t stream,
+                  const std::int32_t* winning_nodes) {
     validate_plan(k, plan);
     if (plan.max_count == 0) return;
     constexpr int kTokensPerBlock = kBlock / (KVHeads * 8);
@@ -37,14 +38,15 @@ void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, con
     const dim3 grid(1 + (plan.max_count - 1) / kTokensPerBlock, k.ne[3], 1);
     kv_cache_append_prefix_paged_kernel<CacheT, KVHeads><<<grid, kBlock, 0, stream>>>(
         input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
-        cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);
+        cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens, winning_nodes);
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <typename CacheT, int KVHeads>
 void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, const Tensor& counts,
                    const Tensor& lanes, CyclicKVCacheLayerView cache,
-                   const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
+                   const KVCacheAppendPrefixPlan& plan, cudaStream_t stream,
+                   const std::int32_t* winning_nodes) {
     validate_plan(k, plan);
     if (plan.max_count == 0) return;
     constexpr int kTokensPerBlock = kBlock / (KVHeads * 8);
@@ -62,31 +64,35 @@ void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, co
         cache.k.nb[3] / static_cast<std::int64_t>(sizeof(CacheT));
     kv_cache_append_prefix_cyclic_kernel<CacheT, KVHeads><<<grid, kBlock, 0, stream>>>(
         input_k, input_v, pos, count, lane, cache_k, cache_v, plan.min_count, plan.max_count,
-        plan.tokens, padded, static_cast<int>(cache.capacity), cache_lane_stride);
+        plan.tokens, padded, static_cast<int>(cache.capacity), cache_lane_stride, winning_nodes);
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <int KVHeads>
 void dispatch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, const Tensor& counts,
                     const Tensor& table_rows, PagedKVBatchLayerView cache,
-                    const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
+                    const KVCacheAppendPrefixPlan& plan, cudaStream_t stream,
+                    const std::int32_t* winning_nodes) {
     if (cache.dtype == DType::FP8_E4M3FN) {
         launch_paged<std::uint8_t, KVHeads>(k, v, positions, counts, table_rows, cache, plan,
-                                            stream);
+                                            stream, winning_nodes);
     } else {
         launch_paged<__nv_bfloat16, KVHeads>(k, v, positions, counts, table_rows, cache, plan,
-                                             stream);
+                                             stream, winning_nodes);
     }
 }
 
 template <int KVHeads>
 void dispatch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, const Tensor& counts,
                      const Tensor& lanes, CyclicKVCacheLayerView cache,
-                     const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
+                     const KVCacheAppendPrefixPlan& plan, cudaStream_t stream,
+                     const std::int32_t* winning_nodes) {
     if (cache.k.dtype == DType::FP8_E4M3FN) {
-        launch_cyclic<std::uint8_t, KVHeads>(k, v, positions, counts, lanes, cache, plan, stream);
+        launch_cyclic<std::uint8_t, KVHeads>(k, v, positions, counts, lanes, cache, plan, stream,
+                                             winning_nodes);
     } else {
-        launch_cyclic<__nv_bfloat16, KVHeads>(k, v, positions, counts, lanes, cache, plan, stream);
+        launch_cyclic<__nv_bfloat16, KVHeads>(k, v, positions, counts, lanes, cache, plan, stream,
+                                              winning_nodes);
     }
 }
 
@@ -112,11 +118,11 @@ kv_cache_append_prefix_resolve_plan(std::int32_t tokens,
 void kv_cache_append_prefix_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                    const Tensor& counts, const Tensor& table_rows,
                                    PagedKVBatchLayerView cache, const KVCacheAppendPrefixPlan& plan,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, const std::int32_t* winning_nodes) {
     if (k.ne[1] == 8) {
-        dispatch_paged<8>(k, v, positions, counts, table_rows, cache, plan, stream);
+        dispatch_paged<8>(k, v, positions, counts, table_rows, cache, plan, stream, winning_nodes);
     } else if (k.ne[1] == 2) {
-        dispatch_paged<2>(k, v, positions, counts, table_rows, cache, plan, stream);
+        dispatch_paged<2>(k, v, positions, counts, table_rows, cache, plan, stream, winning_nodes);
     } else {
         throw std::invalid_argument("kv_cache_append_prefix: unsupported kv_heads");
     }
@@ -125,11 +131,12 @@ void kv_cache_append_prefix_launch(const Tensor& k, const Tensor& v, const Tenso
 void kv_cache_append_prefix_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                    const Tensor& counts, const Tensor& lanes,
                                    CyclicKVCacheLayerView cache,
-                                   const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
+                                   const KVCacheAppendPrefixPlan& plan, cudaStream_t stream,
+                                   const std::int32_t* winning_nodes) {
     if (k.ne[1] == 8) {
-        dispatch_cyclic<8>(k, v, positions, counts, lanes, cache, plan, stream);
+        dispatch_cyclic<8>(k, v, positions, counts, lanes, cache, plan, stream, winning_nodes);
     } else if (k.ne[1] == 2) {
-        dispatch_cyclic<2>(k, v, positions, counts, lanes, cache, plan, stream);
+        dispatch_cyclic<2>(k, v, positions, counts, lanes, cache, plan, stream, winning_nodes);
     } else {
         throw std::invalid_argument("kv_cache_append_prefix: unsupported kv_heads");
     }

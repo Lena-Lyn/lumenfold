@@ -91,7 +91,8 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
                                   PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                                   std::int32_t column_begin, std::int32_t width,
                                   Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
-                                  Tensor& out, cudaStream_t stream, GqaBlockMask selection) {
+                                  Tensor& out, cudaStream_t stream, GqaBlockMask selection,
+                                  const Tensor* gate, bool* gate_fused) {
     if (width == 1 && column_begin == 0 && valid_columns.data == nullptr &&
         selection.words == nullptr && try_gqa_wph_d128_g16_launch(
             q, &k, &v, pos, table_rows, scale, cache, envelope, partial_acc, partial_m,
@@ -109,12 +110,14 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
         .width         = width,
         .batch_size    = q.ne[3],
         .sliding_window = envelope.sliding_window,
+        .gate          = gate,
     };
     gqa_dispatch_geometry(q.ne[0], q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         gqa_attention_small_t_launch_for<Geometry>(q, input, pos, scale, cache, invocation,
                                                    envelope, partial_acc, partial_m, partial_l,
                                                    out, stream);
     });
+    if (gate_fused != nullptr && gate != nullptr) { *gate_fused = true; }
 }
 
 /// The small-T route over a populated cache, across a batch of sequences.
@@ -130,7 +133,8 @@ void gqa_attention_cached_batch_small_t_launch(const Tensor& q, const Tensor& po
                                                std::int32_t column_begin, std::int32_t width,
                                                Tensor& partial_acc, Tensor& partial_m,
                                                Tensor& partial_l, Tensor& out,
-                                               cudaStream_t stream, GqaBlockMask selection) {
+                                               cudaStream_t stream, GqaBlockMask selection,
+                                               const Tensor* gate, bool* gate_fused) {
     if (width == 1 && column_begin == 0 && valid_columns.data == nullptr &&
         selection.words == nullptr && try_gqa_wph_d128_g16_launch(
             q, nullptr, nullptr, pos, table_rows, scale, cache, envelope, partial_acc, partial_m,
@@ -147,12 +151,14 @@ void gqa_attention_cached_batch_small_t_launch(const Tensor& q, const Tensor& po
         .width         = width,
         .batch_size    = q.ne[3],
         .sliding_window = envelope.sliding_window,
+        .gate          = gate,
     };
     gqa_dispatch_geometry(q.ne[0], q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
         gqa_attention_small_t_launch_for<Geometry>(q, input, pos, scale, cache, invocation,
                                                    envelope, partial_acc, partial_m, partial_l,
                                                    out, stream);
     });
+    if (gate_fused != nullptr && gate != nullptr) { *gate_fused = true; }
 }
 
 /// Prompt tiles of several sequences in one launch over a populated cache (#14's packed rounds):
@@ -190,7 +196,8 @@ void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, flo
                                          const PagedKVLayerView& cache,
                                          GqaExecutionEnvelope envelope, Tensor& partial_acc,
                                          Tensor& partial_m, Tensor& partial_l, Tensor& out,
-                                         cudaStream_t stream, GqaBlockMask selection) {
+                                         cudaStream_t stream, GqaBlockMask selection,
+                                         const Tensor* gate, bool* gate_fused) {
     const GqaCachedInput input{};
     const GqaSmallTInvocation invocation{
         .valid_columns = nullptr,
@@ -201,6 +208,7 @@ void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, flo
         .width         = q.ne[2],
         .batch_size    = 1,
         .sliding_window = envelope.sliding_window,
+        .gate          = gate,
     };
     const PagedKVBatchLayerView batch_cache = single_row_batch_view(cache);
     gqa_dispatch_geometry(q.ne[0], q.ne[1], batch_cache.num_kv_heads, [&]<typename Geometry>() {
@@ -208,6 +216,7 @@ void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, flo
                                                    envelope, partial_acc, partial_m, partial_l,
                                                    out, stream);
     });
+    if (gate_fused != nullptr && gate != nullptr) { *gate_fused = true; }
 }
 
 } // namespace sinfer::ops::detail

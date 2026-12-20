@@ -250,7 +250,7 @@ class AdaptiveDFlash {
                 hi = static_cast<int>(j);
             }
         }
-        std::uint32_t guess = bucket <= 3 ? std::min(7U, maximum_) : std::min(3U, maximum_);
+        std::uint32_t guess = (bucket == 1) ? maximum_ : (bucket <= 3 ? std::min(7U, maximum_) : std::min(3U, maximum_));
         if (lo >= 0 && hi >= 0) {
             const std::uint32_t w_lo = histories_[static_cast<std::size_t>(lo)][band].incumbent;
             const std::uint32_t w_hi = histories_[static_cast<std::size_t>(hi)][band].incumbent;
@@ -1032,10 +1032,11 @@ private:
     static constexpr std::array<float, kChanceBins - 1> kChanceEdge = {
         0.30f, 0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 0.98f, 0.995f,
     };
-    // Prior shape relative to t == 2 matching measured RTX 5090 DFlash2 verify curve (#520).
+    // Prior shape relative to t == 2 matching measured RTX 5090 TMA window_gemm verify curve:
+    // T=2..8 share NT=1 (~13.8-14.2 ms), T=9..16 use NT=2 (~14.5-15.2 ms, only ~1.06-1.12x).
     static constexpr std::array<double, kMaxWindow + 1> kShape = {
-        0.0,  1.0,  1.0,  1.09, 1.18, 1.27, 1.35, 1.41, 1.47,
-        1.53, 1.59, 1.65, 1.71, 1.77, 1.83, 1.89, 1.95,
+        0.0,  1.0,  1.0,  1.005, 1.01, 1.015, 1.02, 1.025, 1.03,
+        1.07, 1.08, 1.09, 1.10,  1.11, 1.12,  1.13, 1.15,
     };
 
     std::array<float, kChanceBins> c_ok_{};

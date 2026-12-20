@@ -5,6 +5,7 @@
 // projections (e.g. DFlash2 conv_a/conv_f & selector_projection) with 4-warp/CTA cp.async
 // double-buffered m16n8k16 Tensor Core MMA, zero workspace, zero Stream-K barriers.
 
+#include "core/pdl.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 
@@ -51,7 +52,7 @@ __global__ __launch_bounds__(128, 2) void bf16_sliced_k_mma_kernel(
     const int groups = k_dim / kBlockK;
     const int warp_k0 = warp * kTileK;
 
-    auto issue_stage = [&](int stage, int g_idx) {
+    auto issue_w = [&](int stage, int g_idx) {
         const int gk0 = g_idx * kBlockK + warp_k0;
         constexpr int kWItems = kBlockRows * (kTileK / 8);
         for (int it = lane; it < kWItems; it += 32) {
@@ -64,6 +65,9 @@ __global__ __launch_bounds__(128, 2) void bf16_sliced_k_mma_kernel(
                 w + static_cast<std::int64_t>(live_r ? parent : 0) * k_dim + gk0 + k8 * 8,
                 live_r ? 16 : 0);
         }
+    };
+    auto issue_x = [&](int stage, int g_idx) {
+        const int gk0 = g_idx * kBlockK + warp_k0;
         constexpr int kXItems = TileTokens * (kTileK / 8);
         for (int it = lane; it < kXItems; it += 32) {
             const int t  = it / (kTileK / 8);
@@ -74,12 +78,25 @@ __global__ __launch_bounds__(128, 2) void bf16_sliced_k_mma_kernel(
                 x + static_cast<std::int64_t>(live_t ? t : 0) * k_dim + gk0 + k8 * 8,
                 live_t ? 16 : 0);
         }
+    };
+    auto issue_stage = [&](int stage, int g_idx) {
+        issue_w(stage, g_idx);
+        issue_x(stage, g_idx);
         cp_commit();
     };
 
 #pragma unroll
     for (int s = 0; s < Stages; ++s) {
-        if (s < groups) { issue_stage(s, s); }
+        if (s < groups) { issue_w(s, s); }
+    }
+    sinfer::pdl::wait_for_dependencies();
+    sinfer::pdl::trigger_dependents();
+#pragma unroll
+    for (int s = 0; s < Stages; ++s) {
+        if (s < groups) {
+            issue_x(s, s);
+            cp_commit();
+        }
     }
 
     const int a_row_off = lane & 15;

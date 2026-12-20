@@ -10,6 +10,7 @@
 // a multiple of 32 puts it in the same lane (another register), and a power of two below 32 in
 // lane `lane ^ (rotary_dim / 4)` of the first register. The output is bit for bit the two ops'.
 
+#include "core/pdl.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/rmsnorm.cuh"
 #include "ops/kernel/rope.cuh"
@@ -42,32 +43,42 @@ static __global__ __launch_bounds__(kQkNormRopeWarps * 32) void qk_norm_rope_ker
         std::int32_t width_pairs, std::int32_t q_heads, std::int32_t k_heads, std::int32_t tokens,
         float eps, const float2* table, RopeYarn yarn) {
     constexpr int kMaxSlots = 4; // BF16x2 slots a lane holds: head dims up to 256
-    const int token = static_cast<int>(blockIdx.x);
-    if (token >= tokens) { return; }
+    const int token         = static_cast<int>(blockIdx.x);
     const int lane          = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
     const int combined_head = static_cast<int>(blockIdx.y) * kQkNormRopeWarps + (static_cast<int>(threadIdx.x) >> 5);
-    const bool active       = combined_head < q_heads + k_heads;
+    const bool active       = (token < tokens) && (combined_head < q_heads + k_heads);
     const int slots         = head_dim / 2;
     const int half          = rotary_dim / 2;
 
-    // The head and its gain go out first, so the loads are in flight while the block derives the
-    // angles (in double on the generic path).
+    // Preload immutable Q/K RMSNorm gains before waiting on qkvg GEMM.
     __nv_bfloat162 values[kMaxSlots];
     float2 gains[kMaxSlots];
     __nv_bfloat162* row = nullptr;
+    const __nv_bfloat162* in = nullptr;
     if (active) {
         const bool is_q            = combined_head < q_heads;
         const int head             = is_q ? combined_head : combined_head - q_heads;
         const std::int64_t offset  = (static_cast<std::int64_t>(token) * (is_q ? q_heads : k_heads) + head) * slots;
-        const __nv_bfloat162* in   = (is_q ? q : k) + offset;
+        in                         = (is_q ? q : k) + offset;
         const __nv_bfloat162* gain = is_q ? q_weight : k_weight;
         row                        = (is_q ? q_out : k_out) + offset;
 #pragma unroll
         for (int s = 0; s < kMaxSlots; ++s) {
             const int slot = lane + s * kWarpSize;
             if (slot < slots) {
+                gains[s] = rmsnorm_gain2<Epilogue>(gain, slot);
+            }
+        }
+    }
+    sinfer::pdl::wait_for_dependencies();
+    sinfer::pdl::trigger_dependents();
+    if (token >= tokens) { return; }
+    if (active) {
+#pragma unroll
+        for (int s = 0; s < kMaxSlots; ++s) {
+            const int slot = lane + s * kWarpSize;
+            if (slot < slots) {
                 values[s] = in[slot];
-                gains[s]  = rmsnorm_gain2<Epilogue>(gain, slot);
             }
         }
     }

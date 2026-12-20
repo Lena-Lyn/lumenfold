@@ -759,7 +759,9 @@ void speculative_prepare_tree_positions_launch(const Tensor& tree_depths,
                                                Tensor& cache_positions, Tensor& rope_positions,
                                                cudaStream_t stream,
                                                const Tensor* base_rope_positions,
-                                               Tensor* compact_rope_positions) {
+                                               Tensor* compact_rope_positions,
+                                               const Tensor* tree_count,
+                                               Tensor* dflash_rope_positions) {
     const int M = cache_positions.ne[0];
     speculative_prepare_tree_positions_kernel<<<1, 32, 0, stream>>>(
         static_cast<const std::int8_t*>(tree_depths.data),
@@ -771,7 +773,10 @@ void speculative_prepare_tree_positions_launch(const Tensor& tree_depths,
         compact_rope_positions != nullptr
             ? static_cast<std::int32_t*>(compact_rope_positions->data)
             : nullptr,
-        M);
+        M,
+        tree_count != nullptr ? static_cast<const std::int32_t*>(tree_count->data) : nullptr,
+        dflash_rope_positions != nullptr ? static_cast<std::int32_t*>(dflash_rope_positions->data)
+                                         : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -880,7 +885,9 @@ ScopedSpeculativeTreeContext::~ScopedSpeculativeTreeContext() {
 void speculative_prepare_tree_positions(const Tensor& tree_depths, const Tensor& base_positions,
                                         Tensor& cache_positions, Tensor& rope_positions,
                                         cudaStream_t stream, const Tensor* base_rope_positions,
-                                        Tensor* compact_rope_positions) {
+                                        Tensor* compact_rope_positions,
+                                        const Tensor* tree_count,
+                                        Tensor* dflash_rope_positions) {
     if (tree_depths.dtype != DType::I8 || !tree_depths.is_contiguous() || tree_depths.data == nullptr ||
         base_positions.dtype != DType::I32 || !base_positions.is_contiguous() ||
         base_positions.data == nullptr || cache_positions.dtype != DType::I32 ||
@@ -904,9 +911,19 @@ void speculative_prepare_tree_positions(const Tensor& tree_depths, const Tensor&
          compact_rope_positions->data == nullptr || compact_rope_positions->ne[0] != M)) {
         throw std::invalid_argument("speculative_prepare_tree_positions: invalid compact_rope_positions");
     }
+    if (tree_count != nullptr &&
+        (tree_count->dtype != DType::I32 || !tree_count->is_contiguous() ||
+         tree_count->data == nullptr || tree_count->ne[0] < 1)) {
+        throw std::invalid_argument("speculative_prepare_tree_positions: invalid tree_count");
+    }
+    if (dflash_rope_positions != nullptr &&
+        (dflash_rope_positions->dtype != DType::I32 || !dflash_rope_positions->is_contiguous() ||
+         dflash_rope_positions->data == nullptr || dflash_rope_positions->ne[0] != M)) {
+        throw std::invalid_argument("speculative_prepare_tree_positions: invalid dflash_rope_positions");
+    }
     detail::speculative_prepare_tree_positions_launch(
         tree_depths, base_positions, cache_positions, rope_positions, stream, base_rope_positions,
-        compact_rope_positions);
+        compact_rope_positions, tree_count, dflash_rope_positions);
 }
 
 void speculative_accept_tree_drafts(const SpeculativeTreeSpec& tree, const Tensor& target_tokens,

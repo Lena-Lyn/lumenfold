@@ -39,7 +39,8 @@ struct KVCacheAppendPrefixExecutionEnvelope {
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& table_rows,
                             KVCacheAppendPrefixExecutionEnvelope envelope,
-                            PagedKVBatchLayerView cache, cudaStream_t stream);
+                            PagedKVBatchLayerView cache, cudaStream_t stream,
+                            const std::int32_t* winning_nodes = nullptr);
 
 /**
  * Op: append device-selected exact K/V prefixes to lane-owned cyclic cache storage.
@@ -53,6 +54,7 @@ void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& posi
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& lanes,
                             KVCacheAppendPrefixExecutionEnvelope envelope,
-                            CyclicKVCacheLayerView cache, cudaStream_t stream);
+                            CyclicKVCacheLayerView cache, cudaStream_t stream,
+                            const std::int32_t* winning_nodes = nullptr);
 
 } // namespace sinfer::ops

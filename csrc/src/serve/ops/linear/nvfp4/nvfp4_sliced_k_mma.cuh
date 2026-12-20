@@ -9,6 +9,7 @@
 // `cvt.rn.f16x2.e2m1x2` + `__nv_cvt_fp8x2_to_halfraw2` + `__hmul2` exact widening
 // (every E2M1 x finite E4M3 product has <= 6 significand bits and is exact in both FP16 and BF16).
 
+#include "core/pdl.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
@@ -176,6 +177,13 @@ nvfp4_sliced_k_mma_kernel(const __nv_bfloat16* __restrict__ x,
     for (int stage = 0; stage < Schedule::kStages; ++stage) {
         if (stage < kGroups) {
             stage_codes(stage, stage * kBlockK);
+        }
+    }
+    sinfer::pdl::wait_for_dependencies();
+    sinfer::pdl::trigger_dependents();
+#pragma unroll
+    for (int stage = 0; stage < Schedule::kStages; ++stage) {
+        if (stage < kGroups) {
             stage_activation(stage, stage * kBlockK);
             cp_commit();
         }

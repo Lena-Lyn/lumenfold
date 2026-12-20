@@ -83,47 +83,57 @@ void launch_generic_sliced_k(const Tensor& x, const Weight& weight, Tensor& out,
     if (tokens <= 8) {
         const dim3 grid(weight.n / Sliced8::kBlockRows,
                         (tokens + Sliced8::kTileTokens - 1) / Sliced8::kTileTokens);
-        nvfp4_sliced_k_mma_kernel<Sliced8><<<grid, Sliced8::kThreads, 0, stream>>>(
+        CUDA_CHECK(sinfer::pdl::launch_dependent(
+            {grid, dim3(Sliced8::kThreads), 0, stream},
+            nvfp4_sliced_k_mma_kernel<Sliced8>,
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint8_t*>(weight.qdata),
             static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
-            static_cast<__nv_bfloat16*>(out.data));
+            static_cast<__nv_bfloat16*>(out.data)));
     } else if constexpr (K == 6656) {
         // RTX 5090 cold-L2: W8S1R2 wins N>=16384 (gate/up 58.4 vs 66.9 us, lm_head 494.3 vs 498.6);
         // W4S2R2 wins qkvg/q/gate (30.6 us vs 49.7 us W4A4 cutlass tile=4).
         if (weight.n >= 16384) {
             const dim3 grid(weight.n / Sliced16W8S1::kBlockRows,
                             (tokens + Sliced16W8S1::kTileTokens - 1) / Sliced16W8S1::kTileTokens);
-            nvfp4_sliced_k_mma_kernel<Sliced16W8S1><<<grid, Sliced16W8S1::kThreads, 0, stream>>>(
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(Sliced16W8S1::kThreads), 0, stream},
+                nvfp4_sliced_k_mma_kernel<Sliced16W8S1>,
                 static_cast<const __nv_bfloat16*>(x.data),
                 static_cast<const std::uint8_t*>(weight.qdata),
                 static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
-                static_cast<__nv_bfloat16*>(out.data));
+                static_cast<__nv_bfloat16*>(out.data)));
         } else {
             const dim3 grid(weight.n / Sliced16::kBlockRows,
                             (tokens + Sliced16::kTileTokens - 1) / Sliced16::kTileTokens);
-            nvfp4_sliced_k_mma_kernel<Sliced16><<<grid, Sliced16::kThreads, 0, stream>>>(
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(Sliced16::kThreads), 0, stream},
+                nvfp4_sliced_k_mma_kernel<Sliced16>,
                 static_cast<const __nv_bfloat16*>(x.data),
                 static_cast<const std::uint8_t*>(weight.qdata),
                 static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
-                static_cast<__nv_bfloat16*>(out.data));
+                static_cast<__nv_bfloat16*>(out.data)));
         }
     } else if constexpr (K == 4096) {
         const dim3 grid(weight.n / Sliced16R1::kBlockRows,
                         (tokens + Sliced16R1::kTileTokens - 1) / Sliced16R1::kTileTokens);
-        nvfp4_sliced_k_mma_kernel<Sliced16R1><<<grid, Sliced16R1::kThreads, 0, stream>>>(
+        CUDA_CHECK(sinfer::pdl::launch_dependent(
+            {grid, dim3(Sliced16R1::kThreads), 0, stream},
+            nvfp4_sliced_k_mma_kernel<Sliced16R1>,
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint8_t*>(weight.qdata),
             static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
-            static_cast<__nv_bfloat16*>(out.data));
+            static_cast<__nv_bfloat16*>(out.data)));
     } else {
         const dim3 grid(weight.n / Sliced16::kBlockRows,
                         (tokens + Sliced16::kTileTokens - 1) / Sliced16::kTileTokens);
-        nvfp4_sliced_k_mma_kernel<Sliced16><<<grid, Sliced16::kThreads, 0, stream>>>(
+        CUDA_CHECK(sinfer::pdl::launch_dependent(
+            {grid, dim3(Sliced16::kThreads), 0, stream},
+            nvfp4_sliced_k_mma_kernel<Sliced16>,
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint8_t*>(weight.qdata),
             static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
-            static_cast<__nv_bfloat16*>(out.data));
+            static_cast<__nv_bfloat16*>(out.data)));
     }
     CUDA_CHECK(cudaGetLastError());
 }

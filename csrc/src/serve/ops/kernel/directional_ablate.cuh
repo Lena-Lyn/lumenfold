@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
@@ -176,20 +177,47 @@ __launch_bounds__(Block) __global__
         __nv_bfloat16* __restrict__ residual, const __nv_bfloat16* __restrict__ next_norm_weight,
         __nv_bfloat16* __restrict__ norm_out, std::int32_t d, std::int64_t rows) {
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
-    if (row >= rows) { return; }
     const int vecs              = d >> 3;
-    const std::int64_t row_base = row * static_cast<std::int64_t>(d);
-    const auto* x8              = reinterpret_cast<const uint4*>(x + row_base);
     const auto* w8              = reinterpret_cast<const uint4*>(norm_weight);
     const auto* nw8             = reinterpret_cast<const uint4*>(next_norm_weight);
+    const auto* v4              = HasDir ? reinterpret_cast<const float4*>(direction) : nullptr;
+
+    // Preload immutable norm weights & ablation direction while preceding GEMM tail drains.
+    uint4 w_reg[MaxVec8];
+    uint4 nw_reg[MaxVec8];
+    float4 va_reg[HasDir ? MaxVec8 : 1];
+    float4 vb_reg[HasDir ? MaxVec8 : 1];
+    float v_sq = 0.0F;
+    if (row < rows) {
+#pragma unroll
+        for (int k = 0; k < MaxVec8; ++k) {
+            const int vi = static_cast<int>(threadIdx.x) + k * Block;
+            if (vi < vecs) {
+                w_reg[k]  = w8[vi];
+                nw_reg[k] = nw8[vi];
+                if constexpr (HasDir) {
+                    const float4 va = v4[vi * 2];
+                    const float4 vb = v4[vi * 2 + 1];
+                    va_reg[k]       = va;
+                    vb_reg[k]       = vb;
+                    v_sq += va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w +
+                            vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
+                }
+            }
+        }
+    }
+    sinfer::pdl::wait_for_dependencies();
+    sinfer::pdl::trigger_dependents();
+    if (row >= rows) { return; }
+
+    const std::int64_t row_base = row * static_cast<std::int64_t>(d);
+    const auto* x8              = reinterpret_cast<const uint4*>(x + row_base);
     auto* r8                    = reinterpret_cast<uint4*>(residual + row_base);
     auto* o8                    = reinterpret_cast<uint4*>(norm_out + row_base);
-    const auto* v4              = HasDir ? reinterpret_cast<const float4*>(direction) : nullptr;
 
     uint4 y_raw[MaxVec8];
     float dot  = 0.0F;
     float y_sq = 0.0F;
-    float v_sq = 0.0F;
 #pragma unroll
     for (int k = 0; k < MaxVec8; ++k) {
         const int vi = static_cast<int>(threadIdx.x) + k * Block;
@@ -204,12 +232,10 @@ __launch_bounds__(Block) __global__
             y_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
                     f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
             if constexpr (HasDir) {
-                const float4 va = v4[vi * 2];
-                const float4 vb = v4[vi * 2 + 1];
+                const float4 va = va_reg[k];
+                const float4 vb = vb_reg[k];
                 dot += va.x * f0.x + va.y * f0.y + va.z * f1.x + va.w * f1.y +
                        vb.x * f2.x + vb.y * f2.y + vb.z * f3.x + vb.w * f3.y;
-                v_sq += va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w +
-                        vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
             }
         }
     }
@@ -284,12 +310,12 @@ __launch_bounds__(Block) __global__
         const int vi = static_cast<int>(threadIdx.x) + k * Block;
         if (vi < vecs) {
             const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
-            const uint4 wv  = w8[vi];
+            const uint4 wv  = w_reg[k];
             const auto* wp  = reinterpret_cast<const __nv_bfloat162*>(&wv);
             const uint4 rv  = r8[vi];
             const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
-            const float4 va = HasDir ? v4[vi * 2] : make_float4(0, 0, 0, 0);
-            const float4 vb = HasDir ? v4[vi * 2 + 1] : make_float4(0, 0, 0, 0);
+            const float4 va = HasDir ? va_reg[k] : make_float4(0, 0, 0, 0);
+            const float4 vb = HasDir ? vb_reg[k] : make_float4(0, 0, 0, 0);
             const float vx[4] = {va.x, va.z, vb.x, vb.z};
             const float vy[4] = {va.y, va.w, vb.y, vb.w};
             uint4 ov;
@@ -321,7 +347,7 @@ __launch_bounds__(Block) __global__
     for (int k = 0; k < MaxVec8; ++k) {
         const int vi = static_cast<int>(threadIdx.x) + k * Block;
         if (vi < vecs) {
-            const uint4 nwv = nw8[vi];
+            const uint4 nwv = nw_reg[k];
             const auto* nwp = reinterpret_cast<const __nv_bfloat162*>(&nwv);
             const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&r_new_reg[k]);
             uint4 ov;
@@ -349,17 +375,41 @@ __launch_bounds__(Block) __global__
         const float* __restrict__ direction, float strength, float eps, ResT* __restrict__ residual,
         std::int32_t d, std::int64_t rows) {
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
-    if (row >= rows) { return; }
     const int vecs              = d >> 3;
-    const std::int64_t row_base = row * static_cast<std::int64_t>(d);
-    const auto* x8              = reinterpret_cast<const uint4*>(x + row_base);
     const auto* w8              = reinterpret_cast<const uint4*>(norm_weight);
     const auto* v4              = HasDir ? reinterpret_cast<const float4*>(direction) : nullptr;
+
+    uint4 w_reg[MaxVec8];
+    float4 va_reg[HasDir ? MaxVec8 : 1];
+    float4 vb_reg[HasDir ? MaxVec8 : 1];
+    float v_sq = 0.0F;
+    if (row < rows) {
+#pragma unroll
+        for (int k = 0; k < MaxVec8; ++k) {
+            const int vi = static_cast<int>(threadIdx.x) + k * Block;
+            if (vi < vecs) {
+                w_reg[k] = w8[vi];
+                if constexpr (HasDir) {
+                    const float4 va = v4[vi * 2];
+                    const float4 vb = v4[vi * 2 + 1];
+                    va_reg[k]       = va;
+                    vb_reg[k]       = vb;
+                    v_sq += va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w +
+                            vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
+                }
+            }
+        }
+    }
+    sinfer::pdl::wait_for_dependencies();
+    sinfer::pdl::trigger_dependents();
+    if (row >= rows) { return; }
+
+    const std::int64_t row_base = row * static_cast<std::int64_t>(d);
+    const auto* x8              = reinterpret_cast<const uint4*>(x + row_base);
 
     uint4 y_raw[MaxVec8];
     float dot  = 0.0F;
     float y_sq = 0.0F;
-    float v_sq = 0.0F;
 #pragma unroll
     for (int k = 0; k < MaxVec8; ++k) {
         const int vi = static_cast<int>(threadIdx.x) + k * Block;
@@ -374,12 +424,10 @@ __launch_bounds__(Block) __global__
             y_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
                     f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
             if constexpr (HasDir) {
-                const float4 va = v4[vi * 2];
-                const float4 vb = v4[vi * 2 + 1];
+                const float4 va = va_reg[k];
+                const float4 vb = vb_reg[k];
                 dot += va.x * f0.x + va.y * f0.y + va.z * f1.x + va.w * f1.y +
                        vb.x * f2.x + vb.y * f2.y + vb.z * f3.x + vb.w * f3.y;
-                v_sq += va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w +
-                        vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
             }
         }
     }
@@ -452,10 +500,10 @@ __launch_bounds__(Block) __global__
         const int vi = static_cast<int>(threadIdx.x) + k * Block;
         if (vi < vecs) {
             const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
-            const uint4 wv  = w8[vi];
+            const uint4 wv  = w_reg[k];
             const auto* wp  = reinterpret_cast<const __nv_bfloat162*>(&wv);
-            const float4 va = HasDir ? v4[vi * 2] : make_float4(0, 0, 0, 0);
-            const float4 vb = HasDir ? v4[vi * 2 + 1] : make_float4(0, 0, 0, 0);
+            const float4 va = HasDir ? va_reg[k] : make_float4(0, 0, 0, 0);
+            const float4 vb = HasDir ? vb_reg[k] : make_float4(0, 0, 0, 0);
             if constexpr (sizeof(ResT) == 2) {
                 auto* r8       = reinterpret_cast<uint4*>(residual + row_base);
                 const uint4 rv = r8[vi];

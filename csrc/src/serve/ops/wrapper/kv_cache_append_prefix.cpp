@@ -153,19 +153,29 @@ void validate_cyclic_cache(const CyclicKVCacheLayerView& cache, std::int32_t kv_
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& table_rows,
                             KVCacheAppendPrefixExecutionEnvelope envelope,
-                            PagedKVBatchLayerView cache, cudaStream_t stream) {
+                            PagedKVBatchLayerView cache, cudaStream_t stream,
+                            const std::int32_t* winning_nodes) {
+    if (winning_nodes != nullptr && k.ne[3] != 1) {
+        throw std::invalid_argument("kv_cache_append_prefix: winning_nodes requires batch == 1");
+    }
     const auto plan = validate_inputs(k, v, positions, counts, table_rows, envelope);
     validate_paged_cache(cache, k.ne[1], envelope);
-    detail::kv_cache_append_prefix_launch(k, v, positions, counts, table_rows, cache, plan, stream);
+    detail::kv_cache_append_prefix_launch(k, v, positions, counts, table_rows, cache, plan, stream,
+                                          winning_nodes);
 }
 
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& lanes,
                             KVCacheAppendPrefixExecutionEnvelope envelope,
-                            CyclicKVCacheLayerView cache, cudaStream_t stream) {
+                            CyclicKVCacheLayerView cache, cudaStream_t stream,
+                            const std::int32_t* winning_nodes) {
+    if (winning_nodes != nullptr && k.ne[3] != 1) {
+        throw std::invalid_argument("kv_cache_append_prefix: winning_nodes requires batch == 1");
+    }
     const auto plan = validate_inputs(k, v, positions, counts, lanes, envelope);
     validate_cyclic_cache(cache, k.ne[1], envelope);
-    detail::kv_cache_append_prefix_launch(k, v, positions, counts, lanes, cache, plan, stream);
+    detail::kv_cache_append_prefix_launch(k, v, positions, counts, lanes, cache, plan, stream,
+                                          winning_nodes);
 }
 
 } // namespace sinfer::ops
