@@ -30,7 +30,7 @@ Lumenfold deliberately refuses to bury "smart auto-scheduling" or "auto-eviction
 - **Zero implicit eviction of named sessions**: Once a request carrying an explicit `session_id` enters `retained_vram`, the engine **never** evicts it via internal LRU or `(priority, last_active)` heuristics. When VRAM or virtual slots are exhausted, new requests wait in strict `(priority DESC, arrival_seq ASC)` order and `POST /v1/control/sessions/{id}/thaw` returns `409 Conflict` until an external orchestrator calls `park` or `DELETE`. Anonymous transient requests (no `session_id`) release their exclusive slot resources back to VMM immediately on completion, while `POST /v1/control/prefix-cache/clear` lets orchestrators explicitly flush unborrowed anonymous shared prefixes.
 - **Mechanisms & ground truth live inside the engine**:
   - Exact physical telemetry (`kv_capacity_tokens`, `kv_used_tokens`, `kv_free_tokens`, `kv_page_size = 64` — with `page_bytes = 399360` on main-port `GET /kv_stats` — `yarn_enabled`, `rope_scaling_factor`, `max_num_seqs_auto`, `virtual_slot_capacity`, `mapped_slot_vram_bytes`, VRAM/DDR5/NVMe byte footprints, session states `running | retained_vram | parked_host | parked_disk`, and active/queued request lists);
-  - Low-latency `/v1/control/*` primitives served on a physically isolated `--control-port 5095` (`127.0.0.1:5095`, dedicated 16-thread HTTP server, plus +32 reserved threads on the inference port); behind Station, `/v1/control/*` enforces **`loopbackOnly`** (`403 Forbidden` to LAN callers).
+  - Low-latency `/v1/control/*` primitives served on a physically isolated `--control-port 5095` (`127.0.0.1:5095`, dedicated 16-thread HTTP server, plus +32 reserved threads on the inference port); reverse-proxy and local-orchestrator deployments should restrict `/v1/control/*` strictly to loopback (`127.0.0.1` / `::1`), rejecting non-loopback LAN callers with `403 Forbidden`.
 - **Full-lifecycle In-Batch VIP QoS Isolation (`GET/POST /v1/control/qos`)**: default **OFF** (`vip_priority_threshold: null`, zero overhead). When enabled (`isolate_vip_batch: true` default when QoS is on):
   1. `vip_active` engages whenever any VIP request is **decoding, prefilling, KV-stalled, or queued** (`vip_prefill_lanes`, `queued_vip_requests`);
   2. Background prefills defer or slice down to `>= 64`-token chunks (`background_prefill_chunk_cap`), re-checking VIP arrivals at every chunk boundary;
@@ -74,7 +74,7 @@ Combined with RTX 5090's **`~28.3K tok/s`** peak cold prefill throughput, extern
 
 ## 3. SM120 (RTX 5090) Kernel & Execution Stack
 
-![Lumenfold RTX 5090 Measured Performance Profile](assets/concurrency-scaling.svg)
+![Zero-Restart Elastic Concurrency Scaling](assets/concurrent-throughput.svg)
 
 Lumenfold optimizes the four critical hot paths for Blackwell (`sm_120a`) + CUDA 13.0:
 
@@ -95,8 +95,8 @@ From single commit `b652922`:
 - **Strict QoS + 200-cycle chaos soak [`bench/soak_suite.py`](../bench/soak_suite.py)**: verified VIP decode protection under load (`60.8 → 360.6 tok/s`, **`5.93×`** with `isolate+defer+cap`; `isolate` alone `124.9`, `stride+cap` `158.5`, `zero_starvation=True`), VIP prefill protection (`120.5 → 79.8 ms`), isolated `--control-port 5095` P99 `8.7 ms`, strict `kv_delta_tokens == 0`, `0` implicit named evictions, and `0` leftover sessions / orphan files / `.tmp` partials.
 
 ### Known Architectural Boundaries
-1. **Strict target scope**: engineered exclusively for `RTX 5090 (sm_120a) + CUDA 13.0+ + Linux/WSL2 + Qwen4 (qwen4exp)`. Older GPUs, CUDA 12.x, and native Windows builds are unsupported.
-2. **Windows `gaming` mode VRAM boundary**: pure-VRAM 1M (`1,048,576`) requires dedicated `ai` mode; switching to Windows `gaming` mode consumes desktop VRAM and reduces maximum available KV capacity below 1M.
+1. **Target platform scope**: compiles 15 model families for `sm_120a` Blackwell (primary target), `sm_90a` Hopper, and `sm_89` Ada on Linux/WSL2 with **CUDA 13.0+**. Older GPU architectures, CUDA 12.x, and native Windows builds are unsupported.
+2. **Desktop compositor VRAM overhead**: pure-VRAM `1M` (`1,048,576`) requires full dedicated GPU headroom; desktop compositors or background GPU processes consuming 1–2+ GiB of VRAM can reduce maximum available KV capacity below `1M` on tight 32 GiB footprints.
 3. **Cold `park`/`thaw` with `~50 MB` GDN floor**: DDR5/NVMe do not serve active inference kernels directly; `<2K` idle sessions should be evicted (`DELETE`) and recomputed cold, while `park`/`thaw` pays off cleanly from `≥8K`.
 4. **Accelerated chaos soak ≠ 72-hour wall-clock soak**: `bench/soak_suite.py` proves 200 high-density cycles without leaks, not multi-day wall-clock production aging.
 5. **WSL2 virtualization tax**: all numbers were measured under WSL2 WDDM; bare-metal Linux can trim small-graph sync latency further.

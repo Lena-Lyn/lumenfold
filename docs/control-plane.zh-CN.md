@@ -36,7 +36,7 @@ stateDiagram-v2
 ## 鉴权、端口隔离与安全边界
 
 - **独立控制端口物理隔离（`--control-port 5095`）**：开启后引擎在 `127.0.0.1:5095` 启动独立轻量 `httplib::Server` + 独立 16 线程池，仅挂载 `/v1/control/*` 与 `/health`。所有只读控制面（`control_telemetry()`、`control_sessions()`、`control_requests()`、`control_qos()`）仅持有轻量 `queue_mutex_` + 叶子锁 `control_snapshot_mutex_` 读取快照，彻底不阻塞于 GPU 推理锁 `execution_mutex_`；同时 `park`、`thaw`、`DELETE`、`prefix-cache/clear`、`qos` 等同步写操作在释放 `execution_mutex_` 前均通过 `refresh_control_snapshots_locked()` 同步刷新快照，保证强一致“读后写可见”并在 200 并发压满推理端口时保持 **P99 `8.7 ms`**；主推理端口也额外保留 `+32` 控制面专用线程并绕过并发准入闸门。
-- **Station 侧强制 `loopbackOnly`**：经由 Station 代理暴露时，`/v1/control` 与 `/v1/control/{path...}` 严格套用 `loopbackOnly`——任何局域网非本机回环请求直接返回 **`403 Forbidden`**，绝不代注高权限 token 越权转发；YAML 配有 `control_port` 时直接转发到独立控制口。
+- **反向代理回环隔离**：经由 HTTP 反向代理或本地编排网关暴露时，应将 `/v1/control` 与 `/v1/control/*` 严格限制为仅本机回环（`127.0.0.1` / `::1`）——对任何非回环局域网请求直接返回 **`403 Forbidden`** 且绝不代注上游凭据——并将控制面流量直转至物理隔离的 `--control-port`。
 - **API Key 与多副本参数**：启用 `--api-key` 时所有 `/v1/control/*` 接口需携带 `Authorization: Bearer <key>` 或 `x-api-key: <key>`；支持 `?model=<id>` 指定模型副本。
 
 ---

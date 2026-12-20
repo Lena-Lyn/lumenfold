@@ -30,7 +30,7 @@ Lumenfold 严格克制“在 C++ 引擎内部写智能调度/隐式驱逐启发�
 - **具名会话零隐式驱逐**：凡携带显式 `session_id` 的持久会话进入 `retained_vram` 后，引擎**绝对禁止**通过内置 LRU 或 `(priority, last_active)` 启发式暗中驱逐；显存或槽位不足时，新请求按 `(priority DESC, arrival_seq ASC)` 排队，`POST /v1/control/sessions/{id}/thaw` 直接返回 `409 Conflict`，交由外部编排器显式 `park` 或 `DELETE`。无 `session_id` 的一次性无状态请求结束后立即释放独占槽位回 VMM，共享前缀则支持通过 `POST /v1/control/prefix-cache/clear` 显式清零。
 - **引擎内部只提供确定性机制与物理真相**：
   - 精确上报 `kv_capacity_tokens / kv_used_tokens / kv_free_tokens`、`kv_page_size = 64`（每页字节 `page_bytes = 399360` 由主端口 `GET /kv_stats` 返回）、`yarn_enabled`、`rope_scaling_factor`、`max_num_seqs_auto`、`virtual_slot_capacity`、`mapped_slot_vram_bytes`、VRAM / DDR5 / NVMe 字节数、会话状态及请求队列。
-  - 控制面原语支持通过 `--control-port 5095`（`127.0.0.1:5095` 独立 16 线程池）与推理端口物理隔离，主端口同时保留 `+32` 预留线程；在 Station 代理层对 `/v1/control/*` 强制启用 **`loopbackOnly`**（局域网访问直接拒绝 `403 Forbidden`）。
+  - 控制面原语支持通过 `--control-port 5095`（`127.0.0.1:5095` 独立 16 线程池）与推理端口物理隔离，主端口同时保留 `+32` 预留线程；在反向代理或本地编排网关层应将 `/v1/control/*` 严格限制为仅本机回环访问（`127.0.0.1` / `::1`），对非回环局域网调用直接返回 `403 Forbidden`。
 - **全生命周期批内 VIP QoS 隔离（`GET/POST /v1/control/qos`）**：默认关闭（零开销）。开启后（`isolate_vip_batch: true` 默认开启）：
   1. 只要存在任何处于 **decoding、prefilling、KV 等待或排队** 状态的 VIP 请求（`vip_prefill_lanes`、`queued_vip_requests`），`vip_active` 即为 `true`；
   2. 后台预填充延迟或切片至最低 `64`-token 块（`background_prefill_chunk_cap >= 64`），并在每块边界立即重新检查 VIP 到达；
@@ -74,7 +74,7 @@ Lumenfold 严格克制“在 C++ 引擎内部写智能调度/隐式驱逐启发�
 
 ## 三、SM120（RTX 5090）核心内核与执行栈
 
-![Lumenfold RTX 5090 单卡实测性能全景](assets/concurrency-scaling.zh-CN.svg)
+![零重启弹性并发吞吐曲线](assets/concurrent-throughput.svg)
 
 Lumenfold 围绕 Blackwell（`sm_120a`）+ CUDA 13.0 对四条核心热点链路做底层优化：
 
@@ -95,8 +95,8 @@ Lumenfold 围绕 Blackwell（`sm_120a`）+ CUDA 13.0 对四条核心热点链路
 - **全链路 VIP QoS 隔离 + 200 轮混沌浸泡 [`bench/soak_suite.py`](../bench/soak_suite.py)**：验证满载 VIP 解码 **`60.8 → 360.6 tok/s`**（`isolate+defer+cap` **`5.93×`**；单 `isolate` `124.9`、`stride+cap` `158.5`，`zero_starvation=True`）、VIP Prefill 保护（`120.5 → 79.8 ms`）、`--control-port 5095` P99 **`8.7 ms`**、严格 **`kv_delta_tokens == 0`**、**`0` 具名驱逐**与 `0` 残留/孤儿/`.tmp` 文件。
 
 ### 坦诚列明的架构边界
-1. **硬件与模型专精**：专为 `RTX 5090 (sm_120a) + CUDA 13.0+ + Linux/WSL2 + Qwen4 (qwen4exp)` 打造，不支持老显卡、CUDA 12.x 或原生 Windows 编译。
-2. **Windows `gaming` 模式显存边界**：纯显存 1M（`1,048,576`）必须处于专用 `ai` 模式；切回 Windows `gaming` 模式后桌面显存占用会挤占 KV 池，导致无法跑满纯显存 1M。
+1. **平台与构建范围**：在 Linux/WSL2 + **CUDA 13.0+** 上原生编译 15 个模型家族，面向 `sm_120a` Blackwell（主力目标）、`sm_90a` Hopper 与 `sm_89` Ada；不支持老架构显卡、CUDA 12.x 或原生 Windows 编译。
+2. **桌面合成器显存占用边界**：纯显存 `1M`（`1,048,576`）需要完整的独占显存余量；若桌面合成器或后台图形进程占用 1–2+ GiB 显存，在紧凑的 32 GiB 卡上会挤占可用 KV 容量。
 3. **DDR5/NVMe 冷 `park`/`thaw` 与 `~50 MB` GDN 下限**：推理内核不直读 SSD/DDR5；`<2K` 短会话应直接 `DELETE` 冷重算，`≥8K` 长会话才适合 `park`/`thaw`。
 4. **加速混沌浸泡 ≠ 72 小时真实挂机**：`bench/soak_suite.py` 证明高密度 200 轮迁移与清理无泄漏，但不替代多日自然时间的真实业务稳定性检验。
 5. **WSL2 虚拟化开销**：所有实测均在 WSL2 WDDM 环境下采集，原生裸金属 Linux 仍有进一步压低小图同步尾延迟的空间。

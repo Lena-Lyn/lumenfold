@@ -1,4 +1,4 @@
-<svg viewBox="0 0 960 540" width="780" height="439" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 980 568" width="980" height="568" xmlns="http://www.w3.org/2000/svg">
   <style>
     text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
     .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
@@ -10,109 +10,87 @@
     <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
       <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
     </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#f59e0b"/>
+    </marker>
     <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
       <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#16a34a"/>
     </marker>
-    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#d97706"/>
-    </marker>
     <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#9333ea"/>
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
     </marker>
     <marker id="arrow-pink" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#db2777"/>
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ec4899"/>
+    </marker>
+    <marker id="arrow-red" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ef4444"/>
+    </marker>
+    <marker id="arrow-indigo" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#6366f1"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="960" height="540" rx="12" fill="#ffffff"/>
-
-  <text x="480" y="32" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Architecture: Turning One RTX 5090 into a Controlled Elastic Inference OS</text>
-  <text x="480" y="50" font-size="10.5" fill="#475569" text-anchor="middle">The Bitter Lesson: Engine owns SM120 physics &amp; exact telemetry; External orchestrators own 100% of policy</text>
-
-  <!-- 1. Background Dashed Containers -->
-  <rect x="20" y="64" width="920" height="84" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
-  <text x="34" y="80" font-size="11" font-weight="600" fill="#475569">Policy Layer · External Orchestrators (Humans / Cloud SOTA / Agent Frameworks)</text>
-
-  <rect x="20" y="206" width="920" height="110" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.3" stroke-dasharray="6,4"/>
-  <text x="34" y="222" font-size="11" font-weight="600" fill="#1d4ed8">Control &amp; Execution Plane · Lumenfold Engine (RTX 5090 SM120 / CUDA 13.0+ / Qwen4-35B-A3B-NVFP4 + DFlash2 + Vision)</text>
-
-  <rect x="20" y="348" width="920" height="142" rx="10" fill="#f8fafc" stroke="#16a34a" stroke-width="1.3" stroke-dasharray="6,4"/>
-  <text x="34" y="364" font-size="11" font-weight="600" fill="#15803d">Elastic Multi-Tier Pool · Utilizing One Consumer 5090 PC (Compute Reads VRAM; Sessions Park/Thaw Across Tiers)</text>
-
-  <!-- 2. Connectors & Arrows (two clean stacked lanes in 58px Top<->Mid gap y=148..206) -->
-  <path d="M52,153 L52,195" fill="none" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
-  <text x="66" y="170" font-size="10" font-weight="600" fill="#1e40af" text-anchor="start">↓ Commands: OpenAI API (priority, session_id) + Isolated Control Port 127.0.0.1:5095 (Station loopbackOnly)</text>
-
-  <path d="M908,201 L908,159" fill="none" stroke="#9333ea" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
-  <text x="894" y="191" font-size="10" font-weight="600" fill="#6b21a8" text-anchor="end">↑ Ground Truth: /v1/control/{telemetry, sessions, requests, qos} (YaRN=OFF, 0 implicit eviction)</text>
-
-  <!-- Mid -> Bottom vertical connectors -->
-  <path d="M137,321 L137,337" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-  <path d="M366,321 L366,337" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-  <path d="M594,321 L594,337" fill="none" stroke="#d97706" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
-  <path d="M823,321 L823,337" fill="none" stroke="#db2777" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
-
-  <!-- Tier-to-tier horizontal migration arrows (30px gaps) -->
-  <path d="M242,416 L256,416" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
-  <path d="M262,434 L248,434" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-
-  <path d="M470,416 L484,416" fill="none" stroke="#d97706" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
-  <path d="M490,434 L476,434" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-
-  <path d="M699,425 L713,425" fill="none" stroke="#db2777" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
-
-  <!-- 3. Top Layer Boxes -->
-  <rect x="36" y="88" width="280" height="48" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="176" y="108" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Human Engineers / Users</text>
-  <text x="176" y="125" font-size="10" fill="#1e40af" text-anchor="middle">VIP interactive turns (priority=100)</text>
-
-  <rect x="340" y="88" width="280" height="48" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
-  <text x="480" y="108" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">Cloud SOTA Orchestrator</text>
-  <text x="480" y="125" font-size="10" fill="#6b21a8" text-anchor="middle">Reads telemetry → boost / isolate / park / thaw / evict</text>
-
-  <rect x="644" y="88" width="280" height="48" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="784" y="108" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Multi-Agent Scheduler</text>
-  <text x="784" y="125" font-size="10" fill="#1e40af" text-anchor="middle">Elastic 1–64+ lanes (--max-num-seqs auto)</text>
-
-  <!-- Mid Layer Boxes -->
-  <rect x="36" y="232" width="280" height="70" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="176" y="253" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Priority Queue &amp; VIP QoS</text>
-  <text x="176" y="272" font-size="9.5" fill="#1e40af" text-anchor="middle">Strict (priority DESC, seq ASC) + isolate_vip_batch</text>
-  <text x="176" y="289" font-size="9.5" fill="#475569" text-anchor="middle">VIP batch isolation · prefill chunk cap · dedicated port</text>
-
-  <rect x="340" y="232" width="280" height="70" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="480" y="253" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">SM120 Kernels &amp; Dynamic Spec</text>
-  <text x="480" y="272" font-size="9.5" fill="#b45309" text-anchor="middle">SoloDraftPolicy · sampled drafts · SmallT MoE</text>
-  <text x="480" y="289" font-size="9.5" fill="#78350f" text-anchor="middle">Zero-sync CUDA Graphs · NVFP4 KV + FWHT-256</text>
-
-  <rect x="644" y="232" width="280" height="70" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
-  <text x="784" y="253" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">Zero-Floor VMM &amp; Explicit Tiers</text>
-  <text x="784" y="272" font-size="9.5" fill="#6b21a8" text-anchor="middle">On-demand VMM pages across virtual slots</text>
-  <text x="784" y="289" font-size="9.5" fill="#475569" text-anchor="middle">Native 1M YaRN=OFF · 0 named evict · prefix/clear</text>
-
-  <!-- Bottom Layer Boxes (w=199, gap=30 => x=38, 267, 495, 724) -->
-  <rect x="38" y="376" width="199" height="100" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
-  <text x="137" y="398" font-size="12" font-weight="700" fill="#14532d" text-anchor="middle">L1 Elastic VRAM</text>
-  <text x="137" y="417" font-size="10.5" font-weight="600" fill="#166534" text-anchor="middle">RTX 5090 32GB · Native 1M NVFP4 Pool</text>
-  <text x="137" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">10 QSA layers NVFP4 + FWHT-256</text>
-  <text x="137" y="458" font-size="9.5" fill="#166534" text-anchor="middle">YaRN=OFF · Vision live · FP8 indexer</text>
-
-  <rect x="267" y="376" width="199" height="100" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="366" y="398" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">L2 Pinned RAM</text>
-  <text x="366" y="417" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="middle">Host DDR5 (HostKvPool)</text>
-  <text x="366" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">Pinned HostKvPool H2D fast restore</text>
-  <text x="366" y="458" font-size="9.5" fill="#1e40af" text-anchor="middle">Cross-turn &amp; multi-agent prefix reuse</text>
-
-  <rect x="495" y="376" width="199" height="100" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
-  <text x="594" y="398" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">L3 Verified NVMe</text>
-  <text x="594" y="417" font-size="10.5" font-weight="600" fill="#b45309" text-anchor="middle">NVMe Spill Pool (xxHash64)</text>
-  <text x="594" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">Direct O_DIRECT block persistence</text>
-  <text x="594" y="458" font-size="9.5" fill="#b45309" text-anchor="middle">Explicit park/thaw for long contexts</text>
-
-  <rect x="724" y="376" width="199" height="100" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
-  <text x="823" y="398" font-size="12" font-weight="700" fill="#831843" text-anchor="middle">L4 Evict + Recompute</text>
-  <text x="823" y="417" font-size="10.5" font-weight="600" fill="#9d174d" text-anchor="middle">Short &lt;2K jobs skip disk</text>
-  <text x="823" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">Instant VRAM &amp; tier reclaim via DELETE</text>
-  <text x="823" y="458" font-size="9.5" fill="#9d174d" text-anchor="middle">Cheaper to recompute &lt;2K cold prompts</text>
-
-  <text x="480" y="518" font-size="10" fill="#475569" text-anchor="middle">Physical reality check: DDR5/NVMe are cold session park/thaw (~50+ MB BF16 GDN floor); full pure-VRAM 1M requires AI mode (Windows gaming mode uses VRAM).</text>
+  <rect x="0" y="0" width="980" height="568" rx="12" fill="#ffffff"/>
+  <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Cloud SOTA Orchestrator ↔ Elastic Local GPU Worker (The Bitter Lesson)</text>
+  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Engine owns SM120 physics, zero-floor VMM &amp; exact telemetry (commit 4c5f48f) · External orchestrators own 100% of policy</text>
+  <rect x="24" y="66" width="932" height="88" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="38" y="82" font-size="11" font-weight="600" fill="#475569">Policy Layer · Cloud SOTA Orchestrators, Agents &amp; Interactive Clients</text>
+  <rect x="24" y="216" width="932" height="114" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="38" y="232" font-size="11" font-weight="600" fill="#1d4ed8">Physical-Isolation Control &amp; Universal Execution Plane · lumenfold-engine (15 Model Families, CUDA 13.0+)</text>
+  <rect x="24" y="362" width="932" height="154" rx="10" fill="#f8fafc" stroke="#16a34a" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="38" y="378" font-size="11" font-weight="600" fill="#15803d">Elastic 3-Tier Memory Fabric + Instant Recompute (Active Kernels Read L1 VRAM Only; Explicit park / thaw)</text>
+  <path d="M56,159 L 56,205" fill="none" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <text x="72" y="177" font-size="9.8" font-weight="600" fill="#1e40af" text-anchor="start">↓ Commands: OpenAI / Anthropic API (priority, session_id) + Isolated Control Port (--control-port 5095, loopback / proxy bound)</text>
+  <path d="M924,211 L 924,165" fill="none" stroke="#a855f7" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
+  <text x="908" y="200" font-size="9.8" font-weight="600" fill="#6b21a8" text-anchor="end">↑ Ground Truth: /v1/control/{telemetry (27 fields), sessions, requests, qos} (p95=0.68 ms · YaRN=OFF · 0 implicit named evict)</text>
+  <path d="M142.0,335 L 142.0,351" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M374.0,335 L 374.0,351" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <path d="M606.0,335 L 606.0,351" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+  <path d="M838.0,335 L 838.0,351" fill="none" stroke="#ec4899" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
+  <path d="M249,432 L 261,432" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <path d="M267,452 L 255,452" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M481,432 L 493,432" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+  <path d="M499,452 L 487,452" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M713,442 L 725,442" fill="none" stroke="#ec4899" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
+  <rect x="40" y="91" width="282" height="50" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="181" y="112" font-size="11.8" font-weight="700" fill="#1e3a8a" text-anchor="middle">Interactive Clients / VIP</text>
+  <text x="181" y="130" font-size="9.4" fill="#1e40af" text-anchor="middle">VIP priority=100 · low TTFT (121 ms srv)</text>
+  <rect x="349" y="91" width="282" height="50" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
+  <text x="490" y="112" font-size="11.8" font-weight="700" fill="#581c87" text-anchor="middle">Cloud SOTA Orchestrator</text>
+  <text x="490" y="130" font-size="9.4" fill="#6b21a8" text-anchor="middle">Reads telemetry → burst / preempt / park / thaw / cancel</text>
+  <rect x="658" y="91" width="282" height="50" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="799" y="112" font-size="11.8" font-weight="700" fill="#1e3a8a" text-anchor="middle">Multi-Agent Swarm Runner</text>
+  <text x="799" y="130" font-size="9.4" fill="#1e40af" text-anchor="middle">Elastic 1–128 virtual lanes (--max-num-seqs auto)</text>
+  <rect x="40" y="242" width="282" height="74" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="181" y="263" font-size="11.8" font-weight="700" fill="#1e3a8a" text-anchor="middle">Control Plane &amp; VIP QoS</text>
+  <text x="181" y="282" font-size="9.2" fill="#1e40af" text-anchor="middle">Dedicated 16-thread socket · /qos isolate_vip_batch</text>
+  <text x="181" y="300" font-size="9.0" fill="#475569" text-anchor="middle">Live /priority boost · /requests DELETE (499) · /clear</text>
+  <rect x="349" y="242" width="282" height="74" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="490" y="263" font-size="11.8" font-weight="700" fill="#92400e" text-anchor="middle">15-Family SM120 Compute</text>
+  <text x="490" y="282" font-size="9.2" fill="#b45309" text-anchor="middle">Dense · MoE · Hybrid · Vision · DFlash-2 / DSpark / MTP</text>
+  <text x="490" y="300" font-size="9.0" fill="#78350f" text-anchor="middle">15K–27K PP · W4A4 T&gt;=17 · UniformPages · 0 preempt</text>
+  <rect x="658" y="242" width="282" height="74" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
+  <text x="799" y="263" font-size="11.8" font-weight="700" fill="#581c87" text-anchor="middle">Zero-Floor VMM &amp; Sessions</text>
+  <text x="799" y="282" font-size="9.2" fill="#6b21a8" text-anchor="middle">floor_slots=0 (128 virtual lanes) · 2 MiB CUDA VMM</text>
+  <text x="799" y="300" font-size="9.0" fill="#475569" text-anchor="middle">Native 1M YaRN=OFF · Named sessions never evicted</text>
+  <rect x="40" y="390" width="204" height="108" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="142.0" y="413" font-size="11.5" font-weight="700" fill="#14532d" text-anchor="middle">L1 Elastic VRAM</text>
+  <text x="142.0" y="433" font-size="9.8" font-weight="600" fill="#166534" text-anchor="middle">Native 1M Pure-VRAM Pool</text>
+  <text x="142.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">64-tok NVFP4/FP8/INT8/BF16 KV</text>
+  <text x="142.0" y="476" font-size="9.0" fill="#166534" text-anchor="middle">Active compute reads VRAM only</text>
+  <rect x="272" y="390" width="204" height="108" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="374.0" y="413" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">L2 Pinned DDR5</text>
+  <text x="374.0" y="433" font-size="9.8" font-weight="600" fill="#1e40af" text-anchor="middle">HostKvPool (Page-Locked)</text>
+  <text x="374.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">Explicit /park → host, /thaw → vram</text>
+  <text x="374.0" y="476" font-size="9.0" fill="#1e40af" text-anchor="middle">5.9–6.4 ms thaw · 6–9 ms TTFT</text>
+  <rect x="504" y="390" width="204" height="108" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="606.0" y="413" font-size="11.5" font-weight="700" fill="#92400e" text-anchor="middle">L3 Verified NVMe</text>
+  <text x="606.0" y="433" font-size="9.8" font-weight="600" fill="#b45309" text-anchor="middle">FileKvStore (O_DIRECT)</text>
+  <text x="606.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">4 KiB SGK2 + dual xxHash64</text>
+  <text x="606.0" y="476" font-size="9.0" fill="#b45309" text-anchor="middle">85.5–136.5 ms thaw · 6–7 ms TTFT</text>
+  <rect x="736" y="390" width="204" height="108" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
+  <text x="838.0" y="413" font-size="11.5" font-weight="700" fill="#831843" text-anchor="middle">L4 Evict + Recompute</text>
+  <text x="838.0" y="433" font-size="9.8" font-weight="600" fill="#9d174d" text-anchor="middle">Instant VRAM Reclaim</text>
+  <text x="838.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">DELETE /requests or /sessions</text>
+  <text x="838.0" y="476" font-size="9.0" fill="#9d174d" text-anchor="middle">Resurrect via 15K+ tok/s prefill</text>
+  <text x="490" y="544" font-size="9.4" fill="#475569" text-anchor="middle">Hardware boundary note: L2 DDR5 &amp; L3 NVMe serve explicit park/thaw (FileKvStore does not auto-hydrate across cold restarts); full 1M pure-VRAM requires dedicated headroom.</text>
 </svg>

@@ -1,4 +1,4 @@
-<svg viewBox="0 0 960 540" width="780" height="439" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 980 568" width="980" height="568" xmlns="http://www.w3.org/2000/svg">
   <style>
     text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
     .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
@@ -10,109 +10,87 @@
     <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
       <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
     </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#f59e0b"/>
+    </marker>
     <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
       <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#16a34a"/>
     </marker>
-    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#d97706"/>
-    </marker>
     <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#9333ea"/>
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
     </marker>
     <marker id="arrow-pink" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#db2777"/>
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ec4899"/>
+    </marker>
+    <marker id="arrow-red" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ef4444"/>
+    </marker>
+    <marker id="arrow-indigo" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#6366f1"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="960" height="540" rx="12" fill="#ffffff"/>
-
-  <text x="480" y="32" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold 架构理念：把单张 5090 变成受控的弹性推理操作系统</text>
-  <text x="480" y="50" font-size="10.5" fill="#475569" text-anchor="middle">遵循《苦涩的教训》：引擎只提供物理机制与精确遥测，策略权 100% 交给外部编排器</text>
-
-  <!-- 1. Background Dashed Containers -->
-  <rect x="20" y="64" width="920" height="84" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
-  <text x="34" y="80" font-size="11" font-weight="600" fill="#475569">策略层 · 外部编排者（人类运维 / 云端 SOTA / Agent 框架）</text>
-
-  <rect x="20" y="206" width="920" height="110" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.3" stroke-dasharray="6,4"/>
-  <text x="34" y="222" font-size="11" font-weight="600" fill="#1d4ed8">控制与执行面 · Lumenfold Engine（RTX 5090 SM120 / CUDA 13.0+ / Qwen4-35B-A3B-NVFP4 + DFlash2 + 视觉常开）</text>
-
-  <rect x="20" y="348" width="920" height="142" rx="10" fill="#f8fafc" stroke="#16a34a" stroke-width="1.3" stroke-dasharray="6,4"/>
-  <text x="34" y="364" font-size="11" font-weight="600" fill="#15803d">弹性分级存储池 · 榨干单台消费级 5090 PC 全部资源（计算直读显存，会话按需跨层迁移）</text>
-
-  <!-- 2. Connectors & Arrows (two clean stacked lanes in 58px Top<->Mid gap y=148..206) -->
-  <path d="M52,153 L52,195" fill="none" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
-  <text x="66" y="170" font-size="10" font-weight="600" fill="#1e40af" text-anchor="start">↓ 下发：OpenAI API (priority, session_id) + 独立控制口 127.0.0.1:5095（Station loopbackOnly）</text>
-
-  <path d="M908,201 L908,159" fill="none" stroke="#9333ea" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
-  <text x="894" y="191" font-size="10" font-weight="600" fill="#6b21a8" text-anchor="end">↑ 上报：/v1/control/{telemetry, sessions, requests, qos}（YaRN=OFF，零隐式驱逐）</text>
-
-  <!-- Mid -> Bottom vertical connectors -->
-  <path d="M137,321 L137,337" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-  <path d="M366,321 L366,337" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-  <path d="M594,321 L594,337" fill="none" stroke="#d97706" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
-  <path d="M823,321 L823,337" fill="none" stroke="#db2777" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
-
-  <!-- Tier-to-tier horizontal migration arrows (30px gaps) -->
-  <path d="M242,416 L256,416" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
-  <path d="M262,434 L248,434" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-
-  <path d="M470,416 L484,416" fill="none" stroke="#d97706" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
-  <path d="M490,434 L476,434" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-
-  <path d="M699,425 L713,425" fill="none" stroke="#db2777" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
-
-  <!-- 3. Top Layer Boxes -->
-  <rect x="36" y="88" width="280" height="48" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="176" y="108" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">人类工程师 / 终端用户</text>
-  <text x="176" y="125" font-size="10" fill="#1e40af" text-anchor="middle">VIP 高优交互（priority=100）</text>
-
-  <rect x="340" y="88" width="280" height="48" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
-  <text x="480" y="108" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">云端 SOTA 主控编排器</text>
-  <text x="480" y="125" font-size="10" fill="#6b21a8" text-anchor="middle">读遥测 → 插队 / 隔离 / 挂起 / 唤醒 / 销毁</text>
-
-  <rect x="644" y="88" width="280" height="48" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="784" y="108" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">多 Agent 任务调度器</text>
-  <text x="784" y="125" font-size="10" fill="#1e40af" text-anchor="middle">弹性 1–64+ 并发（--max-num-seqs auto）</text>
-
-  <!-- Mid Layer Boxes -->
-  <rect x="36" y="232" width="280" height="70" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="176" y="253" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">确定性队列与批内 VIP QoS</text>
-  <text x="176" y="272" font-size="9.5" fill="#1e40af" text-anchor="middle">严格 (priority DESC, seq ASC) + isolate_vip_batch</text>
-  <text x="176" y="289" font-size="9.5" fill="#475569" text-anchor="middle">VIP 隔离轮 · 预填充切片上限 · 独立端口</text>
-
-  <rect x="340" y="232" width="280" height="70" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="480" y="253" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">SM120 融合内核与动态投机</text>
-  <text x="480" y="272" font-size="9.5" fill="#b45309" text-anchor="middle">SoloDraftPolicy · 随机草稿采样 · SmallT MoE</text>
-  <text x="480" y="289" font-size="9.5" fill="#78350f" text-anchor="middle">零同步 CUDA Graphs · NVFP4 KV + FWHT-256</text>
-
-  <rect x="644" y="232" width="280" height="70" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
-  <text x="784" y="253" font-size="12" font-weight="700" fill="#581c87" text-anchor="middle">零保底 VMM 槽位池与显式迁移</text>
-  <text x="784" y="272" font-size="9.5" fill="#6b21a8" text-anchor="middle">虚槽按需 VMM 页映射 · 闲置不锁死显存</text>
-  <text x="784" y="289" font-size="9.5" fill="#475569" text-anchor="middle">原生 1M 零 YaRN · 0 隐式驱逐 · prefix/clear</text>
-
-  <!-- Bottom Layer Boxes (w=199, gap=30 => x=38, 267, 495, 724) -->
-  <rect x="38" y="376" width="199" height="100" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
-  <text x="137" y="398" font-size="12" font-weight="700" fill="#14532d" text-anchor="middle">L1 显存弹性池</text>
-  <text x="137" y="417" font-size="10.5" font-weight="600" fill="#166534" text-anchor="middle">RTX 5090 32GB · 原生 1M 显存池</text>
-  <text x="137" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">10 层全注意 NVFP4 + FWHT-256</text>
-  <text x="137" y="458" font-size="9.5" fill="#166534" text-anchor="middle">YaRN=OFF · 视觉常开 · FP8 稀疏索引</text>
-
-  <rect x="267" y="376" width="199" height="100" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="366" y="398" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">L2 锁页内存温池</text>
-  <text x="366" y="417" font-size="10.5" font-weight="600" fill="#1e40af" text-anchor="middle">主机 DDR5（HostKvPool）</text>
-  <text x="366" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">锁页内存与显存极速 H2D 回传</text>
-  <text x="366" y="458" font-size="9.5" fill="#1e40af" text-anchor="middle">多轮会话与多 Agent 共享前缀复用</text>
-
-  <rect x="495" y="376" width="199" height="100" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
-  <text x="594" y="398" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle">L3 校验磁盘冷池</text>
-  <text x="594" y="417" font-size="10.5" font-weight="600" fill="#b45309" text-anchor="middle">NVMe 持久化池（xxHash64）</text>
-  <text x="594" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">O_DIRECT 校验落盘与冷唤醒</text>
-  <text x="594" y="458" font-size="9.5" fill="#b45309" text-anchor="middle">长上下文显式 park/thaw 跨任务接力</text>
-
-  <rect x="724" y="376" width="199" height="100" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
-  <text x="823" y="398" font-size="12" font-weight="700" fill="#831843" text-anchor="middle">L4 直接销毁 + 冷重算</text>
-  <text x="823" y="417" font-size="10.5" font-weight="600" fill="#9d174d" text-anchor="middle">短任务 &lt;2K 无需持久化</text>
-  <text x="823" y="439" font-size="9.5" fill="#1e293b" text-anchor="middle">DELETE 瞬时清退并回收各层显存/内存</text>
-  <text x="823" y="458" font-size="9.5" fill="#9d174d" text-anchor="middle">&lt;2K 短对话直接冷重算性价比更高</text>
-
-  <text x="480" y="518" font-size="10" fill="#475569" text-anchor="middle">物理边界透明披露：SSD/DDR5 仅作会话级冷 park/thaw（带 ~50+ MB BF16 GDN 下限）；纯显存 1M 需 AI 模式（Windows gaming 模式会占用桌面显存）。</text>
+  <rect x="0" y="0" width="980" height="568" rx="12" fill="#ffffff"/>
+  <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">云端 SOTA 编排器 ↔ 本地弹性 GPU 算力节点（苦涩的教训架构）</text>
+  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">引擎专注 SM120 物理极致、零保底 VMM 与精确遥测（commit 4c5f48f）· 外部编排器掌握 100% 调度策略</text>
+  <rect x="24" y="66" width="932" height="88" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="38" y="82" font-size="11" font-weight="600" fill="#475569">策略层 · 云端 SOTA 主控编排器、多 Agent 集群与交互客户端</text>
+  <rect x="24" y="216" width="932" height="114" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="38" y="232" font-size="11" font-weight="600" fill="#1d4ed8">物理隔离控制面与通用执行层 · lumenfold-engine（15 个编译模型家族 · CUDA 13.0+）</text>
+  <rect x="24" y="362" width="932" height="154" rx="10" fill="#f8fafc" stroke="#16a34a" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="38" y="378" font-size="11" font-weight="600" fill="#15803d">弹性三级显存/内存/磁盘池 + 瞬时冷重算（活跃计算仅直读 L1 显存；会话显式 park / thaw 跨层迁移）</text>
+  <path d="M56,159 L 56,205" fill="none" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <text x="72" y="177" font-size="9.8" font-weight="600" fill="#1e40af" text-anchor="start">↓ 指令下发：OpenAI / Anthropic API (priority, session_id) + 独立控制口 (--control-port 5095，回环/反代隔离)</text>
+  <path d="M924,211 L 924,165" fill="none" stroke="#a855f7" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
+  <text x="908" y="200" font-size="9.8" font-weight="600" fill="#6b21a8" text-anchor="end">↑ 真相遥测：/v1/control/{telemetry (27项), sessions, requests, qos}（p95=0.68 ms · YaRN=OFF · 零隐式驱逐）</text>
+  <path d="M142.0,335 L 142.0,351" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M374.0,335 L 374.0,351" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <path d="M606.0,335 L 606.0,351" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+  <path d="M838.0,335 L 838.0,351" fill="none" stroke="#ec4899" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
+  <path d="M249,432 L 261,432" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <path d="M267,452 L 255,452" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M481,432 L 493,432" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+  <path d="M499,452 L 487,452" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M713,442 L 725,442" fill="none" stroke="#ec4899" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
+  <rect x="40" y="91" width="282" height="50" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="181" y="112" font-size="11.8" font-weight="700" fill="#1e3a8a" text-anchor="middle">人类交互 / VIP 客户端</text>
+  <text x="181" y="130" font-size="9.4" fill="#1e40af" text-anchor="middle">VIP priority=100 · 低首字延迟（121 ms 服务端）</text>
+  <rect x="349" y="91" width="282" height="50" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
+  <text x="490" y="112" font-size="11.8" font-weight="700" fill="#581c87" text-anchor="middle">云端 SOTA 主控编排器</text>
+  <text x="490" y="130" font-size="9.4" fill="#6b21a8" text-anchor="middle">读取遥测 → 突发扩容 / 抢占 / 挂起 / 唤醒 / 取消</text>
+  <rect x="658" y="91" width="282" height="50" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="799" y="112" font-size="11.8" font-weight="700" fill="#1e3a8a" text-anchor="middle">多 Agent 并发调度器</text>
+  <text x="799" y="130" font-size="9.4" fill="#1e40af" text-anchor="middle">1–128 虚槽零重启弹性并发（--max-num-seqs auto）</text>
+  <rect x="40" y="242" width="282" height="74" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="181" y="263" font-size="11.8" font-weight="700" fill="#1e3a8a" text-anchor="middle">物理隔离控制面与 VIP QoS</text>
+  <text x="181" y="282" font-size="9.2" fill="#1e40af" text-anchor="middle">独立 16 线程端口 · /qos 批内 VIP 隔离</text>
+  <text x="181" y="300" font-size="9.0" fill="#475569" text-anchor="middle">实时 /priority 提权 · DELETE 秒停(499) · /clear</text>
+  <rect x="349" y="242" width="282" height="74" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="490" y="263" font-size="11.8" font-weight="700" fill="#92400e" text-anchor="middle">15 家族 SM120 弹性计算</text>
+  <text x="490" y="282" font-size="9.2" fill="#b45309" text-anchor="middle">Dense · MoE · 混合架构 · 视觉 · DFlash-2 / MTP</text>
+  <text x="490" y="300" font-size="9.0" fill="#78350f" text-anchor="middle">15K–27K 预填充 · W4A4 T&gt;=17 · UniformPages · 0抢占</text>
+  <rect x="658" y="242" width="282" height="74" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
+  <text x="799" y="263" font-size="11.8" font-weight="700" fill="#581c87" text-anchor="middle">零保底 VMM 与会话状态机</text>
+  <text x="799" y="282" font-size="9.2" fill="#6b21a8" text-anchor="middle">floor_slots=0 (128 虚槽) · 2 MiB CUDA VMM</text>
+  <text x="799" y="300" font-size="9.0" fill="#475569" text-anchor="middle">原生 1M 零 YaRN · 命名会话永不隐式驱逐</text>
+  <rect x="40" y="390" width="204" height="108" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="142.0" y="413" font-size="11.5" font-weight="700" fill="#14532d" text-anchor="middle">L1 弹性 GPU 显存池</text>
+  <text x="142.0" y="433" font-size="9.8" font-weight="600" fill="#166534" text-anchor="middle">原生 1M 纯显存 KV 池</text>
+  <text x="142.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">64-tok NVFP4/FP8/INT8/BF16</text>
+  <text x="142.0" y="476" font-size="9.0" fill="#166534" text-anchor="middle">所有活跃内核仅直读显存</text>
+  <rect x="272" y="390" width="204" height="108" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="374.0" y="413" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">L2 锁页 DDR5 温池</text>
+  <text x="374.0" y="433" font-size="9.8" font-weight="600" fill="#1e40af" text-anchor="middle">HostKvPool（锁页内存）</text>
+  <text x="374.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">显式 /park→host /thaw→vram</text>
+  <text x="374.0" y="476" font-size="9.0" fill="#1e40af" text-anchor="middle">5.9–6.4 ms 唤醒 · 6–9 ms 首字</text>
+  <rect x="504" y="390" width="204" height="108" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="606.0" y="413" font-size="11.5" font-weight="700" fill="#92400e" text-anchor="middle">L3 校验 NVMe 冷池</text>
+  <text x="606.0" y="433" font-size="9.8" font-weight="600" fill="#b45309" text-anchor="middle">FileKvStore（O_DIRECT）</text>
+  <text x="606.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">4 KiB SGK2 + 双 xxHash64</text>
+  <text x="606.0" y="476" font-size="9.0" fill="#b45309" text-anchor="middle">85.5–136.5 ms 唤醒 · 6–7 ms 首字</text>
+  <rect x="736" y="390" width="204" height="108" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
+  <text x="838.0" y="413" font-size="11.5" font-weight="700" fill="#831843" text-anchor="middle">L4 瞬时销毁 + 冷重算</text>
+  <text x="838.0" y="433" font-size="9.8" font-weight="600" fill="#9d174d" text-anchor="middle">秒级回收全部 VMM 页</text>
+  <text x="838.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">DELETE /requests 或 /sessions</text>
+  <text x="838.0" y="476" font-size="9.0" fill="#9d174d" text-anchor="middle">靠 15K+ tok/s 预填充瞬时复活</text>
+  <text x="490" y="544" font-size="9.4" fill="#475569" text-anchor="middle">物理边界说明：L2 DDR5 与 L3 NVMe 面向显式会话 park/thaw（FileKvStore 冷重启不自动重建 Radix 索引）；完整 1M 纯显存需独享空闲显存余量。</text>
 </svg>
