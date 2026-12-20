@@ -541,6 +541,7 @@ add_library(sinfer_ops STATIC EXCLUDE_FROM_ALL
   ${SERVE_ROOT}/ops/launcher/prepare_ragged_prefix.cu
   ${SERVE_ROOT}/ops/launcher/prepare_masked_block.cu
   ${SERVE_ROOT}/ops/launcher/dflash2.cu
+  ${SERVE_ROOT}/ops/launcher/dflash_io.cu
   ${SERVE_ROOT}/ops/launcher/residual_add.cu
   ${SERVE_ROOT}/ops/launcher/rmsnorm.cu
   ${SERVE_ROOT}/ops/launcher/directional_ablate.cu

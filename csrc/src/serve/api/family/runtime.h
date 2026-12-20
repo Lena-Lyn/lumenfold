@@ -396,6 +396,7 @@ public:
     /// Decode lanes in flight this round, across every group of a pipeline: an MTP round
     /// verifies drafts only within the run's width limit and runs its narrow round otherwise.
     void set_round_width_hint(std::uint32_t lanes) noexcept;
+    void set_dflash_queue_pressure(std::uint32_t waiting, std::uint32_t prefilling) noexcept;
     [[nodiscard]] std::uint32_t select_dflash_draft_window(std::span<const std::uint32_t> lanes);
     void set_dflash_draft_window(std::uint32_t drafts);
     /// Whether an MTP round of `lanes` rows would run narrow under the current width hint.

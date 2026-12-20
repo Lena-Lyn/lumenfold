@@ -9,6 +9,7 @@
 #include "ops/linear/marlin/marlin_gemm.h"
 #include "ops/linear/marlin/marlin_repack.h"
 #include "ops/linear/marlin/vendor/marlin.cuh"
+#include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/plane_storage.h"
 
@@ -167,7 +168,7 @@ static bool nvfp4_a16_direct_enabled() {
 }
 
 void nvfp4_marlin_adopt(Weight& weight, std::int32_t blocks, const float* multipliers,
-                        std::int32_t stride, cudaStream_t stream) {
+                        std::int32_t stride, cudaStream_t stream, bool allow_native) {
     if (nvfp4_marlin_ready(weight)) { return; }
     if (weight.qtype != QType::NVFP4_A16 || weight.layout != QuantLayout::BlockScaleK16M128x4 ||
         weight.qdata == nullptr || weight.scales == nullptr || blocks <= 0 ||
@@ -176,9 +177,8 @@ void nvfp4_marlin_adopt(Weight& weight, std::int32_t blocks, const float* multip
     }
     // Keep dense Muse-Glimmer NVFP4_A16 weights in native BlockScaleK16M128x4 so M=1 uses GEMV,
     // M=2..15 uses sliced-K MMA, and M>=16 uses dynamic SM120 W4A4 (2-8.7x faster than Marlin!).
-    if (nvfp4_a16_direct_enabled() && blocks == 1 && multipliers == nullptr &&
-        (weight.n % 128) == 0 && (weight.k % 64) == 0 &&
-        (weight.k == 4096 || weight.k == 6656 || weight.k == 19968 || weight.k == 33280)) {
+    if (allow_native && nvfp4_a16_direct_enabled() && blocks == 1 && multipliers == nullptr &&
+        is_nvfp4_generic_problem(weight.n, weight.k) && nvfp4_generic_sliced_k(weight.k)) {
         const auto* scales = static_cast<const std::uint8_t*>(weight.scales);
         const std::size_t scale_bytes = static_cast<std::size_t>(weight.n) * (weight.k / 16);
         float mult = 0.0F;

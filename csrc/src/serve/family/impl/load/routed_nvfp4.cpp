@@ -103,8 +103,8 @@ void adopt_weight_only_nvfp4(ops::SparseMoeWeights& weights, std::int32_t expert
         weights.routed_down_scale    = nullptr;
     }
     if (weights.shared_gate_up.qtype == QType::NVFP4_A16) {
-        ops::detail::nvfp4_marlin_adopt(weights.shared_gate_up, 1, nullptr, 1, stream);
-        ops::detail::nvfp4_marlin_adopt(weights.shared_down, 1, nullptr, 1, stream);
+        ops::detail::nvfp4_marlin_adopt(weights.shared_gate_up, 1, nullptr, 1, stream, false);
+        ops::detail::nvfp4_marlin_adopt(weights.shared_down, 1, nullptr, 1, stream, false);
     }
 }
 

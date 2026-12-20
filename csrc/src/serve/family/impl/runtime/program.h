@@ -210,7 +210,8 @@ struct PendingCandidate {
     std::uint32_t base_E        = 0;
     std::uint32_t base_S        = 0;
     std::uint32_t prompt_tokens = 0;
-    std::uint32_t produced      = 0;
+    std::uint32_t produced       = 0;
+    std::uint32_t drafted_extent = 0;
     /// A speculative round that ran narrow: one column, its recurrent state already updated
     /// in place, nothing recorded -- the resolve folds zero columns for this lane.
     bool in_place_state = false;
@@ -781,6 +782,10 @@ public:
     /// `speculative_max_lanes`, and runs its narrow round otherwise. A program that is never
     /// told sees its own batch.
     void set_round_width_hint(std::uint32_t lanes) noexcept { round_width_hint_ = lanes; }
+    void set_dflash_queue_pressure(std::uint32_t waiting, std::uint32_t prefilling) noexcept {
+        dflash_waiting_hint_    = waiting;
+        dflash_prefilling_hint_ = prefilling;
+    }
     /// Adaptive MTP draft budget by active batch width: keeps full draft_window up to
     /// speculative_max_lanes, tapers smoothly (<=2 at +1..+2 lanes, <=1 at +3..+4 lanes),
     /// and drops to narrow (0 drafts) beyond speculative_max_lanes + 4.
@@ -863,6 +868,9 @@ public:
     std::optional<GdnReplayRecords> dflash_record_storage;
     std::chrono::steady_clock::time_point dflash_measurement_started{};
     bool dflash_measurement_mixed = false;
+    bool dflash_measurement_cold  = false;
+    std::uint32_t dflash_waiting_hint_    = 0;
+    std::uint32_t dflash_prefilling_hint_ = 0;
     const std::uint32_t speculative_max_lanes;
     const SpeculativeBackend speculative_backend;
     const DType kv_dtype;
@@ -1090,6 +1098,8 @@ public:
         std::array<runtime::RoundBudget, kMaximumBatchColumns> budgets{};
         /// An MTP round that verified nothing: one column per lane, tokens at stride one.
         bool narrow = false;
+        bool wait_mapped_egress = false;
+        std::uint64_t expected_egress_epoch = 0;
     };
     InFlightRound in_flight_{};
     std::uint32_t round_width_hint_ = 0;
@@ -1170,6 +1180,14 @@ float* host_token_logprob = nullptr;
     std::optional<PinnedHostBuffer> dflash_host;
     family::DFlashDecodeIngress* dflash_host_ingress = nullptr;
     family::DFlashDecodeEgress* dflash_host_egress   = nullptr;
+    void* dflash_mapped_base_                        = nullptr;
+    void* dflash_mapped_ingress_dev_                 = nullptr;
+    void* dflash_mapped_egress_dev_                  = nullptr;
+    std::uint64_t* dflash_egress_epoch_host_         = nullptr;
+    std::uint64_t* dflash_egress_epoch_host_dev_     = nullptr;
+    std::uint64_t* dflash_egress_dev_epoch_          = nullptr;
+    std::uint64_t dflash_egress_epoch_expected_      = 0;
+    bool dflash_last_mapped_egress_used_             = false;
 
     std::size_t workspace_logical_peak_bytes = 0;
     std::size_t workspace_mapped_high_water_ = 0;

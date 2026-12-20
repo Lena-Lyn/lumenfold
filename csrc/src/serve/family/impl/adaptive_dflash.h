@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -14,7 +15,7 @@ namespace sinfer::family {
 
 /// The draft windows the runtime captures and chooses from. `dspark` (a DSpark target, family/impl/runtime/
 /// dspark_round.h): {0, 1, 2, 3, max} -- the arms its acceptance by content kind asks for (a CPU k-policy study);
-/// every other drafter keeps {0, 1, 3, 7, 15, max}.
+/// every other drafter keeps {0, 1, 2, 3, 7, 15, max}.
 inline std::vector<std::uint32_t> dflash_draft_windows(std::uint32_t maximum, bool adaptive, bool dspark = false) {
     if (!adaptive) { return {maximum}; }
     std::vector<std::uint32_t> windows{0};
@@ -31,29 +32,44 @@ inline std::vector<std::uint32_t> dflash_draft_windows(std::uint32_t maximum, bo
     return windows;
 }
 
-// Bounded online calibration over coarse batch buckets and context bands.
-// Each bucket learns per-lane EMA (seconds / committed_token) across the full
-// draft window set {0, 1, 2, 3, 7, 15, max} with monotonic cross-bucket warm-start
-// and adjacent-only neighbor probing so dense and MoE targets converge naturally
-// from measured GPU timings without hardcoded model-name cutoffs. For non-DSpark
-// GPU DFlash, B == 1 stays at `maximum` so SoloDraftPolicy adapts k_eff per round
-// (including full block on structured text and shorter k_eff at T=1.0), while
-// B >= 2 adapts across all windows including k=0 plain decode.
+// Counterfactual online optimal controller for batched speculative DFlash width selection.
+// Decouples workload acceptance from hardware latency:
+//   1. Exact counterfactual acceptance: every non-cancelled lane verifying width `k` yields
+//      its accepted draft count `c_i` and drafted extent `d_i`, updating a shared dual-timescale
+//      Kaplan-Meier survival curve S(j) = P(c >= j) for ALL k' <= k in the same round with zero
+//      probing waste and zero selection bias across opening bursts vs body tokens.
+//   2. Monotonic non-negative regularized RLS latency surface T_hat(B, k, L) over O(1)-scaled
+//      features [1, 1[k>0], k/8, B/16, (B/16)*(k/8), (B/16)*(1+0.5*k/8)*(L/16K), (B/16)*(k/8)^2],
+//      blended smoothly with per-(batch_bucket, context_band, k) direct EMAs.
+//   3. Queue/prefill-pressure Lagrangian utility: maximizes E[tpr(k)] / T_hat(B, k, L) when
+//      uncongested, and smoothly tightens k toward lower round duration when waiting/prefilling > 0.
+// Zero hardcoded model names: dense, MoE, long-context KV-heavy, and shifting tasks all converge
+// directly from measured round timings and per-lane acceptance counts.
+// For non-DSpark GPU DFlash, B == 1 stays at `maximum` so SoloDraftPolicy adapts k_eff per round.
+// Legacy scalar observe() callers (without per-lane arrays) remain supported via the arm-cost EMA.
 class AdaptiveDFlash {
     static constexpr std::size_t kBatchBuckets = 11;
-    static constexpr std::size_t kContextBands = 4;
-    static constexpr std::uint64_t kBaseReprobe = 32;
-    static constexpr std::uint64_t kMaxReprobe  = 64;
+    static constexpr std::size_t kContextBands = 5;
+    static constexpr std::size_t kMaxDrafts    = 16;
+    static constexpr std::size_t kNumFeatures  = 7;
+    static constexpr std::uint64_t kBaseReprobe   = 32;
+    static constexpr std::uint64_t kMaxReprobe    = 64;
     static constexpr std::uint64_t kShiftCooldown = 8;
+    static constexpr double kMinPredMs            = 0.5;
+    static constexpr double kForgetFactor         = 0.992;
 
     struct Arm {
         double seconds              = 0.0;
         double tokens               = 0.0;
         double slow_seconds         = 0.0;
         double slow_tokens          = 0.0;
+        double ms_ema               = 0.0;
         std::uint64_t samples       = 0;
+        std::uint64_t ms_samples    = 0;
         std::uint64_t last          = 0;
         std::uint64_t next_reprobe  = 0;
+        std::uint64_t up_cooldown   = 0;
+        std::uint64_t lo_cooldown   = 0;
         std::uint32_t reject_streak = 0;
         double cost() const noexcept {
             return tokens > 0.0 ? seconds / tokens : std::numeric_limits<double>::infinity();
@@ -65,20 +81,47 @@ class AdaptiveDFlash {
     };
 
     struct History {
-        std::array<Arm, 16> arms{};
+        std::array<Arm, kMaxDrafts> arms{};
         std::uint64_t rounds             = 0;
         std::uint64_t decisions          = 0;
         std::uint64_t next_shift_reprobe = 0;
+        std::uint64_t zero_cooldown      = 0;
         std::uint32_t incumbent          = 3;
         std::uint32_t shift_streak       = 0;
         bool initialized                 = false;
         bool shift_reprobe               = false;
     };
 
-    bool dspark_ = false;
-    std::uint32_t maximum_ = 1;
+    bool dspark_             = false;
+    bool has_counterfactual_ = false;
+    bool has_accept_obs_     = false;
+    std::uint32_t maximum_   = 1;
     std::vector<std::uint32_t> windows_;
     std::array<std::array<History, kContextBands>, kBatchBuckets> histories_{};
+
+    // Counterfactual non-negative ridge-RLS latency model (milliseconds).
+    std::array<std::array<double, kNumFeatures>, kNumFeatures> rls_a_{};
+    std::array<double, kNumFeatures> rls_b_{};
+    std::array<double, kNumFeatures> rls_w_{};
+    static constexpr std::array<double, kNumFeatures> kPriorW{
+        8.0, 2.0, 1.2, 2.4, 3.84, 3.2, 2.048,
+    };
+    static constexpr std::array<double, kNumFeatures> kRidge{
+        0.05, 0.15, 0.25, 0.25, 0.25, 0.25, 0.50,
+    };
+    std::uint64_t lat_obs_ = 0;
+    std::uint32_t distinct_k_mask_ = 0;
+    std::array<std::uint64_t, kContextBands> ctx_band_obs_{};
+    double mixed_extra_ms_ = 0.0;
+    std::uint64_t mixed_obs_ = 0;
+
+    // Shared dual-timescale Kaplan-Meier acceptance survival curve (positions 1..maximum_).
+    std::array<double, kMaxDrafts> fast_pass_{};
+    std::array<double, kMaxDrafts> fast_risk_{};
+    std::array<std::uint64_t, kMaxDrafts> pos_age_{};
+    double last_obs_h_           = 0.70;
+    double prev_h_front_         = -1.0;
+    std::uint64_t total_rounds_  = 0;
 
     static constexpr std::size_t batch_bucket(std::uint32_t batch) noexcept {
         if (batch <= 1U) { return 0; }
@@ -98,14 +141,71 @@ class AdaptiveDFlash {
         if (context < 2048U) { return 0; }
         if (context < 8192U) { return 1; }
         if (context < 32768U) { return 2; }
-        return 3;
+        if (context < 98304U) { return 3; }
+        return 4;
     }
 
-    History& history(std::uint32_t batch, std::uint32_t context) {
-        if (batch == 0 || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) {
-            throw std::invalid_argument("adaptive DFlash batch size is out of bounds");
+    static std::array<double, kNumFeatures> latency_features(std::uint32_t batch,
+                                                             std::uint32_t drafts,
+                                                             std::uint32_t context) noexcept {
+        const double b   = static_cast<double>(batch) / 16.0;
+        const double d   = static_cast<double>(drafts) / 8.0;
+        const double act = drafts > 0U ? 1.0 : 0.0;
+        const double l   = std::min(static_cast<double>(context) / 16384.0, 64.0);
+        return {1.0, act, d, b, b * d, b * (1.0 + 0.5 * d) * l, b * d * d};
+    }
+
+    static int popcount_u32(std::uint32_t mask) noexcept {
+        int c = 0;
+        while (mask != 0U) {
+            c += static_cast<int>(mask & 1U);
+            mask >>= 1U;
         }
-        return histories_[batch_bucket(batch)][context_band(context)];
+        return c;
+    }
+
+    void solve_nnls() noexcept {
+        std::array<std::array<double, kNumFeatures>, kNumFeatures> mat{};
+        std::array<double, kNumFeatures> rhs{};
+        for (std::size_t i = 0; i < kNumFeatures; ++i) {
+            for (std::size_t j = 0; j < kNumFeatures; ++j) {
+                mat[i][j] = rls_a_[i][j] + (i == j ? kRidge[i] : 0.0);
+            }
+            rhs[i] = rls_b_[i] + kRidge[i] * kPriorW[i];
+        }
+        auto w = rls_w_;
+        for (int sweep = 0; sweep < 24; ++sweep) {
+            for (std::size_t i = 0; i < kNumFeatures; ++i) {
+                double s = rhs[i];
+                for (std::size_t j = 0; j < kNumFeatures; ++j) {
+                    if (j != i) { s -= mat[i][j] * w[j]; }
+                }
+                const double diag = mat[i][i];
+                w[i] = diag > 1e-12 ? std::max(0.0, s / diag) : 0.0;
+            }
+        }
+        rls_w_ = w;
+    }
+
+    void clear_probe_cooldowns() noexcept {
+        for (auto& row : histories_) {
+            for (auto& h : row) {
+                h.zero_cooldown = 0;
+                for (auto& arm : h.arms) {
+                    arm.up_cooldown = 0;
+                    arm.lo_cooldown = 0;
+                }
+            }
+        }
+    }
+
+    void clear_up_cooldowns() noexcept {
+        for (auto& row : histories_) {
+            for (auto& h : row) {
+                h.zero_cooldown = 0;
+                for (auto& arm : h.arms) { arm.up_cooldown = 0; }
+            }
+        }
     }
 
     std::size_t window_index(std::uint32_t width) const noexcept {
@@ -183,12 +283,290 @@ class AdaptiveDFlash {
         }
     }
 
+    [[nodiscard]] double linear_pred_ms(std::uint32_t batch, std::uint32_t drafts,
+                                        std::uint32_t context) const noexcept {
+        const auto x = latency_features(batch, drafts, context);
+        double pred  = 0.0;
+        for (std::size_t i = 0; i < kNumFeatures; ++i) { pred += rls_w_[i] * x[i]; }
+        return std::max(kMinPredMs, pred);
+    }
+
+    [[nodiscard]] double hazard(std::uint32_t pos, bool optimistic) const noexcept {
+        const double rf = fast_risk_[pos];
+        const double pf = fast_pass_[pos];
+        if (rf > 0.01 && pos_age_[pos] <= 32ULL) {
+            const double h = (pf + 0.8 * last_obs_h_) / (rf + 0.8);
+            return std::clamp(h, 0.0, 0.985);
+        }
+        double h = last_obs_h_;
+        if (optimistic && pos_age_[pos] > 32ULL) { h = std::min(0.98, h + 0.03); }
+        return std::clamp(h, 0.0, 0.985);
+    }
+
+    [[nodiscard]] double utility(std::uint32_t batch, std::uint32_t context, std::uint32_t drafts,
+                                 std::uint32_t waiting, std::uint32_t prefilling,
+                                 bool optimistic) const noexcept {
+        const double t   = predicted_ms(batch, context, drafts);
+        const double tpr = predicted_tpr(drafts, optimistic);
+        double u         = tpr / std::max(kMinPredMs, t);
+        if (waiting > 0U || prefilling > 0U) {
+            const double t0 = std::max(kMinPredMs, predicted_ms(batch, context, 0U));
+            const double mu =
+                std::min(0.45, 0.08 * static_cast<double>(waiting) +
+                                   0.12 * static_cast<double>(prefilling));
+            u /= (1.0 + mu * std::max(0.0, (t - t0) / t0));
+        }
+        return u;
+    }
+
+    std::uint32_t choose_counterfactual(History& h, std::uint32_t batch, std::uint32_t context,
+                                        std::uint32_t waiting, std::uint32_t prefilling) noexcept {
+        const std::size_t band = context_band(context);
+        if (lat_obs_ == 0ULL) { return h.incumbent; }
+        if (!has_accept_obs_) {
+            return h.incumbent > 0U ? h.incumbent : windows_[std::min<std::size_t>(1, windows_.size() - 1)];
+        }
+
+        // Highest window measured directly in this (bucket, band); used to avoid jumping more than
+        // one unmeasured step upward in a single call before timing the intermediate window.
+        std::size_t max_timed_idx = 0;
+        std::uint32_t n_timed     = 0;
+        for (std::size_t i = 0; i < windows_.size(); ++i) {
+            if (h.arms[windows_[i]].ms_samples > 0ULL) {
+                max_timed_idx = i;
+                ++n_timed;
+            }
+        }
+        const std::size_t inc_idx0 = window_index(h.incumbent);
+        const std::size_t cap_idx  = n_timed > 0U ? std::max(max_timed_idx, inc_idx0) : inc_idx0;
+
+        std::uint32_t best = h.incumbent;
+        double u_best      = utility(batch, context, best, waiting, prefilling, false);
+        for (std::size_t i = 0; i < windows_.size(); ++i) {
+            const std::uint32_t w = windows_[i];
+            if (i > cap_idx + 1U && h.arms[w].ms_samples == 0ULL) { continue; }
+            const double uw = utility(batch, context, w, waiting, prefilling, false);
+            if (uw > u_best) {
+                u_best = uw;
+                best   = w;
+            }
+        }
+        double u_inc       = utility(batch, context, h.incumbent, waiting, prefilling, false);
+        bool just_promoted = false;
+        bool just_demoted  = false;
+        if (best != h.incumbent && u_best > u_inc * 1.01) {
+            just_promoted = (best > h.incumbent);
+            just_demoted  = (best < h.incumbent);
+            h.incumbent   = best;
+            u_inc         = u_best;
+        }
+        const std::size_t inc_idx = window_index(h.incumbent);
+        if ((just_promoted && h.arms[h.incumbent].ms_samples == 0ULL) || just_demoted) {
+            return h.incumbent;
+        }
+
+        if (inc_idx == 0U) {
+            if (total_rounds_ >= h.zero_cooldown && windows_.size() > 1U) {
+                h.zero_cooldown = total_rounds_ + 20ULL;
+                return windows_[1];
+            }
+            return 0U;
+        }
+
+        // Cold slope discovery: on a brand-new global model (< 2 distinct k values timed) or a
+        // fresh context band (< 2 samples), take one round on an adjacent window to pin the slope.
+        const bool need_global_slope =
+            (n_timed < 2U) && (popcount_u32(distinct_k_mask_) < 2 || ctx_band_obs_[band] < 2ULL);
+        if (need_global_slope && !just_promoted) {
+            if (inc_idx + 1U < windows_.size()) {
+                const std::uint32_t w_up = windows_[inc_idx + 1U];
+                if (h.arms[w_up].ms_samples == 0ULL &&
+                    utility(batch, context, w_up, waiting, prefilling, true) >= u_inc * 0.78) {
+                    h.arms[w_up].up_cooldown = total_rounds_ + 24ULL;
+                    return w_up;
+                }
+            }
+            if (inc_idx > 0U) {
+                const std::uint32_t w_lo = windows_[inc_idx - 1U];
+                if (h.arms[w_lo].ms_samples == 0ULL) {
+                    h.arms[w_lo].lo_cooldown = total_rounds_ + 24ULL;
+                    return w_lo;
+                }
+            }
+        }
+
+        // Bounded upward probe when optimistic utility is competitive or tail observations aged out.
+        if (!just_promoted && inc_idx + 1U < windows_.size()) {
+            const std::uint32_t w_up = windows_[inc_idx + 1U];
+            auto& up_arm             = h.arms[w_up];
+            const double u_up_opt    = utility(batch, context, w_up, waiting, prefilling, true);
+            const bool unmeasured    = up_arm.ms_samples == 0ULL;
+            if (total_rounds_ >= up_arm.up_cooldown &&
+                ((unmeasured && u_up_opt >= u_inc * 0.94) || (u_up_opt >= u_inc * 1.05) ||
+                 (pos_age_[w_up] > 48ULL && u_up_opt >= u_inc * 0.97))) {
+                up_arm.up_cooldown = total_rounds_ + (unmeasured ? 20ULL : 32ULL);
+                return w_up;
+            }
+        }
+
+        // Bounded downward calibration only when unmeasured and close to incumbent.
+        if (inc_idx > 0U) {
+            const std::uint32_t w_lo = windows_[inc_idx - 1U];
+            auto& lo_arm             = h.arms[w_lo];
+            if (lo_arm.ms_samples == 0ULL && total_rounds_ >= lo_arm.lo_cooldown &&
+                utility(batch, context, w_lo, waiting, prefilling, false) >= u_inc * 0.92) {
+                lo_arm.lo_cooldown = total_rounds_ + 32ULL;
+                return w_lo;
+            }
+        }
+
+        return h.incumbent;
+    }
+
+    void update_latency_model(std::size_t bucket, std::size_t band, std::uint32_t batch,
+                              std::uint32_t context, std::uint32_t drafts, double ms,
+                              bool is_mixed) noexcept {
+        if (is_mixed) {
+            const double pred = predicted_ms(batch, context, drafts);
+            const double extra = std::max(0.0, ms - pred);
+            mixed_extra_ms_ = mixed_obs_ == 0ULL ? extra : 0.2 * extra + 0.8 * mixed_extra_ms_;
+            ++mixed_obs_;
+            return;
+        }
+        auto& arm = histories_[bucket][band].arms[drafts];
+        const bool can_clamp =
+            lat_obs_ >= 4ULL && (arm.ms_samples >= 1ULL || ctx_band_obs_[band] >= 2ULL);
+        double ms_c = ms;
+        if (can_clamp) {
+            const double pred = predicted_ms(batch, context, drafts);
+            ms_c              = std::clamp(ms, 0.35 * pred, 2.5 * pred);
+        }
+        const auto x = latency_features(batch, drafts, context);
+        for (std::size_t i = 0; i < kNumFeatures; ++i) {
+            rls_b_[i] = rls_b_[i] * kForgetFactor + x[i] * ms_c;
+            for (std::size_t j = 0; j < kNumFeatures; ++j) {
+                rls_a_[i][j] = rls_a_[i][j] * kForgetFactor + x[i] * x[j];
+            }
+        }
+        solve_nnls();
+        ++lat_obs_;
+        ++ctx_band_obs_[band];
+        distinct_k_mask_ |= (1U << drafts);
+
+        if (arm.ms_samples == 0ULL) {
+            arm.ms_ema = ms_c;
+        } else {
+            const double alpha = arm.ms_samples < 4ULL ? 0.35 : 0.15;
+            arm.ms_ema         = alpha * ms_c + (1.0 - alpha) * arm.ms_ema;
+        }
+        ++arm.ms_samples;
+        arm.last = total_rounds_;
+    }
+
+    void update_survival(std::uint32_t drafts, std::span<const std::uint32_t> accepted_drafts,
+                         std::span<const std::uint32_t> drafted_extents,
+                         std::span<const std::uint8_t> eos_truncated) noexcept {
+        for (std::uint32_t j = 1U; j <= maximum_; ++j) { ++pos_age_[j]; }
+        if (drafts == 0U || accepted_drafts.empty()) { return; }
+
+        const std::size_t n_lanes = std::min(accepted_drafts.size(), drafted_extents.size());
+        std::array<double, kMaxDrafts> round_pass{};
+        std::array<double, kMaxDrafts> round_risk{};
+        std::uint32_t max_j = 0U;
+
+        for (std::uint32_t j = 1U; j <= drafts; ++j) {
+            double risk   = 0.0;
+            double passed = 0.0;
+            for (std::size_t row = 0; row < n_lanes; ++row) {
+                const std::uint32_t d = std::min(drafted_extents[row], drafts);
+                if (d < j) { continue; }
+                const std::uint32_t c = std::min(accepted_drafts[row], d);
+                const bool eos_cut    = row < eos_truncated.size() && eos_truncated[row] != 0U;
+                if (c >= j) {
+                    risk += 1.0;
+                    passed += 1.0;
+                } else if (c == j - 1U && !eos_cut) {
+                    risk += 1.0;
+                }
+            }
+            if (risk > 0.0) {
+                round_risk[j] = risk;
+                round_pass[j] = passed;
+                max_j         = j;
+            }
+        }
+        if (max_j == 0U) { return; }
+        has_accept_obs_ = true;
+
+        // Z-score shift detector on shared prefix positions j=1..min(3, max_j).
+        const std::uint32_t check_top = std::min(3U, max_j);
+        double check_r = 0.0, check_p = 0.0, ema_r = 0.0, ema_p = 0.0;
+        for (std::uint32_t j = 1U; j <= check_top; ++j) {
+            if (round_risk[j] <= 0.0) { continue; }
+            check_r += round_risk[j];
+            check_p += round_pass[j];
+            ema_r += fast_risk_[j];
+            ema_p += fast_pass_[j];
+        }
+        bool shifted = false;
+        if (ema_r >= 12.0 && check_r >= 10.0) {
+            const double cur_h  = check_p / check_r;
+            const double old_h  = ema_p / ema_r;
+            const double p_pool = std::clamp((check_p + ema_p) / (check_r + ema_r), 0.05, 0.95);
+            const double se     = std::sqrt(p_pool * (1.0 - p_pool) * (1.0 / check_r + 1.0 / ema_r));
+            if (std::abs(cur_h - old_h) >= std::max(0.14, 3.0 * se)) {
+                shifted = true;
+                for (std::uint32_t j = 1U; j <= maximum_; ++j) {
+                    fast_pass_[j] *= 0.10;
+                    fast_risk_[j] *= 0.10;
+                    if (j > max_j) { pos_age_[j] = 9999ULL; }
+                }
+                clear_probe_cooldowns();
+            }
+        }
+
+        for (std::uint32_t j = 1U; j <= max_j; ++j) {
+            const double risk = round_risk[j];
+            if (risk <= 0.0) { continue; }
+            const double passed  = round_pass[j];
+            const double max_ess = j <= 3U ? 96.0 : 64.0;
+            if (fast_risk_[j] < 0.5 || (shifted && risk >= 4.0)) {
+                fast_pass_[j] = passed;
+                fast_risk_[j] = risk;
+            } else {
+                const double alpha     = std::min(0.45, risk / (risk + max_ess * 0.55));
+                const double old_r     = std::min(fast_risk_[j], max_ess);
+                const double old_scale = old_r / fast_risk_[j];
+                const double decay     = 1.0 - alpha;
+                fast_pass_[j]          = fast_pass_[j] * old_scale * decay + passed;
+                fast_risk_[j]          = old_r * decay + risk;
+            }
+            pos_age_[j] = 0ULL;
+        }
+
+        std::uint32_t front_j = max_j;
+        for (std::uint32_t j = max_j; j >= 1U; --j) {
+            if (round_risk[j] >= 3.0) {
+                front_j = j;
+                break;
+            }
+        }
+        const double h_f =
+            std::clamp((fast_pass_[front_j] + 1.0 * last_obs_h_) / (fast_risk_[front_j] + 1.0),
+                       0.0, 0.985);
+        if (prev_h_front_ >= 0.0 && h_f - prev_h_front_ >= 0.09) { clear_up_cooldowns(); }
+        last_obs_h_   = h_f;
+        prev_h_front_ = h_f;
+    }
+
 public:
     explicit AdaptiveDFlash(std::uint32_t maximum, bool dspark = false)
-        : dspark_(dspark), maximum_(maximum), windows_(dflash_draft_windows(maximum, true, dspark)) {
+        : dspark_(dspark), maximum_(maximum), windows_(dflash_draft_windows(maximum, true, dspark)),
+          rls_w_(kPriorW) {
         if (maximum == 0 || maximum > 15) {
             throw std::invalid_argument("adaptive DFlash maximum must be in [1,15]");
         }
+        pos_age_.fill(9999ULL);
         if (dspark_) {
             for (std::size_t b = 0; b < kBatchBuckets; ++b) {
                 const auto initial = b < 7 ? maximum : std::min(3U, maximum);
@@ -200,7 +578,38 @@ public:
         }
     }
 
-    std::uint32_t choose(std::uint32_t batch, std::uint32_t context) {
+    [[nodiscard]] double predicted_ms(std::uint32_t batch, std::uint32_t context,
+                                      std::uint32_t drafts) const noexcept {
+        if (drafts > maximum_) { return kMinPredMs; }
+        const double lin       = linear_pred_ms(batch, drafts, context);
+        const std::size_t b    = batch_bucket(batch);
+        const std::size_t band = context_band(context);
+        const auto& arm        = histories_[b][band].arms[drafts];
+        if (arm.ms_samples == 0ULL) { return lin; }
+        const double blend =
+            static_cast<double>(arm.ms_samples) / (static_cast<double>(arm.ms_samples) + 2.0);
+        return std::max(kMinPredMs, blend * arm.ms_ema + (1.0 - blend) * lin);
+    }
+
+    [[nodiscard]] double predicted_tpr(std::uint32_t drafts,
+                                       bool optimistic = false) const noexcept {
+        if (drafts == 0U) { return 1.0; }
+        const std::uint32_t cap = std::min(drafts, maximum_);
+        double survive          = 1.0;
+        double total            = 1.0;
+        for (std::uint32_t j = 1U; j <= cap; ++j) {
+            survive *= hazard(j, optimistic);
+            total += survive;
+        }
+        return total;
+    }
+
+    [[nodiscard]] std::uint64_t counterfactual_rounds() const noexcept { return total_rounds_; }
+    [[nodiscard]] double mixed_extra_ms() const noexcept { return mixed_extra_ms_; }
+
+    std::uint32_t choose(std::uint32_t batch, std::uint32_t context,
+                         std::uint32_t waiting_requests = 0U,
+                         std::uint32_t prefilling_requests = 0U) {
         if (batch == 0 || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) {
             throw std::invalid_argument("adaptive DFlash batch size is out of bounds");
         }
@@ -235,6 +644,10 @@ public:
 
         if (batch == 1U) { return maximum_; }
 
+        if (has_counterfactual_) {
+            return choose_counterfactual(h, batch, context, waiting_requests, prefilling_requests);
+        }
+
         const std::uint64_t kMinSamples = bucket <= 3 ? 4ULL : 2ULL;
         constexpr double kSwitchRatio   = 0.97;
         if (h.arms[h.incumbent].samples < kMinSamples) { return h.incumbent; }
@@ -242,7 +655,7 @@ public:
         std::size_t inc_idx = window_index(h.incumbent);
         std::array<std::uint32_t, 2> neighbors{};
         std::size_t n_neighbors = 0;
-        const bool down_first   = bucket >= 5; // B >= 13 sheds excess width downward first.
+        const bool down_first   = bucket >= 5;
         if (down_first) {
             if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
             if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
@@ -251,17 +664,13 @@ public:
             if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
         }
 
-        // First settle immediate adjacent arms; if the preferred neighbor already beats the
-        // incumbent clearly, pivot immediately instead of sampling the opposite side first.
         for (std::size_t i = 0; i < n_neighbors; ++i) {
             const std::uint32_t w = neighbors[i];
             if (h.arms[w].samples < kMinSamples) {
                 h.arms[w].next_reprobe = h.decisions + kBaseReprobe;
                 return w;
             }
-            if (i == 0 && h.arms[w].cost() < h.arms[h.incumbent].cost() * kSwitchRatio) {
-                break;
-            }
+            if (i == 0 && h.arms[w].cost() < h.arms[h.incumbent].cost() * kSwitchRatio) { break; }
         }
 
         auto best = h.incumbent;
@@ -293,7 +702,7 @@ public:
             }
         }
 
-        std::uint32_t probe = h.incumbent;
+        std::uint32_t probe  = h.incumbent;
         std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
         for (std::size_t i = 0; i < n_neighbors; ++i) {
             const std::uint32_t w = neighbors[i];
@@ -312,6 +721,36 @@ public:
             return probe;
         }
         return h.incumbent;
+    }
+
+    // Counterfactual observation using exact per-lane accepted draft counts and drafted extents.
+    // `is_mixed` skips updating the pure-decode latency model while still updating the acceptance
+    // survival curve and recording mixed prefill overhead separately.
+    void observe_round(std::uint32_t batch, std::uint32_t context, std::uint32_t drafts,
+                       double seconds, std::span<const std::uint32_t> accepted_drafts,
+                       std::span<const std::uint32_t> drafted_extents,
+                       std::span<const std::uint8_t> eos_truncated = {},
+                       bool is_mixed                               = false) {
+        if (!std::isfinite(seconds) || seconds <= 0.0 || batch == 0U) { return; }
+        if (std::find(windows_.begin(), windows_.end(), drafts) == windows_.end()) {
+            throw std::invalid_argument("unconfigured adaptive DFlash window");
+        }
+        if (!dspark_ && batch == 1U) { return; }
+        if (dspark_) {
+            std::uint32_t committed = 0U;
+            for (std::size_t i = 0; i < accepted_drafts.size(); ++i) {
+                committed += accepted_drafts[i] + 1U;
+            }
+            observe(batch, context, drafts, seconds, committed);
+            return;
+        }
+        has_counterfactual_      = true;
+        const std::size_t bucket = batch_bucket(batch);
+        const std::size_t band   = context_band(context);
+        ensure_initialized(histories_[bucket][band], bucket, band);
+        ++total_rounds_;
+        update_latency_model(bucket, band, batch, context, drafts, seconds * 1000.0, is_mixed);
+        update_survival(drafts, accepted_drafts, drafted_extents, eos_truncated);
     }
 
     void observe(std::uint32_t batch, std::uint32_t context, std::uint32_t drafts, double seconds,
@@ -334,7 +773,13 @@ public:
             return;
         }
 
-        // Normalize per lane so drift inside a batch bucket weights rounds evenly.
+        if (has_counterfactual_) {
+            if (batch == 1U) { return; }
+            ++total_rounds_;
+            update_latency_model(bucket, band, batch, context, drafts, seconds * 1000.0, false);
+            return;
+        }
+
         double sec_per_lane = seconds / static_cast<double>(batch);
         const double tok_per_lane =
             static_cast<double>(committed) / static_cast<double>(batch);
@@ -343,8 +788,6 @@ public:
         }
         const double alpha      = arm.samples < 6 ? 0.30 : 0.18;
         const double slow_alpha = arm.samples < 8 ? 0.20 : 0.05;
-        // Ratio of accumulated time and tokens measures throughput. Averaging
-        // time/token ratios instead penalizes windows with variable acceptance.
         arm.seconds      = arm.samples == 0 ? sec_per_lane
                                             : alpha * sec_per_lane + (1.0 - alpha) * arm.seconds;
         arm.tokens       = arm.samples == 0 ? tok_per_lane

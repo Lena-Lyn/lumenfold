@@ -319,6 +319,9 @@ public:
     /// alike -- a round stage 0 launched wide that a later stage launched narrow, after the
     /// hint moved, crosses a boundary whose two sides disagree on how many columns it holds.
     void set_round_width_hint(std::uint32_t lanes) noexcept { width_hint_ = lanes; }
+    void set_dflash_queue_pressure(std::uint32_t waiting, std::uint32_t prefilling) noexcept {
+        for (Stage* stage : stages_) { stage->program->set_dflash_queue_pressure(waiting, prefilling); }
+    }
     void resolve_prefill_lane(std::uint32_t lane, bool terminal) {
         for (std::size_t s = 0; s < stages_.size(); ++s) {
             select(s);

@@ -121,6 +121,11 @@ struct DFlashBatchContext {
     family::DFlashDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
     MixedTargetForward mixed_target;
+    const void* mapped_ingress_dev       = nullptr;
+    void* mapped_egress_dev              = nullptr;
+    std::uint64_t* egress_dev_epoch      = nullptr;
+    std::uint64_t* egress_host_epoch_dev = nullptr;
+    bool* used_mapped_egress             = nullptr;
 };
 
 struct DFlashAppendContext {

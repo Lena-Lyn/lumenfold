@@ -579,6 +579,12 @@ void Program<Variant>::set_round_width_hint(std::uint32_t lanes) noexcept {
 }
 
 template <>
+void Program<Variant>::set_dflash_queue_pressure(std::uint32_t waiting,
+                                                 std::uint32_t prefilling) noexcept {
+    impl_->set_dflash_queue_pressure(waiting, prefilling);
+}
+
+template <>
 bool Program<Variant>::speculative_round_is_narrow(std::size_t lanes) const noexcept {
     return impl_->speculative_backend == SpeculativeBackend::Mtp && impl_->narrow_round_for(lanes);
 }

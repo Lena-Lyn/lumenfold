@@ -32,6 +32,8 @@ void nvfp4_linear_projections(const Tensor& x, std::span<const LinearProjection>
 
 [[nodiscard]] bool nvfp4_swiglu_down_admits(const Weight& down, std::int32_t tokens);
 
+[[nodiscard]] bool nvfp4_head_uses_stateless_a16(const Weight& head, std::int32_t tokens) noexcept;
+
 void nvfp4_swiglu_down(const Tensor& gate, const Tensor& up, const Weight& down, Tensor& out,
                        WorkspaceArena* workspace, cudaStream_t stream);
 

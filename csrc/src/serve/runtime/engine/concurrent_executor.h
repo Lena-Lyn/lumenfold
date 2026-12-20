@@ -2029,9 +2029,13 @@ private:
     /// growing oldest first. Idle KV goes back when a grow is refused. If a page is still missing,
     /// growth stops and those lanes sit out the round with their KV, MTP state and recurrent state
     /// intact (kv_admission_policy.h). LUMENFOLD_KV_FORCE_PREEMPT is the only preemption.
-    [[nodiscard]] bool has_pending_waiters() const {
+    [[nodiscard]] std::uint32_t pending_waiter_count() const {
         std::lock_guard lock(queue_mutex_);
-        return !pending_.empty();
+        return static_cast<std::uint32_t>(pending_.size());
+    }
+
+    [[nodiscard]] bool has_pending_waiters() const {
+        return pending_waiter_count() != 0U;
     }
 
     [[nodiscard]] bool any_host_kv_spilled() const noexcept {
@@ -4141,6 +4145,8 @@ private:
             (qos_dec.vip_only_round || qos_dec.background_only_round || qos_dec.isolated_vip_round)
                 ? static_cast<std::uint32_t>(lanes.size())
                 : static_cast<std::uint32_t>(ready));
+        instance_.program->set_dflash_queue_pressure(
+            pending_waiter_count(), static_cast<std::uint32_t>(prefill_lanes_.size()));
         const BatchedGeneratedRound round = [&] {
             try {
                 return instance_.program->decode_batch(lanes, membership.budget_span());

@@ -73,6 +73,10 @@ Package::Frontend Package::make_frontend(const LoadedModel& model, const EngineO
                 const Weight ws[3] = {layer.query, layer.key, layer.value};
                 ops::detail::nvfp4_prewarm_fused_projections(ws, nullptr);
             }
+            if (layer.context_key.qdata != nullptr && layer.context_value.qdata != nullptr) {
+                const Weight ws[2] = {layer.context_key, layer.context_value};
+                ops::detail::nvfp4_prewarm_fused_projections(ws, nullptr);
+            }
         }
     }
     return gemma3_270m::Package::make_frontend(model, options);

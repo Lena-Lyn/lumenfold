@@ -33,7 +33,11 @@
 #include "runtime/engine/kv_admission_policy.h"
 #include "ops/linear/ggml/ggml_dispatch.h"
 
+#include <atomic>
 #include <cuda_runtime.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1461,10 +1465,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
                    ? std::make_optional<PinnedHostBuffer>(sizeof(family::MtpDecodeIngress) +
                                                           sizeof(family::MtpDecodeEgress))
                    : std::nullopt),
-      dflash_host(plan.speculative_backend == SpeculativeBackend::DFlash
-                      ? std::make_optional<PinnedHostBuffer>(sizeof(family::DFlashDecodeIngress) +
-                                                             sizeof(family::DFlashDecodeEgress))
-                      : std::nullopt) {
+      dflash_host(std::nullopt) {
     elastic_vision_budget_ = plan.elastic_kv && plan.features.vision && plan.media_live_bytes != 0;
     media_live_bytes_      = plan.media_live_bytes;
     if (model.weights_arena == nullptr) {
@@ -1809,13 +1810,24 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         *mtp_host_ingress = {};
         *mtp_host_egress  = {};
     }
-    if (dflash_host) {
-        dflash_host_ingress = static_cast<family::DFlashDecodeIngress*>(dflash_host->data());
-        dflash_host_egress  = reinterpret_cast<family::DFlashDecodeEgress*>(
-            static_cast<unsigned char*>(dflash_host->data()) +
-            sizeof(family::DFlashDecodeIngress));
-        *dflash_host_ingress = {};
-        *dflash_host_egress  = {};
+    if (speculative_backend == SpeculativeBackend::DFlash) {
+        const auto align128 = [](std::size_t n) { return (n + 127U) & ~std::size_t{127}; };
+        const std::size_t ingress_sz = align128(sizeof(family::DFlashDecodeIngress));
+        const std::size_t egress_sz  = align128(sizeof(family::DFlashDecodeEgress));
+        const std::size_t total_sz   = ingress_sz + egress_sz + 128U;
+        CUDA_CHECK(cudaHostAlloc(&dflash_mapped_base_, total_sz,
+                                 cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(dflash_mapped_base_, 0, total_sz);
+        auto* base_bytes = static_cast<unsigned char*>(dflash_mapped_base_);
+        dflash_host_ingress = reinterpret_cast<family::DFlashDecodeIngress*>(base_bytes);
+        dflash_host_egress  = reinterpret_cast<family::DFlashDecodeEgress*>(base_bytes + ingress_sz);
+        dflash_egress_epoch_host_ = reinterpret_cast<std::uint64_t*>(base_bytes + ingress_sz + egress_sz);
+        CUDA_CHECK(cudaHostGetDevicePointer(&dflash_mapped_ingress_dev_, dflash_host_ingress, 0));
+        CUDA_CHECK(cudaHostGetDevicePointer(&dflash_mapped_egress_dev_, dflash_host_egress, 0));
+        CUDA_CHECK(cudaHostGetDevicePointer(
+            reinterpret_cast<void**>(&dflash_egress_epoch_host_dev_), dflash_egress_epoch_host_, 0));
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&dflash_egress_dev_epoch_), sizeof(std::uint64_t)));
+        CUDA_CHECK(cudaMemsetAsync(dflash_egress_dev_epoch_, 0, sizeof(std::uint64_t), device.stream));
     }
     if (io.dflash_prefill) {
         CUDA_CHECK(cudaMemsetAsync(io.dflash_prefill->produced_count.data, 0,
@@ -1956,6 +1968,17 @@ bool ProgramImplCore::base_round_for(std::span<const std::uint32_t> lanes,
 
 ProgramImplCore::~ProgramImplCore() noexcept {
     if (device.stream != nullptr) { (void)cudaStreamSynchronize(device.stream); }
+    if (dflash_egress_dev_epoch_ != nullptr) {
+        (void)cudaFree(dflash_egress_dev_epoch_);
+        dflash_egress_dev_epoch_ = nullptr;
+    }
+    if (dflash_mapped_base_ != nullptr) {
+        (void)cudaFreeHost(dflash_mapped_base_);
+        dflash_mapped_base_ = nullptr;
+        dflash_host_ingress = nullptr;
+        dflash_host_egress  = nullptr;
+        dflash_egress_epoch_host_ = nullptr;
+    }
     if (dflash) {
         schedule::release_dflash_commit_elastic_pool(&*dflash);
         schedule::flush_dflash_commit_elastic_pool(&*dflash);
@@ -2868,22 +2891,32 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
     }
 
     const double tail_seconds = std::chrono::duration<double>(Clock::now() - tail_started).count();
-    if (adaptive_dflash && !dflash_measurement_mixed) {
-        std::uint32_t committed = 0, frontier = 0;
+    if (adaptive_dflash && !dflash_measurement_cold) {
+        std::uint32_t frontier = 0;
         bool complete = true;
+        std::array<std::uint32_t, kMaximumBatchColumns> obs_accepted_drafts{};
+        std::array<std::uint32_t, kMaximumBatchColumns> obs_drafted_extents{};
+        std::array<std::uint8_t, kMaximumBatchColumns> obs_eos_truncated{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            // Terminal rounds count too: measure useful tokens, including when
-            // EOS cuts a licensed block short. Otherwise short answers never
-            // finish calibration and can get stuck on an expensive probe.
+            // Terminal rounds count too: EOS-truncated rows are marked right-censored
+            // so the survival curve remains unbiased while short answers still calibrate.
             complete = complete && !cancelled[row];
-            committed += accepted_tokens[row];
-            frontier = std::max(frontier, requests[lanes[row]].pending.base_E);
+            const PendingCandidate& pending = requests[lanes[row]].pending;
+            const std::uint32_t committed   = accepted_tokens[row];
+            obs_accepted_drafts[row]        = committed > 0U ? committed - 1U : 0U;
+            obs_drafted_extents[row]        = pending.drafted_extent;
+            obs_eos_truncated[row] =
+                (terminal[row] != 0U && committed < pending.produced) ? 1U : 0U;
+            frontier = std::max(frontier, pending.base_E);
         }
         if (complete) {
-            adaptive_dflash->observe(
+            adaptive_dflash->observe_round(
                 static_cast<std::uint32_t>(lanes.size()), frontier, active_dflash_window,
                 std::chrono::duration<double>(Clock::now() - dflash_measurement_started).count(),
-                committed);
+                std::span<const std::uint32_t>(obs_accepted_drafts.data(), lanes.size()),
+                std::span<const std::uint32_t>(obs_drafted_extents.data(), lanes.size()),
+                std::span<const std::uint8_t>(obs_eos_truncated.data(), lanes.size()),
+                dflash_measurement_mixed);
         }
     }
 
@@ -4331,7 +4364,9 @@ void ProgramImplCore::prepare_graphs() {
             validate_graph_profiles(batch_one_profiles, capacity - 1, "DFlash");
             schedule::DFlashBatchContext dflash_state{
                 execution_core(),     decoder->text_kv,    *dflash,          *io.dflash_decode,
-                *dflash_host_ingress, *dflash_host_egress, tail_hidden_store};
+                *dflash_host_ingress, *dflash_host_egress, tail_hidden_store, {},
+                dflash_mapped_ingress_dev_, dflash_mapped_egress_dev_,
+                dflash_egress_dev_epoch_, dflash_egress_epoch_host_dev_, nullptr};
             dflash_state.execution.constraints    = nullptr;
             const GraphExecutionProfile code_warm = batch_one_profiles.front();
             const ops::GqaExecutionEnvelope code_warm_target{
@@ -4458,6 +4493,11 @@ void ProgramImplCore::prepare_graphs() {
             }
         }
         bind_dflash_window(draft_window);
+        if (dflash_egress_epoch_host_ != nullptr) {
+            device.synchronize();
+            dflash_egress_epoch_expected_ =
+                __atomic_load_n(dflash_egress_epoch_host_, __ATOMIC_ACQUIRE);
+        }
     }
 
     ordered_reset(sequence);
@@ -4928,9 +4968,35 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
     }
 
     family::DFlashDecodeState& frame = *io.dflash_decode;
-    CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, dflash_host_ingress,
-                               sizeof(family::DFlashDecodeIngress), cudaMemcpyHostToDevice,
-                               device.stream));
+    static const bool enq_mapped = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_MAPPED_INGRESS");
+        return !(raw != nullptr && std::atoi(raw) == 0);
+    }();
+    if (dflash_mapped_ingress_dev_ != nullptr && enq_mapped) {
+        std::atomic_thread_fence(std::memory_order_release);
+        ops::detail::dflash_copy_ingress_mapped_launch(
+            frame.ingress.data, dflash_mapped_ingress_dev_,
+            ops::detail::DFlashIngressCopyLayout{
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, anchors)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, execution_frontiers)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, context_frontiers)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, proposal_extents)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, target_valid_columns)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, target_rope_positions)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, text_kv_table_rows)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, dflash_kv_table_rows)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, lanes)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, lora_slots)),
+                static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, sampling)),
+                static_cast<std::uint32_t>(sizeof(ops::SamplingConfig)),
+            },
+            static_cast<std::int32_t>(lanes.size()),
+            static_cast<std::int32_t>(draft_window + 1U), device.stream);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, dflash_host_ingress,
+                                   sizeof(family::DFlashDecodeIngress), cudaMemcpyHostToDevice,
+                                   device.stream));
+    }
     const auto batch     = static_cast<std::int32_t>(lanes.size());
     Tensor lane_tensor   = frame.lanes.slice(0, 0, batch);
     Tensor device_starts = frame.context_frontiers.slice(0, 0, batch);
@@ -7327,7 +7393,8 @@ std::uint32_t ProgramImplCore::select_dflash_draft_window(std::span<const std::u
     for (auto lane : lanes) {
         frontier = std::max(frontier, sequences.at(lane).execution_frontier);
     }
-    return adaptive_dflash->choose(static_cast<std::uint32_t>(lanes.size()), frontier);
+    return adaptive_dflash->choose(static_cast<std::uint32_t>(lanes.size()), frontier,
+                                   dflash_waiting_hint_, dflash_prefilling_hint_);
 }
 
 void ProgramImplCore::check_dflash_row(std::span<const std::uint32_t> lanes, std::size_t row,
@@ -7409,6 +7476,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         }
         dflash_measurement_started = Clock::now();
         dflash_measurement_mixed = !prefill_lanes.empty();
+        dflash_measurement_cold  = false;
         bool any_constrained       = false;
         speculative_constraints->reset();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -7463,7 +7531,13 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
                                                     *io.dflash_decode,
                                                     *dflash_host_ingress,
                                                     *dflash_host_egress,
-                                                    tail_hidden_store};
+                                                    tail_hidden_store,
+                                                    {},
+                                                    dflash_mapped_ingress_dev_,
+                                                    dflash_mapped_egress_dev_,
+                                                    dflash_egress_dev_epoch_,
+                                                    dflash_egress_epoch_host_dev_,
+                                                    &dflash_last_mapped_egress_used_};
         schedule_state.execution.constraints =
             any_constrained ? speculative_constraints.get() : nullptr;
         if (!prefill_lanes.empty()) {
@@ -7591,16 +7665,37 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
             }
         }
         // Exclude eager warmups and lazy CUDA graph captures from AdaptiveDFlash timing.
+        dflash_last_mapped_egress_used_ = false;
+        if (dflash_mapped_ingress_dev_ != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+        }
         dflash_measurement_started = Clock::now();
+        const auto gt_l0 = Clock::now();
         schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(padded_rows_u32),
                                       active_dflash_window, envelopes, target_envelope, executable);
+        const auto gt_l1 = Clock::now();
+        static const bool gap_trace = std::getenv("LUMENFOLD_DFLASH_GAP_TRACE") != nullptr;
+        if (gap_trace) {
+            const double prep_us = std::chrono::duration<double, std::micro>(gt_l0 - started).count();
+            const double subm_us = std::chrono::duration<double, std::micro>(gt_l1 - gt_l0).count();
+            static double s_prep = 0, s_subm = 0; static int s_n = 0;
+            s_prep += prep_us; s_subm += subm_us;
+            if (++s_n == 100) {
+                std::fprintf(stderr, "[gap-trace] launch(n=100): prep=%.1fus submit=%.1fus\n", s_prep/100.0, s_subm/100.0);
+                s_prep = s_subm = 0; s_n = 0;
+            }
+        }
         if (schedule::consume_dflash_round_cold() ||
             (use_cuda_graph && ((is_base_tier1 && !dflash_graph_was_ready) || executable == nullptr))) {
-            dflash_measurement_mixed = true;
+            dflash_measurement_cold  = true;
         }
+        const bool used_mapped_egress = dflash_last_mapped_egress_used_;
+        if (used_mapped_egress) { ++dflash_egress_epoch_expected_; }
         in_flight_ = InFlightRound{.id = ++in_flight_counter_,
                                     .rows = static_cast<std::uint32_t>(lanes.size()),
-                                    .start = started};
+                                    .start = started,
+                                    .wait_mapped_egress = used_mapped_egress,
+                                    .expected_egress_epoch = dflash_egress_epoch_expected_};
         std::copy(lanes.begin(), lanes.end(), in_flight_.lanes.begin());
         std::copy(budgets.begin(), budgets.end(), in_flight_.budgets.begin());
         return runtime::RoundHandle{.id = in_flight_.id, .rows = in_flight_.rows};
@@ -7608,6 +7703,10 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         in_flight_.rows = 0;
         in_flight_.id   = 0;
         try { device.synchronize(); } catch (...) {}
+        if (dflash_egress_epoch_host_ != nullptr) {
+            dflash_egress_epoch_expected_ =
+                __atomic_load_n(dflash_egress_epoch_host_, __ATOMIC_ACQUIRE);
+        }
         for (const auto lane : prefill_lanes) {
             if (lane < max_concurrency) { clear_lane(sequences[lane], requests[lane]); }
         }
@@ -7729,9 +7828,39 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_dflash_round(runtime::Ro
     const std::span<const std::uint32_t> lanes(in_flight_.lanes.data(), in_flight_.rows);
     const std::span<const runtime::RoundBudget> budgets(in_flight_.budgets.data(), in_flight_.rows);
     const auto started = in_flight_.start;
+    const auto gt_c0 = Clock::now();
+    std::chrono::steady_clock::time_point gt_c1 = gt_c0;
     const std::uint32_t width = active_dflash_window + 1U;
     try {
-        device.synchronize();
+        if (in_flight_.wait_mapped_egress && dflash_egress_epoch_host_ != nullptr) {
+            const std::uint64_t target_epoch = in_flight_.expected_egress_epoch;
+            const auto poll_start            = Clock::now();
+            auto next_check                  = poll_start + std::chrono::milliseconds(50);
+            const auto fallback_at           = poll_start + std::chrono::milliseconds(500);
+            std::uint32_t spins              = 0;
+            while (__atomic_load_n(dflash_egress_epoch_host_, __ATOMIC_ACQUIRE) < target_epoch) {
+#if defined(__x86_64__)
+                _mm_pause();
+#endif
+                if ((++spins & 1023U) == 0U) {
+                    const auto now = Clock::now();
+                    if (now >= fallback_at) {
+                        device.synchronize();
+                        dflash_egress_epoch_expected_ =
+                            __atomic_load_n(dflash_egress_epoch_host_, __ATOMIC_ACQUIRE);
+                        break;
+                    }
+                    if (now >= next_check) {
+                        const cudaError_t q = cudaStreamQuery(device.stream);
+                        if (q != cudaSuccess && q != cudaErrorNotReady) { CUDA_CHECK(q); }
+                        next_check = now + std::chrono::milliseconds(50);
+                    }
+                }
+            }
+        } else {
+            device.synchronize();
+        }
+        gt_c1 = Clock::now();
         speculative_constraints->check();
         if (!stage_holds_head()) {
             outcome_export_.clear();
@@ -7802,11 +7931,24 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_dflash_round(runtime::Ro
                                  .base_E        = base_E,
                                  .base_S        = base_S,
                                  .prompt_tokens = 0,
-                                 .produced      = static_cast<std::uint32_t>(count_i),
+                                 .produced       = static_cast<std::uint32_t>(count_i),
+                                 .drafted_extent = drafted_extent,
                                  .in_place_state = active_dflash_window == 0,
             };
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;
+        }
+        static const bool gap_trace_c = std::getenv("LUMENFOLD_DFLASH_GAP_TRACE") != nullptr;
+        if (gap_trace_c) {
+            const auto gt_c2 = Clock::now();
+            const double poll_us = std::chrono::duration<double, std::micro>(gt_c1 - gt_c0).count();
+            const double tail_us = std::chrono::duration<double, std::micro>(gt_c2 - gt_c1).count();
+            static double s_poll = 0, s_tail = 0; static int s_cn = 0;
+            s_poll += poll_us; s_tail += tail_us;
+            if (++s_cn == 100) {
+                std::fprintf(stderr, "[gap-trace] consume(n=100): wait=%.1fus tail=%.1fus\n", s_poll/100.0, s_tail/100.0);
+                s_poll = s_tail = 0; s_cn = 0;
+            }
         }
         return runtime::BatchedGeneratedRound{
             .tokens     = std::span<const TokenId>(dflash_host_egress->licensed_tokens.data(),
@@ -7818,6 +7960,10 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_dflash_round(runtime::Ro
         try {
             device.synchronize();
         } catch (...) {}
+        if (dflash_egress_epoch_host_ != nullptr) {
+            dflash_egress_epoch_expected_ =
+                __atomic_load_n(dflash_egress_epoch_host_, __ATOMIC_ACQUIRE);
+        }
         for (const std::uint32_t lane : lanes) {
             if (lane < max_concurrency) { clear_lane(sequences[lane], requests[lane]); }
         }

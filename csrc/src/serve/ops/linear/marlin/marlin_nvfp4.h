@@ -41,7 +41,7 @@ namespace sinfer::ops::detail {
 /// null reads the payload's trailing word, a dense matrix's own. A weight already in Marlin
 /// tiles is left as it is. Load time only: it allocates staging and synchronises `stream`.
 void nvfp4_marlin_adopt(Weight& weight, std::int32_t blocks, const float* multipliers,
-                        std::int32_t stride, cudaStream_t stream);
+                        std::int32_t stride, cudaStream_t stream, bool allow_native = true);
 
 /// out[N, T] = weight[N, K] . x[K, T] for a dense NVFP4_A16 weight in Marlin tiles, at any T.
 /// x is [K, T] contiguous BF16, which is Marlin's row-major [T, K] A; out [N, T] is its [T, N] C.

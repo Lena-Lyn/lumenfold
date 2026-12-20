@@ -274,7 +274,7 @@ const FusedProjEntry* ensure_fused_proj_entry(std::span<const Weight> weights,
                                               float shared_div, cudaStream_t stream,
                                               __nv_bfloat16** tmp_out_ptr) {
     const std::size_t count = weights.size();
-    if (!nvfp4_fuse_projs_enabled() || count < 3 || count > 4 || shared_div <= 0.0F) {
+    if (!nvfp4_fuse_projs_enabled() || count < 2 || count > 4 || shared_div <= 0.0F) {
         return nullptr;
     }
     FusedProjKey key;
@@ -379,7 +379,7 @@ bool try_nvfp4_fused_sliced_k_projections(const Tensor& x,
                                           std::int32_t tokens, float shared_div,
                                           cudaStream_t stream) {
     const std::size_t count = projections.size();
-    if (!nvfp4_fuse_projs_enabled() || count < 3 || count > 4 || tokens < 2 || tokens > 16) {
+    if (!nvfp4_fuse_projs_enabled() || count < 2 || count > 4 || tokens < 2 || tokens > 16) {
         return false;
     }
     Weight ws[4]{};
@@ -408,7 +408,7 @@ bool try_nvfp4_fused_w4a4_projections(const Tensor& x,
                                       std::int32_t tokens, float shared_div,
                                       cudaStream_t stream) {
     const std::size_t count = projections.size();
-    if (!nvfp4_fuse_projs_enabled() || count < 3 || count > 4 || tokens < 16 || tokens > 1024) {
+    if (!nvfp4_fuse_projs_enabled() || count < 2 || count > 4 || tokens < 16 || tokens > 1024) {
         return false;
     }
     Weight ws[4]{};
@@ -443,7 +443,7 @@ void nvfp4_a16_direct_prewarm() {
 }
 
 void nvfp4_prewarm_fused_projections(std::span<const Weight> weights, cudaStream_t stream) {
-    if (!nvfp4_fuse_projs_enabled() || weights.size() < 3 || weights.size() > 4) { return; }
+    if (!nvfp4_fuse_projs_enabled() || weights.size() < 2 || weights.size() > 4) { return; }
     for (const auto& w : weights) {
         if (w.k != 6656 || (w.n % 128) != 0 || !is_nvfp4_generic_problem(w.n, w.k)) { return; }
     }
@@ -544,7 +544,7 @@ void nvfp4_linear_projections(const Tensor& x, std::span<const LinearProjection>
 
     // T=2..16 fused sliced-K A16 on the prewarmed FusedProjPlane (qkvg/dflash qkv): eliminates
     // 8-CTA k/v wave tail, W4A4 quantize, and W4A4 rounding error (30.6 vs 49.7 us cold-L2!).
-    if (tokens >= 2 && tokens <= 16 && all_k6656 && count >= 3 && count <= 4 &&
+    if (tokens >= 2 && tokens <= 16 && all_k6656 && count >= 2 && count <= 4 &&
         nvfp4_generic_sliced_k(6656)) {
         const Weight first = projections[0].weight.qtype == QType::NVFP4_A16
                                  ? as_nvfp4_view(projections[0].weight)
@@ -629,6 +629,12 @@ void nvfp4_linear_projections(const Tensor& x, std::span<const LinearProjection>
             nvfp4_dispatch(x, p.weight, out, p.policy, workspace, stream);
         }
     }
+}
+
+bool nvfp4_head_uses_stateless_a16(const Weight& head, std::int32_t tokens) noexcept {
+    return tokens > 0 && head.qtype == QType::NVFP4_A16 &&
+           head.layout == QuantLayout::BlockScaleK16M128x4 &&
+           is_nvfp4_generic_problem(head.n, head.k) && !direct_uses_w4a4(head.n, head.k, tokens);
 }
 
 bool nvfp4_swiglu_down_admits(const Weight& down, std::int32_t tokens) {

@@ -2612,6 +2612,452 @@ __global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_final_kerne
 
 } // namespace head_topk
 
+namespace dflash2 {
+constexpr int kWalkMaxLanes = 32;
+constexpr int kWalkMaxPos   = 16;
+constexpr int kWalkMaxK     = 16;
+// Per-lane precomputed [pos][prev_slot][cand_slot] edge+logit scores (512 KiB static BSS).
+__device__ float g_walk_scores[kWalkMaxLanes * kWalkMaxPos * kWalkMaxK * kWalkMaxK];
+__device__ unsigned g_walk_arrivals[kWalkMaxLanes];
+} // namespace dflash2
+
+// Parallelized linear DFlash-2 selector walk (bit-exact vs dflash_walk_kernel).
+// Fetches all (pos, prev_i) predecessor rows and (pos, cand_j) successor rows across
+// (positions * split) CTAs concurrently, writes exact FP32 transition scores to L2,
+// and runs the P-step walk inside the last-arriving CTA's warp 0 with warp-parallel rank sort.
+template <int MaxK, int MaxDvec>
+__global__ void __launch_bounds__(512) dflash_walk_parallel_kernel(
+    const std::int32_t* __restrict__ anchors, const std::int32_t* __restrict__ ids,
+    const float* __restrict__ values, const __nv_bfloat16* __restrict__ hidden,
+    const __nv_bfloat16* __restrict__ predecessor, const __nv_bfloat16* __restrict__ successor,
+    int k, int positions, int dims, int vocab, int split, std::int32_t* __restrict__ drafts,
+    const std::int32_t* __restrict__ frontiers, const SamplingConfig* __restrict__ sampling,
+    std::int32_t* __restrict__ draft_dist_ids, float* __restrict__ draft_dist_probs,
+    float* __restrict__ draft_chosen_prob, float draw_temp_scale, float* __restrict__ draft_conf,
+    bool aligned_walk) {
+    __shared__ uint4 pred_shared[MaxK][MaxDvec];
+    __shared__ uint4 h_shared[MaxDvec];
+    __shared__ int is_last;
+    __shared__ float scores[32];
+    __shared__ float walk_wt[32];
+    __shared__ float walk_ed[32];
+    __shared__ int sh_ord[32];
+
+    const int pos        = static_cast<int>(blockIdx.x) / split;
+    const int part       = static_cast<int>(blockIdx.x) - pos * split;
+    const int lane_index = static_cast<int>(blockIdx.y);
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int dvec       = dims >> 3;
+    const auto clamp     = [vocab](int token) {
+        return token < 0 ? 0 : (token >= vocab ? vocab - 1 : token);
+    };
+
+    const int k_per   = (k + split - 1) / split;
+    const int j_begin = part * k_per;
+    const int j_end   = min(k, j_begin + k_per);
+    const int j_idx   = j_begin + warp;
+    const bool need_s = (j_idx < j_end);
+    const bool need_h = (warp == 0);
+    const bool need_p = (pos == 0) ? (warp == 0) : (warp < k);
+
+    const int col             = lane_index * positions + pos;
+    const long long col_off   = static_cast<long long>(col) * k;
+    const long long prev_off  = static_cast<long long>(col - 1) * k;
+    float* const scores_base  = dflash2::g_walk_scores +
+                               static_cast<long long>(lane_index) * dflash2::kWalkMaxPos *
+                                   dflash2::kWalkMaxK * dflash2::kWalkMaxK;
+
+    pdl::wait_for_dependencies();
+
+    // Issue hidden, predecessor, and successor DRAM loads simultaneously across all SMs.
+    constexpr int kIter = (MaxDvec + 31) / 32;
+    uint4 hv_reg[kIter];
+    uint4 pv_reg[kIter];
+    uint4 sv_reg[kIter];
+    int s_tok_reg = 0;
+    if (need_h) {
+        const auto* h4 = reinterpret_cast<const uint4*>(hidden + static_cast<long long>(col) * dims);
+#pragma unroll
+        for (int it = 0; it < kIter; ++it) {
+            const int dv = lane + it * 32;
+            if (dv < dvec) { hv_reg[it] = __ldg(h4 + dv); }
+        }
+    }
+    if (need_p) {
+        const int raw_p = (pos == 0) ? anchors[lane_index] : ids[prev_off + warp];
+        const int p_tok = clamp(raw_p);
+        const auto* p4 =
+            reinterpret_cast<const uint4*>(predecessor + static_cast<long long>(p_tok) * dims);
+#pragma unroll
+        for (int it = 0; it < kIter; ++it) {
+            const int dv = lane + it * 32;
+            if (dv < dvec) { pv_reg[it] = __ldg(p4 + dv); }
+        }
+    }
+    if (need_s) {
+        const int raw_s = ids[col_off + j_idx];
+        s_tok_reg       = clamp(raw_s);
+        const auto* s4 =
+            reinterpret_cast<const uint4*>(successor + static_cast<long long>(s_tok_reg) * dims);
+#pragma unroll
+        for (int it = 0; it < kIter; ++it) {
+            const int dv = lane + it * 32;
+            if (dv < dvec) { sv_reg[it] = __ldg(s4 + dv); }
+        }
+    }
+
+    if (need_h) {
+#pragma unroll
+        for (int it = 0; it < kIter; ++it) {
+            const int dv = lane + it * 32;
+            if (dv < dvec) { h_shared[dv] = hv_reg[it]; }
+        }
+    }
+    if (need_p) {
+#pragma unroll
+        for (int it = 0; it < kIter; ++it) {
+            const int dv = lane + it * 32;
+            if (dv < dvec) { pred_shared[warp][dv] = pv_reg[it]; }
+        }
+    }
+    __syncthreads();
+
+    if (need_s) {
+        float2 q0[kIter], q1[kIter], q2[kIter], q3[kIter];
+        float2 r0[kIter], r1[kIter], r2[kIter], r3[kIter];
+#pragma unroll
+        for (int it = 0; it < kIter; ++it) {
+            const int dv = lane + it * 32;
+            if (dv < dvec) {
+                const uint4 hv = h_shared[dv];
+                const uint4 rv = sv_reg[it];
+                const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
+                const auto* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+                q0[it]         = __bfloat1622float2(hp[0]);
+                q1[it]         = __bfloat1622float2(hp[1]);
+                q2[it]         = __bfloat1622float2(hp[2]);
+                q3[it]         = __bfloat1622float2(hp[3]);
+                r0[it]         = __bfloat1622float2(rp[0]);
+                r1[it]         = __bfloat1622float2(rp[1]);
+                r2[it]         = __bfloat1622float2(rp[2]);
+                r3[it]         = __bfloat1622float2(rp[3]);
+            }
+        }
+        const float base_val = values[col_off + j_idx];
+        const int i_count    = (pos == 0) ? 1 : k;
+        for (int i = 0; i < i_count; ++i) {
+            float sum = 0.0F;
+#pragma unroll
+            for (int it = 0; it < kIter; ++it) {
+                const int dv = lane + it * 32;
+                if (dv < dvec) {
+                    const uint4 pv = pred_shared[i][dv];
+                    const auto* pp = reinterpret_cast<const __nv_bfloat162*>(&pv);
+                    const float2 p0 = __bfloat1622float2(pp[0]);
+                    const float2 p1 = __bfloat1622float2(pp[1]);
+                    const float2 p2 = __bfloat1622float2(pp[2]);
+                    const float2 p3 = __bfloat1622float2(pp[3]);
+                    sum             = fmaf(p0.x * q0[it].x, r0[it].x, sum);
+                    sum             = fmaf(p0.y * q0[it].y, r0[it].y, sum);
+                    sum             = fmaf(p1.x * q1[it].x, r1[it].x, sum);
+                    sum             = fmaf(p1.y * q1[it].y, r1[it].y, sum);
+                    sum             = fmaf(p2.x * q2[it].x, r2[it].x, sum);
+                    sum             = fmaf(p2.y * q2[it].y, r2[it].y, sum);
+                    sum             = fmaf(p3.x * q3[it].x, r3[it].x, sum);
+                    sum             = fmaf(p3.y * q3[it].y, r3[it].y, sum);
+                }
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            }
+            if (lane == 0) {
+                scores_base[(pos * dflash2::kWalkMaxK + i) * dflash2::kWalkMaxK + j_idx] =
+                    base_val + sum;
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const unsigned total   = static_cast<unsigned>(positions * split);
+        const unsigned arrival = atomicAdd(&dflash2::g_walk_arrivals[lane_index], 1U);
+        const bool last        = (arrival == total - 1U);
+        if (last) { atomicExch(&dflash2::g_walk_arrivals[lane_index], 0U); }
+        is_last = last ? 1 : 0;
+    }
+    __syncthreads();
+    if (!is_last) {
+        __threadfence();
+        pdl::trigger_dependents();
+        return;
+    }
+
+    // Cooperatively preload all [positions][k][k] transition scores into SMEM once (no L2 stall per step!).
+    __shared__ float smem_ws[dflash2::kWalkMaxPos * dflash2::kWalkMaxK * dflash2::kWalkMaxK];
+    const int ws_elems = positions * dflash2::kWalkMaxK * dflash2::kWalkMaxK;
+    for (int idx = tid; idx < ws_elems; idx += blockDim.x) {
+        smem_ws[idx] = __ldcg(&scores_base[idx]);
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const bool has_sampling   = sampling != nullptr && frontiers != nullptr;
+        const SamplingConfig cfg  = sampling != nullptr ? sampling[lane_index] : SamplingConfig{};
+        const bool use_stochastic = has_sampling && cfg.temperature > 0.0F && draw_temp_scale > 0.0F;
+        const int base_frontier   = frontiers != nullptr ? frontiers[lane_index] : 0;
+        const float inv_target_t  = (use_stochastic) ? (1.0F / cfg.temperature) : 0.0F;
+        const float inv_draw_t    = (use_stochastic) ? (1.0F / (cfg.temperature * draw_temp_scale)) : 0.0F;
+        const bool same_temp      = (draw_temp_scale == 1.0F);
+        const bool unit_temp      = (cfg.temperature == 1.0F) && same_temp;
+        const float minp_floor    = (cfg.min_p > 0.0F) ? cfg.min_p : -1.0F;
+        const bool top_p_active   = (cfg.top_p > 0.0F && cfg.top_p < 1.0F);
+        int prev_slot             = 0;
+
+        for (int position = 0; position < positions; ++position) {
+            const int column         = lane_index * positions + position;
+            const long long wcol_off = static_cast<long long>(column) * k;
+            const int cand_id        = (lane < k) ? ids[wcol_off + lane] : -1;
+            const float s_val =
+                (lane < k)
+                    ? smem_ws[(position * dflash2::kWalkMaxK + prev_slot) * dflash2::kWalkMaxK + lane]
+                    : -CUDART_INF_F;
+            scores[lane] = s_val;
+            __syncwarp();
+
+            if (!use_stochastic) {
+                if (draft_conf != nullptr) {
+                    const bool conf_valid = (lane < k) && isfinite(s_val) && (cand_id >= 0);
+                    float best_conf_s     = conf_valid ? s_val : -CUDART_INF_F;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        best_conf_s =
+                            fmaxf(best_conf_s, __shfl_xor_sync(0xffffffffu, best_conf_s, off));
+                    }
+                    const float conf_e =
+                        (conf_valid && isfinite(best_conf_s))
+                            ? ((s_val == best_conf_s) ? 1.0F : __expf(s_val - best_conf_s))
+                            : 0.0F;
+                    float conf_z = conf_e;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        conf_z += __shfl_xor_sync(0xffffffffu, conf_z, off);
+                    }
+                    if (lane == 0) {
+                        draft_conf[column] = (conf_z > 0.0F) ? (1.0F / conf_z) : 0.0F;
+                    }
+                }
+                int chosen_slot = 0;
+                if (lane == 0) {
+                    int best = 0;
+                    for (int j = 1; j < k; ++j) {
+                        if (scores[j] > scores[best]) { best = j; }
+                    }
+                    chosen_slot    = best;
+                    drafts[column] = ids[wcol_off + best];
+                    if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 0.0F; }
+                }
+                prev_slot = __shfl_sync(0xffffffffu, chosen_slot, 0);
+                if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                    draft_dist_ids[wcol_off + lane]   = cand_id;
+                    draft_dist_probs[wcol_off + lane] = 0.0F;
+                }
+            } else {
+                const bool valid = (lane < k) && isfinite(s_val) && (cand_id >= 0);
+                float best_s     = valid ? s_val : -CUDART_INF_F;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    best_s = fmaxf(best_s, __shfl_xor_sync(0xffffffffu, best_s, off));
+                }
+                const float ds       = valid ? (s_val - best_s) : 0.0F;
+                const float e_unnorm = (valid && isfinite(best_s))
+                                           ? ((s_val == best_s) ? 1.0F : __expf(ds))
+                                           : 0.0F;
+                if (draft_conf != nullptr) {
+                    float conf_z = e_unnorm;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        conf_z += __shfl_xor_sync(0xffffffffu, conf_z, off);
+                    }
+                    if (lane == 0) {
+                        draft_conf[column] = (conf_z > 0.0F) ? (1.0F / conf_z) : 0.0F;
+                    }
+                }
+                if (!isfinite(best_s)) {
+                    if (lane == 0) {
+                        drafts[column] = ids[wcol_off];
+                        if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 0.0F; }
+                    }
+                    prev_slot = 0;
+                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                        draft_dist_ids[wcol_off + lane]   = cand_id;
+                        draft_dist_probs[wcol_off + lane] = 0.0F;
+                    }
+                } else if (cfg.top_k == 1) {
+                    const float e = (valid && s_val == best_s) ? 1.0F : 0.0F;
+                    scores[lane]  = e;
+                    __syncwarp();
+                    int chosen = 0;
+                    if (lane == 0) {
+                        int best_id = INT_MAX;
+                        for (int j = 0; j < k; ++j) {
+                            if (scores[j] > 0.0F) {
+                                const int id = ids[wcol_off + j];
+                                if (id < best_id) {
+                                    best_id = id;
+                                    chosen  = j;
+                                }
+                            }
+                        }
+                        drafts[column] = ids[wcol_off + chosen];
+                        if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 1.0F; }
+                    }
+                    prev_slot = __shfl_sync(0xffffffffu, chosen, 0);
+                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                        draft_dist_ids[wcol_off + lane]   = cand_id;
+                        draft_dist_probs[wcol_off + lane] = (lane == prev_slot) ? 1.0F : 0.0F;
+                    }
+                } else if (aligned_walk) {
+                    // Reuse e_unnorm directly when T=1.0 & draw_temp_scale=1.0 (eliminates 2 redundant expf!).
+                    const float w_tgt =
+                        valid ? (unit_temp ? e_unnorm
+                                           : ((s_val == best_s) ? 1.0F : __expf(ds * inv_target_t)))
+                              : 0.0F;
+                    const float e_drw =
+                        valid ? (same_temp ? w_tgt
+                                           : ((s_val == best_s) ? 1.0F : __expf(ds * inv_draw_t)))
+                              : 0.0F;
+                    walk_wt[lane] = w_tgt;
+                    walk_ed[lane] = e_drw;
+                    // Warp-parallel stable rank sort matching dflash_walk_kernel insertion sort.
+                    int my_rank       = 0;
+                    int valid_cnt     = 0;
+                    const int mv_self = valid ? 1 : 0;
+                    for (int m = 0; m < k; ++m) {
+                        const int mv   = __shfl_sync(0xffffffffu, mv_self, m);
+                        const float ms = __shfl_sync(0xffffffffu, s_val, m);
+                        const int mid  = __shfl_sync(0xffffffffu, cand_id, m);
+                        if (mv) {
+                            ++valid_cnt;
+                            if (valid && (ms > s_val || (ms == s_val && mid < cand_id) ||
+                                          (ms == s_val && mid == cand_id && m < lane))) {
+                                ++my_rank;
+                            }
+                        }
+                    }
+                    if (valid) { sh_ord[my_rank] = lane; }
+                    __syncwarp();
+                    // Warp-parallel min_p / top_k / top_p prefix scan + ballot sampling (zero lane-0 serial loops!).
+                    const int eff_k =
+                        (cfg.top_k > 0 && cfg.top_k < valid_cnt) ? cfg.top_k : valid_cnt;
+                    const int ord_r     = (lane < eff_k) ? sh_ord[lane] : 0;
+                    const float wt_r    = (lane < eff_k) ? walk_wt[ord_r] : 0.0F;
+                    const bool mp_fail  = (lane > 0) && (lane < eff_k) && (minp_floor >= 0.0F) &&
+                                          (wt_r < minp_floor);
+                    const unsigned mp_m = __ballot_sync(0xffffffffu, mp_fail);
+                    const int mp_lim    = mp_m ? (__ffs(mp_m) - 1) : eff_k;
+                    const float wt_mp   = (lane < mp_lim) ? wt_r : 0.0F;
+                    float sum_minp      = wt_mp;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        sum_minp += __shfl_xor_sync(0xffffffffu, sum_minp, off);
+                    }
+                    float cum = wt_mp;
+#pragma unroll
+                    for (int off = 1; off < 32; off <<= 1) {
+                        const float n = __shfl_up_sync(0xffffffffu, cum, off);
+                        if (lane >= off) { cum += n; }
+                    }
+                    const float prev_cum = cum - wt_mp;
+                    const float goal     = cfg.top_p * sum_minp;
+                    const bool keep_r    = (lane < mp_lim) &&
+                                           (lane == 0 || !top_p_active || prev_cum < goal);
+                    const float ed_r = keep_r ? walk_ed[ord_r] : 0.0F;
+                    float zt         = ed_r;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        zt += __shfl_xor_sync(0xffffffffu, zt, off);
+                    }
+                    float ecum = ed_r;
+#pragma unroll
+                    for (int off = 1; off < 32; off <<= 1) {
+                        const float n = __shfl_up_sync(0xffffffffu, ecum, off);
+                        if (lane >= off) { ecum += n; }
+                    }
+                    const float u = sampling_uniform(cfg.seed, base_frontier + position + 1,
+                                                     kDFlashSamplePurposeDraft, 0u) *
+                                    zt;
+                    const unsigned hit_m = __ballot_sync(0xffffffffu, keep_r && ed_r > 0.0F && u < ecum);
+                    const int win_r      = hit_m ? (__ffs(hit_m) - 1) : 0;
+                    const int chosen_slot = __shfl_sync(0xffffffffu, ord_r, win_r);
+                    const float qp_r      = (zt > 0.0F) ? (ed_r / zt)
+                                                        : ((lane == 0) ? 1.0F : 0.0F);
+                    if (lane < k) { walk_ed[lane] = 0.0F; }
+                    __syncwarp();
+                    if (keep_r) { walk_ed[ord_r] = qp_r; }
+                    else if (zt <= 0.0F && lane == 0) { walk_ed[chosen_slot] = 1.0F; }
+                    __syncwarp();
+                    prev_slot = chosen_slot;
+                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                        draft_dist_ids[wcol_off + lane]   = cand_id;
+                        draft_dist_probs[wcol_off + lane] = walk_ed[lane];
+                    }
+                    if (lane == 0) {
+                        drafts[column] = ids[wcol_off + chosen_slot];
+                        if (draft_chosen_prob != nullptr) {
+                            draft_chosen_prob[column] =
+                                (zt > 0.0F) ? walk_ed[chosen_slot] : 1.0F;
+                        }
+                    }
+                } else {
+                    const float inv_t = inv_draw_t;
+                    const float e =
+                        valid ? (same_temp && unit_temp
+                                     ? e_unnorm
+                                     : ((s_val == best_s) ? 1.0F : __expf(ds * inv_t)))
+                              : 0.0F;
+                    float zt = e;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        zt += __shfl_xor_sync(0xffffffffu, zt, off);
+                    }
+                    const float qp = (zt > 0.0F) ? (e / zt) : ((lane == 0) ? 1.0F : 0.0F);
+                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                        draft_dist_ids[wcol_off + lane]   = cand_id;
+                        draft_dist_probs[wcol_off + lane] = qp;
+                    }
+                    float ecum = e;
+#pragma unroll
+                    for (int off = 1; off < 32; off <<= 1) {
+                        const float n = __shfl_up_sync(0xffffffffu, ecum, off);
+                        if (lane >= off) { ecum += n; }
+                    }
+                    const float u = sampling_uniform(cfg.seed, base_frontier + position + 1,
+                                                     kDFlashSamplePurposeDraft, 0u) *
+                                    zt;
+                    const unsigned hit_m = __ballot_sync(0xffffffffu, e > 0.0F && u < ecum);
+                    const int chosen     = hit_m ? (__ffs(hit_m) - 1) : 0;
+                    prev_slot            = chosen;
+                    if (lane == 0) {
+                        drafts[column] = ids[wcol_off + chosen];
+                        if (draft_chosen_prob != nullptr) {
+                            draft_chosen_prob[column] = __shfl_sync(0xffffffffu, qp, chosen);
+                        }
+                    }
+                }
+            }
+            __syncwarp();
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+
 __device__ __forceinline__ int dflash_solo_policy_bin(float conf) {
     static constexpr float kEdges[8] = {0.30F, 0.50F, 0.70F, 0.80F, 0.90F, 0.95F, 0.98F, 0.995F};
     if (!isfinite(conf) || conf <= 0.0F) { return 0; }

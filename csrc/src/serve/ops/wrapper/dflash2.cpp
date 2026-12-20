@@ -35,7 +35,30 @@ bool overlaps(const Tensor& lhs, const Tensor& rhs) {
 
 bool aligned16(const void* pointer) { return (reinterpret_cast<std::uintptr_t>(pointer) & 15U) == 0; }
 
+bool nvfp4_fused_head_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_FUSED_NVFP4_HEAD");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
+
+constexpr bool is_nvfp4_head_qtype(QType qtype) noexcept {
+    return qtype == QType::NVFP4 || qtype == QType::NVFP4_A16;
+}
+
+bool valid_fused_nvfp4_head_weight(const Weight& head) noexcept {
+    return nvfp4_fused_head_enabled() && is_nvfp4_head_qtype(head.qtype) &&
+           head.layout == QuantLayout::BlockScaleK16M128x4 &&
+           head.scale_dtype == DType::FP8_E4M3FN && head.group_size == 16 &&
+           head.qdata != nullptr && head.scales != nullptr && head.n > 0 &&
+           (head.n % 128) == 0 && (head.k == 6656 || head.k == 4096) &&
+           head.padded_shape[0] == head.n && head.padded_shape[1] == head.k &&
+           head.weight_scale_divisor > 0.0F;
+}
+
 bool valid_fused_head_weight(const Weight& head) noexcept {
+    if (valid_fused_nvfp4_head_weight(head)) { return true; }
     if (head.qdata == nullptr || head.scales == nullptr || head.n <= 0 || head.k <= 0 ||
         head.padded_shape[1] != head.k || (head.k % 512) != 0) {
         return false;
@@ -116,8 +139,8 @@ void dflash_select_top_k_fused(const Tensor& hidden, const Weight& head, const T
     require(columns > 0 && matrix(hidden, DType::BF16, head.k, columns), op,
             "hidden must be a contiguous BF16 [K, columns] matrix");
     require(valid_fused_head_weight(head), op,
-            "head must be a W8G32_F16S/Q4G64_F16S RowSplit or FP8_E4M3FN_ROW_BF16S RowScale weight "
-            "with K divisible by 512");
+            "head must be W8G32_F16S/Q4G64_F16S RowSplit, FP8_E4M3FN_ROW_BF16S RowScale, "
+            "or supported NVFP4 BlockScaleK16M128x4 weight");
     require(domain >= 1 && (row_ids != nullptr || domain <= head.n), op,
             "domain is out of range");
     if (row_ids != nullptr) {
@@ -449,6 +472,7 @@ bool dflash_fused_head_supported(const Weight& head, std::int32_t k,
     if (!enabled || !valid_fused_head_weight(head) || k < 1 || k > 32 || columns < 1) {
         return false;
     }
+    if (is_nvfp4_head_qtype(head.qtype) && columns > 16) { return false; }
     return ((reinterpret_cast<std::uintptr_t>(head.qdata) |
              reinterpret_cast<std::uintptr_t>(head.scales)) &
             15U) == 0U;
@@ -476,7 +500,10 @@ void dflash_shortlist_register_q4_head(const Weight& output_head, const Tensor* 
 bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_token_ids,
                               std::int32_t token_domain, std::int32_t max_columns,
                               std::int32_t selector_top_k) {
-    if (!dflash_fused_head_supported(output_head, selector_top_k, std::max(max_columns, 1)) ||
+    const std::int32_t prep_cols =
+        is_nvfp4_head_qtype(output_head.qtype) ? std::min(std::max(max_columns, 1), 16)
+                                          : std::max(max_columns, 1);
+    if (!dflash_fused_head_supported(output_head, selector_top_k, prep_cols) ||
         token_domain <= 0 || token_domain > output_head.n) {
         return false;
     }
@@ -492,7 +519,9 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
         (void)cudaGetLastError();
         return false;
     }
-    const void* base_key        = base_token_ids != nullptr ? base_token_ids->data : nullptr;
+    const void* base_key =
+        (base_token_ids != nullptr && !is_nvfp4_head_qtype(output_head.qtype)) ? base_token_ids->data
+                                                                         : nullptr;
     const std::int32_t norm_k   = selector_top_k <= 16 ? 16 : 32;
     const std::int32_t cols_cap = std::max(max_columns, 1);
 
@@ -540,7 +569,7 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
         built->token_domain   = token_domain;
         built->k_head         = output_head.k;
         built->padded_k_head  = output_head.padded_shape[1];
-        if (base_token_ids != nullptr) {
+        if (base_token_ids != nullptr && !is_nvfp4_head_qtype(output_head.qtype)) {
             const std::int32_t raw_count = base_token_ids->ne[0];
             std::vector<std::int32_t> raw_ids(static_cast<std::size_t>(raw_count));
             CUDA_CHECK(cudaMemcpy(raw_ids.data(), base_token_ids->data,
@@ -621,7 +650,11 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
     const std::int32_t want_k    = std::max(entry->max_k, norm_k);
     const std::int32_t want_cols = std::max(entry->max_columns, cols_cap);
     const std::size_t need_bytes =
-        dflash_fused_head_top_k_scratch_bytes(entry->n_rows, want_cols, want_k);
+        is_nvfp4_head_qtype(output_head.qtype)
+            ? ((want_k <= 16 ? std::size_t{1056} : std::size_t{272}) *
+               static_cast<std::size_t>(std::min(want_cols, 16)) *
+               static_cast<std::size_t>(want_k) * sizeof(std::uint64_t))
+            : dflash_fused_head_top_k_scratch_bytes(entry->n_rows, want_cols, want_k);
     if (need_bytes > 0 &&
         (entry->scratch_dev == nullptr || entry->scratch_tensor.bytes() < need_bytes)) {
         void* new_scratch = nullptr;
@@ -896,6 +929,7 @@ bool dflash_shortlist_views(const Weight& output_head, const Tensor* base_token_
     out_scratch = nullptr;
     out_domain  = 0;
     if (output_head.qdata == nullptr) { return false; }
+    if (is_nvfp4_head_qtype(output_head.qtype)) { base_token_ids = nullptr; }
     int dev_id = 0;
     if (cudaGetDevice(&dev_id) != cudaSuccess) { return false; }
     const void* base_key = base_token_ids != nullptr ? base_token_ids->data : nullptr;

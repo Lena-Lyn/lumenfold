@@ -30,6 +30,7 @@
 #include "ops/linear/fp8/fp8_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/launcher/dflash_io.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8/cert_w8_head.h"
 #include "ops/linear/w8/w8_dispatch.h"
@@ -478,20 +479,8 @@ inline void dflash_q4_qkv(const Tensor& x, const Weight& w, Tensor& q, Tensor& k
         } else {
             ops::linear(x, w, packed, stream);
         }
-        const std::size_t q_bytes = static_cast<std::size_t>(q.ne[0]) * sizeof(std::uint16_t);
-        const std::size_t k_bytes = static_cast<std::size_t>(k.ne[0]) * sizeof(std::uint16_t);
-        const std::size_t v_bytes = static_cast<std::size_t>(v.ne[0]) * sizeof(std::uint16_t);
-        const std::size_t spitch  = static_cast<std::size_t>(w.n) * sizeof(std::uint16_t);
-        const auto* src_base      = static_cast<const std::byte*>(packed.data);
-        CUDA_CHECK(cudaMemcpy2DAsync(q.data, q_bytes, src_base, spitch, q_bytes,
-                                     static_cast<std::size_t>(cols), cudaMemcpyDeviceToDevice,
-                                     stream));
-        CUDA_CHECK(cudaMemcpy2DAsync(k.data, k_bytes, src_base + q_bytes, spitch, k_bytes,
-                                     static_cast<std::size_t>(cols), cudaMemcpyDeviceToDevice,
-                                     stream));
-        CUDA_CHECK(cudaMemcpy2DAsync(v.data, v_bytes, src_base + q_bytes + k_bytes, spitch, v_bytes,
-                                     static_cast<std::size_t>(cols), cudaMemcpyDeviceToDevice,
-                                     stream));
+        ops::detail::dflash_split_qkv_rows_launch(packed.data, q.data, k.data, v.data, q.ne[0],
+                                                  k.ne[0], v.ne[0], cols, stream);
         return;
     }
     ops::attn_input_proj(x, w, q, k, v, stream);
@@ -765,6 +754,14 @@ inline void dflash_side_linear(const Tensor& x, const Weight& w, Tensor& out,
     ops::linear(x, w, out, stream);
 }
 
+inline bool dflash_overlap_nvfp4_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_OVERLAP_NVFP4");
+        return raw != nullptr && std::atoi(raw) != 0;
+    }();
+    return enabled;
+}
+
 template <class V>
 [[nodiscard]] bool can_overlap_dflash_commit_with_head(const DFlashBatchContext& state,
                                                        std::int32_t cols) noexcept {
@@ -773,15 +770,20 @@ template <class V>
         return false;
     }
     const Weight& head = state.execution.model.output_head;
+    const bool nvfp4_ov =
+        dflash_overlap_nvfp4_enabled() && ops::detail::nvfp4_head_uses_stateless_a16(head, cols);
     const bool head_stateless =
         (head.qtype == QType::W8G32_F16S &&
          !(cols >= ops::detail::marlin_min_band_tokens() &&
            ops::detail::w8_marlin_eligible(head.n, head.k))) ||
-        (head.qtype == QType::FP8_E4M3FN_ROW_BF16S && head.layout == QuantLayout::RowScale);
+        (head.qtype == QType::FP8_E4M3FN_ROW_BF16S && head.layout == QuantLayout::RowScale) ||
+        nvfp4_ov;
     if (!head_stateless) { return false; }
-    const auto is_stateless_weight = [](const Weight& w) noexcept {
+    const auto is_stateless_weight = [nvfp4_ov](const Weight& w) noexcept {
         return (w.qtype == QType::W8G32_F16S && w.layout == QuantLayout::RowSplit) ||
-               (w.qtype == QType::FP8_E4M3FN_ROW_BF16S && w.layout == QuantLayout::RowScale);
+               (w.qtype == QType::FP8_E4M3FN_ROW_BF16S && w.layout == QuantLayout::RowScale) ||
+               (nvfp4_ov && w.qtype == QType::NVFP4_A16 &&
+                w.layout == QuantLayout::BlockScaleK16M128x4);
     };
     const auto& df = *state.execution.model.dflash;
     if (!is_stateless_weight(df.feature_projection)) { return false; }
@@ -1086,48 +1088,30 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
         Tensor drafts              = frame.draft_tokens.slice(1, 0, batch_size);
 
         state.execution.work.reset();
-        ops::prepare_masked_block(anchors, frontiers, valid_columns, config.mask_token, ids,
-                                  positions, state.execution.device.stream);
-        if (family::dspark_drafter<V>(state.execution.model.geometry)) {
-            // DSpark (dspark_round.h): the block's positions above are the verify's cache positions; the target's
-            // own drafter runs from the anchor at its frontier and writes k drafts.
-            family::dspark_propose_if<V>(state.execution.model, dspark_runtime(state),
-                                         family::DSparkProposeArgs{anchors, frontiers, lanes, full_rows, drafts,
-                                                                   batch_size, static_cast<std::int32_t>(k),
-                                                                   frame.sampling});
-            return false;
-        }
         Tensor draft_valid     = valid_columns;
         Tensor draft_positions = positions;
-        if (!dflash_causal_local<V>()) {
-            // Non-causal block drafters (e.g. Muse-Glimmer DFlash-2) must attend across all
-            // `width` proposal columns; masking trailing columns leaves bare mask embeddings
-            // in residual streams that explode after post-attention norm and corrupt earlier rows.
+        if (!family::dspark_drafter<V>(state.execution.model.geometry) &&
+            !dflash_causal_local<V>()) {
+            // Non-causal block drafters (e.g. Muse-Glimmer DFlash-2) attend across all `width`
+            // proposal columns. Fill ids, verify positions, unclamped draft positions, and
+            // draft_valid in one SM launch (no duplicate prepare_masked_block and no H2D copy).
             draft_valid     = state.execution.work.alloc(DType::I32, {batch_size});
             draft_positions = state.execution.work.alloc(DType::I32, {width, batch_size});
-            if (batch_size == 1) {
-                ops::set_i32_scalar(draft_valid, width, state.execution.device.stream);
-            } else {
-                static constexpr int kMaxTableW = 32;
-                if (width > kMaxTableW ||
-                    batch_size > static_cast<std::int32_t>(kMaximumBatchColumns)) {
-                    throw std::invalid_argument(
-                        "DFlash non-causal draft valid_columns table capacity exceeded");
-                }
-                static const auto kWidthRows = [] {
-                    std::array<std::array<std::int32_t, kMaximumBatchColumns>, kMaxTableW + 1> t{};
-                    for (int w = 0; w <= kMaxTableW; ++w) {
-                        t[static_cast<std::size_t>(w)].fill(w);
-                    }
-                    return t;
-                }();
-                CUDA_CHECK(cudaMemcpyAsync(
-                    draft_valid.data, kWidthRows[static_cast<std::size_t>(width)].data(),
-                    static_cast<std::size_t>(batch_size) * sizeof(std::int32_t),
-                    cudaMemcpyHostToDevice, state.execution.device.stream));
+            ops::prepare_masked_block_dual(anchors, frontiers, valid_columns, config.mask_token,
+                                           ids, positions, draft_positions, draft_valid,
+                                           state.execution.device.stream);
+        } else {
+            ops::prepare_masked_block(anchors, frontiers, valid_columns, config.mask_token, ids,
+                                      positions, state.execution.device.stream);
+            if (family::dspark_drafter<V>(state.execution.model.geometry)) {
+                // DSpark (dspark_round.h): the block's positions above are the verify's cache positions; the target's
+                // own drafter runs from the anchor at its frontier and writes k drafts.
+                family::dspark_propose_if<V>(state.execution.model, dspark_runtime(state),
+                                             family::DSparkProposeArgs{anchors, frontiers, lanes, full_rows, drafts,
+                                                                       batch_size, static_cast<std::int32_t>(k),
+                                                                       frame.sampling});
+                return false;
             }
-            ops::prepare_masked_block(anchors, frontiers, draft_valid, config.mask_token, ids,
-                                      draft_positions, state.execution.device.stream);
         }
         bool produced_draft_dist = false;
         Tensor residual = state.execution.work.alloc(DType::BF16, {config.hidden, columns});
@@ -1377,18 +1361,9 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             } else {
                 proposal_hidden = state.execution.work.alloc(
                     DType::BF16, {config.hidden, static_cast<std::int32_t>(k) * batch_size});
-                const std::size_t element_bytes = dtype_size(DType::BF16);
-                const std::size_t row_bytes =
-                    static_cast<std::size_t>(config.hidden) * static_cast<std::size_t>(k) *
-                    element_bytes;
-                const std::size_t source_pitch =
-                    static_cast<std::size_t>(config.hidden) * width * element_bytes;
-                const auto* source = static_cast<const std::byte*>(conv_layer_hidden.data) +
-                                     static_cast<std::size_t>(config.hidden) * element_bytes;
-                CUDA_CHECK(cudaMemcpy2DAsync(proposal_hidden.data, row_bytes, source, source_pitch,
-                                             row_bytes, static_cast<std::size_t>(batch_size),
-                                             cudaMemcpyDeviceToDevice,
-                                             state.execution.device.stream));
+                ops::detail::dflash_pack_proposal_cols_launch(
+                    proposal_hidden.data, conv_layer_hidden.data, config.hidden,
+                    static_cast<std::int32_t>(k), batch_size, state.execution.device.stream);
             }
         } else {
             Tensor packed =
@@ -1397,18 +1372,9 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                     : state.execution.work.alloc(
                           DType::BF16, {config.hidden, static_cast<std::int32_t>(k) * batch_size});
             if (batch_size > 1 || (config.hidden & 7) != 0) {
-                const std::size_t element_bytes = dtype_size(DType::BF16);
-                const std::size_t row_bytes =
-                    static_cast<std::size_t>(config.hidden) * static_cast<std::size_t>(k) *
-                    element_bytes;
-                const std::size_t source_pitch =
-                    static_cast<std::size_t>(config.hidden) * width * element_bytes;
-                const auto* source = static_cast<const std::byte*>(residual.data) +
-                                     static_cast<std::size_t>(config.hidden) * element_bytes;
-                CUDA_CHECK(cudaMemcpy2DAsync(packed.data, row_bytes, source, source_pitch,
-                                             row_bytes, static_cast<std::size_t>(batch_size),
-                                             cudaMemcpyDeviceToDevice,
-                                             state.execution.device.stream));
+                ops::detail::dflash_pack_proposal_cols_launch(
+                    packed.data, residual.data, config.hidden, static_cast<std::int32_t>(k),
+                    batch_size, state.execution.device.stream);
             }
             proposal_hidden = state.execution.work.alloc(
                 DType::BF16, {config.hidden, static_cast<std::int32_t>(k) * batch_size});
@@ -2152,14 +2118,19 @@ struct DFlashSoloState {
     const void* key                         = nullptr;
     float* d_conf                           = nullptr;
     float* h_conf                           = nullptr;
-    ops::detail::DFlashSoloPolicyParams* d_policy = nullptr;
-    ops::detail::DFlashSoloPolicyParams* h_policy = nullptr;
-    std::int32_t* d_chosen_t                      = nullptr;
-    std::int32_t* h_chosen_t                      = nullptr;
+    float* h_conf_mapped_dev                = nullptr;
+    ops::detail::DFlashSoloPolicyParams* d_policy     = nullptr;
+    ops::detail::DFlashSoloPolicyParams* h_policy     = nullptr;
+    ops::detail::DFlashSoloPolicyParams* h_policy_dev = nullptr;
+    std::int32_t* d_chosen_t                = nullptr;
+    std::int32_t* h_chosen_t                = nullptr;
+    std::int32_t* h_chosen_t_mapped_dev     = nullptr;
+    std::int32_t* h_tree_cap_dev            = nullptr;
     cudaEvent_t ev_round_start              = nullptr;
     cudaEvent_t ev_round_end                = nullptr;
     family::SoloDraftPolicy policy;
-    family::DFlashDecodeIngress verify_ingress{};
+    family::DFlashDecodeIngress* h_verify_ingress     = nullptr;
+    void* d_verify_ingress_mapped                     = nullptr;
     std::array<float, ops::detail::kDFlashSoloPolicyBins> gpu_c_ok{};
     std::array<float, ops::detail::kDFlashSoloPolicyBins> gpu_c_n{};
     bool has_pending_obs                    = false;
@@ -2220,6 +2191,7 @@ struct DFlashSoloRegistry {
             if (entry->d_chosen_t != nullptr) { (void)cudaFree(entry->d_chosen_t); }
             if (entry->h_chosen_t != nullptr) { (void)cudaFreeHost(entry->h_chosen_t); }
             if (entry->h_tree_cap != nullptr) { (void)cudaFreeHost(entry->h_tree_cap); }
+            if (entry->h_verify_ingress != nullptr) { (void)cudaFreeHost(entry->h_verify_ingress); }
             if (entry->d_tree_active != nullptr) { (void)cudaFree(entry->d_tree_active); }
             if (entry->h_tree_active != nullptr) { (void)cudaFreeHost(entry->h_tree_active); }
             entry->tree_slab.reset();
@@ -2249,13 +2221,30 @@ inline DFlashSoloState* acquire_dflash_solo_state(const DFlashBatchContext& stat
     entry->device_id = dev_id;
     entry->key       = key;
     entry->frame_key = &state.frame;
+    constexpr unsigned int kMapFlags = cudaHostAllocMapped | cudaHostAllocPortable;
     CUDA_CHECK(cudaMalloc(&entry->d_conf, DFlashSoloState::kMaxDrafts * sizeof(float)));
-    CUDA_CHECK(cudaMallocHost(&entry->h_conf, DFlashSoloState::kMaxDrafts * sizeof(float)));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_conf),
+                             DFlashSoloState::kMaxDrafts * sizeof(float), kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_conf_mapped_dev),
+                                        entry->h_conf, 0));
     CUDA_CHECK(cudaMalloc(&entry->d_policy, sizeof(ops::detail::DFlashSoloPolicyParams)));
-    CUDA_CHECK(cudaMallocHost(&entry->h_policy, sizeof(ops::detail::DFlashSoloPolicyParams)));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_policy),
+                             sizeof(ops::detail::DFlashSoloPolicyParams), kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_policy_dev),
+                                        entry->h_policy, 0));
     CUDA_CHECK(cudaMalloc(&entry->d_chosen_t, sizeof(std::int32_t)));
-    CUDA_CHECK(cudaMallocHost(&entry->h_chosen_t, sizeof(std::int32_t)));
-    CUDA_CHECK(cudaMallocHost(&entry->h_tree_cap, sizeof(std::int32_t)));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_chosen_t), sizeof(std::int32_t),
+                             kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_chosen_t_mapped_dev),
+                                        entry->h_chosen_t, 0));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_tree_cap), sizeof(std::int32_t),
+                             kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_tree_cap_dev),
+                                        entry->h_tree_cap, 0));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_verify_ingress),
+                             sizeof(family::DFlashDecodeIngress), kMapFlags));
+    std::memset(entry->h_verify_ingress, 0, sizeof(family::DFlashDecodeIngress));
+    CUDA_CHECK(cudaHostGetDevicePointer(&entry->d_verify_ingress_mapped, entry->h_verify_ingress, 0));
     CUDA_CHECK(cudaMalloc(&entry->d_tree_active, sizeof(std::int32_t)));
     CUDA_CHECK(cudaMallocHost(&entry->h_tree_active, sizeof(std::int32_t)));
     *entry->h_chosen_t    = 0;
@@ -2473,6 +2462,85 @@ inline bool dflash_solo_cond_enabled() noexcept {
         return !(raw != nullptr && std::atoi(raw) == 0);
     }();
     return enabled;
+}
+
+inline bool dflash_mapped_ingress_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_MAPPED_INGRESS");
+        return !(raw != nullptr && std::atoi(raw) == 0);
+    }();
+    return enabled;
+}
+
+inline bool dflash_mapped_egress_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_MAPPED_EGRESS");
+        return !(raw != nullptr && std::atoi(raw) == 0);
+    }();
+    return enabled;
+}
+
+inline ops::detail::DFlashIngressCopyLayout dflash_ingress_copy_layout() noexcept {
+    static_assert((sizeof(ops::SamplingConfig) & 3U) == 0U, "SamplingConfig must be 4B-aligned");
+    return ops::detail::DFlashIngressCopyLayout{
+        .anchors_off           = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, anchors)),
+        .exec_frontiers_off    = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, execution_frontiers)),
+        .ctx_frontiers_off     = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, context_frontiers)),
+        .proposal_extents_off  = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, proposal_extents)),
+        .target_valid_cols_off = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, target_valid_columns)),
+        .target_rope_off       = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, target_rope_positions)),
+        .text_kv_rows_off      = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, text_kv_table_rows)),
+        .dflash_kv_rows_off    = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, dflash_kv_table_rows)),
+        .lanes_off             = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, lanes)),
+        .lora_slots_off        = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, lora_slots)),
+        .sampling_off          = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeIngress, sampling)),
+        .sampling_bytes        = static_cast<std::uint32_t>(sizeof(ops::SamplingConfig)),
+    };
+}
+
+inline ops::detail::DFlashEgressCopyLayout dflash_egress_copy_layout() noexcept {
+    static_assert((sizeof(RawTokenScores) & 3U) == 0U, "RawTokenScores must be 4B-aligned");
+    return ops::detail::DFlashEgressCopyLayout{
+        .licensed_tokens_off = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeEgress, licensed_tokens)),
+        .licensed_counts_off = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeEgress, licensed_counts)),
+        .accepted_drafts_off = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeEgress, accepted_drafts)),
+        .scores_off          = static_cast<std::uint32_t>(offsetof(family::DFlashDecodeEgress, scores)),
+        .score_bytes         = static_cast<std::uint32_t>(sizeof(RawTokenScores)),
+    };
+}
+
+inline void upload_dflash_ingress(family::DFlashDecodeState& frame,
+                                  const family::DFlashDecodeIngress& host_src,
+                                  const void* mapped_src_dev, std::int32_t batch_size,
+                                  std::int32_t width, cudaStream_t stream) {
+    if (mapped_src_dev != nullptr && dflash_mapped_ingress_enabled()) {
+        std::atomic_thread_fence(std::memory_order_release);
+        ops::detail::dflash_copy_ingress_mapped_launch(frame.ingress.data, mapped_src_dev,
+                                                       dflash_ingress_copy_layout(), batch_size,
+                                                       width, stream);
+        return;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &host_src, sizeof(family::DFlashDecodeIngress),
+                               cudaMemcpyHostToDevice, stream));
+}
+
+inline void copy_active_dflash_ingress_row0(family::DFlashDecodeIngress& dst,
+                                            const family::DFlashDecodeIngress& src,
+                                            std::int32_t width) noexcept {
+    dst.anchors[0]              = src.anchors[0];
+    dst.execution_frontiers[0]  = src.execution_frontiers[0];
+    dst.context_frontiers[0]    = src.context_frontiers[0];
+    dst.proposal_extents[0]     = src.proposal_extents[0];
+    dst.target_valid_columns[0] = src.target_valid_columns[0];
+    for (std::int32_t j = 0; j < width; ++j) {
+        dst.target_rope_positions[static_cast<std::size_t>(j)] =
+            src.target_rope_positions[static_cast<std::size_t>(j)];
+    }
+    dst.text_kv_table_rows[0]   = src.text_kv_table_rows[0];
+    dst.dflash_kv_table_rows[0] = src.dflash_kv_table_rows[0];
+    dst.lanes[0]                = src.lanes[0];
+    dst.lora_slots[0]           = src.lora_slots[0];
+    dst.sampling[0]             = src.sampling[0];
 }
 
 inline int build_solo_cond_arms(
@@ -2851,7 +2919,9 @@ void execute_dflash_verify_and_commit(
     DFlashCommitDevice* commit_dev, std::int32_t batch_size, std::uint32_t k,
     std::uint32_t constraints_k, ops::GqaExecutionEnvelope target_envelope, int speculative_tier,
     bool include_logprobs, DFlashTreeVerifySlab* tree_slab = nullptr,
-    const Tensor* frame_licensed_tokens = nullptr, std::uint32_t frame_commit_width = 0U) {
+    const Tensor* frame_licensed_tokens = nullptr, std::uint32_t frame_commit_width = 0U,
+    const float* solo_d_conf = nullptr, float* solo_h_conf_mapped_dev = nullptr,
+    std::int32_t solo_k_eff = 0) {
     family::DFlashDecodeState& frame = state.frame;
     const auto& stage                = state.execution.stage;
     const auto stream                = state.execution.device.stream;
@@ -3280,8 +3350,23 @@ void execute_dflash_verify_and_commit(
             &state.execution.model.optimized_proposal->token_ids, shortlist_tokens, &licensed_counts,
             stream);
     }
-    CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, frame.egress.data, egress_bytes,
-                               cudaMemcpyDeviceToHost, state.execution.device.stream));
+    const bool use_mapped_egress =
+        state.mapped_egress_dev != nullptr && !stage.features && !dspark_split &&
+        dflash_mapped_egress_enabled();
+    if (use_mapped_egress) {
+        const std::int32_t egress_width =
+            (tree_slab != nullptr && frame_commit_width > 0U)
+                ? static_cast<std::int32_t>(frame_commit_width)
+                : width;
+        ops::detail::dflash_store_egress_mapped_launch(
+            state.mapped_egress_dev, frame.egress.data, dflash_egress_copy_layout(), batch_size,
+            egress_width, include_logprobs, solo_d_conf, solo_h_conf_mapped_dev, solo_k_eff,
+            state.egress_dev_epoch, state.egress_host_epoch_dev, stream);
+        if (state.used_mapped_egress != nullptr) { *state.used_mapped_egress = true; }
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, frame.egress.data, egress_bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+    }
     if (side_commit.started) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, commit_dev->commit_done, 0));
     }
@@ -3299,9 +3384,8 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         }
         family::DFlashDecodeState& frame = state.frame;
         const std::int32_t width         = static_cast<std::int32_t>(k) + 1;
-        CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &state.host_ingress,
-                                   sizeof(family::DFlashDecodeIngress), cudaMemcpyHostToDevice,
-                                   state.execution.device.stream));
+        upload_dflash_ingress(frame, state.host_ingress, state.mapped_ingress_dev, batch_size,
+                              width, state.execution.device.stream);
 
         Tensor anchors          = frame.anchors.slice(0, 0, batch_size);
         Tensor frontiers        = frame.execution_frontiers.slice(0, 0, batch_size);
@@ -3585,9 +3669,9 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         const std::int32_t width_eff = static_cast<std::int32_t>(k_eff) + 1;
         const std::int32_t eff_extent =
             std::min<std::int32_t>(orig_extent, static_cast<std::int32_t>(k_eff));
-        solo->verify_ingress                         = state.host_ingress;
-        solo->verify_ingress.proposal_extents[0]     = eff_extent;
-        solo->verify_ingress.target_valid_columns[0] = eff_extent + 1;
+        copy_active_dflash_ingress_row0(*solo->h_verify_ingress, state.host_ingress, width_eff);
+        solo->h_verify_ingress->proposal_extents[0]     = eff_extent;
+        solo->h_verify_ingress->target_valid_columns[0] = eff_extent + 1;
 
         DFlashCommitDevice* verify_commit_dev =
             (overlap_commit && width_eff <= state.execution.model.geometry.dflash.local_capacity)
@@ -3631,12 +3715,17 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
             family::DFlashDecodeState& frame = state.frame;
             const auto s                     = state.execution.device.stream;
             state.execution.work.reset();
-            CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &solo->verify_ingress,
-                                       sizeof(family::DFlashDecodeIngress), cudaMemcpyHostToDevice,
-                                       s));
+            upload_dflash_ingress(frame, *solo->h_verify_ingress, solo->d_verify_ingress_mapped, 1,
+                                  static_cast<std::int32_t>(k_eff) + 1, s);
             if (tree_slab != nullptr) {
-                CUDA_CHECK(cudaMemcpyAsync(tree_slab->node_cap.data, solo->h_tree_cap,
-                                           sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
+                if (solo->h_tree_cap_dev != nullptr && dflash_mapped_ingress_enabled()) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                    ops::detail::dflash_copy_bytes_mapped_launch(
+                        tree_slab->node_cap.data, solo->h_tree_cap_dev, sizeof(std::int32_t), s);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(tree_slab->node_cap.data, solo->h_tree_cap,
+                                               sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
+                }
             }
             Tensor anchors          = frame.anchors.slice(0, 0, 1);
             Tensor frontiers        = frame.execution_frontiers.slice(0, 0, 1);
@@ -3732,6 +3821,9 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                 ops::speculative_prepare_tree_positions(
                     tree_slab->zero_depths, frontiers, tree_slab->qsa_dummy_pos,
                     tree_slab->qsa_select_positions, s, nullptr, nullptr);
+                const bool mapped_eg =
+                    state.mapped_egress_dev != nullptr && !state.execution.stage.features &&
+                    dflash_mapped_egress_enabled();
                 execute_dflash_verify_and_commit<Variant>(
                     state, anchors, frontiers, tree_slab->policy_valid_cols, text_rows, dflash_rows,
                     lanes, tree_slab->policy_extents, tree_slab->drafts, tree_slab->verify_ids,
@@ -3740,8 +3832,14 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     tree_slab->licensed_tokens, licensed_counts, accepted, Tensor{}, Tensor{},
                     Tensor{}, verify_commit_dev, 1,
                     static_cast<std::uint32_t>(tree_slab->max_nodes - 1), k_eff, graph_target_env,
-                    speculative_tier, include_logprobs, tree_slab, &licensed_tokens, k + 1U);
+                    speculative_tier, include_logprobs, tree_slab, &licensed_tokens, k + 1U,
+                    mapped_eg ? d_conf : nullptr,
+                    mapped_eg ? solo->h_conf_mapped_dev : nullptr,
+                    mapped_eg ? static_cast<std::int32_t>(k_eff) : 0);
             } else {
+                const bool mapped_eg =
+                    state.mapped_egress_dev != nullptr && !state.execution.stage.features &&
+                    dflash_mapped_egress_enabled();
                 ops::speculative_prepare_verify_ids(anchors, drafts, extents, verify_ids, s,
                                                     frame.sampling);
                 execute_dflash_verify_and_commit<Variant>(
@@ -3749,11 +3847,17 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     extents, drafts, verify_ids, target_positions, target_rope, target_tokens,
                     target_logits, target_hidden, selected_hidden, licensed_tokens, licensed_counts,
                     accepted, dist_ids, dist_probs, chosen_prob, verify_commit_dev, 1, k_eff, k_eff,
-                    graph_target_env, speculative_tier, include_logprobs);
+                    graph_target_env, speculative_tier, include_logprobs, nullptr, nullptr, 0U,
+                    mapped_eg ? d_conf : nullptr,
+                    mapped_eg ? solo->h_conf_mapped_dev : nullptr,
+                    mapped_eg ? static_cast<std::int32_t>(k_eff) : 0);
             }
-            CUDA_CHECK(cudaMemcpyAsync(h_conf, d_conf,
-                                       static_cast<std::size_t>(k_eff) * sizeof(float),
-                                       cudaMemcpyDeviceToHost, s));
+            if (!(state.mapped_egress_dev != nullptr && !state.execution.stage.features &&
+                  dflash_mapped_egress_enabled())) {
+                CUDA_CHECK(cudaMemcpyAsync(h_conf, d_conf,
+                                           static_cast<std::size_t>(k_eff) * sizeof(float),
+                                           cudaMemcpyDeviceToHost, s));
+            }
             state.execution.work.reset();
         };
 
@@ -3902,6 +4006,7 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                             target_envelope.min_visible_keys, target_envelope.max_visible_keys,
                             hit};
                 prepare_host_policy(*hit);
+                std::atomic_thread_fence(std::memory_order_release);
                 CUDA_CHECK(cudaEventRecord(solo->ev_round_start, stream));
                 CUDA_CHECK(cudaGraphLaunch(hit->exec, stream));
                 CUDA_CHECK(cudaEventRecord(solo->ev_round_end, stream));
@@ -3981,13 +4086,19 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                         try {
                             family::DFlashDecodeState& frame = state.frame;
                             state.execution.work.reset();
-                            CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &state.host_ingress,
-                                                       sizeof(family::DFlashDecodeIngress),
-                                                       cudaMemcpyHostToDevice, stream));
-                            CUDA_CHECK(cudaMemcpyAsync(
-                                solo->d_policy, solo->h_policy,
-                                sizeof(ops::detail::DFlashSoloPolicyParams), cudaMemcpyHostToDevice,
-                                stream));
+                            upload_dflash_ingress(frame, state.host_ingress,
+                                                  state.mapped_ingress_dev, 1,
+                                                  static_cast<std::int32_t>(k) + 1, stream);
+                            if (solo->h_policy_dev != nullptr && dflash_mapped_ingress_enabled()) {
+                                ops::detail::dflash_copy_bytes_mapped_launch(
+                                    solo->d_policy, solo->h_policy_dev,
+                                    sizeof(ops::detail::DFlashSoloPolicyParams), stream);
+                            } else {
+                                CUDA_CHECK(cudaMemcpyAsync(
+                                    solo->d_policy, solo->h_policy,
+                                    sizeof(ops::detail::DFlashSoloPolicyParams),
+                                    cudaMemcpyHostToDevice, stream));
+                            }
                             Tensor anchors          = frame.anchors.slice(0, 0, 1);
                             Tensor frontiers        = frame.execution_frontiers.slice(0, 0, 1);
                             Tensor context_starts   = frame.context_frontiers.slice(0, 0, 1);
@@ -4050,12 +4161,24 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                                 static_cast<std::int32_t*>(frame.proposal_extents.data),
                                 static_cast<std::int32_t*>(frame.target_valid_columns.data),
                                 solo->d_chosen_t, stream);
-                            CUDA_CHECK(cudaMemcpyAsync(solo->h_conf, solo->d_conf,
-                                                       static_cast<std::size_t>(k) * sizeof(float),
-                                                       cudaMemcpyDeviceToHost, stream));
-                            CUDA_CHECK(cudaMemcpyAsync(solo->h_chosen_t, solo->d_chosen_t,
-                                                       sizeof(std::int32_t), cudaMemcpyDeviceToHost,
-                                                       stream));
+                            if (solo->h_conf_mapped_dev != nullptr &&
+                                solo->h_chosen_t_mapped_dev != nullptr &&
+                                dflash_mapped_egress_enabled()) {
+                                ops::detail::dflash_store_mapped_bytes_launch(
+                                    solo->h_conf_mapped_dev, solo->d_conf,
+                                    static_cast<std::size_t>(k) * sizeof(float), stream);
+                                ops::detail::dflash_store_mapped_bytes_launch(
+                                    solo->h_chosen_t_mapped_dev, solo->d_chosen_t,
+                                    sizeof(std::int32_t), stream);
+                            } else {
+                                CUDA_CHECK(cudaMemcpyAsync(
+                                    solo->h_conf, solo->d_conf,
+                                    static_cast<std::size_t>(k) * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream));
+                                CUDA_CHECK(cudaMemcpyAsync(solo->h_chosen_t, solo->d_chosen_t,
+                                                           sizeof(std::int32_t),
+                                                           cudaMemcpyDeviceToHost, stream));
+                            }
                             state.execution.work.reset();
                         } catch (...) {
                             abort_capture_if_active();
@@ -4202,8 +4325,8 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         family::DFlashDecodeState& frame = state.frame;
         const auto s                     = state.execution.device.stream;
         state.execution.work.reset();
-        CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &state.host_ingress,
-                                   sizeof(family::DFlashDecodeIngress), cudaMemcpyHostToDevice, s));
+        upload_dflash_ingress(frame, state.host_ingress, state.mapped_ingress_dev, 1,
+                              static_cast<std::int32_t>(k) + 1, s);
         Tensor anchors          = frame.anchors.slice(0, 0, 1);
         Tensor frontiers        = frame.execution_frontiers.slice(0, 0, 1);
         Tensor context_starts   = frame.context_frontiers.slice(0, 0, 1);
@@ -4270,9 +4393,9 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         static_cast<std::uint32_t>(std::clamp(chosen_t - 1, 1, extent_cap));
     const std::int32_t width_eff  = static_cast<std::int32_t>(k_eff) + 1;
     const std::int32_t eff_extent = std::min<std::int32_t>(orig_extent, static_cast<std::int32_t>(k_eff));
-    solo->verify_ingress                       = state.host_ingress;
-    solo->verify_ingress.proposal_extents[0]   = eff_extent;
-    solo->verify_ingress.target_valid_columns[0] = eff_extent + 1;
+    copy_active_dflash_ingress_row0(*solo->h_verify_ingress, state.host_ingress, width_eff);
+    solo->h_verify_ingress->proposal_extents[0]     = eff_extent;
+    solo->h_verify_ingress->target_valid_columns[0] = eff_extent + 1;
 
     DFlashCommitDevice* verify_commit_dev =
         (overlap_commit && width_eff <= state.execution.model.geometry.dflash.local_capacity)
@@ -4292,8 +4415,8 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         family::DFlashDecodeState& frame = state.frame;
         const auto s                     = state.execution.device.stream;
         state.execution.work.reset();
-        CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &solo->verify_ingress,
-                                   sizeof(family::DFlashDecodeIngress), cudaMemcpyHostToDevice, s));
+        upload_dflash_ingress(frame, *solo->h_verify_ingress, solo->d_verify_ingress_mapped, 1,
+                              static_cast<std::int32_t>(k_eff) + 1, s);
         Tensor anchors          = frame.anchors.slice(0, 0, 1);
         Tensor frontiers        = frame.execution_frontiers.slice(0, 0, 1);
         Tensor extents          = frame.proposal_extents.slice(0, 0, 1);
@@ -4583,9 +4706,9 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
         }
         if (has_pending_context) {
             family::DFlashDecodeState& frame = state.frame;
-            CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &state.host_ingress,
-                                       sizeof(family::DFlashDecodeIngress), cudaMemcpyHostToDevice,
-                                       state.execution.device.stream));
+            upload_dflash_ingress(frame, state.host_ingress, state.mapped_ingress_dev,
+                                  batch_size, static_cast<std::int32_t>(k) + 1,
+                                  state.execution.device.stream);
             Tensor frontiers        = frame.execution_frontiers.slice(0, 0, batch_size);
             Tensor context_starts   = frame.context_frontiers.slice(0, 0, batch_size);
             Tensor dflash_rows      = frame.dflash_kv_table_rows.slice(0, 0, batch_size);
@@ -4620,6 +4743,11 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
     const bool has_token_bitmask =
         batch_size == 1 && state.host_ingress.sampling[0].token_bitmask != nullptr;
     const bool solo_constraints_ok = !has_token_bitmask && !has_constraints;
+    const bool can_use_mapped_egress =
+        state.mapped_egress_dev != nullptr && state.egress_dev_epoch != nullptr &&
+        state.egress_host_epoch_dev != nullptr && !stage.features && !dspark_split &&
+        dflash_mapped_egress_enabled();
+    if (state.used_mapped_egress != nullptr) { *state.used_mapped_egress = false; }
     const bool use_solo_policy =
         Variant::supports_dflash && executable != nullptr && batch_size == 1 && !dspark_split &&
         !stage.features && !family::dspark_drafter<Variant>(state.execution.model.geometry) &&
@@ -4633,6 +4761,9 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
             primary_stage && family::detail::dflash_suffix_spec_enabled() && suffix != nullptr;
         if (run_dflash_solo_adaptive(state, k, envelopes, target_envelope, executable, primary_stage,
                                      overlap_commit, use_suffix, tier, include_logprobs)) {
+            if (state.used_mapped_egress != nullptr && can_use_mapped_egress) {
+                *state.used_mapped_egress = true;
+            }
             suffix_exit_guard.record = true;
             return;
         }
@@ -4646,6 +4777,9 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                                  target_envelope, body);
     } else {
         run_prepared(state, executable, body);
+    }
+    if (state.used_mapped_egress != nullptr && can_use_mapped_egress) {
+        *state.used_mapped_egress = true;
     }
     suffix_exit_guard.record = true;
 }

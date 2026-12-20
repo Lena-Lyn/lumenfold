@@ -30,4 +30,14 @@ void prepare_masked_block(const Tensor& anchors, const Tensor& lengths, const Te
                           std::int32_t mask_id, Tensor& ids, Tensor& positions,
                           cudaStream_t stream);
 
+/**
+ * Fused dual-output variant for non-causal DFlash block drafters: populates ids,
+ * verify_positions (clamped by valid_columns), draft_positions (unclamped 0..W-1),
+ * and draft_valid (filled with W) in a single SM kernel launch with zero H2D copy.
+ */
+void prepare_masked_block_dual(const Tensor& anchors, const Tensor& lengths,
+                               const Tensor& valid_columns, std::int32_t mask_id, Tensor& ids,
+                               Tensor& verify_positions, Tensor& draft_positions,
+                               Tensor& draft_valid, cudaStream_t stream);
+
 } // namespace sinfer::ops
