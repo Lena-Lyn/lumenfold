@@ -1,0 +1,165 @@
+<svg viewBox="0 0 980 628" width="980" height="628" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
+    .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
+  </style>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
+    </marker>
+    <marker id="arrow-pink" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ec4899"/>
+    </marker>
+    <marker id="arrow-bi-green" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M8,0 L0,4 L8,8 L6,4 z" fill="#22c55e"/>
+    </marker>
+  </defs>
+  <!-- Background -->
+  <rect x="0" y="0" width="980" height="628" rx="12" fill="#ffffff"/>
+
+  <!-- Title centered on content center x=490 -->
+  <text x="490" y="34" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Architecture — Single Native C++20 / CUDA Binary (commit 86e4f60)</text>
+  <text x="490" y="52" font-size="10.5" fill="#475569" text-anchor="middle">Blackwell sm_120a · Zero Python on Hot Path · Dual-Port Isolation · Zero-Floor 2 MiB CUDA VMM 1M Native Context</text>
+
+  <!-- ==================== LAYER 1: BACKGROUND CONTAINERS ==================== -->
+  <rect x="24" y="68" width="932" height="86" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="34" y="82" font-size="11" font-weight="600" fill="#64748b">HTTP Ingress &amp; Physical Port Isolation</text>
+
+  <rect x="24" y="198" width="248" height="246" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="34" y="212" font-size="11" font-weight="600" fill="#64748b">Frontend, Prefix &amp; Admission</text>
+
+  <rect x="308" y="198" width="648" height="246" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="318" y="212" font-size="11" font-weight="600" fill="#64748b">SM120 Execution Stack (lumenfold-engine)</text>
+
+  <rect x="24" y="472" width="932" height="100" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="34" y="486" font-size="11" font-weight="600" fill="#64748b">Zero-Floor Elastic 3-Tier Memory Fabric (Active Kernels Read L1 VRAM Only)</text>
+
+  <!-- ==================== LAYER 2: CONNECTORS (BELOW BOXES) ==================== -->
+  <!-- :5094 bot=140 -> Tokenizer top=224 -->
+  <path d="M148,145 L 148,213" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <text x="160" y="180" font-size="9" fill="#1e40af" text-anchor="start">SSE / JSON</text>
+
+  <!-- Tokenizer bot=272 -> Radix top=298 (gap=26) -->
+  <path d="M148,277 L 148,287" fill="none" stroke="#3b82f6" stroke-width="1.3" marker-end="url(#arrow-blue)"/>
+
+  <!-- Radix bot=346 -> QoS top=372 (gap=26) -->
+  <path d="M148,351 L 148,361" fill="none" stroke="#3b82f6" stroke-width="1.3" marker-end="url(#arrow-blue)"/>
+
+  <!-- QoS right=256 -> SM120 Execution left=308 (gap=52, clean horizontal flow below pink elbow) -->
+  <path d="M261,404 L 297,404" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+
+  <!-- Model Trunks right=620 <-> DFlash-2 left=648 (gap=28) -->
+  <path d="M625,248 L 637,248" fill="none" stroke="#a855f7" stroke-width="1.3" marker-end="url(#arrow-purple)"/>
+  <path d="M643,266 L 631,266" fill="none" stroke="#a855f7" stroke-width="1.3" marker-end="url(#arrow-purple)"/>
+
+  <!-- Model Trunks bot=288 -> SM120 Kernels top=314 (gap=26) -->
+  <path d="M473,293 L 473,303" fill="none" stroke="#f59e0b" stroke-width="1.3" marker-end="url(#arrow-orange)"/>
+
+  <!-- Vision left=648 -> Model Trunks right=620 (smooth S-curve strictly inside x=620..648 gutter) -->
+  <path d="M643,340 C 634,340 634,278 631,278" fill="none" stroke="#6366f1" stroke-width="1.15" stroke-dasharray="4,3" marker-end="url(#arrow-blue)"/>
+
+  <!-- SM120 container bot=444 <-> Memory Fabric top=472 (gap=28) -->
+  <path d="M510,449 L 510,461" fill="none" stroke="#22c55e" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M534,467 L 534,455" fill="none" stroke="#22c55e" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <text x="546" y="461" font-size="9" fill="#166534" text-anchor="start">Zero-copy VMM pages</text>
+
+  <!-- Memory Tier arrows: L1 right=374 <-> L2 left=404 (gap=30) -->
+  <path d="M379,520 L 393,520" fill="none" stroke="#22c55e" stroke-width="1.3" marker-end="url(#arrow-green)"/>
+  <path d="M399,536 L 385,536" fill="none" stroke="#22c55e" stroke-width="1.3" marker-end="url(#arrow-green)"/>
+
+  <!-- L2 right=658 <-> L3 left=688 (gap=30) -->
+  <path d="M663,520 L 677,520" fill="none" stroke="#22c55e" stroke-width="1.3" marker-end="url(#arrow-green)"/>
+  <path d="M683,536 L 669,536" fill="none" stroke="#22c55e" stroke-width="1.3" marker-end="url(#arrow-green)"/>
+
+  <!-- Control plane (:5095 bot=140, x=775) -> smooth curve along y=180 gutter -> down x=290 gutter -> left into QoS right=256 (y=386), ZERO box crossing! -->
+  <path d="M775,145 C 775,180 760,180 735,180 L 322,180 C 296,180 290,186 290,212 L 290,362 C 290,382 284,386 267,386" fill="none" stroke="#ec4899" stroke-width="1.35" stroke-dasharray="5,4" marker-end="url(#arrow-pink)"/>
+  <text x="530" y="172" font-size="9" font-weight="600" fill="#9d174d" text-anchor="middle">lock-free snapshots · VIP QoS · explicit park / thaw / DELETE</text>
+
+  <!-- ==================== LAYER 3: BOXES & TEXT ==================== -->
+  <!-- :5094 Inference API -->
+  <rect x="42" y="92" width="540" height="48" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="312" y="112" font-size="12" font-weight="700" fill="#1e40af" text-anchor="middle">Inference API (:5094) — OpenAI Chat · Responses · Anthropic Messages</text>
+  <text x="312" y="129" font-size="9.5" fill="#1e3a8a" text-anchor="middle">Thinking ON · reasoning_effort · Multi-call ATEM / JSON tools · Vision PNG/Video · priority &amp; session_id</text>
+
+  <!-- :5095 Control Plane -->
+  <rect x="612" y="92" width="326" height="48" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
+  <text x="775" y="112" font-size="12" font-weight="700" fill="#9d174d" text-anchor="middle">Control Plane (:5095) — Isolated 16-Thread Pool</text>
+  <text x="775" y="129" font-size="9.5" fill="#831843" text-anchor="middle">/v1/control/{telemetry,sessions,qos} · /health · park / thaw / DELETE</text>
+
+  <!-- Left column boxes -->
+  <rect x="40" y="224" width="216" height="48" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="148" y="244" font-size="11.5" font-weight="700" fill="#1e40af" text-anchor="middle">C++20 Tokenizer &amp; Templates</text>
+  <text x="148" y="260" font-size="9.5" fill="#1e3a8a" text-anchor="middle">Muse-Glimmer ATEM · Qwen4 XML/Think</text>
+
+  <rect x="40" y="298" width="216" height="48" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="148" y="318" font-size="11.5" font-weight="700" fill="#1e40af" text-anchor="middle">2-Hit Radix Prefix Cache</text>
+  <text x="148" y="334" font-size="9.5" fill="#1e3a8a" text-anchor="middle">64-tok pages · BPE meet_held anchor</text>
+
+  <rect x="40" y="372" width="216" height="48" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="148" y="392" font-size="11.5" font-weight="700" fill="#b45309" text-anchor="middle">Priority &amp; VIP QoS Gate</text>
+  <text x="148" y="408" font-size="9.5" fill="#92400e" text-anchor="middle">(priority DESC, arrival ASC) · zero-starve</text>
+
+  <!-- Right column boxes -->
+  <rect x="326" y="224" width="294" height="64" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="473" y="243" font-size="11.5" font-weight="700" fill="#b45309" text-anchor="middle">Dual-Family Model Trunks</text>
+  <text x="473" y="260" font-size="9.2" fill="#78350f" text-anchor="middle">Muse-Glimmer-1.5-30B: 52L Dense (39 SWA + 13 Global)</text>
+  <text x="473" y="275" font-size="9.2" fill="#78350f" text-anchor="middle">Qwen4-35B-A3B: 48L Hybrid (36 GDN + 12 QSA MoE)</text>
+
+  <rect x="648" y="224" width="290" height="64" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="793" y="243" font-size="11.5" font-weight="700" fill="#6b21a8" text-anchor="middle">DFlash-2 + AdaptiveDFlash + TreeVerify</text>
+  <text x="793" y="260" font-size="9.2" fill="#581c87" text-anchor="middle">Counterfactual controller · parallel walk (split=1)</text>
+  <text x="793" y="275" font-size="9.2" fill="#581c87" text-anchor="middle">B=1 conf-gated Tree (M=16) · slot-isolated NVFP4 ovlp</text>
+
+  <rect x="326" y="314" width="294" height="64" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="473" y="333" font-size="11.5" font-weight="700" fill="#b45309" text-anchor="middle">NVFP4 + TMA Split-K Kernel Suite</text>
+  <text x="473" y="350" font-size="9.2" fill="#78350f" text-anchor="middle">nvfp4_window_gemm (SwiGLU fused, T=2..16)</text>
+  <text x="473" y="365" font-size="9.2" fill="#78350f" text-anchor="middle">bf16_sliced_k · nvfp4_head_topk · WS FA-2 prefill</text>
+
+  <rect x="648" y="314" width="290" height="64" rx="6" fill="#e0e7ff" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="793" y="333" font-size="11.5" font-weight="700" fill="#3730a3" text-anchor="middle">Offloaded Vision Tower (--vision)</text>
+  <text x="793" y="350" font-size="9.2" fill="#312e81" text-anchor="middle">Glimmer ViT (MXFP8 &#8594; BF16) · Qwen4 MXFP8</text>
+  <text x="793" y="365" font-size="9.2" fill="#312e81" text-anchor="middle">--offload-vision · VisionOutputCache · zero idle VRAM</text>
+
+  <rect x="326" y="392" width="612" height="36" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="632" y="414" font-size="10.2" font-weight="700" fill="#9d174d" text-anchor="middle">OpenUncensored FP32 Directional Ablation — 104 Vectors · Fused 1-Pass ablate + RMSNorm (4.31 us/call)</text>
+
+  <!-- Layer 3: Memory Tier Boxes -->
+  <rect x="42" y="498" width="332" height="58" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
+  <text x="208" y="519" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">L1 GPU VRAM — Zero-Floor 2 MiB CUDA VMM</text>
+  <text x="208" y="535" font-size="9.5" fill="#14532d" text-anchor="middle">1M native (YaRN=OFF) · floor_slots=0 · NVFP4 KV</text>
+  <text x="208" y="548" font-size="9" fill="#15803d" text-anchor="middle">Glimmer: 2.88M cap (234 KiB/p) · Qwen4: 1.18M cap (390 KiB/p)</text>
+
+  <rect x="404" y="498" width="254" height="58" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
+  <text x="531" y="519" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">L2 DDR5 Host Tier (16 GiB)</text>
+  <text x="531" y="535" font-size="9.5" fill="#14532d" text-anchor="middle">Pinned HostKvPool (explicit park / thaw)</text>
+  <text x="531" y="548" font-size="9" fill="#15803d" text-anchor="middle">Prefix spill · async host staging</text>
+
+  <rect x="688" y="498" width="250" height="58" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.3"/>
+  <text x="813" y="519" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">L3 NVMe Disk Tier (16 GiB)</text>
+  <text x="813" y="535" font-size="9.5" fill="#14532d" text-anchor="middle">4 KiB O_DIRECT FileKvStore</text>
+  <text x="813" y="548" font-size="9" fill="#15803d" text-anchor="middle">xxHash64 checksum · LRU eviction</text>
+
+  <!-- Legend (outside diagram body, bottom) -->
+  <rect x="132" y="590" width="12" height="12" rx="2" fill="#dbeafe" stroke="#3b82f6" stroke-width="1"/>
+  <text x="150" y="600" font-size="10" fill="#1e293b">Ingress &amp; Prefix</text>
+  <rect x="262" y="590" width="12" height="12" rx="2" fill="#fef3c7" stroke="#f59e0b" stroke-width="1"/>
+  <text x="280" y="600" font-size="10" fill="#1e293b">Scheduler &amp; Kernels</text>
+  <rect x="412" y="590" width="12" height="12" rx="2" fill="#f3e8ff" stroke="#a855f7" stroke-width="1"/>
+  <text x="430" y="600" font-size="10" fill="#1e293b">Speculative Decode</text>
+  <rect x="556" y="590" width="12" height="12" rx="2" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
+  <text x="574" y="600" font-size="10" fill="#1e293b">3-Tier VMM Memory</text>
+  <rect x="700" y="590" width="12" height="12" rx="2" fill="#fce7f3" stroke="#ec4899" stroke-width="1"/>
+  <text x="718" y="600" font-size="10" fill="#1e293b">Control &amp; Ablation</text>
+</svg>

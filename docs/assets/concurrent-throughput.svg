@@ -1,0 +1,89 @@
+<svg viewBox="0 0 920 486" width="920" height="486" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
+    .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
+  </style>
+  <rect x="0" y="0" width="920" height="486" rx="12" fill="#ffffff"/>
+
+  <!-- Title centered on x=460 -->
+  <text x="460" y="34" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Muse-Glimmer-1.5-30B Concurrent Throughput (Single Commit 86e4f60)</text>
+  <text x="460" y="52" font-size="10.5" fill="#475569" text-anchor="middle">102 unique prompts · T=1.0, top_p=0.95, top_k=64, xhigh · gen=512, cache=0 · vs Basalt official RTX 5090</text>
+
+  <!-- Legend -->
+  <rect x="148" y="69" width="12" height="12" rx="2" fill="#2563eb"/>
+  <text x="166" y="79" font-size="10.5" font-weight="600" fill="#1e293b">Lumenfold 86e4f60 E2E (tok/s, --kv nvfp4, ablation ON)</text>
+  <rect x="506" y="69" width="12" height="12" rx="2" fill="#64748b"/>
+  <text x="524" y="79" font-size="10.5" fill="#475569">Basalt official 5090 @ 400W (--kv int8, 256 tok/slot)</text>
+
+  <!-- Plot background -->
+  <rect x="84" y="108" width="772" height="276" fill="#f8fafc" rx="2"/>
+  <line x1="84" y1="384.0" x2="856" y2="384.0" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="74" y="387.5" font-size="10" fill="#64748b" text-anchor="end">0</text>
+  <line x1="84" y1="340.9" x2="856" y2="340.9" stroke="#e2e8f0" stroke-width="1.0" stroke-dasharray="4,4"/>
+  <text x="74" y="344.4" font-size="10" fill="#64748b" text-anchor="end">500</text>
+  <line x1="84" y1="297.8" x2="856" y2="297.8" stroke="#e2e8f0" stroke-width="1.0" stroke-dasharray="4,4"/>
+  <text x="74" y="301.2" font-size="10" fill="#64748b" text-anchor="end">1,000</text>
+  <line x1="84" y1="254.6" x2="856" y2="254.6" stroke="#e2e8f0" stroke-width="1.0" stroke-dasharray="4,4"/>
+  <text x="74" y="258.1" font-size="10" fill="#64748b" text-anchor="end">1,500</text>
+  <line x1="84" y1="211.5" x2="856" y2="211.5" stroke="#e2e8f0" stroke-width="1.0" stroke-dasharray="4,4"/>
+  <text x="74" y="215.0" font-size="10" fill="#64748b" text-anchor="end">2,000</text>
+  <line x1="84" y1="168.4" x2="856" y2="168.4" stroke="#e2e8f0" stroke-width="1.0" stroke-dasharray="4,4"/>
+  <text x="74" y="171.9" font-size="10" fill="#64748b" text-anchor="end">2,500</text>
+  <line x1="84" y1="125.2" x2="856" y2="125.2" stroke="#e2e8f0" stroke-width="1.0" stroke-dasharray="4,4"/>
+  <text x="74" y="128.8" font-size="10" fill="#64748b" text-anchor="end">3,000</text>
+  <line x1="84" y1="108" x2="84" y2="384" stroke="#94a3b8" stroke-width="1.1"/>
+
+  <!-- Y axis label -->
+  <text x="27" y="246.0" font-size="11" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 27 246.0)">Aggregate E2E Throughput (tok/s)</text>
+
+  <!-- Bars -->
+  <rect x="111.3" y="367.6" width="34.0" height="16.4" rx="3" fill="#2563eb"/>
+  <text x="128.3" y="361.6" font-size="9.5" font-weight="700" fill="#1e40af" text-anchor="middle">190</text>
+  <rect x="151.3" y="363.6" width="34.0" height="20.4" rx="3" fill="#64748b"/>
+  <text x="168.3" y="357.6" font-size="9.2" font-weight="600" fill="#475569" text-anchor="middle">236</text>
+  <text x="148.3" y="403" font-size="10.5" font-weight="600" fill="#1e293b" text-anchor="middle">C = 1</text>
+  <text x="148.3" y="417" font-size="8.6" fill="#166534" text-anchor="middle">pk 319</text>
+  <rect x="240.0" y="342.2" width="34.0" height="41.8" rx="3" fill="#2563eb"/>
+  <text x="257.0" y="336.2" font-size="9.5" font-weight="700" fill="#1e40af" text-anchor="middle">484</text>
+  <rect x="280.0" y="342.9" width="34.0" height="41.1" rx="3" fill="#64748b"/>
+  <text x="297.0" y="336.9" font-size="9.2" font-weight="600" fill="#475569" text-anchor="middle">476</text>
+  <text x="277.0" y="403" font-size="10.5" font-weight="600" fill="#1e293b" text-anchor="middle">C = 4</text>
+  <text x="277.0" y="417" font-size="8.6" fill="#166534" text-anchor="middle">pk 649</text>
+  <rect x="368.7" y="307.5" width="34.0" height="76.5" rx="3" fill="#2563eb"/>
+  <text x="385.7" y="301.5" font-size="9.5" font-weight="700" fill="#1e40af" text-anchor="middle">887</text>
+  <rect x="408.7" y="329.2" width="34.0" height="54.8" rx="3" fill="#64748b"/>
+  <text x="425.7" y="323.2" font-size="9.2" font-weight="600" fill="#475569" text-anchor="middle">635</text>
+  <text x="405.7" y="403" font-size="10.5" font-weight="600" fill="#1e293b" text-anchor="middle">C = 8</text>
+  <text x="405.7" y="417" font-size="8.6" fill="#166534" text-anchor="middle">pk 1,227</text>
+  <rect x="380.7" y="273.5" width="50" height="17" rx="8.5" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
+  <text x="405.7" y="285.0" font-size="8.8" font-weight="700" fill="#166534" text-anchor="middle">1.40&#215;</text>
+  <rect x="497.3" y="242.9" width="34.0" height="141.1" rx="3" fill="#2563eb"/>
+  <text x="514.3" y="236.9" font-size="9.5" font-weight="700" fill="#1e40af" text-anchor="middle">1,636</text>
+  <rect x="537.3" y="304.6" width="34.0" height="79.4" rx="3" fill="#64748b"/>
+  <text x="554.3" y="298.6" font-size="9.2" font-weight="600" fill="#475569" text-anchor="middle">921</text>
+  <text x="534.3" y="403" font-size="10.5" font-weight="600" fill="#1e293b" text-anchor="middle">C = 16</text>
+  <text x="534.3" y="417" font-size="8.6" fill="#166534" text-anchor="middle">pk 2,333</text>
+  <rect x="509.3" y="208.9" width="50" height="17" rx="8.5" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
+  <text x="534.3" y="220.4" font-size="8.8" font-weight="700" fill="#166534" text-anchor="middle">1.78&#215;</text>
+  <rect x="626.0" y="146.1" width="34.0" height="237.9" rx="3" fill="#2563eb"/>
+  <text x="643.0" y="140.1" font-size="9.5" font-weight="700" fill="#1e40af" text-anchor="middle">2,759</text>
+  <rect x="666.0" y="273.9" width="34.0" height="110.1" rx="3" fill="#64748b"/>
+  <text x="683.0" y="267.9" font-size="9.2" font-weight="600" fill="#475569" text-anchor="middle">1,276</text>
+  <text x="663.0" y="403" font-size="10.5" font-weight="600" fill="#1e293b" text-anchor="middle">C = 32 (w1)</text>
+  <text x="663.0" y="417" font-size="8.6" fill="#166534" text-anchor="middle">pk 4,647</text>
+  <rect x="638.0" y="112.1" width="50" height="17" rx="8.5" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
+  <text x="663.0" y="123.6" font-size="8.8" font-weight="700" fill="#166534" text-anchor="middle">2.16&#215;</text>
+  <rect x="754.7" y="141.6" width="34.0" height="242.4" rx="3" fill="#2563eb"/>
+  <text x="771.7" y="135.6" font-size="9.5" font-weight="700" fill="#1e40af" text-anchor="middle">2,811</text>
+  <rect x="794.7" y="273.9" width="34.0" height="110.1" rx="3" fill="#94a3b8"/>
+  <text x="811.7" y="267.9" font-size="9.2" font-weight="600" fill="#475569" text-anchor="middle">1,276*</text>
+  <text x="791.7" y="403" font-size="10.5" font-weight="600" fill="#1e293b" text-anchor="middle">C = 32 (w2)</text>
+  <text x="791.7" y="417" font-size="8.6" fill="#166534" text-anchor="middle">pk 3,839</text>
+  <rect x="766.7" y="107.6" width="50" height="17" rx="8.5" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
+  <text x="791.7" y="119.1" font-size="8.8" font-weight="700" fill="#166534" text-anchor="middle">2.20&#215;</text>
+
+  <!-- Footnotes -->
+  <text x="460" y="443" font-size="9.2" fill="#64748b" text-anchor="middle">Green &quot;pk&quot; row = peak 1.000 s server throughput interval (all C=32 intervals had preempted=0, recomputed=0, growth_refusals=0). *Basalt C=32 ref (1,276) repeated for w2.</text>
+  <text x="460" y="457" font-size="9.2" fill="#64748b" text-anchor="middle">Honest comparison caveats: Lumenfold uses --kv nvfp4 + 512 tok/req + T=1.0 xhigh + 104 FP32 ablation vectors (WSL2); Basalt uses --kv int8 + 256 tok/slot @ 400 W.</text>
+  <text x="460" y="471" font-size="9.2" fill="#64748b" text-anchor="middle">At C=1, Basalt default batch_identity (236 tok/s) beats T=1.0 xhigh (189.8 tok/s); Basalt also reports C=2: 388 and C=64: 1,545 tok/s (--spec 0: 90..1,433).</text>
+</svg>

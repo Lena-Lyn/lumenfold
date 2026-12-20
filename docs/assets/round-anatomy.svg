@@ -1,0 +1,140 @@
+<svg viewBox="0 0 960 554" width="960" height="554" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
+    .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
+  </style>
+  <rect x="0" y="0" width="960" height="554" rx="12" fill="#ffffff"/>
+
+  <!-- Title centered on x=480 -->
+  <text x="480" y="34" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">CUPTI-13 Decode Round Anatomy — Commit 0aa30fe vs 86e4f60 (opt11 v2)</text>
+  <text x="480" y="52" font-size="10.5" fill="#475569" text-anchor="middle">Muse-Glimmer-1.5-30B-Uncensored-NVFP4 · RTX 5090 32 GB · ptok=175, gen=512, cache=0, DFlash-2</text>
+
+  <!-- Panel 1: Stacked timeline comparison -->
+  <rect x="28" y="72" width="904" height="214" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="44" y="94" font-size="12" font-weight="700" fill="#0f172a">1. Per-Round Steady-State GPU Timeline (Anchor-to-Anchor Period)</text>
+  <text x="916" y="94" font-size="10" font-weight="600" fill="#166534" text-anchor="end">-1.15 ms/r (-7.0%) · 0 cutlass3x / silu / split_rows left in top-25</text>
+
+  <!-- Row 1: 0aa30fe -->
+  <text x="166" y="131" font-size="11" font-weight="700" fill="#334155" text-anchor="end">0aa30fe (pre-v2)</text>
+  <text x="166" y="145" font-size="9" fill="#64748b" text-anchor="end">n=141 · ovlp 0.001 ms</text>
+  <rect x="176.0" y="113.0" width="418.7" height="40" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/>
+  <text x="385.4" y="131.0" font-size="9.5" font-weight="700" fill="#78350f" text-anchor="middle">sliced_k + CUTLASS GEMMs</text>
+  <text x="385.4" y="144.0" font-size="9" fill="#78350f" text-anchor="middle">11.12 ms</text>
+  <rect x="594.7" y="113.0" width="18.3" height="40" fill="#a855f7" stroke="#ffffff" stroke-width="0.9"/>
+  <rect x="613.1" y="113.0" width="22.1" height="40" fill="#ec4899" stroke="#ffffff" stroke-width="0.9"/>
+  <rect x="635.2" y="113.0" width="14.2" height="40" fill="#fb7185" stroke="#ffffff" stroke-width="0.9"/>
+  <rect x="649.3" y="113.0" width="5.8" height="40" fill="#6366f1" stroke="#ffffff" stroke-width="0.9"/>
+  <rect x="655.1" y="113.0" width="74.5" height="40" fill="#60a5fa" stroke="#ffffff" stroke-width="0.9"/>
+  <text x="692.4" y="131.0" font-size="9.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">attn &amp; misc</text>
+  <text x="692.4" y="144.0" font-size="9" fill="#1e3a8a" text-anchor="middle">1.98 ms</text>
+  <rect x="729.7" y="113.0" width="61.4" height="40" fill="#cbd5e1" stroke="#ffffff" stroke-width="0.9"/>
+  <text x="760.4" y="131.0" font-size="9.5" font-weight="700" fill="#334155" text-anchor="middle">idle</text>
+  <text x="760.4" y="144.0" font-size="9" fill="#334155" text-anchor="middle">1.63 ms</text>
+  <text x="799.0" y="137" font-size="10.5" font-weight="700" fill="#0f172a">16.34 ms/r</text>
+
+  <!-- Row 2: 86e4f60 -->
+  <text x="166" y="197" font-size="11" font-weight="700" fill="#1e40af" text-anchor="end">86e4f60 (opt11 v2)</text>
+  <text x="166" y="211" font-size="9" fill="#166534" text-anchor="end">n=125 · ovlp 0.339 ms</text>
+  <rect x="176.0" y="179.0" width="412.0" height="40" fill="#2563eb" stroke="#ffffff" stroke-width="0.9"/>
+  <text x="382.0" y="197.0" font-size="9.5" font-weight="700" fill="#ffffff" text-anchor="middle">TMA window_gemm + lm_head</text>
+  <text x="382.0" y="210.0" font-size="9" fill="#ffffff" text-anchor="middle">10.94 ms</text>
+  <rect x="588.0" y="179.0" width="18.3" height="40" fill="#a855f7" stroke="#ffffff" stroke-width="0.9"/>
+  <rect x="606.3" y="179.0" width="16.7" height="40" fill="#ec4899" stroke="#ffffff" stroke-width="0.9"/>
+  <rect x="623.0" y="179.0" width="6.1" height="40" fill="#fb7185" stroke="#ffffff" stroke-width="0.9"/>
+  <rect x="629.1" y="179.0" width="3.1" height="40" fill="#6366f1" stroke="#ffffff" stroke-width="0.9"/>
+  <rect x="632.2" y="179.0" width="61.9" height="40" fill="#60a5fa" stroke="#ffffff" stroke-width="0.9"/>
+  <text x="663.2" y="197.0" font-size="9.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">attn &amp; misc*</text>
+  <text x="663.2" y="210.0" font-size="9" fill="#1e3a8a" text-anchor="middle">1.65 ms</text>
+  <rect x="694.1" y="179.0" width="53.6" height="40" fill="#cbd5e1" stroke="#ffffff" stroke-width="0.9"/>
+  <text x="720.9" y="203.0" font-size="8.5" font-weight="700" fill="#334155" text-anchor="middle">1.42</text>
+  <text x="755.7" y="203" font-size="10.5" font-weight="700" fill="#1e40af">15.19 ms/r</text>
+
+  <!-- Saved delta arrow centered in 153..179 gutter -->
+  <line x1="747.7" y1="168" x2="791.0" y2="168" stroke="#22c55e" stroke-width="2"/>
+  <text x="769.4" y="164" font-size="8.5" font-weight="700" fill="#166534" text-anchor="middle">-1.15 ms</text>
+
+  <!-- Time axis -->
+  <line x1="176.0" y1="232" x2="176.0" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="176.0" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">0</text>
+  <line x1="251.3" y1="232" x2="251.3" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="251.3" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">2</text>
+  <line x1="326.6" y1="232" x2="326.6" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="326.6" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">4</text>
+  <line x1="401.9" y1="232" x2="401.9" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="401.9" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">6</text>
+  <line x1="477.2" y1="232" x2="477.2" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="477.2" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">8</text>
+  <line x1="552.5" y1="232" x2="552.5" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="552.5" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">10</text>
+  <line x1="627.8" y1="232" x2="627.8" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="627.8" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">12</text>
+  <line x1="703.1" y1="232" x2="703.1" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="703.1" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">14</text>
+  <line x1="778.4" y1="232" x2="778.4" y2="237" stroke="#94a3b8" stroke-width="1"/>
+  <text x="778.4" y="249" font-size="9.5" fill="#64748b" text-anchor="middle">16</text>
+  <line x1="176.0" y1="232" x2="816.0" y2="232" stroke="#94a3b8" stroke-width="1"/>
+  <text x="496.0" y="259" font-size="9.0" fill="#64748b" text-anchor="middle">Steady-State Decode Round Duration (ms/round, anchor&#8594;anchor)</text>
+  <!-- Panel 1 inline slice color key (thin segments) -->
+  <rect x="176" y="268" width="9" height="9" rx="1.5" fill="#a855f7"/>
+  <text x="189" y="276" font-size="8.6" fill="#475569">head_topk (0.49 ms)</text>
+  <rect x="292" y="268" width="9" height="9" rx="1.5" fill="#ec4899"/>
+  <text x="305" y="276" font-size="8.6" fill="#475569">ablate+norm (0.59&#8594;0.44 ms)</text>
+  <rect x="442" y="268" width="9" height="9" rx="1.5" fill="#fb7185"/>
+  <text x="455" y="276" font-size="8.6" fill="#475569">BF16 (0.38&#8594;0.16 ms)</text>
+  <rect x="562" y="268" width="9" height="9" rx="1.5" fill="#6366f1"/>
+  <text x="575" y="276" font-size="8.6" fill="#475569">dflash_walk (0.15&#8594;0.08 ms)</text>
+  <rect x="712" y="268" width="9" height="9" rx="1.5" fill="#60a5fa"/>
+  <text x="725" y="276" font-size="8.6" fill="#475569">attn &amp; misc</text>
+  <rect x="788" y="268" width="9" height="9" rx="1.5" fill="#cbd5e1"/>
+  <text x="801" y="276" font-size="8.6" fill="#475569">GPU idle</text>
+
+  <!-- Panel 2: Effective Bandwidth -->
+  <rect x="28" y="298" width="442" height="196" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="44" y="319" font-size="11.5" font-weight="700" fill="#0f172a">2. Effective NVFP4 Weight BW (86e4f60)</text>
+  <text x="46.0" y="348" font-size="9.5" font-weight="600" fill="#1e293b">SwiGLU window_gemm (94.27 us)</text>
+  <rect x="46.0" y="352" width="286.0" height="13" rx="3" fill="#e2e8f0"/>
+  <rect x="46.0" y="352" width="253.1" height="13" rx="3" fill="#2563eb"/>
+  <text x="340.0" y="362" font-size="9.5" font-weight="700" fill="#0f172a">1,586 GB/s (88.5%)</text>
+  <text x="46.0" y="382" font-size="9.5" font-weight="600" fill="#1e293b">down window_gemm (47.99 us)</text>
+  <rect x="46.0" y="386" width="286.0" height="13" rx="3" fill="#e2e8f0"/>
+  <rect x="46.0" y="386" width="248.6" height="13" rx="3" fill="#3b82f6"/>
+  <text x="340.0" y="396" font-size="9.5" font-weight="700" fill="#0f172a">1,558 GB/s (86.9%)</text>
+  <text x="46.0" y="416" font-size="9.5" font-weight="600" fill="#1e293b">lm_head sliced_k (456.1 us avg)</text>
+  <rect x="46.0" y="420" width="286.0" height="13" rx="3" fill="#e2e8f0"/>
+  <rect x="46.0" y="420" width="264.8" height="13" rx="3" fill="#1d4ed8"/>
+  <text x="340.0" y="430" font-size="9.5" font-weight="700" fill="#0f172a">1,659 GB/s* (92.6%)</text>
+  <text x="46.0" y="450" font-size="9.5" font-weight="600" fill="#1e293b">head_topk fused (487.3 us)</text>
+  <rect x="46.0" y="454" width="286.0" height="13" rx="3" fill="#e2e8f0"/>
+  <rect x="46.0" y="454" width="247.8" height="13" rx="3" fill="#7c3aed"/>
+  <text x="340.0" y="464" font-size="9.5" font-weight="700" fill="#0f172a">1,553 GB/s (86.6%)</text>
+  <line x1="332.0" y1="341" x2="332.0" y2="474" stroke="#ec4899" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <text x="332.0" y="336" font-size="8.5" font-weight="700" fill="#9d174d" text-anchor="middle">1,792 GB/s peak</text>
+
+  <!-- Panel 3: Micro-speedups -->
+  <rect x="494" y="298" width="438" height="196" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="510" y="319" font-size="11.5" font-weight="700" fill="#0f172a">3. Verified Kernel Wins (0aa30fe &#8594; 86e4f60)</text>
+  <rect x="512" y="332" width="402" height="29" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="522" y="350.5" font-size="10.2" font-weight="700" fill="#0f172a">bf16_sliced_k</text>
+  <text x="676" y="350.5" font-size="9.3" fill="#475569">CUTLASS 0.376 -&gt; 0.162 ms/r</text>
+  <rect x="838" y="337" width="66" height="19" rx="9.5" fill="#ffe4e6" stroke="#e11d48" stroke-width="1"/>
+  <text x="871" y="350" font-size="9.3" font-weight="700" fill="#9f1239" text-anchor="middle">2.32x</text>
+  <rect x="512" y="369" width="402" height="29" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="522" y="387.5" font-size="10.2" font-weight="700" fill="#0f172a">dflash_walk (split=1)</text>
+  <text x="676" y="387.5" font-size="9.3" fill="#475569">grid 60 -&gt; 15 (154 -&gt; 82 us)</text>
+  <rect x="838" y="374" width="66" height="19" rx="9.5" fill="#e0e7ff" stroke="#6366f1" stroke-width="1"/>
+  <text x="871" y="387" font-size="9.3" font-weight="700" fill="#3730a3" text-anchor="middle">1.87x</text>
+  <rect x="512" y="406" width="402" height="29" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="522" y="424.5" font-size="10.2" font-weight="700" fill="#0f172a">ablate + rmsnorm 1-pass</text>
+  <text x="676" y="424.5" font-size="9.3" fill="#475569">0.318+0.269 -&gt; 0.444 ms/r</text>
+  <rect x="838" y="411" width="66" height="19" rx="9.5" fill="#fce7f3" stroke="#ec4899" stroke-width="1"/>
+  <text x="871" y="424" font-size="9.3" font-weight="700" fill="#9d174d" text-anchor="middle">1.32x</text>
+  <rect x="512" y="443" width="402" height="29" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="522" y="461.5" font-size="10.2" font-weight="700" fill="#0f172a">side-stream overlap</text>
+  <text x="676" y="461.5" font-size="9.3" fill="#475569">0.001 -&gt; 0.339 ms/r true</text>
+  <rect x="838" y="448" width="66" height="19" rx="9.5" fill="#d1fae5" stroke="#22c55e" stroke-width="1"/>
+  <text x="871" y="461" font-size="9.3" font-weight="700" fill="#166534" text-anchor="middle">+0.338 ms</text>
+
+  <!-- Honest footnotes -->
+  <text x="480" y="520" font-size="9.2" fill="#64748b" text-anchor="middle">*86e4f60 kernel-time sum = 14.102 ms/r vs merged GPU busy = 13.763 ms/r (true side-stream overlap = 0.339 ms/r subtracted from attn &amp; misc above for wall-clock parity).</text>
+  <text x="480" y="535" font-size="9.2" fill="#64748b" text-anchor="middle">*Effective BW = weight bytes / kernel avg_us (10^9 B/s): lm_head [202112, 6656] = 756.7 MB / 456.1 us = 1,659 GB/s (1,545 GiB/s). Eliminated: cutlass3x, w4a4_quantize, split_rows, silu_and_mul, rmsnorm_cta_pdl.</text>
+</svg>
