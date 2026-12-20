@@ -200,6 +200,8 @@ void ProgramImplCore::archive_sequence_impl(const SequenceState& sequence, bool 
             boundaries.push_back(sequence.rewrite_checkpoint.frontier);
         }
         if (boundaries.empty()) { return; }
+        const std::uint32_t archive_lane = sequence.lane;
+        settle_deferred_folds(std::span<const std::uint32_t>(&archive_lane, 1));
         const auto current = prefix_state_tensors(sequence, false);
         const auto saved = checkpoint ? prefix_state_tensors(sequence, true) : std::vector<Tensor>{};
         std::size_t bytes = tensor_image_bytes(current) + tensor_image_bytes(saved) + sizeof(ArchivedSequence);
@@ -402,6 +404,8 @@ void ProgramImplCore::capture_gpu_prefix(SequenceState& sequence,
     image->key = key;
     image->state.copy_metadata(sequence);
     image->state.rewrite_checkpoint = {};
+    const std::uint32_t capture_lane = sequence.lane;
+    settle_deferred_folds(std::span<const std::uint32_t>(&capture_lane, 1));
     const auto tensors = prefix_state_tensors(sequence, false, false);
     if (!storage || storage->free.empty()) throw std::logic_error("unreserved GPU prefix state");
     image->storage = storage;

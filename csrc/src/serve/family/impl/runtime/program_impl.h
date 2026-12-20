@@ -2231,6 +2231,14 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     if (request_plan.device_prefix) { restore_gpu_prefix(sequence, request_plan); }
     else if (request_plan.shared_prefix) { restore_shared_prefix(sequence, request_plan); }
     else if (request_plan.archived) { restore_archived_sequence(sequence, request_plan); }
+    if (request_plan.device_prefix || request_plan.shared_prefix || request_plan.archived) {
+        if (sequence.lane < deferred_fold_columns.size() &&
+            deferred_fold_columns[sequence.lane] != 0) {
+            deferred_fold_columns[sequence.lane] = 0;
+            deferred_fold_counts_dirty           = true;
+            flush_deferred_fold_counts();
+        }
+    }
     admit_trace_step("restore prefix", lane, restore_started);
     if (request_plan.reuse == ReusePath::FullReset) { ++reuse_requests_none; }
     else if (request_plan.archived) { ++reuse_requests_host; reuse_tokens_host += request_plan.reuse_base; }
@@ -2368,6 +2376,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                        sequence.dflash_context_frontier != base) {
                 throw std::logic_error("resident DFlash context is not at the append frontier");
             }
+            const std::uint32_t append_lane = sequence.lane;
+            settle_deferred_folds(std::span<const std::uint32_t>(&append_lane, 1));
             trim_sequence_kv(sequence, base, backend_kv_valid(sequence));
             resize_sequence_kv_entitlement(sequence, request_plan.text_kv_page_entitlement,
                                            request_plan.backend_kv_page_entitlement);
@@ -2396,6 +2406,12 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             trim_sequence_kv(sequence, base, backend_kv_valid(sequence));
             resize_sequence_kv_entitlement(sequence, request_plan.text_kv_page_entitlement,
                                            request_plan.backend_kv_page_entitlement);
+            if (sequence.lane < deferred_fold_columns.size() &&
+                deferred_fold_columns[sequence.lane] != 0) {
+                deferred_fold_columns[sequence.lane] = 0;
+                deferred_fold_counts_dirty           = true;
+                flush_deferred_fold_counts();
+            }
             decoder->copy_state_slot(
                 LinearStateSlots::rewrite_checkpoint_state_slot(sequence.lane, max_concurrency),
                 LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
@@ -3434,6 +3450,8 @@ namespace {
 
 void ProgramImplCore::finish_terminal_sequence(SequenceState& sequence,
                                                RequestControl& request) {
+    const std::uint32_t finish_lane = sequence.lane;
+    settle_deferred_folds(std::span<const std::uint32_t>(&finish_lane, 1));
     // A saved GPU prefix takes the allocation off the lane. File freeze
     // still owns the pages until its commit, so this does not steal them.
     if (request.save_gpu_prefix &&
@@ -3476,6 +3494,10 @@ void ProgramImplCore::release_ended_sequence(SequenceState& sequence) noexcept {
     // cannot see. File freeze keeps its spill objects and directory; freeing
     // those GPU pages is release_spilled_lane_pages, from commit_lane_file_capture.
     sequence.retained = false;
+    if (sequence.lane < deferred_fold_columns.size() && deferred_fold_columns[sequence.lane] != 0) {
+        deferred_fold_columns[sequence.lane] = 0;
+        deferred_fold_counts_dirty           = true;
+    }
     if (host_tier_state && sequence.lane < host_tier_state->lane_snapshot.size()) {
         host_tier_state->lane_snapshot[sequence.lane].reset();
     }
@@ -3553,9 +3575,10 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
 }
 
 void ProgramImplCore::flush_deferred_fold_counts() {
-    if (!deferred_fold_counts_dirty || !replay_records || !replay_records->defers_fold()) { return; }
+    const auto& fold_records = dflash_record_storage ? dflash_record_storage : replay_records;
+    if (!deferred_fold_counts_dirty || !fold_records || !fold_records->defers_fold()) { return; }
     // Pageable source: the copy is staged before this returns, so the counts can change after.
-    CUDA_CHECK(cudaMemcpyAsync(replay_records->pending_columns.data, deferred_fold_columns.data(),
+    CUDA_CHECK(cudaMemcpyAsync(fold_records->pending_columns.data, deferred_fold_columns.data(),
                                deferred_fold_columns.size() * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, device.stream));
     deferred_fold_counts_dirty = false;
@@ -3804,6 +3827,11 @@ void ProgramImplCore::set_device_i32(Tensor& tensor, std::int32_t value) {
 
 void ProgramImplCore::ordered_reset(SequenceState& sequence) {
     if (round_trace_enabled()) { std::fprintf(stderr, "round-trace: ordered_reset lane=%u\n", sequence.lane); }
+    if (sequence.lane < deferred_fold_columns.size() && deferred_fold_columns[sequence.lane] != 0) {
+        deferred_fold_columns[sequence.lane] = 0;
+        deferred_fold_counts_dirty           = true;
+        flush_deferred_fold_counts();
+    }
     decoder->reset_state_slot(
         LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), device.stream);
     work.reset();
@@ -5267,6 +5295,13 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                     device.stream);
             }
             staged.cursor += result.processed_tokens;
+            if (staged.rewrite_checkpoint_capture &&
+                staged.cursor == staged.rewrite_checkpoint_capture->frontier) {
+                decoder->copy_state_slot(
+                    LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+                    LinearStateSlots::rewrite_checkpoint_state_slot(sequence.lane, max_concurrency),
+                    device.stream);
+            }
             if (staged.media_budget && staged.vision_plan) {
                 std::uint32_t last_image = 0;
                 for (const auto& use : staged.vision_plan->uses) {
@@ -5507,6 +5542,7 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
     const auto start = Clock::now();
     round_trace_state(decoder->linear_attention, device.stream, "pre-ordinary");
     try {
+        settle_deferred_folds(lanes);
         // Round chaining (PATCHES.md #32): launch up to round_burst_limit
         // consecutive rounds; the chained flavor consumes the previous
         // round's sampled tokens device-side, async D2H DMA stages earlier
@@ -6179,7 +6215,8 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
                         if (split_prompts && *boundary < entry.prompt_tokens &&
                             (!entry.shared_capture || *entry.shared_capture <= entry.cursor) &&
                             (!entry.rewrite_checkpoint_capture ||
-                             entry.rewrite_checkpoint_capture->frontier == *boundary)) {
+                             (entry.rewrite_checkpoint_capture->frontier == *boundary &&
+                              decoder->text_kv.qsa_tail_layers() == 0))) {
                             splits[i] = to_boundary;
                         } else {
                             window_left += nominals[i] - to_boundary;
@@ -6207,7 +6244,8 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
                         *boundary < entry.prompt_tokens && window_left > nominals[i] &&
                         (!entry.shared_capture || *entry.shared_capture <= entry.cursor) &&
                         (!entry.rewrite_checkpoint_capture ||
-                         entry.rewrite_checkpoint_capture->frontier == *boundary)) {
+                         (entry.rewrite_checkpoint_capture->frontier == *boundary &&
+                          decoder->text_kv.qsa_tail_layers() == 0))) {
                         splits[i] = nominals[i];
                         nominals[i] += std::min(window_left - nominals[i], entry.prompt_tokens - *boundary);
                     }
