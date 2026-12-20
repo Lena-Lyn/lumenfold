@@ -246,6 +246,14 @@ int nvfp4_cutlass_tile_for(std::int32_t rows, std::int32_t k, std::int32_t token
     const int setting = cutlass_tile_setting();
     if (setting != kCutlassPolicy && setting != kRowsPolicy) { return setting; }
     if (setting == kCutlassPolicy && device_is_gb10()) { return gb10_tile(rows, k, tokens); }
+    if (k == 6656 || k == 19968) {
+        if (tokens <= 64) { return rows >= 8192 ? 5 : 6; }
+        if (tokens <= 128) { return rows / 128 >= 170 ? 5 : 6; }
+        const std::int64_t tiles_256 =
+            static_cast<std::int64_t>((tokens + 255) / 256) * ((rows + 127) / 128);
+        if (tokens >= 512 && tiles_256 < 170) { return 2; }
+        return rows >= 4096 ? 1 : -1;
+    }
     return rows >= 4096 ? 1 : -1;
 }
 

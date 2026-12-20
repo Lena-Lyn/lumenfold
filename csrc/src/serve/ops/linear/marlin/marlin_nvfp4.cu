@@ -1,6 +1,7 @@
 // Weight-only NVFP4 Marlin residency and dense GEMM (see marlin_nvfp4.h).
 
 #include "ops/linear/marlin/marlin_nvfp4.h"
+#include "ops/linear/marlin/marlin_nvfp4_small_m.cuh"
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -226,7 +227,7 @@ void nvfp4_marlin_adopt(Weight& weight, std::int32_t blocks, const float* multip
                 static_cast<std::uint8_t*>(staged.p));
             CUDA_CHECK(cudaGetLastError());
         }
-        CUDA_CHECK(cudaMemcpyAsync(block_scale, staged.p, block_scales, cudaMemcpyDeviceToDevice,
+        CUDA_CHECK(cudaMemcpyAsync(block_scale, staged.p, block_scales, cudaMemcpyDefault,
                                    stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -242,9 +243,52 @@ void nvfp4_marlin_linear(const Tensor& x, const Weight& weight, Tensor& out, cud
             "one was not adopted at load");
     }
     const Nvfp4MarlinScratch scratch = nvfp4_marlin_scratch();
+    const int prob_m  = static_cast<int>(x.ne[1]);
+    const int n_tiles = static_cast<int>(weight.n) / 64;
+    if (prob_m == 1 && (weight.n % 64) == 0 && (weight.k % 16) == 0 && n_tiles > 0 &&
+        n_tiles <= 256 &&
+        static_cast<std::size_t>(weight.n) * sizeof(float) <= scratch.c_tmp_bytes) {
+        const int k_tiles = static_cast<int>(weight.k) / 16;
+        const auto* x_ptr = static_cast<const __nv_bfloat16*>(x.data);
+        const auto* b_ptr = static_cast<const uint4*>(weight.qdata);
+        const auto* s_ptr = static_cast<const std::uint8_t*>(weight.scales);
+        auto* out_ptr     = static_cast<__nv_bfloat16*>(out.data);
+        auto* acc_ptr     = static_cast<float*>(scratch.c_tmp);
+        if (n_tiles <= 8) {
+            // Tiny-N (e.g. k/v [256, 6656]): W=2 split-K (4 k_tiles/CTA -> 416 CTAs on 170 SMs).
+            // RTX 5090 cold-L2: 0.0055 ms vs 0.0108 ms sms-capped Marlin (0.0236 ms default).
+            const int k_splits = std::max(1, std::min(k_tiles, k_tiles / 4));
+            marlin_nvfp4_small_m_kernel<1, 2, true>
+                <<<dim3(static_cast<unsigned>(n_tiles), static_cast<unsigned>(k_splits)), 64, 0,
+                   stream>>>(x_ptr, b_ptr, s_ptr, weight.marlin_global_scale, out_ptr, acc_ptr,
+                             scratch.locks, weight.n, weight.k, k_splits);
+        } else {
+            // Medium-N (e.g. q/gate [4096, 6656], o_proj [6656, 4096]): W=4 split-K targeting ~1664 CTAs.
+            // RTX 5090 cold-L2: q/gate 0.0158 ms vs 0.0176 ms, o_proj 0.0156 ms vs 0.0160 ms.
+            const int k_splits = std::max(1, std::min(std::max(1, k_tiles / 16), 1664 / n_tiles));
+            marlin_nvfp4_small_m_kernel<1, 4, true>
+                <<<dim3(static_cast<unsigned>(n_tiles), static_cast<unsigned>(k_splits)), 128, 0,
+                   stream>>>(x_ptr, b_ptr, s_ptr, weight.marlin_global_scale, out_ptr, acc_ptr,
+                             scratch.locks, weight.n, weight.k, k_splits);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    int effective_sms = scratch.sm_count;
+    // Marlin launches `sms` CTAs unconditionally, forcing spin-wait c_tmp reductions across all SMs
+    // even when N has only 2-4 tiles (RTX 5090 cold-L2: [256, 6656] 0.0236 -> 0.0098 ms at sms=16).
+    if (prob_m <= 16 && n_tiles > 0) {
+        if (weight.n <= 512 && weight.k <= 8192) {
+            effective_sms = std::min(effective_sms, std::max(4, n_tiles * 4));
+        } else if (weight.k <= 4096 && n_tiles >= 64 && n_tiles <= effective_sms) {
+            effective_sms = n_tiles;
+        } else if (prob_m <= 8 && n_tiles >= 64 && n_tiles * 2 <= effective_sms) {
+            effective_sms = n_tiles * 2;
+        }
+    }
     marlin_gemm_nvfp4_bf16(x.data, weight.qdata, weight.scales, weight.marlin_global_scale,
-                           out.data, scratch.c_tmp, scratch.locks, x.ne[1], weight.n, weight.k,
-                           scratch.sm_count, stream);
+                           out.data, scratch.c_tmp, scratch.locks, prob_m, weight.n, weight.k,
+                           effective_sms, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 

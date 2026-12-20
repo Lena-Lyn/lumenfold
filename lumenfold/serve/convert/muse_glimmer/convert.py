@@ -158,13 +158,41 @@ def convert(gguf, frontend, output, mmproj=None, dflash_model=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--gguf", required=True)
+    src_group = p.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--gguf", help="Legacy v1.0 GGUF checkpoint")
+    src_group.add_argument("--model", "--checkpoint", dest="model",
+                           help="Meta Muse-Glimmer-1.5 ModelOpt MIXED_PRECISION safetensors dir")
     p.add_argument("--frontend")
     p.add_argument("--mmproj")
-    p.add_argument("--dflash-model")
+    p.add_argument("--dflash-model", "--drafter", dest="dflash_model")
+    p.add_argument("--ablation", help="Optional OpenUncensored abliteration_edit.safetensors")
+    p.add_argument("--ablation-strength", type=float, help="Override ablation strength s for all layers")
+    p.add_argument("--no-vision", action="store_true", help="Omit vision tower from artifact")
+    p.add_argument("--verify", action="store_true", help="Run 5-stage byte-level verifier after conversion")
     p.add_argument("--out", required=True)
     p.add_argument("--device", default="cpu")
     args = p.parse_args()
+    if args.model:
+        from .safetensors_convert import convert_safetensors
+        out = convert_safetensors(
+            args.model, args.out,
+            drafter_dir=args.dflash_model,
+            ablation_path=args.ablation,
+            ablation_strength=args.ablation_strength,
+            skip_vision=args.no_vision,
+        )
+        print(f"CONVERTED: {out} ({out.stat().st_size} bytes)")
+        if args.verify:
+            import json as _json
+            from .verify import verify_artifact
+            stats = verify_artifact(
+                out, args.model,
+                drafter_dir=args.dflash_model,
+                ablation_path=args.ablation,
+                ablation_strength=args.ablation_strength,
+            )
+            print("VERIFY OK:", _json.dumps(stats, sort_keys=True))
+        return
     convert(args.gguf, args.frontend, args.out, args.mmproj, args.dflash_model)
 
 

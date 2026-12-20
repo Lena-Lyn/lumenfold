@@ -18,11 +18,13 @@ struct Package : gemma3_270m::Package {
     using RequestPlan                            = family::RequestPlan<detail::Variant>;
     using Program                                = family::Program<detail::Variant>;
 
-    static std::uint32_t maximum_context() noexcept { return 131072; }
+    static std::uint32_t maximum_context() noexcept { return 1048576; }
 
     static ModelSamplingDefaults sampling_defaults(std::string_view model);
     static family::TextGeometry declared_geometry(const artifact::Reader& reader);
     static WeightsProfile resolve_weights(const artifact::ArtifactIdentity& identity);
+    static LoadPlan plan_load(artifact::Binder& binder, const EngineOptions& options,
+                              WeightsProfile weights_profile);
     static SequencePlanner
     make_sequence_planner(DeviceContext& device, const EngineOptions& options,
                           WeightsProfile profile, const family::TextGeometry& geometry,

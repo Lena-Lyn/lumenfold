@@ -1,19 +1,76 @@
 #include "targets/muse_glimmer/impl/variant.h"
+#include "api/ops/directional_ablate.h"
 #include "api/ops/embedding.h"
 #include "api/ops/linear.h"
 #include "api/ops/rmsnorm.h"
 #include "api/ops/silu_mul.h"
-#include "family/impl/lora_hook.h"
+#include "core/layout.h"
 #include "family/impl/dflash_profiles.h"
+#include "family/impl/lora_hook.h"
+#include "family/impl/storage_workspace.h"
+
+#include <algorithm>
+#include <stdexcept>
 
 #define SINFER_FAMILY_VARIANT    ::sinfer::targets::muse_glimmer::detail::Variant
 #define SINFER_FAMILY_RUNTIME_NS muse_glimmer_runtime
 #include "family/impl/runtime/instantiate.h"
 
 namespace sinfer::targets::muse_glimmer::detail {
+using gemma3_270m::detail::WeightsProfile;
+namespace {
+
+constexpr ops::LinearPolicy linear_policy_for(QType qtype) noexcept {
+    return qtype == QType::NVFP4 ? ops::LinearPolicy::AllowA4 : ops::LinearPolicy::A16Only;
+}
+
+QType profile_qtype(WeightsProfile weights_profile) {
+    switch (weights_profile) {
+    case WeightsProfile::GroupwiseInt: return QType::W8G32_F16S;
+    case WeightsProfile::Nvfp4Mixed:   return QType::NVFP4_A16;
+    }
+    throw std::invalid_argument("muse_glimmer: invalid weights profile");
+}
+
+void account_linear(WorkspaceLayoutBuilder& layout, QType qtype, std::int32_t output_rows,
+                    std::int32_t input_rows, std::int32_t first, std::int32_t last) {
+    auto scope = layout.scope();
+    (void)layout.alloc_bytes(ops::linear_workspace_capacity_bytes(
+        qtype, output_rows, input_rows, linear_policy_for(qtype), first, last));
+}
+
+std::size_t attn_proj_ws(const family::TextGeometry& g, QType qtype, std::int32_t first, std::int32_t last) {
+    WorkspaceLayoutBuilder layout;
+    account_linear(layout, qtype, g.query_size(), g.hidden, first, last);
+    account_linear(layout, qtype, g.query_size(), g.hidden, first, last);
+    account_linear(layout, qtype, g.kv_size(), g.hidden, first, last);
+    account_linear(layout, qtype, g.kv_size(), g.hidden, first, last);
+    return layout.peak_bytes(1);
+}
+
+std::size_t attn_out_ws(const family::TextGeometry& g, QType qtype, std::int32_t first, std::int32_t last) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {g.hidden, last});
+    account_linear(layout, qtype, g.hidden, g.query_size(), first, last);
+    return layout.peak_bytes(1);
+}
+
+std::size_t mlp_ws(const family::TextGeometry& g, QType qtype, std::int32_t first, std::int32_t last) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {g.intermediate, last});
+    (void)layout.alloc(DType::BF16, {g.intermediate, last});
+    (void)layout.alloc(DType::BF16, {g.intermediate, last});
+    (void)layout.alloc(DType::BF16, {g.hidden, last});
+    account_linear(layout, qtype, g.intermediate, g.hidden, first, last);
+    account_linear(layout, qtype, g.intermediate, g.hidden, first, last);
+    account_linear(layout, qtype, g.hidden, g.intermediate, first, last);
+    return layout.peak_bytes(1);
+}
+
+} // namespace
+
 std::vector<Variant::GraphExecutionProfile> Variant::dflash_graph_profiles(std::uint32_t capacity,
     std::uint32_t window, std::uint32_t batch) { return family::dflash_graph_profiles(capacity, window, batch); }
-constexpr auto kPolicy = ops::LinearPolicy::A16Only;
 
 void Variant::embed_residual(const ModelView& model, const Tensor& ids, Tensor& residual,
                              WorkspaceArena& work, cudaStream_t stream) {
@@ -30,7 +87,8 @@ void Variant::attention_projection(const Tensor& hidden,
                                    cudaStream_t stream) {
     gemma3_270m::detail::Variant::attention_projection(hidden, weights, query, gate, key, value,
                                                        phase, work, stream);
-    ops::linear(hidden, weights.output_gate, gate, kPolicy, work, stream);
+    ops::linear(hidden, weights.output_gate, gate, linear_policy_for(weights.output_gate.qtype),
+                work, stream);
     family::apply_lora(weights.output_gate, 7, hidden, gate, stream);
 }
 
@@ -40,27 +98,97 @@ void Variant::attention_output_projection(const Tensor& attention, const Weight&
                                           cudaStream_t stream) {
     auto scope       = work.scope();
     Tensor projected = work.alloc(DType::BF16, {residual.ne[0], attention.ne[1]});
-    ops::linear(attention, weight, projected, kPolicy, work, stream);
+    ops::linear(attention, weight, projected, linear_policy_for(weight.qtype), work, stream);
     family::apply_lora(weight, 3, attention, projected, stream);
-    ops::rmsnorm_add(projected, weights.post_attention_norm, weights.rms_epsilon, false, residual,
-                     stream);
+    const Tensor* vec = weights.ablation_vector.data != nullptr ? &weights.ablation_vector : nullptr;
+    ops::directional_ablate_rmsnorm_add(projected, weights.post_attention_norm, vec,
+                                        weights.ablation_strength, weights.rms_epsilon, false,
+                                        residual, stream);
 }
 
 void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                          family::TextPhase, WorkspaceArena& work, cudaStream_t stream) {
+    if (weights.fused_gate_up.qdata != nullptr) {
+        throw std::invalid_argument("muse_glimmer: unexpected fused mlp/gate_up weight; gate and up must stay unfused");
+    }
     auto scope        = work.scope();
     Tensor gate       = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
     Tensor up         = work.alloc(DType::BF16, {weights.up.n, hidden.ne[1]});
     Tensor activation = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
     Tensor projected  = work.alloc(DType::BF16, {residual.ne[0], hidden.ne[1]});
-    ops::linear_projections(hidden, {{weights.gate, gate, kPolicy}, {weights.up, up, kPolicy}},
+    ops::linear_projections(hidden, {{weights.gate, gate, linear_policy_for(weights.gate.qtype)},
+                                     {weights.up, up, linear_policy_for(weights.up.qtype)}},
                             &work, stream);
     family::apply_lora(weights.gate, 5, hidden, gate, stream);
     family::apply_lora(weights.up, 6, hidden, up, stream);
     ops::silu_mul(gate, up, activation, stream);
-    ops::linear(activation, weights.down, projected, kPolicy, work, stream);
+    ops::linear(activation, weights.down, projected, linear_policy_for(weights.down.qtype), work,
+                stream);
     family::apply_lora(weights.down, 4, activation, projected, stream);
-    ops::rmsnorm_add(projected, weights.post_feedforward_norm, weights.rms_epsilon, false, residual,
-                     stream);
+    const Tensor* vec = weights.ablation_vector.data != nullptr ? &weights.ablation_vector : nullptr;
+    ops::directional_ablate_rmsnorm_add(projected, weights.post_feedforward_norm, vec,
+                                        weights.ablation_strength, weights.rms_epsilon, false,
+                                        residual, stream);
 }
+
+std::size_t Variant::attention_projection_workspace_capacity_bytes(
+    const family::TextGeometry& geometry, WeightsProfile weights_profile, family::TextPhase,
+    std::int32_t first, std::int32_t last) {
+    family::validate_token_interval(first, last);
+    return std::max({
+        attn_proj_ws(geometry, profile_qtype(weights_profile), first, last),
+        attn_proj_ws(geometry, QType::Q4_K, first, last),
+        family::stored_roles_format_workspace(
+            geometry, {"attention/query", "attention/key", "attention/value", "attention/gate"},
+            QType::FP8_E4M3FN_BLK128_F32S,
+            [&](QType type) { return attn_proj_ws(geometry, type, first, last); }),
+        family::stored_roles_format_workspace(
+            geometry, {"attention/query", "attention/key", "attention/value", "attention/gate"},
+            QType::NVFP4_A16,
+            [&](QType type) { return attn_proj_ws(geometry, type, first, last); }),
+        family::stored_roles_format_workspace(
+            geometry, {"attention/query", "attention/key", "attention/value", "attention/gate"},
+            QType::NVFP4,
+            [&](QType type) { return attn_proj_ws(geometry, type, first, last); }),
+    });
+}
+
+std::size_t Variant::attention_output_projection_workspace_capacity_bytes(
+    const family::TextGeometry& geometry, WeightsProfile weights_profile, family::TextPhase,
+    std::int32_t first, std::int32_t last) {
+    family::validate_token_interval(first, last);
+    return std::max({
+        attn_out_ws(geometry, profile_qtype(weights_profile), first, last),
+        attn_out_ws(geometry, QType::Q4_K, first, last),
+        family::stored_roles_format_workspace(
+            geometry, {"attention/output"}, QType::FP8_E4M3FN_BLK128_F32S,
+            [&](QType type) { return attn_out_ws(geometry, type, first, last); }),
+        family::stored_roles_format_workspace(
+            geometry, {"attention/output"}, QType::NVFP4_A16,
+            [&](QType type) { return attn_out_ws(geometry, type, first, last); }),
+        family::stored_roles_format_workspace(
+            geometry, {"attention/output"}, QType::NVFP4,
+            [&](QType type) { return attn_out_ws(geometry, type, first, last); }),
+    });
+}
+
+std::size_t Variant::post_mixer_workspace_capacity_bytes(
+    const family::TextGeometry& geometry, WeightsProfile weights_profile, family::TextPhase,
+    std::int32_t first, std::int32_t last) {
+    family::validate_token_interval(first, last);
+    return std::max({
+        mlp_ws(geometry, profile_qtype(weights_profile), first, last),
+        mlp_ws(geometry, QType::Q4_K, first, last),
+        family::stored_roles_format_workspace(
+            geometry, {"mlp/gate", "mlp/up", "mlp/down"}, QType::FP8_E4M3FN_BLK128_F32S,
+            [&](QType type) { return mlp_ws(geometry, type, first, last); }),
+        family::stored_roles_format_workspace(
+            geometry, {"mlp/gate", "mlp/up", "mlp/down"}, QType::NVFP4_A16,
+            [&](QType type) { return mlp_ws(geometry, type, first, last); }),
+        family::stored_roles_format_workspace(
+            geometry, {"mlp/gate", "mlp/up", "mlp/down"}, QType::NVFP4,
+            [&](QType type) { return mlp_ws(geometry, type, first, last); }),
+    });
+}
+
 } // namespace sinfer::targets::muse_glimmer::detail

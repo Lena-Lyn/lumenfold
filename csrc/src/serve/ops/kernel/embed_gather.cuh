@@ -8,6 +8,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include "ops/linear/nvfp4/nvfp4_codec.cuh"
+#include "ops/linear/nvfp4/nvfp4_config.h"
 
 #include <cstdint>
 
@@ -216,6 +218,49 @@ __launch_bounds__(256) __global__
                 static_cast<float>(q0) * scale, static_cast<float>(q1) * scale);
         }
     }
+}
+
+
+template <bool IsMultiplier>
+__global__ void embed_gather_nvfp4_kernel(const std::int32_t* __restrict__ ids,
+                                          const std::uint8_t* __restrict__ codes,
+                                          const std::uint8_t* __restrict__ scales,
+                                          const float* __restrict__ tensor_scale_ptr,
+                                          float inv_weight_divisor,
+                                          __nv_bfloat16* __restrict__ out,
+                                          std::int32_t d, std::int32_t T) {
+    const std::int32_t groups_per_row = d / 16;
+    const std::int32_t group = static_cast<std::int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    const std::int32_t tok   = static_cast<std::int32_t>(blockIdx.x);
+    if (tok >= T || group >= groups_per_row) { return; }
+
+    const std::int32_t row = ids[tok];
+    const float global_scale = IsMultiplier ? __ldg(tensor_scale_ptr) : inv_weight_divisor;
+    const std::int32_t tiles_per_row = d / 64;
+    const std::uint8_t scale_byte =
+        __ldg(scales + detail::nvfp4_tiled_scale_offset(row, group, tiles_per_row));
+    const float group_scale = detail::decode_nvfp4_e4m3(scale_byte) * global_scale;
+
+    const std::int64_t code_off =
+        static_cast<std::int64_t>(row) * (d / 2) + static_cast<std::int64_t>(group) * 8;
+    const uint2 packed = *reinterpret_cast<const uint2*>(codes + code_off);
+    const std::uint32_t words[2] = {packed.x, packed.y};
+    __nv_bfloat162 out_pairs[8];
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const std::uint8_t byte = static_cast<std::uint8_t>((words[w] >> (8 * b)) & 0xFFu);
+            const float2 vals = detail::decode_nvfp4_e2m1x2(byte);
+            out_pairs[w * 4 + b] =
+                __floats2bfloat162_rn(vals.x * group_scale, vals.y * group_scale);
+        }
+    }
+    const std::int64_t out_off =
+        static_cast<std::int64_t>(tok) * d + static_cast<std::int64_t>(group) * 16;
+    auto* dst = reinterpret_cast<uint4*>(out + out_off);
+    dst[0] = *reinterpret_cast<const uint4*>(&out_pairs[0]);
+    dst[1] = *reinterpret_cast<const uint4*>(&out_pairs[4]);
 }
 
 } // namespace sinfer::ops

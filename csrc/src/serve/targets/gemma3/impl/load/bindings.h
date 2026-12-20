@@ -22,7 +22,9 @@
 #include <vector>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace sinfer::targets::gemma3_270m::detail {
@@ -64,6 +66,9 @@ struct MlpPlan {
     std::optional<WeightPlan> gate_up;
     WeightPlan down;
     artifact::ObjectHandle post_feedforward_norm;
+    std::optional<artifact::ObjectHandle> ablation_vector;
+    std::optional<artifact::ObjectHandle> ablation_strength;
+    float ablation_strength_value = 1.0F;
 };
 
 /// Gemma 3 attention is UNGATED -- there are no output-gate rows anywhere -- and
@@ -92,6 +97,9 @@ struct AttentionPlan {
     artifact::ObjectHandle key_norm;
     WeightPlan output;
     artifact::ObjectHandle post_attention_norm;
+    std::optional<artifact::ObjectHandle> ablation_vector;
+    std::optional<artifact::ObjectHandle> ablation_strength;
+    float ablation_strength_value = 1.0F;
 };
 
 /// Four norms per layer, against Llama's two. Gemma sandwiches each sub-block:
@@ -135,6 +143,9 @@ struct BindingPlan : family::GemmaVisionPlan {
     /// `bindings.cpp`. It is an ordinary binding only for an artifact converted
     /// from an untied export, which stores a head of its own.
     WeightPlan output_head;
+    std::string ablation_file;
+    float ablation_scale = 1.0F;
+    bool no_ablation     = false;
 };
 
 struct ArtifactLoadPlan {
@@ -146,7 +157,10 @@ struct ArtifactLoadPlan {
 family::TextGeometry resolved_geometry(const artifact::Reader& reader);
 
 ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_profile,
-                               family::StartupFeatures features);
+                               family::StartupFeatures features,
+                               const std::string& ablation_file = {},
+                               float ablation_scale = 1.0F,
+                               bool no_ablation = false);
 
 struct DensePostMixerPayload {
     Weight gate;
@@ -156,6 +170,8 @@ struct DensePostMixerPayload {
     Weight fused_gate_up;
     Weight down;
     Tensor post_feedforward_norm;
+    Tensor ablation_vector;
+    float ablation_strength = 0.0F;
     float rms_epsilon = 0.0F;
 };
 
@@ -168,6 +184,8 @@ struct AttentionProjectionPayload {
     /// payload is the only per-layer object the family hands to a Variant leaf on
     /// the attention side; see `Variant::attention_output_projection`.
     Tensor post_attention_norm;
+    Tensor ablation_vector;
+    float ablation_strength = 0.0F;
     float rms_epsilon = 0.0F;
 };
 
@@ -209,6 +227,7 @@ public:
     std::shared_ptr<family::HostBank> host_bank;
     family::FrontendResources frontend;
     RuntimeModelView runtime;
+    std::vector<std::shared_ptr<void>> owned_ablation_buffers;
 };
 
 SINFER_TARGET_LOADED_MODEL_IMPL();

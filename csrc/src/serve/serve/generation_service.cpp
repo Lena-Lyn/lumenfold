@@ -619,6 +619,9 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.host_moe_layers          = options_.host_moe_layers;
     engine_options.gpu_layers               = options_.gpu_layers;
     engine_options.offload_vision = options_.offload_vision;
+    engine_options.ablation_file  = options_.ablation_file;
+    engine_options.ablation_scale = options_.ablation_scale;
+    engine_options.no_ablation    = options_.no_ablation;
     engine_options.offload_embeddings = options_.offload_embeddings;
     engine_options.offload_output_head = options_.offload_output_head;
     engine_options.expert_slots             = options_.expert_slots;

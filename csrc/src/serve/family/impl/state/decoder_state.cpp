@@ -135,13 +135,19 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         const std::int32_t window = layer_windows.empty() ? 0 : layer_windows[layer];
         if (window < 0) { throw std::invalid_argument("Paged KV layer window must not be negative"); }
         any_window = any_window || window > 0;
-        if (nvfp4) {
+        if (nvfp4 && window == 0) {
             // Two E2M1 codes per byte, plus one E4M3 scale per group of 16. The indexer plane
             // below stays on indexer_dtype.
             pool_spec.planes.push_back({DType::NVFP4, width / 2, heads, 256, window});
             pool_spec.planes.push_back({DType::NVFP4, width / 2, heads, 256, window});
             pool_spec.planes.push_back({DType::FP8_E4M3FN, width / 16, heads, 256, window});
             pool_spec.planes.push_back({DType::FP8_E4M3FN, width / 16, heads, 256, window});
+        } else if (nvfp4 && window > 0) {
+            // Hybrid SWA+global NVFP4 KV keeps sliding-window rings in FP8 E4M3FN
+            // (matches Meta QAT spec and avoids 2048-page scale granules in M3-C).
+            layer_dtypes[layer] = DType::FP8_E4M3FN;
+            pool_spec.planes.push_back({DType::FP8_E4M3FN, width, heads, 256, window});
+            pool_spec.planes.push_back({DType::FP8_E4M3FN, width, heads, 256, window});
         } else {
             pool_spec.planes.push_back({layer_dtype, width, heads, 256, window});
             pool_spec.planes.push_back({layer_dtype, width, heads, 256, window});
@@ -456,10 +462,14 @@ PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer, Tensor block_tabl
     // Only the int8 cache adds scale planes, so it alone widens the stride; an
     // fp8 layer occupies the same two planes a bf16 layer does, which is what
     // lets the two be mixed within one pool.
-    const bool scaled        = dtype_ == DType::I8 || dtype_ == DType::NVFP4;
-    const std::size_t stride =
-        (scaled ? 4ULL : 2ULL) + (indexer_head_dim_ > 0 ? 1ULL : 0ULL);
-    const std::size_t base   = static_cast<std::size_t>(layer) * stride;
+    const DType this_dtype = layer_dtype(layer);
+    const bool scaled      = this_dtype == DType::I8 || this_dtype == DType::NVFP4;
+    std::size_t base       = 0;
+    for (std::uint32_t earlier = 0; earlier < layer; ++earlier) {
+        const DType ed = layer_dtype(earlier);
+        const bool es  = ed == DType::I8 || ed == DType::NVFP4;
+        base += (es ? 4ULL : 2ULL) + (indexer_head_dim_ > 0 ? 1ULL : 0ULL);
+    }
     return PagedKVLayerView{
         .k_pages       = pool_.plane(base),
         .v_pages       = pool_.plane(base + 1),
@@ -473,7 +483,7 @@ PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer, Tensor block_tabl
         .head_dim      = layer_head_dim(layer),
         .num_kv_heads  = layer_kv_heads(layer),
         .dtype         = layer_dtype(layer),
-        .quant_group   = quant_group_,
+        .quant_group   = scaled ? quant_group_ : 0,
     };
 }
 
@@ -486,10 +496,14 @@ PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer) const 
     // Only the int8 cache adds scale planes, so it alone widens the stride; an
     // fp8 layer occupies the same two planes a bf16 layer does, which is what
     // lets the two be mixed within one pool.
-    const bool scaled        = dtype_ == DType::I8 || dtype_ == DType::NVFP4;
-    const std::size_t stride =
-        (scaled ? 4ULL : 2ULL) + (indexer_head_dim_ > 0 ? 1ULL : 0ULL);
-    const std::size_t base   = static_cast<std::size_t>(layer) * stride;
+    const DType this_dtype = layer_dtype(layer);
+    const bool scaled      = this_dtype == DType::I8 || this_dtype == DType::NVFP4;
+    std::size_t base       = 0;
+    for (std::uint32_t earlier = 0; earlier < layer; ++earlier) {
+        const DType ed = layer_dtype(earlier);
+        const bool es  = ed == DType::I8 || ed == DType::NVFP4;
+        base += (es ? 4ULL : 2ULL) + (indexer_head_dim_ > 0 ? 1ULL : 0ULL);
+    }
     return PagedKVBatchLayerView{
         .k_pages       = pool_.plane(base),
         .v_pages       = pool_.plane(base + 1),
@@ -501,7 +515,7 @@ PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer) const 
         .head_dim      = layer_head_dim(layer),
         .num_kv_heads  = layer_kv_heads(layer),
         .dtype         = layer_dtype(layer),
-        .quant_group   = quant_group_,
+        .quant_group   = scaled ? quant_group_ : 0,
     };
 }
 

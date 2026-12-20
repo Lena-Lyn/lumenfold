@@ -4,14 +4,21 @@
 namespace sinfer::targets::muse_glimmer::detail {
 struct Variant : gemma3_270m::detail::Variant {
     struct DFlashConfig { static constexpr bool supported = true; };
-    static constexpr bool supports_dflash = true;
+    static constexpr bool supports_dflash                    = true;
     static constexpr std::uint32_t maximum_dflash_draft_tokens = 15;
+    static constexpr bool dflash_causal_local                = false;
+    static constexpr bool kv_storage_nvfp4                   = true;
+    static constexpr bool attention_output_gate              = true;
+    static constexpr bool norm_unit_offset                   = false;
+    static constexpr bool one_dimensional_rope               = true;
+    static constexpr std::uint32_t maximum_context           = 1048576;
+
+    static constexpr bool weights_profile_needs_sm120(WeightsProfile p) noexcept {
+        return p == WeightsProfile::Nvfp4Mixed;
+    }
+
     static std::vector<GraphExecutionProfile> dflash_graph_profiles(std::uint32_t capacity,
         std::uint32_t draft_window, std::uint32_t batch_size = 1);
-    static constexpr bool attention_output_gate    = true;
-    static constexpr bool norm_unit_offset         = false;
-    static constexpr bool one_dimensional_rope     = true;
-    static constexpr std::uint32_t maximum_context = 131072;
 
     static void embed_residual(const ModelView& model, const Tensor& ids, Tensor& residual,
                                WorkspaceArena& workspace, cudaStream_t stream);
@@ -26,5 +33,20 @@ struct Variant : gemma3_270m::detail::Variant {
                                             WorkspaceArena& workspace, cudaStream_t stream);
     static void post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                            family::TextPhase phase, WorkspaceArena& workspace, cudaStream_t stream);
+
+    [[nodiscard]] static std::size_t
+    attention_projection_workspace_capacity_bytes(const family::TextGeometry& geometry,
+                                                  WeightsProfile weights_profile,
+                                                  family::TextPhase phase, std::int32_t first,
+                                                  std::int32_t last);
+    [[nodiscard]] static std::size_t
+    attention_output_projection_workspace_capacity_bytes(const family::TextGeometry& geometry,
+                                                         WeightsProfile weights_profile,
+                                                         family::TextPhase phase,
+                                                         std::int32_t first, std::int32_t last);
+    [[nodiscard]] static std::size_t
+    post_mixer_workspace_capacity_bytes(const family::TextGeometry& geometry,
+                                        WeightsProfile weights_profile, family::TextPhase phase,
+                                        std::int32_t first, std::int32_t last);
 };
 } // namespace sinfer::targets::muse_glimmer::detail

@@ -832,7 +832,7 @@ detail::GqaAttentionRoute resolve_route_for(std::int32_t q_heads, std::int32_t k
     if (batch_size > 1) { return detail::GqaAttentionRoute::ChunkedSmallT; }
     const std::uint32_t prompt_visible_keys =
         width <= 2 * step ? kTwoChunkPromptVisibleKeys : kThreeChunkPromptVisibleKeys;
-    if (q_heads == 16 && width <= kMaximumVerifyTokens &&
+    if ((q_heads == 16 || (q_heads == 32 && kv_heads == 2)) && width <= kMaximumVerifyTokens &&
         envelope.max_visible_keys > prompt_visible_keys) {
         return detail::GqaAttentionRoute::ChunkedSmallT;
     }
@@ -926,7 +926,7 @@ GqaAttentionRoute gqa_attention_resolve_route(std::int32_t q_heads, std::int32_t
     if (batch_size > 1) { return GqaAttentionRoute::ChunkedSmallT; }
     const std::uint32_t prompt_visible_keys =
         width <= 2 * step ? kTwoChunkPromptVisibleKeys : kThreeChunkPromptVisibleKeys;
-    if (q_heads == 16 && width <= kMaximumVerifyTokens &&
+    if ((q_heads == 16 || (q_heads == 32 && kv_heads == 2)) && width <= kMaximumVerifyTokens &&
         envelope.max_visible_keys > prompt_visible_keys) {
         return GqaAttentionRoute::ChunkedSmallT;
     }

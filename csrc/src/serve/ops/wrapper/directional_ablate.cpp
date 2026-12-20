@@ -1,0 +1,105 @@
+#include "api/ops/directional_ablate.h"
+#include "api/ops/rmsnorm.h"
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+
+namespace sinfer::ops {
+namespace detail {
+void directional_ablate_inplace_launch(Tensor& x, const Tensor& dir, float strength,
+                                       cudaStream_t stream);
+void directional_ablate_rmsnorm_add_launch(const Tensor& x, const Tensor& w, const Tensor* dir,
+                                           float strength, float eps, bool unit_offset,
+                                           Tensor& res, cudaStream_t stream);
+} // namespace detail
+
+namespace {
+
+void require_direction(const Tensor& unit_vec_fp32, std::int32_t d, const char* op) {
+    if (unit_vec_fp32.dtype != DType::FP32 || !unit_vec_fp32.is_contiguous() ||
+        unit_vec_fp32.data == nullptr || unit_vec_fp32.ne[0] != d ||
+        unit_vec_fp32.ne[1] != 1 || unit_vec_fp32.ne[2] != 1 || unit_vec_fp32.ne[3] != 1) {
+        throw std::invalid_argument(std::string(op) +
+                                    ": direction must be contiguous FP32 [D]");
+    }
+}
+
+} // namespace
+
+void directional_ablate_inplace(Tensor& x, const Tensor& unit_vec_fp32, float strength,
+                                cudaStream_t stream) {
+    if (!std::isfinite(strength)) {
+        throw std::invalid_argument("directional_ablate_inplace: strength must be finite");
+    }
+    if (x.dtype != DType::BF16 && x.dtype != DType::FP32) {
+        throw std::invalid_argument("directional_ablate_inplace: x must be BF16 or FP32");
+    }
+    if (!x.is_contiguous()) {
+        throw std::invalid_argument("directional_ablate_inplace: x must be contiguous");
+    }
+    const std::int64_t total = x.numel();
+    if (total == 0) { return; }
+    if (x.data == nullptr || x.ne[0] <= 0) {
+        throw std::invalid_argument("directional_ablate_inplace: invalid x tensor");
+    }
+    const std::int64_t rows = total / x.ne[0];
+    if (rows > std::numeric_limits<int>::max()) {
+        throw std::overflow_error("directional_ablate_inplace: row count exceeds CUDA grid limit");
+    }
+    require_direction(unit_vec_fp32, x.ne[0], "directional_ablate_inplace");
+    if (strength == 0.0F) { return; }
+    detail::directional_ablate_inplace_launch(x, unit_vec_fp32, strength, stream);
+}
+
+void directional_ablate_rmsnorm_add(const Tensor& x, const Tensor& norm_weight,
+                                    const Tensor* unit_vec_fp32, float strength, float eps,
+                                    bool unit_offset, Tensor& residual, cudaStream_t stream) {
+    const bool has_dir =
+        unit_vec_fp32 != nullptr && unit_vec_fp32->data != nullptr && strength != 0.0F;
+    if (!std::isfinite(strength)) {
+        throw std::invalid_argument("directional_ablate_rmsnorm_add: strength must be finite");
+    }
+    if (!has_dir && x.dtype == DType::BF16 && residual.dtype == DType::BF16) {
+        rmsnorm_add(x, norm_weight, eps, unit_offset, residual, stream);
+        return;
+    }
+    if ((x.dtype != DType::BF16 && x.dtype != DType::FP32) ||
+        (residual.dtype != DType::BF16 && residual.dtype != DType::FP32) ||
+        norm_weight.dtype != DType::BF16) {
+        throw std::invalid_argument(
+            "directional_ablate_rmsnorm_add: x/residual must be BF16/FP32 and norm_weight BF16");
+    }
+    if (!(eps > 0.0F) || !std::isfinite(eps)) {
+        throw std::invalid_argument(
+            "directional_ablate_rmsnorm_add: eps must be positive and finite");
+    }
+    for (int d = 0; d < 4; ++d) {
+        if (x.ne[d] != residual.ne[d]) {
+            throw std::invalid_argument(
+                "directional_ablate_rmsnorm_add: x/residual shapes must match");
+        }
+    }
+    const std::int64_t total = x.numel();
+    if (total == 0) { return; }
+    if (!x.is_contiguous() || !residual.is_contiguous() || !norm_weight.is_contiguous() ||
+        x.data == nullptr || residual.data == nullptr || norm_weight.data == nullptr ||
+        x.data == residual.data || x.ne[0] <= 0 || norm_weight.ne[0] != x.ne[0] ||
+        norm_weight.ne[1] != 1 || norm_weight.ne[2] != 1 || norm_weight.ne[3] != 1) {
+        throw std::invalid_argument(
+            "directional_ablate_rmsnorm_add: invalid tensor shapes, contiguity, or aliasing");
+    }
+    const std::int64_t rows = total / x.ne[0];
+    if (rows > std::numeric_limits<int>::max()) {
+        throw std::overflow_error(
+            "directional_ablate_rmsnorm_add: row count exceeds CUDA grid limit");
+    }
+    if (has_dir) {
+        require_direction(*unit_vec_fp32, x.ne[0], "directional_ablate_rmsnorm_add");
+    }
+    detail::directional_ablate_rmsnorm_add_launch(x, norm_weight, has_dir ? unit_vec_fp32 : nullptr,
+                                                strength, eps, unit_offset, residual, stream);
+}
+
+} // namespace sinfer::ops

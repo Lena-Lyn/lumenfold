@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <string_view>
 namespace sinfer::serve {
 namespace {
 // Ordered: the grammar lists an object's properties in the order the client's schema does
@@ -124,6 +125,22 @@ Json schema_format(const Json& schema, const std::string& style) {
     return {{"type", "json_schema"}, {"json_schema", schema}, {"style", style},
             {"any_order", false}, {"max_whitespace_cnt", 1}};
 }
+std::string xml_escape_attr(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (const char c : value) {
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&#39;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
 Json tag(std::string begin, Json content, std::string end) {
     return {{"type", "tag"}, {"begin", std::move(begin)}, {"content", std::move(content)}, {"end", std::move(end)}};
 }
@@ -172,7 +189,7 @@ std::string make_tool_constraint(const GenerationRequest& request, ToolCallForma
         if (format == ToolCallFormat::MuseAtem) {
             for (const auto& newline : {std::string{}, std::string{"\n"}}) {
                 tags.push_back(tag(" to=" + tool.name + "<|message|><atem:function_calls>" + newline +
-                    "<atem:invoke name=\"" + tool.name + "\">" + newline,
+                    "<atem:invoke name=\"" + xml_escape_attr(tool.name) + "\">" + newline,
                     schema_format(schema, "muse_xml"), newline + "</atem:invoke>" + newline +
                     "</atem:function_calls>"));
             }
@@ -207,18 +224,27 @@ std::string make_tool_constraint(const GenerationRequest& request, ToolCallForma
                 {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, "");
         };
         if (!required) {
-            // Auto can alternate calls, visible answers and reasoning. Like
+            // Auto can alternate calls, commentary, visible answers and reasoning. Like
             // vLLM, parallel_tool_calls=false only filters the returned calls.
             tags.push_back(free_message("user"));
+            tags.push_back(free_message("commentary"));
             tags.push_back(tag("<|message|>", Json{{"type", "any_text"},
                 {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, ""));
             if (thinking) { tags.push_back(free_message("self")); }
             calls["tags"] = tags;
             calls["stop_after_first"] = false;
-        } else if (thinking) {
-            Json reasoning = tag(" to=self<|message|>", Json{{"type", "any_text"},
+        } else {
+            // An open commentary message closes cleanly before a forced tool call (matches chat_template.jinja).
+            Json commentary = tag(" to=commentary<|message|>", Json{{"type", "any_text"},
                 {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, "<|eom|><|start|>assistant");
-            calls = sequence(Json::array({Json{{"type", "optional"}, {"content", reasoning}}, calls}));
+            Json opt_commentary = {{"type", "optional"}, {"content", commentary}};
+            if (thinking) {
+                Json reasoning = tag(" to=self<|message|>", Json{{"type", "any_text"},
+                    {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, "<|eom|><|start|>assistant");
+                calls = sequence(Json::array({Json{{"type", "optional"}, {"content", reasoning}}, opt_commentary, calls}));
+            } else {
+                calls = sequence(Json::array({opt_commentary, calls}));
+            }
         }
         return Json{{"type", "structural_tag"}, {"format", calls}}.dump();
     }

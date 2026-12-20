@@ -1628,7 +1628,8 @@ inline bool run_fused_qk_norm_rope(const ModelConfig& cfg, const family::TextGeo
                                    const Tensor& rope_positions, bool owns_kv, bool probes_armed,
                                    bool q_fwht256, cudaStream_t s) {
     if constexpr (attention_qk_norm<Variant>() && applies_rotary<Variant>()) {
-        if (cfg.layer_rotary_dim(layer) <= 0 || q_norm == nullptr ||
+        if (cfg.layer_rotary_dim(layer) <= 0 || layer_rope_theta(layer, g) <= 0.0F ||
+            q_norm == nullptr ||
             (owns_kv && k_norm == nullptr) || probes_armed) {
             return false;
         }
@@ -1860,7 +1861,8 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
     debug_probe<Variant>("q_post_headnorm", qn.view({layer_q_size, T}), cfg_.n_layers, s);
     debug_probe<Variant>("k_post_headnorm", kn.view({layer_kv_size, T}), cfg_.n_layers, s);
     if constexpr (applies_rotary<Variant>()) {
-        if (!fused_norm_rope && cfg_.layer_rotary_dim(layer) > 0) {
+        if (!fused_norm_rope && cfg_.layer_rotary_dim(layer) > 0 &&
+            layer_rope_theta(layer, weights_.geometry) > 0.0F) {
             const auto& g = weights_.geometry;
             if (cfg_.rope_yarn) {
                 ops::rope(rope_for_op, cfg_.layer_rotary_dim(layer), layer_rope_theta(layer, g),
@@ -3457,7 +3459,8 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                 debug_probe<Variant>("k_post_headnorm", kn.view({layer_kv_size, total}), cfg_.n_layers, s);
 
                 if constexpr (applies_rotary<Variant>()) {
-                    if (!fused_norm_rope && cfg_.layer_rotary_dim(layer) > 0) {
+                    if (!fused_norm_rope && cfg_.layer_rotary_dim(layer) > 0 &&
+                        layer_rope_theta(layer, weights_.geometry) > 0.0F) {
                         const auto& g = weights_.geometry;
                         if (cfg_.rope_yarn) {
                             ops::rope(rope_all, cfg_.layer_rotary_dim(layer), layer_rope_theta(layer, g),
@@ -4255,7 +4258,8 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                     }
                 }
                 if constexpr (applies_rotary<Variant>()) {
-                    if (!fused_norm_rope && cfg_.layer_rotary_dim(layer) > 0) {
+                    if (!fused_norm_rope && cfg_.layer_rotary_dim(layer) > 0 &&
+                        layer_rope_theta(layer, weights_.geometry) > 0.0F) {
                         if (cfg_.rope_yarn) {
                             ops::rope(rope_all, cfg_.layer_rotary_dim(layer),
                                       layer_rope_theta(layer, weights_.geometry), *cfg_.rope_yarn,

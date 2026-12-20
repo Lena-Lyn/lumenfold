@@ -511,6 +511,7 @@ add_library(sinfer_ops STATIC EXCLUDE_FROM_ALL
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa256_24q2.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa128_16q8.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa128_16q2.cu
+  ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa128_32q2.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa128_32q4.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa128_32q16.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa64_32q4.cu
@@ -542,6 +543,7 @@ add_library(sinfer_ops STATIC EXCLUDE_FROM_ALL
   ${SERVE_ROOT}/ops/launcher/dflash2.cu
   ${SERVE_ROOT}/ops/launcher/residual_add.cu
   ${SERVE_ROOT}/ops/launcher/rmsnorm.cu
+  ${SERVE_ROOT}/ops/launcher/directional_ablate.cu
   ${SERVE_ROOT}/ops/launcher/logit_softcap.cu
   ${SERVE_ROOT}/ops/launcher/next_token_nll.cu
   ${SERVE_ROOT}/ops/launcher/sampled_logprob.cu
@@ -786,6 +788,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/wrapper/dflash2.cpp
   ${SERVE_ROOT}/ops/wrapper/residual_add.cpp
   ${SERVE_ROOT}/ops/wrapper/rmsnorm.cpp
+  ${SERVE_ROOT}/ops/wrapper/directional_ablate.cpp
   ${SERVE_ROOT}/ops/wrapper/logit_softcap.cpp
   ${SERVE_ROOT}/ops/wrapper/next_token_nll.cpp
   ${SERVE_ROOT}/ops/wrapper/sampled_logprob.cpp

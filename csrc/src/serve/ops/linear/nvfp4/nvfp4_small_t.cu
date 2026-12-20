@@ -3,6 +3,8 @@
 #include "core/device.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_small_t.cuh"
+#include "ops/linear/nvfp4/nvfp4_sliced_k_mma.cuh"
+#include <stdexcept>
 
 #include <array>
 #include <cstddef>
@@ -64,6 +66,53 @@ void launch_nvfp4_small_t(const Tensor& x, const Weight& weight, Tensor& out, cu
     case Nvfp4Problem::Residual17408:
         launchers<Nvfp4Residual17408Geometry>()[index](x, weight, out, stream);
         return;
+    }
+}
+
+
+namespace {
+template <int K>
+void launch_generic_sliced_k(const Tensor& x, const Weight& weight, Tensor& out,
+                             cudaStream_t stream) {
+    using Sliced8  = Nvfp4SlicedKMmaSchedule<K, 8, 8, 2, 2, 2>;
+    using Sliced16 = Nvfp4SlicedKMmaSchedule<K, 16, 4, 2, 2, 2>;
+    const std::int32_t tokens = x.ne[1];
+    const float alpha         = 1.0F / weight.weight_scale_divisor;
+    if (tokens <= 8) {
+        const dim3 grid(weight.n / Sliced8::kBlockRows,
+                        (tokens + Sliced8::kTileTokens - 1) / Sliced8::kTileTokens);
+        nvfp4_sliced_k_mma_kernel<Sliced8><<<grid, Sliced8::kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
+            static_cast<__nv_bfloat16*>(out.data));
+    } else {
+        const dim3 grid(weight.n / Sliced16::kBlockRows,
+                        (tokens + Sliced16::kTileTokens - 1) / Sliced16::kTileTokens);
+        nvfp4_sliced_k_mma_kernel<Sliced16><<<grid, Sliced16::kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
+            static_cast<__nv_bfloat16*>(out.data));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+} // namespace
+
+void launch_nvfp4_generic_small_t(const Tensor& x, const Weight& weight, Tensor& out,
+                                  cudaStream_t stream) {
+    if (weight.n <= 0 || (weight.n % 128) != 0 || x.ne[1] <= 0 || x.ne[1] > 16) {
+        throw std::invalid_argument("nvfp4 generic small-T: invalid shape or token count");
+    }
+    switch (weight.k) {
+    case 6656:
+        launch_generic_sliced_k<6656>(x, weight, out, stream);
+        return;
+    case 19968:
+        launch_generic_sliced_k<19968>(x, weight, out, stream);
+        return;
+    default:
+        throw std::invalid_argument("nvfp4 generic small-T: unsupported K");
     }
 }
 

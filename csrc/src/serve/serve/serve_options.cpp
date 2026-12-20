@@ -137,7 +137,7 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     // its geometry is known: bf16 for a pure-attention stack, e4m3 where
     // linear-attention layers carry it (KvCacheStorage::Auto has the measurements).
     // vLLM reads auto as the model's own dtype; ask for bf16 or fp8 by name to pin it.
-    // nvfp4 is explicit. Auto does not select it, and only qwen4exp accepts it.
+    // nvfp4 is explicit. Auto does not select it, and targets declaring kv_storage_nvfp4 accept it.
     // e5m2 trades mantissa for range that KV tensors do not use; the engine
     // stores e4m3 only, so name the difference rather than parse-failing.
     if (value == "fp8_e5m2") {
@@ -232,6 +232,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--rate-limit-rps R --rate-limit-burst N] [--max-inflight-requests N] "
            "[--max-thinking-requests N] [--max-image-requests N] "
            "[--kv-cache-dtype auto|bf16|fp8|fp8_e4m3|int8|nvfp4] [--kv-cache-dtype-skip-layers L,...] "
+           "[--ablation-file PATH] [--ablation-scale F] [--no-ablation] "
            "[--spec mtp|dflash --draft-tokens N] [--spec-max-lanes N|all] [--spec-adaptive] "
            "[--default-max-tokens N] [--overlong-max-tokens reject|cap] "
            "[--vision] [--vision-fp8] [--gemma-image-tokens 280|560|1120] [--offload-vision] [--offload-embeddings] [--offload-output-head] "
@@ -289,9 +290,10 @@ std::string serve_usage_text(const char* argv0) {
            "       --kv-cache-dtype defaults to auto: BF16 for attention-only models and on "
            "Hopper, FP8 for hybrids elsewhere.\n"
            "         fp8 and fp8_e4m3 select the same format. Skip-layer indices keep BF16.\n"
-           "         nvfp4 is qwen4exp full-attention K/V only (E2M1, group 16). It is not the "
-           "default,\n"
-           "         and other models reject it.\n"
+           "         nvfp4 is full-attention K/V (E2M1, group 16; SWA windows stay FP8) on models\n"
+           "         declaring kv_storage_nvfp4 (qwen4exp, muse_glimmer). It is not the default.\n"
+           "       --ablation-file PATH overrides bundled FP32 directional ablation vectors;\n"
+           "         --ablation-scale F scales strength (default 1.0); --no-ablation disables it.\n"
            "       --no-prefix-reuse disables compatible-prefix caching (enabled by default)\n"
            "       --batch-invariant makes each request's logits, log-probabilities and greedy\n"
            "         tokens independent of what else is batched with it (BF16 text models), at a\n"
@@ -645,6 +647,14 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             default_max_tokens_explicit = true;
         } else if (arg == "--offload-vision") {
             options.offload_vision = true;
+        } else if (arg == "--ablation-file") {
+            options.ablation_file = require_value("--ablation-file");
+        } else if (arg == "--ablation-scale") {
+            const float s = parse_float_in(require_value("--ablation-scale"), "ablation-scale",
+                                           0.0F, std::numeric_limits<float>::max());
+            options.ablation_scale = s;
+        } else if (arg == "--no-ablation") {
+            options.no_ablation = true;
         } else if (arg == "--vision-fp8") {
             options.vision_fp8 = true;
         } else if (arg == "--offload-embeddings") {

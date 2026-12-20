@@ -6,6 +6,7 @@
 
 #include "ops/common/math.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include <cmath>
 #include "ops/launcher/embed_gather.h" // detail::embed_gather_*_launch
 #include "core/weight.h"
 
@@ -184,6 +185,49 @@ void require_fp8_metadata(const Weight& table, const Tensor& out) {
     (void)detail::validate_fp8_weight(table, "embedding");
 }
 
+
+void require_nvfp4_embed_metadata(const Weight& table, const Tensor& out) {
+    if (table.layout != QuantLayout::BlockScaleK16M128x4) {
+        throw std::invalid_argument(
+            "embedding: NVFP4/NVFP4_A16 table must be BlockScaleK16M128x4 (not Marlin-adopted)");
+    }
+    require_weight_2d(table);
+    if (table.shape[0] <= 0 || table.shape[1] <= 0 ||
+        (table.shape[0] % 128) != 0 || (table.shape[1] % 64) != 0) {
+        throw std::invalid_argument("embedding: NVFP4 table requires N%128==0 and K%64==0");
+    }
+    if (table.shape[1] != out.ne[0] || table.n != table.shape[0] || table.k != table.shape[1]) {
+        throw std::invalid_argument("embedding: NVFP4 table shape must match out.ne[0]");
+    }
+    if (table.scale_dtype != DType::FP8_E4M3FN || table.group_size != 16 || table.group != 16) {
+        throw std::invalid_argument("embedding: NVFP4 table scales must be group-16 FP8_E4M3FN");
+    }
+    if (table.qdata == nullptr || table.scales == nullptr) {
+        throw std::invalid_argument("embedding: NVFP4 table planes must be non-null");
+    }
+    if (table.qhigh != nullptr || table.high_plane_bytes != 0) {
+        throw std::invalid_argument("embedding: NVFP4 table high plane must be empty");
+    }
+    if ((reinterpret_cast<std::uintptr_t>(table.qdata) & 7U) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(table.scales) & 3U) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(out.data) & 15U) != 0U) {
+        throw std::invalid_argument("embedding: NVFP4 table/output alignment invalid");
+    }
+    const std::uint64_t elements = checked_mul_u64(static_cast<std::uint64_t>(table.n),
+                                                   static_cast<std::uint64_t>(table.k));
+    const std::uint64_t code_bytes  = elements / 2;
+    const std::uint64_t scale_off   = ((code_bytes + 255u) / 256u) * 256u;
+    const std::uint64_t scale_bytes = elements / 16;
+    const std::uint64_t expected    = scale_off + scale_bytes + sizeof(float);
+    if (table.payload_bytes != 0 && table.payload_bytes < expected) {
+        throw std::invalid_argument("embedding: NVFP4 payload is too small");
+    }
+    if (table.qtype == QType::NVFP4 &&
+        (!std::isfinite(table.weight_scale_divisor) || table.weight_scale_divisor <= 0.0F)) {
+        throw std::invalid_argument("embedding: NVFP4 table requires positive weight_scale_divisor");
+    }
+}
+
 bool is_empty_T(const Tensor& ids, const Tensor& out) { return ids.ne[0] == 0 || out.ne[1] == 0; }
 
 void require_non_empty_tensors(const Tensor& ids, const Tensor& out) {
@@ -234,6 +278,16 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
         if (is_empty_T(ids, out)) { return; }
         require_non_empty_tensors(ids, out);
         detail::embed_gather_fp8_launch(ids, table, out, stream);
+        break;
+    case QType::NVFP4_A16:
+    case QType::NVFP4:
+        if (is_empty_T(ids, out)) {
+            require_nvfp4_embed_metadata(table, out);
+            return;
+        }
+        require_non_empty_tensors(ids, out);
+        require_nvfp4_embed_metadata(table, out);
+        detail::embed_gather_nvfp4_launch(ids, table, out, stream);
         break;
 #define SINFER_GGML_QTYPE_CASE(NAME) case QType::NAME:
     SINFER_GGML_FOR_EACH_TYPE(SINFER_GGML_QTYPE_CASE)

@@ -11,6 +11,7 @@
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
 #include "ops/kernel/gqa_attention_nvfp4_fast.cuh"
+#include "ops/launcher/gqa_attention_nvfp4_d128_ws.cuh"
 #include "ops/kernel/nvfp4_kv.h"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
@@ -211,14 +212,14 @@ __global__ void nvfp4_kv_append_fwht256_kernel(Nvfp4AppendArgs args) {
     }
 }
 
-template <int HeadDim, int GPack, bool Sparse, bool Gather>
+template <int HeadDim, int GPack, bool Sparse, bool Gather, int Br = kGqaPrefillBr>
 constexpr int nvfp4_flash_smem_bytes() {
     using L               = Nvfp4RawRowLayout<HeadDim>;
-    constexpr int Br      = kGqaPrefillBr;
     constexpr int Bc      = kGqaPrefillBcFor<HeadDim>;
     static_assert(HeadDim == 64 || HeadDim == 128 || HeadDim == 256);
+    static_assert(Br == 64 || (Br == 128 && HeadDim == 128 && !Sparse && !Gather));
     static_assert(Bc == 32);
-    static_assert(GPack == 1 || GPack == 2 || GPack == 4 || GPack == 8);
+    static_assert(GPack == 1 || GPack == 2 || GPack == 4 || GPack == 8 || (Br == 128 && GPack == 16));
     constexpr int QBytes        = Br * HeadDim * static_cast<int>(sizeof(__half));
     constexpr int RawCodeBytes  = 2 * Bc * L::kCodeStride;
     constexpr int RawScaleBytes = 2 * Bc * L::kScaleStride;
@@ -230,14 +231,13 @@ constexpr int nvfp4_flash_smem_bytes() {
     return QBytes + RawCodeBytes + RawScaleBytes + MetaBytes;
 }
 
-template <int HeadDim, int GPack, bool Sparse, bool Gather>
-__global__ void __launch_bounds__(128) nvfp4_flash_attend_kernel(Nvfp4AttendArgs args) {
+template <int HeadDim, int GPack, bool Sparse, bool Gather, int Br = kGqaPrefillBr>
+__global__ void __launch_bounds__(Br * 2) nvfp4_flash_attend_kernel(Nvfp4AttendArgs args) {
     using L                    = Nvfp4RawRowLayout<HeadDim>;
     constexpr int D            = HeadDim;
-    constexpr int Br           = kGqaPrefillBr; // 64
     constexpr int BrTok        = Br / GPack;
     constexpr int Bc           = kGqaPrefillBcFor<D>; // 32
-    constexpr int Threads      = kGqaPrefillThreads;  // 128
+    constexpr int Threads      = Br * 2;              // 128 (Br=64) or 256 (Br=128)
     constexpr int QKNt         = Bc / 8;              // 4
     constexpr int GroupsPerRow = L::kScaleBytes;      // 4, 8, 16
     constexpr int CodeRowBytes = L::kCodeBytes;       // 32, 64, 128
@@ -1052,11 +1052,12 @@ __global__ void nvfp4_kv_attend_kernel(Nvfp4AttendArgs args) {
     }
 }
 
-template <int HeadDim, int GPack, bool Sparse, bool Gather>
+template <int HeadDim, int GPack, bool Sparse, bool Gather, int Br = kGqaPrefillBr>
 void launch_nvfp4_flash(const Nvfp4AttendArgs& args, cudaStream_t stream) {
-    constexpr int BrTok      = kGqaPrefillBr / GPack;
-    constexpr int smem_bytes = nvfp4_flash_smem_bytes<HeadDim, GPack, Sparse, Gather>();
-    const auto kernel        = nvfp4_flash_attend_kernel<HeadDim, GPack, Sparse, Gather>;
+    constexpr int BrTok      = Br / GPack;
+    constexpr int Threads    = Br * 2;
+    constexpr int smem_bytes = nvfp4_flash_smem_bytes<HeadDim, GPack, Sparse, Gather, Br>();
+    const auto kernel        = nvfp4_flash_attend_kernel<HeadDim, GPack, Sparse, Gather, Br>;
     CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
     CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
@@ -1064,7 +1065,7 @@ void launch_nvfp4_flash(const Nvfp4AttendArgs& args, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(div_up(args.width, BrTok)),
                     static_cast<unsigned>(args.q_heads / GPack),
                     static_cast<unsigned>(args.batch));
-    kernel<<<grid, kGqaPrefillThreads, smem_bytes, stream>>>(args);
+    kernel<<<grid, Threads, smem_bytes, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1663,6 +1664,14 @@ void gqa_nvfp4_attend(const Tensor& q, const Tensor& positions, const Tensor& va
         return;
     }
     if (cache.head_dim == 128) {
+        if (selection.words == nullptr && !selection.has_tree_mask() && selection.image_end == 0 &&
+            width >= 64 && (args.q_heads / args.kv_heads) == 16 && kPagedKVPageSize == 64) {
+            launch_nvfp4_d128_ws(args.q, args.positions, args.valid_columns, args.table_rows,
+                                 args.block_tables, args.k_codes, args.v_codes, args.k_scales,
+                                 args.v_scales, args.out, args.q_heads, args.kv_heads, width, batch,
+                                 args.table_stride, args.sliding_window, scale, stream);
+            return;
+        }
         dispatch_nvfp4_flash_dim<128>(args, gather, stream);
         return;
     }

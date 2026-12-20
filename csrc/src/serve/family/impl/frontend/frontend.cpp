@@ -178,10 +178,10 @@ fi::ProcessorOptions processor_options(const FrontendResources& resources, std::
             throw std::invalid_argument("unsupported temporal patch size");
         }
         if (g.muse_glimmer) {
-            g.video_tokens = 144;
-            options.video_fps = 2.0;
-            options.video_min_frames = 1;
-            options.video_max_frames = 96;
+            g.video_tokens = image.value("max_video_frame_tokens", image.value("video_tokens", 256));
+            options.video_fps = image.value("fps", image.value("video_fps", 2.0));
+            options.video_min_frames = image.value("video_min_frames", 1);
+            options.video_max_frames = image.value("num_frames", image.value("video_max_frames", 600));
         }
         g.encoder_free = image.value("encoder_free", 0) != 0;
         options.image_token_id = image.at("image_token_id").get<int>();
@@ -217,7 +217,8 @@ fi::ProcessorOptions processor_options(const FrontendResources& resources, std::
         }
         if ((!g.muse_glimmer && g.version != 3 && g.version != 4) || g.patch <= 0 || g.patch > 64 ||
             g.merge <= 0 || g.merge > 8 || g.position_embeddings <= 0 ||
-            g.image_tokens <= 0 || g.image_tokens > (g.muse_glimmer ? 4096 : 1120) || g.video_tokens <= 0 || g.video_tokens > 1120 ||
+            g.image_tokens <= 0 || g.image_tokens > (g.muse_glimmer ? std::max(4096, image.value("max_image_tokens", 4096)) : 1120) ||
+            g.video_tokens <= 0 || g.video_tokens > (g.muse_glimmer ? std::max(4096, image.value("max_video_frame_tokens", 4096)) : 1120) ||
             g.resample < (g.muse_glimmer ? 1 : 2) || g.resample > 3 || g.min_crop_size <= 0 || g.max_crops < 2 || g.max_crops > 64 ||
             !std::isfinite(g.crop_ratio) || g.crop_ratio < 1 || g.image_size <= 0 || g.image_size > 4096 ||
             !image.value("do_rescale",true) || !image.value("do_resize",true)) {
@@ -960,9 +961,14 @@ void feed_muse_text(DecoderState& state, std::string_view text, const StopPolicy
             if (end == std::string::npos) { return; }
             const auto header = pending.substr(0,end);
             const auto recipient = header.find("to=");
-            const auto name = recipient == std::string::npos ? std::string{} : header.substr(recipient+3);
+            std::string name;
+            if (recipient != std::string::npos) {
+                name = header.substr(recipient + 3);
+                const auto stop = name.find_first_of(" \t\r\n");
+                if (stop != std::string::npos) { name.erase(stop); }
+            }
             state.in_reasoning = name == "self";
-            state.muse_tool = !name.empty() && name != "self" && name != "user";
+            state.muse_tool = !name.empty() && name != "self" && name != "user" && name != "commentary";
             state.muse_header = false;
             pending.erase(0,end+11);
         }
@@ -1109,6 +1115,184 @@ DecoderState terminal_state(DecoderState state) {
     state.terminal     = true;
     return state;
 }
+
+struct MuseUserGate {
+    std::vector<std::string> vocab;
+    std::vector<TokenId> stops;
+    std::vector<std::uint32_t> separators;
+
+    bool is_stop(TokenId token) const noexcept {
+        return std::find(stops.begin(), stops.end(), token) != stops.end();
+    }
+    bool is_separator(TokenId token) const noexcept {
+        if (token < 0) { return false; }
+        const auto word = static_cast<std::size_t>(token) / 32;
+        return word < separators.size() &&
+               ((separators[word] >> (static_cast<std::uint32_t>(token) % 32)) & 1U) != 0;
+    }
+};
+
+// Lets Muse Glimmer emit unconstrained `to=self` reasoning / `to=commentary` messages and
+// engages the strict JSON Schema constraint once the `to=user<|message|>` header opens.
+class MuseAfterUserState final : public TokenConstraintState {
+    enum class Phase { Channel, Separator, Answer };
+    std::shared_ptr<const MuseUserGate> gate_;
+    std::shared_ptr<const CompiledTokenConstraint> schema_;
+    std::unique_ptr<TokenConstraintState> answer_;
+    Phase phase_ = Phase::Channel;
+    bool header_open_ = true;
+    std::string pending_;
+    std::string header_buf_;
+
+    static std::string parse_recipient(std::string_view header) {
+        const auto at = header.find("to=");
+        if (at == std::string_view::npos) { return {}; }
+        std::string_view name = header.substr(at + 3);
+        const auto stop = name.find_first_of(" \t\r\n");
+        if (stop != std::string_view::npos) { name = name.substr(0, stop); }
+        return std::string(name);
+    }
+
+public:
+    MuseAfterUserState(std::shared_ptr<const MuseUserGate> gate,
+                       std::shared_ptr<const CompiledTokenConstraint> schema,
+                       std::unique_ptr<TokenConstraintState> answer = nullptr,
+                       Phase phase = Phase::Channel,
+                       bool header_open = true,
+                       std::string pending = {},
+                       std::string header_buf = {})
+        : gate_(std::move(gate)), schema_(std::move(schema)), answer_(std::move(answer)),
+          phase_(phase), header_open_(header_open),
+          pending_(std::move(pending)), header_buf_(std::move(header_buf)) {}
+
+    bool stopped() const override { return phase_ == Phase::Answer && answer_->stopped(); }
+
+    bool try_accept(TokenId token) override {
+        if (token < 0 || static_cast<std::size_t>(token) >= gate_->vocab.size()) { return false; }
+        if (phase_ == Phase::Answer) { return answer_->try_accept(token); }
+        if (phase_ == Phase::Separator) {
+            if (gate_->is_separator(token)) { return true; }
+            phase_ = Phase::Answer;
+            return answer_->try_accept(token);
+        }
+        if (gate_->is_stop(token)) { return false; }
+        constexpr std::string_view kStart = "<|start|>";
+        constexpr std::string_view kMsg   = "<|message|>";
+        constexpr std::string_view kEom   = "<|eom|>";
+        constexpr std::string_view kEot   = "<|eot|>";
+        const std::string_view piece = gate_->vocab[static_cast<std::size_t>(token)];
+        if (header_open_) {
+            header_buf_.append(piece);
+        } else {
+            pending_.append(piece);
+        }
+        for (;;) {
+            if (!header_open_) {
+                const auto at = pending_.find(kStart);
+                if (at == std::string::npos) {
+                    const auto hold = longest_suffix_prefix(pending_, kStart, true);
+                    if (pending_.size() > hold) { pending_.erase(0, pending_.size() - hold); }
+                    return true;
+                }
+                header_buf_.assign(pending_, at + kStart.size(), std::string::npos);
+                pending_.clear();
+                header_open_ = true;
+            }
+            const auto msg = header_buf_.find(kMsg);
+            const auto start_again = header_buf_.find(kStart);
+            if (start_again != std::string::npos && (msg == std::string::npos || start_again < msg)) {
+                header_buf_.erase(0, start_again + kStart.size());
+                continue;
+            }
+            const auto eom = header_buf_.find(kEom);
+            const auto eot = header_buf_.find(kEot);
+            const auto end_msg = std::min(eom, eot);
+            if (end_msg != std::string::npos && (msg == std::string::npos || end_msg < msg)) {
+                const std::size_t skip = (end_msg == eom ? kEom.size() : kEot.size());
+                pending_.assign(header_buf_, end_msg + skip, std::string::npos);
+                header_buf_.clear();
+                header_open_ = false;
+                continue;
+            }
+            if (msg == std::string::npos) {
+                if (header_buf_.size() > 512) {
+                    const auto hold = std::max({
+                        longest_suffix_prefix(header_buf_, kMsg, true),
+                        longest_suffix_prefix(header_buf_, kStart, true),
+                        longest_suffix_prefix(header_buf_, kEom, true),
+                        longest_suffix_prefix(header_buf_, kEot, true),
+                    });
+                    pending_.assign(header_buf_, header_buf_.size() - hold, std::string::npos);
+                    header_buf_.clear();
+                    header_open_ = false;
+                }
+                return true;
+            }
+            const std::string recipient = parse_recipient(std::string_view(header_buf_).substr(0, msg));
+            const std::string tail = header_buf_.substr(msg + kMsg.size());
+            header_buf_.clear();
+            header_open_ = false;
+            if (recipient == "user") {
+                answer_ = schema_->create_state();
+                phase_ = Phase::Separator;
+                for (unsigned char c : tail) {
+                    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            pending_ = tail;
+        }
+    }
+
+    void accept(TokenId token) override {
+        if (!try_accept(token)) {
+            throw std::logic_error("token violates Muse Glimmer JSON constraint: " + std::to_string(token));
+        }
+    }
+
+    std::unique_ptr<TokenConstraintState> fork() const override {
+        return std::make_unique<MuseAfterUserState>(
+            gate_, schema_, answer_ ? answer_->fork() : nullptr,
+            phase_, header_open_, pending_, header_buf_);
+    }
+
+    void fill(std::span<std::int32_t> mask) override {
+        if (phase_ == Phase::Channel) {
+            std::fill(mask.begin(), mask.end(), -1);
+            for (const TokenId stop : gate_->stops) {
+                if (stop < 0) { continue; }
+                const auto word = static_cast<std::size_t>(stop) / 32;
+                if (word < mask.size()) {
+                    mask[word] = static_cast<std::int32_t>(
+                        static_cast<std::uint32_t>(mask[word]) &
+                        ~(1U << (static_cast<std::uint32_t>(stop) % 32)));
+                }
+            }
+            return;
+        }
+        answer_->fill(mask);
+        if (phase_ == Phase::Separator) {
+            for (std::size_t word = 0; word < std::min(mask.size(), gate_->separators.size()); ++word) {
+                mask[word] = static_cast<std::int32_t>(
+                    static_cast<std::uint32_t>(mask[word]) | gate_->separators[word]);
+            }
+        }
+    }
+};
+
+class MuseAfterUserConstraint final : public CompiledTokenConstraint {
+    std::shared_ptr<const MuseUserGate> gate_;
+    std::shared_ptr<const CompiledTokenConstraint> schema_;
+public:
+    MuseAfterUserConstraint(std::shared_ptr<const MuseUserGate> gate,
+                            std::shared_ptr<const CompiledTokenConstraint> schema)
+        : gate_(std::move(gate)), schema_(std::move(schema)) {}
+    std::unique_ptr<TokenConstraintState> create_state() const override {
+        return std::make_unique<MuseAfterUserState>(gate_, schema_);
+    }
+};
 
 } // namespace
 
@@ -2071,8 +2255,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             processed = processor.process(std::move(messages), media_options, control,
                                           std::move(rendered));
             if (impl_->tokenizer->renders_chat_template() && (impl_->processor.lfm2_vl || impl_->processor.gemma.version || impl_->processor.gemma.muse_glimmer)) {
-                opens_reasoning = options.add_generation_prompt && fi::prompt_opens_reasoning(
-                    impl_->tokenizer->decode(processed.input_ids),impl_->reasoning.open);
+                const std::string decoded_prompt = impl_->tokenizer->decode(processed.input_ids);
+                opens_reasoning = options.add_generation_prompt &&
+                    (fi::prompt_opens_reasoning(decoded_prompt, impl_->reasoning.open) ||
+                     (impl_->reasoning.muse_glimmer && std::string_view(decoded_prompt).ends_with("<|start|>assistant")));
             }
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
@@ -2126,7 +2312,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         // with its reasoning in `content` because this was assumed instead.
         if (impl_->tokenizer->renders_chat_template()) {
             opens_reasoning = options.add_generation_prompt &&
-                              fi::prompt_opens_reasoning(rendered.text, impl_->reasoning.open);
+                              (fi::prompt_opens_reasoning(rendered.text, impl_->reasoning.open) ||
+                               (impl_->reasoning.muse_glimmer && std::string_view(rendered.text).ends_with("<|start|>assistant")));
         }
         result.prompt_characters    = utf8_code_points(rendered.text);
         const auto tokenize_started = Clock::now();
@@ -2190,9 +2377,30 @@ std::shared_ptr<const CompiledTokenConstraint> Frontend::compile_json_constraint
 
 std::shared_ptr<const CompiledTokenConstraint> Frontend::compile_json_constraint_after_reasoning(
     const std::string& schema) const {
-    // Muse Glimmer's reasoning is a message of its own, which its channel headers end: not a span.
     const fi::ReasoningSyntax& reasoning = impl_->reasoning;
-    if (reasoning.muse_glimmer || reasoning.close.empty()) { return nullptr; }
+    if (reasoning.muse_glimmer) {
+        std::lock_guard lock(impl_->constraint_mutex);
+        auto answer = impl_->json_constraint_compiler().compile(schema);
+        auto gate = std::make_shared<MuseUserGate>();
+        const auto& tokenizer = *impl_->tokenizer;
+        const std::size_t vocab_size = tokenizer.vocabulary_size();
+        gate->vocab.resize(vocab_size);
+        gate->separators.assign((vocab_size + 31) / 32, 0U);
+        for (std::size_t id = 0; id < vocab_size; ++id) {
+            if (!tokenizer.is_valid_token(static_cast<int>(id))) { continue; }
+            gate->vocab[id] = tokenizer.decode_token_bytes(static_cast<int>(id));
+            if (!tokenizer.is_special_token(static_cast<int>(id))) {
+                const std::string& text = gate->vocab[id];
+                if (!text.empty() && std::all_of(text.begin(), text.end(),
+                        [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; })) {
+                    gate->separators[id / 32] |= 1U << (id % 32);
+                }
+            }
+        }
+        gate->stops = tokenizer.default_stop_token_ids();
+        return std::make_shared<MuseAfterUserConstraint>(std::move(gate), std::move(answer));
+    }
+    if (reasoning.close.empty()) { return nullptr; }
     const std::optional<int> close = impl_->tokenizer->token_id(reasoning.close);
     if (!close) { return nullptr; }
     std::lock_guard lock(impl_->constraint_mutex);

@@ -55,6 +55,17 @@ UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
    licensed under the Apache License, Version 2.0. See csrc/src/serve/NOTICE
    and csrc/src/serve/LICENSE.ninfer for full original attribution.
 
+   Muse-Glimmer-1.5 NVFP4 extensions (Apache License 2.0):
+     - `csrc/src/serve/ops/linear/nvfp4/nvfp4_sliced_k_mma.cuh` and
+       `csrc/src/serve/ops/kernel/directional_ablate.cuh` adapt the sliced-K
+       W4A16 MMA and FP32 directional ablation tail patterns from
+       iamwavecut/ninfer-all (https://github.com/iamwavecut/ninfer-all,
+       Apache License 2.0, derived from Neroued/ninfer, Apache License 2.0).
+     - Muse-Glimmer-1.5 NVFP4 KV quantization floor verification references
+       jesdga95/basalt (MIT License, Copyright (c) 2026 Jesús Gulfo).
+     - `csrc/src/serve/ops/launcher/gqa_attention_nvfp4_d128_ws.cuh` adapts the warp-specialized NVFP4 D=128 FlashAttention-2 prompt kernel structure from `jesdga95/basalt` (`src/models/museglimmer/kernels/attn_prompt.cu`, MIT License, Copyright (c) 2026 Jesús Gulfo).
+     - No LGPL FFmpeg code was statically linked or copied.
+
 3. SGLang
    Portions of csrc/src/serve/family/impl/radix_prefix_cache.h are derived
    from SGLang, Copyright 2023-2024 SGLang Team, licensed under the Apache

@@ -1,0 +1,39 @@
+#pragma once
+
+#include "core/tensor.h"
+
+#include <cuda_runtime.h>
+
+namespace sinfer::ops {
+
+/**
+ * In-place FP32 directional projection (ablation):
+ *
+ *   y[d, r] -= strength * v[d] * (v . y[:, r])
+ *
+ * where `x` is contiguous BF16 or FP32 with row width D = x.ne[0], `unit_vec_fp32` is a
+ * contiguous FP32 [D] direction vector, and `strength` is a finite scalar.
+ * No-op (zero kernel launch) when `strength == 0.0F` or `x.numel() == 0`.
+ * Adapted from iamwavecut/ninfer-all (Apache-2.0) `tail_kernel` pattern.
+ */
+void directional_ablate_inplace(Tensor& x, const Tensor& unit_vec_fp32, float strength,
+                                cudaStream_t stream);
+
+/**
+ * Fused FP32 directional ablation + post RMSNorm + residual add:
+ *
+ *   y[d, r]        = float(x[d, r]) - strength * v[d] * (v . float(x[:, r]))
+ *   inv_r          = 1 / sqrt((1/D) * sum_d y[d, r]^2 + eps)
+ *   gain[d]        = unit_offset ? 1 + norm_weight[d] : norm_weight[d]
+ *   residual[d, r] += (residual is BF16 ? bf16(y * inv_r * gain) : y * inv_r * gain)
+ *
+ * Keeps `y` in FP32 between ablation and post-norm (zero intermediate BF16 rounding error).
+ * When `unit_vec_fp32 == nullptr || unit_vec_fp32->data == nullptr || strength == 0.0F`,
+ * delegates straight to `ops::rmsnorm_add` for BF16 x/residual (zero cost when disabled).
+ * Also accepts FP32 x and/or FP32 residual.
+ */
+void directional_ablate_rmsnorm_add(const Tensor& x, const Tensor& norm_weight,
+                                    const Tensor* unit_vec_fp32, float strength, float eps,
+                                    bool unit_offset, Tensor& residual, cudaStream_t stream);
+
+} // namespace sinfer::ops

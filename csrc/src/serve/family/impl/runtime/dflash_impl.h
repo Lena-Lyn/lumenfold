@@ -392,11 +392,14 @@ inline void dflash_q4_linear_add(const Tensor& x, const Weight& w, Tensor& out,
         ops::detail::w8_q4_add_launch(x, w, out, stream)) {
         return;
     }
-    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S || w.qtype == QType::NVFP4_A16 ||
+        w.qtype == QType::NVFP4) {
         auto scope = work.scope();
         Tensor tmp = work.alloc(out.dtype, {out.ne[0], out.ne[1]});
-        if (x.ne[1] > 16) {
+        if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S && x.ne[1] > 16) {
             ops::linear(x, w, tmp, ops::LinearPolicy::AllowA8, work, stream);
+        } else if (w.qtype == QType::NVFP4) {
+            ops::linear(x, w, tmp, ops::LinearPolicy::AllowA4, work, stream);
         } else {
             ops::linear(x, w, tmp, stream);
         }
@@ -412,11 +415,14 @@ inline void dflash_q4_swiglu(const Tensor& x, const Weight& w, Tensor& out, Work
         ops::detail::w8_q4_swiglu_launch(x, w, out, stream)) {
         return;
     }
-    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S || w.qtype == QType::NVFP4_A16 ||
+        w.qtype == QType::NVFP4) {
         auto scope    = work.scope();
         Tensor packed = work.alloc(DType::BF16, {w.n, x.ne[1]});
-        if (x.ne[1] > 16) {
+        if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S && x.ne[1] > 16) {
             ops::linear(x, w, packed, ops::LinearPolicy::AllowA8, work, stream);
+        } else if (w.qtype == QType::NVFP4) {
+            ops::linear(x, w, packed, ops::LinearPolicy::AllowA4, work, stream);
         } else {
             ops::linear(x, w, packed, stream);
         }
@@ -435,12 +441,15 @@ inline void dflash_q4_qkv(const Tensor& x, const Weight& w, Tensor& q, Tensor& k
         ops::detail::w8_q4_qkv_launch(x, w, q, k, v, stream)) {
         return;
     }
-    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S || w.qtype == QType::NVFP4_A16 ||
+        w.qtype == QType::NVFP4) {
         auto scope              = work.scope();
         const std::int32_t cols = x.ne[1];
         Tensor packed           = work.alloc(DType::BF16, {w.n, cols});
-        if (cols > 16) {
+        if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S && cols > 16) {
             ops::linear(x, w, packed, ops::LinearPolicy::AllowA8, work, stream);
+        } else if (w.qtype == QType::NVFP4) {
+            ops::linear(x, w, packed, ops::LinearPolicy::AllowA4, work, stream);
         } else {
             ops::linear(x, w, packed, stream);
         }
@@ -551,6 +560,8 @@ struct DFlashCommitDevice {
     std::atomic<std::size_t> mapped_high_water{0};
     std::unique_ptr<ElasticPrefixPool> prefix_pool;
     std::unique_ptr<DeviceArena> arena;
+    void* pre_frontiers            = nullptr;
+    std::int32_t pre_frontiers_cap = 0;
 };
 
 struct DFlashCommitRegistry {
@@ -568,6 +579,7 @@ struct DFlashCommitRegistry {
             if (entry->accept_done != nullptr) { (void)cudaEventDestroy(entry->accept_done); }
             if (entry->commit_done != nullptr) { (void)cudaEventDestroy(entry->commit_done); }
             if (entry->stream != nullptr) { (void)cudaStreamDestroy(entry->stream); }
+            if (entry->pre_frontiers != nullptr) { (void)cudaFree(entry->pre_frontiers); }
             entry->arena.reset();
             entry->prefix_pool.reset();
             if (cur != entry->device_id) { (void)cudaSetDevice(cur); }
@@ -656,6 +668,9 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
                 } else {
                     built->arena = std::make_unique<DeviceArena>(max_bytes);
                 }
+                built->pre_frontiers_cap = max_b;
+                CUDA_CHECK(cudaMalloc(&built->pre_frontiers,
+                                      static_cast<std::size_t>(max_b) * sizeof(std::int32_t)));
                 dev = built.get();
                 reg.entries.push_back(std::move(built));
                 tls_commit = {dev_id, key, dev};
@@ -1047,6 +1062,38 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                                                                    frame.sampling});
             return false;
         }
+        Tensor draft_valid     = valid_columns;
+        Tensor draft_positions = positions;
+        if (!dflash_causal_local<V>()) {
+            // Non-causal block drafters (e.g. Muse-Glimmer DFlash-2) must attend across all
+            // `width` proposal columns; masking trailing columns leaves bare mask embeddings
+            // in residual streams that explode after post-attention norm and corrupt earlier rows.
+            draft_valid     = state.execution.work.alloc(DType::I32, {batch_size});
+            draft_positions = state.execution.work.alloc(DType::I32, {width, batch_size});
+            if (batch_size == 1) {
+                ops::set_i32_scalar(draft_valid, width, state.execution.device.stream);
+            } else {
+                static constexpr int kMaxTableW = 32;
+                if (width > kMaxTableW ||
+                    batch_size > static_cast<std::int32_t>(kMaximumBatchColumns)) {
+                    throw std::invalid_argument(
+                        "DFlash non-causal draft valid_columns table capacity exceeded");
+                }
+                static const auto kWidthRows = [] {
+                    std::array<std::array<std::int32_t, kMaximumBatchColumns>, kMaxTableW + 1> t{};
+                    for (int w = 0; w <= kMaxTableW; ++w) {
+                        t[static_cast<std::size_t>(w)].fill(w);
+                    }
+                    return t;
+                }();
+                CUDA_CHECK(cudaMemcpyAsync(
+                    draft_valid.data, kWidthRows[static_cast<std::size_t>(width)].data(),
+                    static_cast<std::size_t>(batch_size) * sizeof(std::int32_t),
+                    cudaMemcpyHostToDevice, state.execution.device.stream));
+            }
+            ops::prepare_masked_block(anchors, frontiers, draft_valid, config.mask_token, ids,
+                                      draft_positions, state.execution.device.stream);
+        }
         bool produced_draft_dist = false;
         Tensor residual = state.execution.work.alloc(DType::BF16, {config.hidden, columns});
         if constexpr (requires { &V::dflash_block_embedding; }) {
@@ -1104,11 +1151,20 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                 Tensor query_flat = query_raw.view({config.query_size(), columns});
                 Tensor key_flat   = key_raw.view({config.kv_size(), columns});
                 Tensor value_flat = value.view({config.kv_size(), columns});
-                dflash_q4_qkv(attention_input, weight.query_key_value, query_flat, key_flat,
-                              value_flat, state.execution.work, state.execution.device.stream);
+                if (weight.query.qdata != nullptr) {
+                    dflash_q4_linear(attention_input, weight.query, query_flat,
+                                     state.execution.device.stream);
+                    dflash_q4_linear(attention_input, weight.key, key_flat,
+                                     state.execution.device.stream);
+                    dflash_q4_linear(attention_input, weight.value, value_flat,
+                                     state.execution.device.stream);
+                } else {
+                    dflash_q4_qkv(attention_input, weight.query_key_value, query_flat, key_flat,
+                                  value_flat, state.execution.work, state.execution.device.stream);
+                }
                 Tensor query = roots.query.view({config.head_dim, config.query_heads, columns});
                 Tensor key   = roots.key.view({config.head_dim, config.kv_heads, columns});
-                Tensor pos   = positions.view({columns});
+                Tensor pos   = draft_positions.view({columns});
                 ops::QkNormRope fused_qk;
                 fused_qk.q            = &query_raw;
                 fused_qk.q_norm       = &weight.query_norm;
@@ -1140,14 +1196,14 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                 Tensor attention_batch = roots.attention.view(
                     {config.head_dim, config.query_heads, width, batch_size});
                 if (layer < config.local_layers) {
-                    ops::swa(query_batch, key_batch, value_batch, positions, valid_columns, lanes,
-                             config.attention_scale,
+                    ops::swa(query_batch, key_batch, value_batch, draft_positions, draft_valid,
+                             lanes, config.attention_scale,
                              dflash_state(state).local_layer(static_cast<std::uint32_t>(layer)),
                              envelopes.local, state.execution.work, attention_batch,
                              state.execution.device.stream, dflash_causal_local<V>());
                 } else {
                     ops::bidirectional_gqa_attention(
-                        query_batch, key_batch, value_batch, frontiers, valid_columns, full_rows,
+                        query_batch, key_batch, value_batch, frontiers, draft_valid, full_rows,
                         config.attention_scale, dflash_state(state).full_batch_layer(0),
                         envelopes.full, state.execution.work, attention_batch,
                         state.execution.device.stream);
@@ -1188,8 +1244,17 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                                      state.execution.device.stream);
                     ops::dflash_conv(mlp_norm_hidden, conv.dynamic, weight.mlp_conv_base, 0, width,
                                      nullptr, conv.convolved, state.execution.device.stream);
-                    dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
-                                     state.execution.work, state.execution.device.stream);
+                    if (weight.gate.qdata != nullptr) {
+                        auto gu_scope = state.execution.work.scope();
+                        Tensor g_out = state.execution.work.alloc(DType::BF16, {weight.gate.n, columns});
+                        Tensor u_out = state.execution.work.alloc(DType::BF16, {weight.up.n, columns});
+                        dflash_q4_linear(conv.convolved, weight.gate, g_out, state.execution.device.stream);
+                        dflash_q4_linear(conv.convolved, weight.up, u_out, state.execution.device.stream);
+                        ops::silu_mul(g_out, u_out, roots.intermediate, state.execution.device.stream);
+                    } else {
+                        dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
+                                         state.execution.work, state.execution.device.stream);
+                    }
                     dflash_q4_linear(roots.intermediate, weight.down, conv.projected,
                                      state.execution.device.stream);
                     const Tensor& next_norm =
@@ -1207,15 +1272,33 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                                      state.execution.device.stream);
                     ops::dflash_conv(roots.hidden, conv.dynamic, weight.mlp_conv_base, 0, width,
                                      nullptr, conv.convolved, state.execution.device.stream);
-                    dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
-                                     state.execution.work, state.execution.device.stream);
+                    if (weight.gate.qdata != nullptr) {
+                        auto gu_scope = state.execution.work.scope();
+                        Tensor g_out = state.execution.work.alloc(DType::BF16, {weight.gate.n, columns});
+                        Tensor u_out = state.execution.work.alloc(DType::BF16, {weight.up.n, columns});
+                        dflash_q4_linear(conv.convolved, weight.gate, g_out, state.execution.device.stream);
+                        dflash_q4_linear(conv.convolved, weight.up, u_out, state.execution.device.stream);
+                        ops::silu_mul(g_out, u_out, roots.intermediate, state.execution.device.stream);
+                    } else {
+                        dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
+                                         state.execution.work, state.execution.device.stream);
+                    }
                     dflash_q4_linear(roots.intermediate, weight.down, conv.projected,
                                      state.execution.device.stream);
                     ops::dflash_conv(conv.projected, conv.dynamic, weight.mlp_conv_base, 1, width,
                                      &residual, residual, state.execution.device.stream);
                 } else {
-                    dflash_q4_swiglu(roots.hidden, weight.gate_up, roots.intermediate,
-                                     state.execution.work, state.execution.device.stream);
+                    if (weight.gate.qdata != nullptr) {
+                        auto gu_scope = state.execution.work.scope();
+                        Tensor g_out = state.execution.work.alloc(DType::BF16, {weight.gate.n, columns});
+                        Tensor u_out = state.execution.work.alloc(DType::BF16, {weight.up.n, columns});
+                        dflash_q4_linear(roots.hidden, weight.gate, g_out, state.execution.device.stream);
+                        dflash_q4_linear(roots.hidden, weight.up, u_out, state.execution.device.stream);
+                        ops::silu_mul(g_out, u_out, roots.intermediate, state.execution.device.stream);
+                    } else {
+                        dflash_q4_swiglu(roots.hidden, weight.gate_up, roots.intermediate,
+                                         state.execution.work, state.execution.device.stream);
+                    }
                     dflash_q4_linear_add(roots.intermediate, weight.down, residual,
                                          state.execution.work, state.execution.device.stream);
                 }
@@ -2781,12 +2864,27 @@ void execute_dflash_verify_and_commit(
             : batch_feature_sink_impl<V>(state, lanes, valid_columns, width, batch_size);
     Tensor adapter_columns =
         ops::speculative_lora_columns(frame.lora_slots, frame.lora_columns, width, batch_size, stream);
+    const bool will_overlap_commit =
+        commit_dev != nullptr && tree_slab == nullptr &&
+        can_overlap_dflash_commit_with_head<V>(state, width * batch_size);
     DFlashSideCommitPlan side_commit{};
     if (commit_dev != nullptr) {
+        Tensor commit_frontiers = frontiers;
+        if (!will_overlap_commit) {
+            if (commit_dev->pre_frontiers == nullptr ||
+                commit_dev->pre_frontiers_cap < batch_size) {
+                throw std::logic_error("DFlash commit pre-verify frontiers buffer is unavailable");
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                commit_dev->pre_frontiers, frontiers.data,
+                static_cast<std::size_t>(batch_size) * sizeof(std::int32_t),
+                cudaMemcpyDeviceToDevice, stream));
+            commit_frontiers = Tensor(commit_dev->pre_frontiers, DType::I32, {batch_size});
+        }
         side_commit.state         = &state;
         side_commit.dev           = commit_dev;
         side_commit.lanes         = lanes;
-        side_commit.frontiers     = frontiers;
+        side_commit.frontiers     = commit_frontiers;
         side_commit.valid_columns = tree_slab != nullptr ? licensed_counts : valid_columns;
         side_commit.dflash_rows   = dflash_rows;
         side_commit.width =
@@ -2798,8 +2896,7 @@ void execute_dflash_verify_and_commit(
     {
         ScopedSpeculativeTierHint tier_scope(speculative_tier);
         std::optional<ScopedDFlashTapsReadyHook> taps_ready_scope;
-        if (commit_dev != nullptr && tree_slab == nullptr &&
-            can_overlap_dflash_commit_with_head<V>(state, width * batch_size)) {
+        if (will_overlap_commit) {
             taps_ready_scope.emplace(&launch_dflash_side_stream_commit<V>, &side_commit);
         }
         ops::SpeculativeTreeSpec tree_spec{};

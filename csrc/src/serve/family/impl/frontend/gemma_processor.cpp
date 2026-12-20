@@ -121,14 +121,23 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
     auto& stats = out.stats;
     MediaCacheRequestStats cache_stats;
     auto structured = nlohmann::ordered_json::array();
+    std::vector<std::string> muse_image_spans;
+    std::vector<std::string> muse_video_spans;
     for (auto& message : messages) {
         std::string content;
+        auto muse_parts = nlohmann::ordered_json::array();
+        bool muse_msg_has_media = false;
         for (auto& part : message.parts) {
             check_preparation_control(control);
             if (part.kind == ChatPartKind::Text) {
                 content += part.text;
+                if (g.muse_glimmer) {
+                    muse_parts.push_back({{"type", "text"}, {"text", part.text}});
+                }
                 continue;
             }
+            std::string muse_media_span;
+            std::string& sink = g.muse_glimmer ? muse_media_span : content;
             const bool video = part.kind == ChatPartKind::Video;
             if (part.media.bytes.size() > options.max_encoded_media_bytes - stats.media_bytes) {
                 throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
@@ -158,17 +167,17 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
                 frames.push_back(media::decode::decode_image(part.media.bytes, policy));
             }
             const auto source_digest = sha256(part.media.bytes);
-            if (video && g.muse_glimmer) { content += "<|vid_start|>"; }
+            if (video && g.muse_glimmer) { sink += "<|vid_start|>"; }
             const std::size_t step = video && g.muse_glimmer ? 2 : 1;
             for (std::size_t frame = 0; frame < frames.size(); frame += step) {
                 if (video) {
                     std::ostringstream timestamp;
                     if (g.muse_glimmer) {
-                        if (frame) { content += "<|vid_frame_separator|>"; }
+                        if (frame) { sink += "<|vid_frame_separator|>"; }
                         timestamp << "Time: " << std::fixed << std::setprecision(1) << times[frame] << "s";
                     } else timestamp << std::setfill('0') << std::setw(2) << int(times[frame] / 60) << ":"
                               << std::setw(2) << int(times[frame]) % 60 << " ";
-                    content += timestamp.str();
+                    sink += timestamp.str();
                 }
                 const bool video_marker = video && (g.version == 4 || g.muse_glimmer);
                 const int budget        = video_marker ? g.video_tokens : g.image_tokens;
@@ -252,30 +261,42 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
                     stats.patch_bytes += patches * 3 * g.patch * g.patch * 2 * g.temporal_patch;
                     out.vision_items.push_back(std::move(media.item));
                     out.media_payloads.push_back(std::move(media.payload));
-                    if (g.version == 3) { content += "\n\n"; }
-                    if (!(video && g.muse_glimmer)) { content += g.boi_token; }
+                    if (g.version == 3) { sink += "\n\n"; }
+                    if (!(video && g.muse_glimmer)) { sink += g.boi_token; }
                     for (std::uint64_t i = 0; i < tokens; ++i) {
-                        content += video_marker ? g.video_token : g.image_token;
+                        sink += video_marker ? g.video_token : g.image_token;
                     }
-                    if (!(video && g.muse_glimmer)) { content += g.eoi_token; }
-                    if (g.version == 3) { content += "\n\n"; }
+                    if (!(video && g.muse_glimmer)) { sink += g.eoi_token; }
+                    if (g.version == 3) { sink += "\n\n"; }
                 };
                 auto extras = g.version == 3 ? crops(frames[frame], g) : std::vector<Image>{};
-                if (!extras.empty()) { content += "Here is the original image "; }
+                if (!extras.empty()) { sink += "Here is the original image "; }
                 append(frames[frame], 0);
                 if (!extras.empty()) {
-                    content += " and here are some crops to help you see better ";
+                    sink += " and here are some crops to help you see better ";
                     for (std::size_t i = 0; i < extras.size(); ++i) {
-                        if (i) { content += " "; }
+                        if (i) { sink += " "; }
                         append(extras[i], i + 1);
                     }
                 }
-                if (video && !g.muse_glimmer && frame + 1 < frames.size()) { content += " "; }
+                if (video && !g.muse_glimmer && frame + 1 < frames.size()) { sink += " "; }
             }
-            if (video && g.muse_glimmer) { content += "<|vid_end|>"; }
+            if (video && g.muse_glimmer) { sink += "<|vid_end|>"; }
+            if (g.muse_glimmer) {
+                muse_msg_has_media = true;
+                if (video) {
+                    muse_video_spans.push_back(std::move(muse_media_span));
+                    muse_parts.push_back({{"type", "video"}});
+                } else {
+                    muse_image_spans.push_back(std::move(muse_media_span));
+                    muse_parts.push_back({{"type", "image"}});
+                }
+            }
             std::vector<std::uint8_t>().swap(part.media.bytes);
         }
-        nlohmann::ordered_json item{{"role", role_name(message.role)}, {"content", content}};
+        nlohmann::ordered_json item{
+            {"role", role_name(message.role)},
+            {"content", (g.muse_glimmer && muse_msg_has_media) ? muse_parts : nlohmann::ordered_json(content)}};
         if (!message.reasoning_content.empty()) {
             item["reasoning_content"] = message.reasoning_content;
         }
@@ -296,6 +317,36 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
     RenderedChat rendered{tokenizer.render_chat_template_json(
         structured.dump(), render_options.tool_jsons, render_options.add_generation_prompt,
         render_options.template_variables)};
+    if (g.muse_glimmer && (!muse_image_spans.empty() || !muse_video_spans.empty())) {
+        // chat_template.jinja escapes literal <| in string content, so media placeholders are
+        // emitted via structured {"type":"image"|"video"} parts and expanded here before tokenize.
+        std::string expanded;
+        expanded.reserve(rendered.text.size());
+        std::size_t pos = 0, img_i = 0, vid_i = 0;
+        const auto& img_tok = g.image_token;
+        const auto& vid_tok = g.video_token;
+        while (pos < rendered.text.size()) {
+            const auto next_img = img_i < muse_image_spans.size() ? rendered.text.find(img_tok, pos) : std::string::npos;
+            const auto next_vid = vid_i < muse_video_spans.size() ? rendered.text.find(vid_tok, pos) : std::string::npos;
+            const auto next = std::min(next_img, next_vid);
+            if (next == std::string::npos) {
+                expanded.append(rendered.text, pos, std::string::npos);
+                break;
+            }
+            expanded.append(rendered.text, pos, next - pos);
+            if (next == next_img) {
+                expanded.append(muse_image_spans[img_i++]);
+                pos = next + img_tok.size();
+            } else {
+                expanded.append(muse_video_spans[vid_i++]);
+                pos = next + vid_tok.size();
+            }
+        }
+        if (img_i != muse_image_spans.size() || vid_i != muse_video_spans.size()) {
+            throw std::invalid_argument("Muse-Glimmer chat template dropped a media placeholder");
+        }
+        rendered.text = std::move(expanded);
+    }
     out.input_ids = encode_rendered_chat(tokenizer, rendered).input_ids;
     out.token_types.resize(out.input_ids.size(), 0);
     std::size_t cursor = 0;

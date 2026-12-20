@@ -231,8 +231,8 @@ KvCacheStorage resolve_kv_storage(KvCacheStorage storage, const family::TextGeom
                                   int sm) {
     if (storage == KvCacheStorage::Nvfp4 && !family::kv_storage_nvfp4<Variant>()) {
         throw std::invalid_argument(
-            "kv-cache-dtype nvfp4 is only supported for qwen4exp full-attention KV; "
-            "this model keeps its existing cache dtype (fp8, bf16, int8, or auto)");
+            "kv-cache-dtype nvfp4 is only supported for targets declaring kv_storage_nvfp4 "
+            "(qwen4exp, muse_glimmer); this model keeps its existing cache dtype (fp8, bf16, int8, or auto)");
     }
     if (storage != KvCacheStorage::Auto) { return storage; }
     // A target that states its own default (Inkling-2: unit-scale e4m3, as its reference serves it).
@@ -946,9 +946,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             scratch(layout, variant_indexer_workspace_bytes<Variant>(
                 plan.geometry, last, static_cast<std::int32_t>(envelope.max_visible_keys)));
         }
-        scratch(layout, family::detail::attention_workspace_capacity_bytes(
-                            plan.geometry, plan.kv_dtype, envelope,
-                            batch_size, min_width, max_width));
+        std::size_t attn_ws = family::detail::attention_workspace_capacity_bytes(
+            plan.geometry, plan.kv_dtype, envelope, batch_size, min_width, max_width);
+        if (plan.kv_dtype == DType::NVFP4 && plan.geometry.windowed_schedule_declared) {
+            attn_ws = std::max(attn_ws, family::detail::attention_workspace_capacity_bytes(
+                plan.geometry, DType::FP8_E4M3FN, envelope, batch_size, min_width, max_width));
+        }
+        scratch(layout, attn_ws);
         scratch(layout, Variant::attention_output_projection_workspace_capacity_bytes(plan.geometry, plan.weights_profile, phase, first, last));
     };
     const auto gdn_stage = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
@@ -1353,20 +1357,31 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                                        width, batch),
                                      ops::bidirectional_gqa_attention_workspace_capacity_bytes(
                                          {0, plan.capacity}, width, width, batch)));
-                    scratch(layout, ops::linear_add_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, plan.geometry.dflash.hidden,
-                                        plan.geometry.dflash.query_size(), tokens, tokens));
+                    scratch(layout, std::max(
+                        ops::linear_add_workspace_capacity_bytes(
+                            QType::W8G32_F16S, plan.geometry.dflash.hidden,
+                            plan.geometry.dflash.query_size(), tokens, tokens),
+                        static_cast<std::size_t>(std::max(
+                            plan.geometry.dflash.hidden,
+                            plan.geometry.dflash.query_size() + 2 * plan.geometry.dflash.kv_size())) *
+                            static_cast<std::size_t>(tokens) * sizeof(std::uint16_t)));
                 }
                 {
                     auto mlp = layout.scope();
                     (void)workspace_recipe::dflash_mlp(layout, tokens, plan.geometry.dflash);
                     (void)workspace_recipe::dflash_conv(layout, tokens, plan.geometry.dflash);
-                    scratch(layout, ops::linear_swiglu_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, 2 * plan.geometry.dflash.intermediate,
-                                        plan.geometry.dflash.hidden, tokens, tokens));
-                    scratch(layout, ops::linear_add_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, plan.geometry.dflash.hidden,
-                                        plan.geometry.dflash.intermediate, tokens, tokens));
+                    scratch(layout, std::max(
+                        ops::linear_swiglu_workspace_capacity_bytes(
+                            QType::W8G32_F16S, 2 * plan.geometry.dflash.intermediate,
+                            plan.geometry.dflash.hidden, tokens, tokens),
+                        static_cast<std::size_t>(2 * plan.geometry.dflash.intermediate) *
+                            static_cast<std::size_t>(tokens) * sizeof(std::uint16_t)));
+                    scratch(layout, std::max(
+                        ops::linear_add_workspace_capacity_bytes(
+                            QType::W8G32_F16S, plan.geometry.dflash.hidden,
+                            plan.geometry.dflash.intermediate, tokens, tokens),
+                        static_cast<std::size_t>(plan.geometry.dflash.hidden) *
+                            static_cast<std::size_t>(tokens) * sizeof(std::uint16_t)));
                 }
                 matrix(layout, DType::BF16, plan.geometry.dflash.hidden, drafts * batch);
                 matrix(layout, DType::BF16, plan.geometry.dflash.hidden, drafts * batch);
@@ -1782,9 +1797,13 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 /// error in either case, only a device abort on sm_89. The backstop for that
 /// is in `validate_nvfp4_weight`, which asks the weight's qtype rather than
 /// the profile and does not depend on this dispatch being right.
-template <class Profile>
-constexpr bool weights_profile_needs_sm120(Profile) noexcept {
-    return false;
+template <class Profile, class V = Variant>
+constexpr bool weights_profile_needs_sm120(Profile profile) noexcept {
+    if constexpr (requires { V::weights_profile_needs_sm120(profile); }) {
+        return V::weights_profile_needs_sm120(profile);
+    } else {
+        return false;
+    }
 }
 
 std::unique_ptr<family::detail::SequencePlannerImpl<Variant>>

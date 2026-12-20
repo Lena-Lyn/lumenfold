@@ -4,14 +4,25 @@
 
 #include "artifact/linear_storage.h"
 #include "artifact/typed_binding.h"
+#include "core/device.h"
+#include "ops/linear/marlin/marlin_nvfp4.h"
 
+#include <bit>
+#include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <initializer_list>
+#include <map>
 #include <stdexcept>
 #include <string>
-#include <vector>
 #include <string_view>
+#include <vector>
+
+#include <cuda_runtime.h>
 
 namespace sinfer::targets::gemma3_270m::detail {
 namespace {
@@ -21,33 +32,16 @@ using artifact::NumericFormat;
 static_assert(TextConfig::query_projection_rows == TextConfig::query_size,
               "Gemma 3 attention is ungated; a gated projection would be read at the wrong stride");
 
-/// The four resources a text-only Gemma 3 artifact carries, matching
-/// `RESOURCE_SPECS` in `lumenfold/serve/convert/gemma3/inventory.py`. The
-/// family's binder demands six; the two it adds are the image and video
-/// preprocessor configs, which gemma-3-270m-it does not publish. The unfilled
-/// halves of the plan stay default-constructed and
-/// `take_text_only_frontend_resources` leaves their strings empty, which is what
-/// the frontend reads as "no pixel pipeline".
-///
-/// The SentencePiece `tokenizer.model` beside them is deliberately not bound.
-/// The frontend hands SentencePiece checkpoints to the project tokenizer, but it
-/// still reads the scheme, the vocabulary and the added tokens out of
-/// `tokenizer.json` -- exactly as the Llama target does with its own
-/// SentencePiece release -- and an object no binder consumes is refused at load.
-
-
-
 NumericFormat endpoint_format(WeightsProfile weights_profile) {
     switch (weights_profile) {
     case WeightsProfile::GroupwiseInt:
         return NumericFormat::W8G32_F16S;
+    case WeightsProfile::Nvfp4Mixed:
+        return NumericFormat::NVFP4_A16;
     }
     throw std::invalid_argument("gemma3: invalid weights profile");
 }
 
-/// A matrix at whatever format the artifact declares. The profile's format is what a
-/// converted checkpoint stores, but a GGUF served natively keeps its own K-quants, an NVFP4
-/// export keeps its codes, and the kernels dispatch on the weight's qtype either way.
 WeightPlan bind_weight(artifact::Binder& binder, std::string_view name, NumericFormat,
                        std::initializer_list<std::uint64_t> shape) {
     if (shape.size() != 2) { throw std::logic_error("bind_weight: rank-two shape"); }
@@ -58,9 +52,6 @@ WeightPlan bind_weight(artifact::Binder& binder, std::string_view name, NumericF
     return WeightPlan{.object = binding.object, .format = binding.format, .linear = binding};
 }
 
-/// `materialized_linear` is `materialized_weight` for every format but NVFP4, which it pairs
-/// with the divisors `bind_linear` read -- so a W8 or BF16 artifact binds exactly the Weight it
-/// always did.
 Weight materialized_weight(const artifact::MaterializedArtifact& materialized,
                            const WeightPlan& plan, std::int32_t rows, std::int32_t columns) {
     return artifact::materialized_linear(materialized, plan.linear, rows, columns);
@@ -71,22 +62,280 @@ Tensor materialized_norm(const artifact::MaterializedArtifact& materialized,
     return artifact::materialized_tensor(materialized, handle, NumericFormat::BF16, {width});
 }
 
+void adopt_if_nvfp4_a16(Weight& weight, cudaStream_t stream = nullptr) {
+    if (weight.qtype == QType::NVFP4_A16 && weight.layout == QuantLayout::BlockScaleK16M128x4) {
+        ops::detail::nvfp4_marlin_adopt(weight, 1, nullptr, 1, stream);
+    }
+}
+
+float read_f32_scalar(std::span<const std::byte> bytes, std::string_view label) {
+    if (bytes.size() < 4) {
+        throw artifact::ArtifactError("ablation strength too short: " + std::string(label));
+    }
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, bytes.data(), sizeof(bits));
+    const float val = std::bit_cast<float>(bits);
+    if (!std::isfinite(val)) {
+        throw artifact::ArtifactError("ablation strength is not finite: " + std::string(label));
+    }
+    return val;
+}
+
+// Minimal dependency-free safetensors header reader for --ablation-file (FP32 edit files like
+// OpenUncensored/abliteration_edit.safetensors).
+struct SafeTensorEntry {
+    std::string dtype;
+    std::vector<std::int64_t> shape;
+    std::uint64_t begin = 0;
+    std::uint64_t end   = 0;
+};
+
+class MiniJsonCursor {
+public:
+    explicit MiniJsonCursor(std::string_view s) : s_(s) {}
+    void skip_ws() {
+        while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r')) {
+            ++pos_;
+        }
+    }
+    char peek() {
+        skip_ws();
+        return pos_ < s_.size() ? s_[pos_] : '\0';
+    }
+    void expect(char c) {
+        skip_ws();
+        if (pos_ >= s_.size() || s_[pos_] != c) {
+            throw std::invalid_argument(std::string("ablation safetensors header: expected '") + c + "'");
+        }
+        ++pos_;
+    }
+    std::string parse_string() {
+        expect('"');
+        std::string out;
+        while (pos_ < s_.size()) {
+            const char c = s_[pos_++];
+            if (c == '"') { return out; }
+            if (c == '\\') {
+                if (pos_ >= s_.size()) { throw std::invalid_argument("ablation header: truncated escape"); }
+                const char e = s_[pos_++];
+                switch (e) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(e); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        throw std::invalid_argument("ablation header: unterminated string");
+    }
+    std::int64_t parse_i64() {
+        skip_ws();
+        const std::size_t start = pos_;
+        if (pos_ < s_.size() && s_[pos_] == '-') { ++pos_; }
+        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') { ++pos_; }
+        if (pos_ == start) { throw std::invalid_argument("ablation header: expected integer"); }
+        return std::stoll(std::string(s_.substr(start, pos_ - start)));
+    }
+    void skip_value() {
+        const char c = peek();
+        if (c == '"') { (void)parse_string(); return; }
+        if (c == '{') {
+            expect('{');
+            if (peek() == '}') { expect('}'); return; }
+            for (;;) {
+                (void)parse_string();
+                expect(':');
+                skip_value();
+                if (peek() == ',') { expect(','); continue; }
+                expect('}');
+                return;
+            }
+        }
+        if (c == '[') {
+            expect('[');
+            if (peek() == ']') { expect(']'); return; }
+            for (;;) {
+                skip_value();
+                if (peek() == ',') { expect(','); continue; }
+                expect(']');
+                return;
+            }
+        }
+        while (pos_ < s_.size() && s_[pos_] != ',' && s_[pos_] != '}' && s_[pos_] != ']') { ++pos_; }
+    }
+private:
+    std::string_view s_;
+    std::size_t pos_ = 0;
+};
+
+std::map<std::string, SafeTensorEntry> parse_safetensors_header(std::string_view json) {
+    std::map<std::string, SafeTensorEntry> out;
+    MiniJsonCursor c(json);
+    c.expect('{');
+    if (c.peek() == '}') { c.expect('}'); return out; }
+    for (;;) {
+        std::string key = c.parse_string();
+        c.expect(':');
+        if (key == "__metadata__") {
+            c.skip_value();
+        } else {
+            SafeTensorEntry entry;
+            c.expect('{');
+            if (c.peek() != '}') {
+                for (;;) {
+                    const std::string field = c.parse_string();
+                    c.expect(':');
+                    if (field == "dtype") {
+                        entry.dtype = c.parse_string();
+                    } else if (field == "shape") {
+                        c.expect('[');
+                        if (c.peek() != ']') {
+                            for (;;) {
+                                entry.shape.push_back(c.parse_i64());
+                                if (c.peek() == ',') { c.expect(','); continue; }
+                                break;
+                            }
+                        }
+                        c.expect(']');
+                    } else if (field == "data_offsets") {
+                        c.expect('[');
+                        entry.begin = static_cast<std::uint64_t>(c.parse_i64());
+                        c.expect(',');
+                        entry.end = static_cast<std::uint64_t>(c.parse_i64());
+                        c.expect(']');
+                    } else {
+                        c.skip_value();
+                    }
+                    if (c.peek() == ',') { c.expect(','); continue; }
+                    break;
+                }
+            }
+            c.expect('}');
+            out.emplace(std::move(key), std::move(entry));
+        }
+        if (c.peek() == ',') { c.expect(','); continue; }
+        c.expect('}');
+        break;
+    }
+    return out;
+}
+
+void load_ablation_override_file(const std::string& path, const family::TextGeometry& g,
+                                 float scale, std::vector<FullAttentionWeights>& layers,
+                                 std::vector<std::shared_ptr<void>>& owned) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) { throw std::runtime_error("failed to open --ablation-file: " + path); }
+    const auto file_size = static_cast<std::uint64_t>(f.tellg());
+    if (file_size < 8) { throw std::runtime_error("--ablation-file is truncated: " + path); }
+    f.seekg(0, std::ios::beg);
+    std::uint64_t header_len = 0;
+    f.read(reinterpret_cast<char*>(&header_len), 8);
+    if (!f || header_len == 0 || header_len > 64ULL * 1024ULL * 1024ULL || 8 + header_len > file_size) {
+        throw std::runtime_error("--ablation-file has invalid safetensors header: " + path);
+    }
+    std::string header(header_len, '\0');
+    f.read(header.data(), static_cast<std::streamsize>(header_len));
+    if (!f) { throw std::runtime_error("failed to read --ablation-file header: " + path); }
+    const std::uint64_t data_base = 8 + header_len;
+    const auto entries = parse_safetensors_header(header);
+    const std::size_t vec_bytes = static_cast<std::size_t>(g.hidden) * sizeof(float);
+
+    const auto read_entry_bytes = [&](const SafeTensorEntry& e, std::size_t expected, const std::string& name) {
+        if (e.dtype != "F32") {
+            throw std::invalid_argument("--ablation-file tensor " + name + " must be F32");
+        }
+        if (e.end < e.begin || e.end - e.begin != expected || data_base + e.end > file_size) {
+            throw std::invalid_argument("--ablation-file tensor " + name + " has unexpected byte size");
+        }
+        std::vector<std::byte> buf(expected);
+        f.seekg(static_cast<std::streamoff>(data_base + e.begin), std::ios::beg);
+        f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(expected));
+        if (!f) { throw std::runtime_error("--ablation-file failed reading tensor: " + name); }
+        return buf;
+    };
+
+    std::size_t loaded_count = 0;
+    for (std::size_t layer = 0; layer < static_cast<std::size_t>(g.layers); ++layer) {
+        if (!layers[layer].input_norm.data) { continue; }
+        const std::string lidx = std::to_string(layer);
+        const auto bind_one = [&](const char* kind, Tensor& dst_vec, float& dst_strength) {
+            const std::string vname = "V.layers." + lidx + "." + kind + ".V";
+            const std::string sname = "V.layers." + lidx + "." + kind + ".s";
+            const auto vit = entries.find(vname);
+            if (vit == entries.end()) { return; }
+            const auto& ve = vit->second;
+            const bool shape_ok =
+                (ve.shape.size() == 1 && ve.shape[0] == g.hidden) ||
+                (ve.shape.size() == 2 && ve.shape[0] == g.hidden && ve.shape[1] == 1);
+            if (!shape_ok) {
+                throw std::invalid_argument("--ablation-file shape mismatch on " + vname);
+            }
+            const auto vbytes = read_entry_bytes(ve, vec_bytes, vname);
+            float strength = 1.0F;
+            if (const auto sit = entries.find(sname); sit != entries.end()) {
+                const auto sbytes = read_entry_bytes(sit->second, sizeof(float), sname);
+                strength = read_f32_scalar(sbytes, sname);
+            }
+            strength *= scale;
+            if (!std::isfinite(strength)) {
+                throw std::invalid_argument("--ablation-file non-finite scaled strength on " + vname);
+            }
+            if (strength == 0.0F) {
+                dst_vec = Tensor{};
+                dst_strength = 0.0F;
+                return;
+            }
+            void* dev = nullptr;
+            CUDA_CHECK(cudaMalloc(&dev, vec_bytes));
+            owned.emplace_back(dev, [](void* p) { if (p) { (void)cudaFree(p); } });
+            CUDA_CHECK(cudaMemcpy(dev, vbytes.data(), vec_bytes, cudaMemcpyHostToDevice));
+            dst_vec = Tensor(dev, DType::FP32, {g.hidden});
+            dst_strength = strength;
+            ++loaded_count;
+        };
+        bind_one("attn", layers[layer].projection.ablation_vector, layers[layer].projection.ablation_strength);
+        bind_one("mlp", layers[layer].post_mixer.ablation_vector, layers[layer].post_mixer.ablation_strength);
+    }
+    if (loaded_count == 0) {
+        throw std::invalid_argument("--ablation-file contained no matching V.layers.*.{attn,mlp}.V tensors: " + path);
+    }
+    std::fprintf(stderr, "ablation: loaded %zu FP32 directional vectors from %s (scale=%.4g)\n",
+                 loaded_count, path.c_str(), static_cast<double>(scale));
+}
+
 DensePostMixerPayload load_mlp(const MlpPlan& plan,
                                const artifact::MaterializedArtifact& materialized,
-                               const family::TextGeometry& g) {
+                               const family::TextGeometry& g,
+                               bool use_bundled_ablation, float ablation_scale) {
     DensePostMixerPayload out;
     if (plan.gate_up.has_value()) {
         out.fused_gate_up =
             materialized_weight(materialized, *plan.gate_up, 2 * g.intermediate, g.hidden);
+        adopt_if_nvfp4_a16(out.fused_gate_up);
     } else {
         out.gate = materialized_weight(materialized, plan.gate, g.intermediate, g.hidden);
         out.up   = materialized_weight(materialized, plan.up, g.intermediate, g.hidden);
+        adopt_if_nvfp4_a16(out.gate);
+        adopt_if_nvfp4_a16(out.up);
     }
-    out.down = materialized_weight(materialized, plan.down, g.hidden,
-                                   g.intermediate);
+    out.down = materialized_weight(materialized, plan.down, g.hidden, g.intermediate);
+    adopt_if_nvfp4_a16(out.down);
     out.rms_epsilon = g.post_norm_epsilon > 0 ? g.post_norm_epsilon : g.rms_epsilon;
     out.post_feedforward_norm =
         materialized_norm(materialized, plan.post_feedforward_norm, g.hidden);
+    if (use_bundled_ablation && plan.ablation_vector.has_value()) {
+        const float strength = plan.ablation_strength_value * ablation_scale;
+        if (strength != 0.0F) {
+            out.ablation_vector = materialized_tensor(materialized, *plan.ablation_vector,
+                                                      NumericFormat::FP32, {g.hidden});
+            out.ablation_strength = strength;
+        }
+    }
     return out;
 }
 
@@ -94,12 +343,14 @@ void bind_text_layers(artifact::Binder& binder, WeightsProfile weights_profile, 
     const family::TextGeometry& g = out.geometry;
     out.text_layers.resize(static_cast<std::size_t>(g.layers));
     const NumericFormat weights = endpoint_format(weights_profile);
+    const bool load_bundled_ablation = !out.no_ablation && out.ablation_file.empty();
+    const artifact::TensorPlacement ablation_place =
+        load_bundled_ablation ? artifact::TensorPlacement::Device
+                              : artifact::TensorPlacement::ValidateOnly;
     for (std::size_t layer = 0; layer < static_cast<std::size_t>(g.layers); ++layer) {
         TextLayerPlan& target    = out.text_layers[layer];
         target.resident = binder.contains_layer(static_cast<int>(layer));
         const std::string prefix = "text/layers/" + std::to_string(layer) + "/";
-        // Bound in the converter's own order (inventory.py), so a diff of the two
-        // lists reads straight down.
         target.input_norm = artifact::bind_device_tensor(binder, prefix + "input_norm",
                                                          NumericFormat::BF16, {g.hidden});
         target.attention.post_attention_norm =
@@ -111,9 +362,6 @@ void bind_text_layers(artifact::Binder& binder, WeightsProfile weights_profile, 
         target.mlp.post_feedforward_norm =
             artifact::bind_device_tensor(binder, prefix + "post_feedforward_norm",
                                          NumericFormat::BF16, {g.hidden});
-        // Three matrices, not one fused parent: q is [1024, 640] and k and v are
-        // [256, 640] each. Gemma 3 also carries no qkv bias (`attention_bias` is
-        // false in every released config), which is why no bias object is bound.
         target.attention.query = bind_weight(binder, prefix + "attention/query", weights,
                                              {g.query_size(), g.hidden});
         target.attention.key   = bind_weight(binder, prefix + "attention/key", weights,
@@ -122,11 +370,8 @@ void bind_text_layers(artifact::Binder& binder, WeightsProfile weights_profile, 
                                              {g.kv_size(), g.hidden});
         if (binder.reader().identity().architecture == "muse_glimmer") {
             target.attention.output_gate = bind_weight(binder, prefix + "attention/gate", weights,
-                                                        {g.query_size(), g.hidden});
+                                                       {g.query_size(), g.hidden});
         }
-        // Per-head q/k norm over head_dim, as Qwen3 has and Llama does not. There
-        // is no v norm -- that is Gemma 4's, and this checkpoint ships no such
-        // tensor.
         target.attention.query_norm = artifact::bind_device_tensor(
             binder, prefix + "attention/query_norm", NumericFormat::BF16, {g.head_dim});
         target.attention.key_norm = artifact::bind_device_tensor(
@@ -134,7 +379,6 @@ void bind_text_layers(artifact::Binder& binder, WeightsProfile weights_profile, 
         target.attention.output = bind_weight(binder, prefix + "attention/output", weights,
                                               {g.hidden, g.query_size()});
         if (binder.has(prefix + "mlp/gate_up")) {
-            // An NVFP4 export's pair, stored as the one matrix its shared divisor makes it.
             target.mlp.gate_up = bind_weight(binder, prefix + "mlp/gate_up", weights,
                                              {2 * g.intermediate, g.hidden});
         } else {
@@ -145,6 +389,37 @@ void bind_text_layers(artifact::Binder& binder, WeightsProfile weights_profile, 
         }
         target.mlp.down = bind_weight(binder, prefix + "mlp/down", weights,
                                       {g.hidden, g.intermediate});
+        const std::string aprefix = "ablation/layers/" + std::to_string(layer) + "/";
+        if (binder.has(aprefix + "attention/vector")) {
+            target.attention.ablation_vector = artifact::bind_tensor(
+                binder, aprefix + "attention/vector", NumericFormat::FP32,
+                {static_cast<std::uint64_t>(g.hidden)}, ablation_place);
+            if (binder.has(aprefix + "attention/strength")) {
+                target.attention.ablation_strength = artifact::bind_tensor(
+                    binder, aprefix + "attention/strength", NumericFormat::FP32, {},
+                    artifact::TensorPlacement::ValidateOnly);
+                if (load_bundled_ablation) {
+                    target.attention.ablation_strength_value = read_f32_scalar(
+                        binder.payload(*target.attention.ablation_strength).data,
+                        "attention ablation strength");
+                }
+            }
+        }
+        if (binder.has(aprefix + "mlp/vector")) {
+            target.mlp.ablation_vector = artifact::bind_tensor(
+                binder, aprefix + "mlp/vector", NumericFormat::FP32,
+                {static_cast<std::uint64_t>(g.hidden)}, ablation_place);
+            if (binder.has(aprefix + "mlp/strength")) {
+                target.mlp.ablation_strength = artifact::bind_tensor(
+                    binder, aprefix + "mlp/strength", NumericFormat::FP32, {},
+                    artifact::TensorPlacement::ValidateOnly);
+                if (load_bundled_ablation) {
+                    target.mlp.ablation_strength_value = read_f32_scalar(
+                        binder.payload(*target.mlp.ablation_strength).data,
+                        "mlp ablation strength");
+                }
+            }
+        }
     }
 }
 
@@ -152,69 +427,54 @@ void bind_text_layers(artifact::Binder& binder, WeightsProfile weights_profile, 
 
 family::TextGeometry resolved_geometry(const artifact::Reader& reader) {
     auto g = family::TextGeometry::resolved_gemma3(reader.geometry(), reader.layer_types());
-    // Which format each matrix is stored in, for the workspace planner: an NVFP4 export's codes
-    // take transient activation storage (W4A4) that the profile's W8 does not, and an FP8
-    // export's blocks theirs.
     artifact::resolve_linear_storage(reader, g);
     return g;
 }
 
 ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_profile,
-                               family::StartupFeatures features) {
+                               family::StartupFeatures features,
+                               const std::string& ablation_file,
+                               float ablation_scale,
+                               bool no_ablation) {
     ArtifactLoadPlan load_plan;
     BindingPlan& out = load_plan.bindings;
-    // The checkpoint's own dimensions, where it states them: absent members keep the
-    // target's compiled value, so an artifact written before the member existed binds
-    // exactly as it did.
-    out.geometry = resolved_geometry(binder.reader());
+    out.geometry       = resolved_geometry(binder.reader());
+    out.ablation_file  = ablation_file;
+    out.ablation_scale = ablation_scale;
+    out.no_ablation    = no_ablation;
     const family::TextGeometry& g = out.geometry;
-    out.frontend     = (binder.has("vision/patch_embedding") ? family::bind_frontend_resources(binder) : family::bind_text_only_frontend_resources(binder));
-    out.features     = features;
+    out.frontend = (binder.has("vision/patch_embedding") ? family::bind_frontend_resources(binder)
+                                                        : family::bind_text_only_frontend_resources(binder));
+    out.features = features;
 
     if (binder.reader().identity().architecture == "muse_glimmer") {
         family::bind_muse_vision(binder, out, g, features.vision);
         if (!binder.reader().dflash_geometry().empty()) {
-            out.geometry.dflash = family::DFlashGeometry::resolved(binder.reader().dflash_geometry(),
-                binder.reader().dflash_target_layers(), g.hidden, g.layers, g.output_rows);
+            out.geometry.dflash = family::DFlashGeometry::resolved(
+                binder.reader().dflash_geometry(), binder.reader().dflash_target_layers(),
+                g.hidden, g.layers, g.output_rows);
         }
-        out.dflash = family::bind_dflash(binder, g, features);
+        // Keep the 197 MiB DFlash-2 selector codebooks in pinned mapped host RAM on Muse Glimmer.
+        out.dflash = family::bind_dflash(binder, out.geometry, features, /*host_codebooks=*/true);
     } else {
         family::bind_gemma_vision(binder, out, g, features.vision);
     }
     if (features.mtp() || (features.dflash() && binder.reader().identity().architecture != "muse_glimmer")) {
-        // Gemma 3 ships no MTP block and the target declares no DFlash tower, so
-        // there is nothing to draft with. Refusing here beats a missing-object
-        // failure twenty objects later.
         throw std::runtime_error("gemma3-270m carries no draft head (no MTP block, no DFlash "
                                  "tower); run without --spec");
     }
 
     const NumericFormat vocabulary_format = endpoint_format(weights_profile);
-    // Stored unscaled. Gemma multiplies the looked-up row by sqrt(hidden) before
-    // the first block; the family applies that from
-    // `TextConfig::embedding_scale`, so folding it into the table here would
-    // apply it twice.
     out.token_embedding = bind_weight(binder, "text/token_embedding", vocabulary_format,
-                                      {g.output_rows, g.hidden});
+                                      {static_cast<std::uint64_t>(g.output_rows),
+                                       static_cast<std::uint64_t>(g.hidden)});
     bind_text_layers(binder, weights_profile, out);
     out.final_norm = artifact::bind_device_tensor(binder, "text/final_norm", NumericFormat::BF16,
-                                                  {g.hidden});
-    // The head is the embedding table. Gemma 3 ties them and ships no
-    // `lm_head.weight` at all, so the converter stores one table and names
-    // `text/output_head` a logical role on it -- `ALIAS_SPECS` in
-    // `lumenfold/serve/convert/gemma3/inventory.py`, the same shape as
-    // `mtp/token_embedding` on the qwen3_5_0_8b target. Binding it a second time
-    // would put two ~168 MB tables on a device whose whole model is ~270 MB, and
-    // there is no second object to bind: the artifact does not carry one.
-    //
-    // `tie_word_embeddings` is a property of the checkpoint rather than of the
-    // architecture, so an artifact converted from an untied export does store its
-    // own head, and this binds it where it is present. The probe is what lets one
-    // binder read both artifact shapes; an object no binder consumes is refused at
-    // load, so the two cannot be collapsed into an unconditional bind.
+                                                  {static_cast<std::uint64_t>(g.hidden)});
     out.output_head = binder.has("text/output_head")
                           ? bind_weight(binder, "text/output_head", vocabulary_format,
-                                        {g.output_rows, g.hidden})
+                                        {static_cast<std::uint64_t>(g.output_rows),
+                                         static_cast<std::uint64_t>(g.hidden)})
                           : out.token_embedding;
 
     load_plan.materialization = binder.finish();
@@ -226,67 +486,83 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     : backing(std::move(materialized)),
       host_bank(plan.host_bank.objects.empty() ? nullptr : family::HostBank::shared(plan.host_bank)) {
     if (host_bank) { host_bank->attach(backing); }
-    // The layer storage is sized here, not by the type: the counts come from the
-    // geometry these weights were bound against.
-    runtime.geometry              = plan.geometry;
+    runtime.geometry = plan.geometry;
     const family::TextGeometry& g = runtime.geometry;
-    // Every layer of a dense decoder attends.
     runtime.full_layers.resize(static_cast<std::size_t>(g.layers));
     runtime.gdn_layers.resize(kGdnLayers);
-    frontend = (plan.vision_geometry.gemma_version || plan.vision_geometry.muse_glimmer) ? family::take_frontend_resources(backing,plan.frontend)
-                                                  : family::take_text_only_frontend_resources(backing, plan.frontend);
+    frontend = (plan.vision_geometry.gemma_version || plan.vision_geometry.muse_glimmer)
+                   ? family::take_frontend_resources(backing, plan.frontend)
+                   : family::take_text_only_frontend_resources(backing, plan.frontend);
     runtime.vision_geometry = plan.vision_geometry;
-    if (plan.features.vision) { runtime.vision = family::materialize_gemma_vision(backing,plan); }
+    if (plan.features.vision) {
+        runtime.vision = family::materialize_gemma_vision(backing, plan);
+        for (auto& [name, weight] : runtime.vision->extra_linears) {
+            (void)name;
+            adopt_if_nvfp4_a16(weight);
+        }
+    }
 
     runtime.weights_arena = &backing.device_arena();
     runtime.features      = plan.features;
     if (plan.features.dflash()) { runtime.dflash = family::materialize_dflash(plan.dflash, backing, g); }
 
+    // Keep token_embedding raw (BlockScaleK16M128x4) for ops::embedding; NEVER Marlin-adopt it.
     runtime.token_embedding = materialized_weight(backing, plan.token_embedding,
                                                   g.output_rows, g.hidden);
+    const bool use_bundled_ablation = !plan.no_ablation && plan.ablation_file.empty();
+    std::size_t bundled_ablation_count = 0;
     for (std::size_t layer = 0; layer < static_cast<std::size_t>(g.layers); ++layer) {
         const TextLayerPlan& source  = plan.text_layers[layer];
         if (!source.resident) { continue; }
         FullAttentionWeights& target = runtime.full_layers.at(layer);
         target.input_norm = materialized_norm(backing, source.input_norm, g.hidden);
         target.projection = AttentionProjectionPayload{
-            .query = materialized_weight(backing, source.attention.query, g.query_size(),
-                                         g.hidden),
-            .key   = materialized_weight(backing, source.attention.key, g.kv_size(),
-                                         g.hidden),
-            .value = materialized_weight(backing, source.attention.value, g.kv_size(),
-                                         g.hidden),
+            .query = materialized_weight(backing, source.attention.query, g.query_size(), g.hidden),
+            .key   = materialized_weight(backing, source.attention.key, g.kv_size(), g.hidden),
+            .value = materialized_weight(backing, source.attention.value, g.kv_size(), g.hidden),
             .post_attention_norm = materialized_norm(
                 backing, source.attention.post_attention_norm, g.hidden),
             .rms_epsilon = g.post_norm_epsilon > 0 ? g.post_norm_epsilon : g.rms_epsilon,
         };
+        adopt_if_nvfp4_a16(target.projection.query);
+        adopt_if_nvfp4_a16(target.projection.key);
+        adopt_if_nvfp4_a16(target.projection.value);
         if (source.attention.output_gate) {
-            target.projection.output_gate = materialized_weight(backing, *source.attention.output_gate,
-                                                                 g.query_size(), g.hidden);
+            target.projection.output_gate = materialized_weight(
+                backing, *source.attention.output_gate, g.query_size(), g.hidden);
+            adopt_if_nvfp4_a16(target.projection.output_gate);
         }
-        target.query_norm =
-            materialized_norm(backing, source.attention.query_norm, g.head_dim);
-        target.key_norm =
-            materialized_norm(backing, source.attention.key_norm, g.head_dim);
-        target.output = materialized_weight(backing, source.attention.output, g.hidden,
-                                            g.query_size());
-        // The family's slot is named for where Llama's norm sits in the
-        // checkpoint; what the runtime does with it is normalise the residual on
-        // the way into the post-mixer. That is Gemma's `pre_feedforward_norm`, not
-        // its `post_attention_layernorm` -- the latter normalises the attention
-        // block's *output* and rides in the projection payload above. Swapping
-        // the two compiles, loads, and produces a different model.
-        target.post_attention_norm = materialized_norm(backing, source.pre_feedforward_norm,
-                                                       g.hidden);
-        target.post_mixer          = load_mlp(source.mlp, backing, g);
+        if (use_bundled_ablation && source.attention.ablation_vector.has_value()) {
+            const float strength = source.attention.ablation_strength_value * plan.ablation_scale;
+            if (strength != 0.0F) {
+                target.projection.ablation_vector = materialized_tensor(
+                    backing, *source.attention.ablation_vector, NumericFormat::FP32, {g.hidden});
+                target.projection.ablation_strength = strength;
+                ++bundled_ablation_count;
+            }
+        }
+        target.query_norm = materialized_norm(backing, source.attention.query_norm, g.head_dim);
+        target.key_norm   = materialized_norm(backing, source.attention.key_norm, g.head_dim);
+        target.output     = materialized_weight(backing, source.attention.output, g.hidden, g.query_size());
+        adopt_if_nvfp4_a16(target.output);
+        target.post_attention_norm = materialized_norm(backing, source.pre_feedforward_norm, g.hidden);
+        target.post_mixer          = load_mlp(source.mlp, backing, g, use_bundled_ablation, plan.ablation_scale);
+        if (target.post_mixer.ablation_vector.data != nullptr) { ++bundled_ablation_count; }
+    }
+    if (!plan.no_ablation && !plan.ablation_file.empty()) {
+        load_ablation_override_file(plan.ablation_file, g, plan.ablation_scale,
+                                    runtime.full_layers, owned_ablation_buffers);
+    } else if (bundled_ablation_count > 0) {
+        std::fprintf(stderr, "ablation: enabled %zu bundled FP32 directional vectors (scale=%.4g)\n",
+                     bundled_ablation_count, static_cast<double>(plan.ablation_scale));
     }
     static_assert(kGdnLayers == 0, "a Gemma 3 layer is never a linear mixer");
 
     runtime.final_norm = materialized_norm(backing, plan.final_norm, g.hidden);
-    // Where the head is aliased, `plan.output_head` *is* `plan.token_embedding`,
-    // so this reads back the one uploaded table rather than a second copy of it.
-    runtime.output_head = materialized_weight(backing, plan.output_head, g.output_rows,
-                                              g.hidden);
+    runtime.output_head = materialized_weight(backing, plan.output_head, g.output_rows, g.hidden);
+    if (plan.output_head.object.index != plan.token_embedding.object.index) {
+        adopt_if_nvfp4_a16(runtime.output_head);
+    }
 }
 
 } // namespace sinfer::targets::gemma3_270m::detail

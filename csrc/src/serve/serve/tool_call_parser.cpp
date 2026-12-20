@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -462,35 +463,118 @@ ParsedToolCallOutput parse_spark_tool_call_output(const std::string& text, std::
     return parse_tagged_tool_call_output(text, max_name, true, tools, false);
 }
 
+namespace {
+void append_utf8(std::string& out, std::uint32_t cp) {
+    if (cp <= 0x7FU) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        out.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        out.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0x10FFFFU) {
+        out.push_back(static_cast<char>(0xF0U | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+}
+
+// Single-pass XML attribute unescape matching chat_template.jinja's esc_attr macro
+// (&amp;, &quot;, &apos;, &lt;, &gt;, plus decimal &#N; and hex &#xH; character refs).
+std::string xml_unescape_attr(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size();) {
+        if (raw[i] != '&') { out.push_back(raw[i++]); continue; }
+        const auto semi = raw.find(';', i + 1);
+        if (semi == std::string_view::npos || semi - i > 12) { out.push_back(raw[i++]); continue; }
+        const std::string_view ent = raw.substr(i + 1, semi - i - 1);
+        if (ent == "amp") { out.push_back('&'); i = semi + 1; continue; }
+        if (ent == "quot") { out.push_back('"'); i = semi + 1; continue; }
+        if (ent == "apos") { out.push_back('\''); i = semi + 1; continue; }
+        if (ent == "lt") { out.push_back('<'); i = semi + 1; continue; }
+        if (ent == "gt") { out.push_back('>'); i = semi + 1; continue; }
+        if (ent.size() >= 2 && ent[0] == '#') {
+            const bool hex = (ent[1] == 'x' || ent[1] == 'X');
+            const std::size_t start = hex ? 2 : 1;
+            if (start < ent.size()) {
+                std::uint32_t cp = 0;
+                bool ok = true;
+                for (std::size_t j = start; j < ent.size(); ++j) {
+                    const unsigned char c = static_cast<unsigned char>(ent[j]);
+                    std::uint32_t d = 0;
+                    if (c >= '0' && c <= '9') { d = c - '0'; }
+                    else if (hex && c >= 'a' && c <= 'f') { d = 10U + (c - 'a'); }
+                    else if (hex && c >= 'A' && c <= 'F') { d = 10U + (c - 'A'); }
+                    else { ok = false; break; }
+                    cp = cp * (hex ? 16U : 10U) + d;
+                    if (cp > 0x10FFFFU) { ok = false; break; }
+                }
+                if (ok && cp > 0 && !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+                    append_utf8(out, cp);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_back(raw[i++]);
+    }
+    return out;
+}
+} // namespace
+
 ParsedToolCallOutput parse_muse_tool_call_output(const std::string& text,
     std::size_t max_name, const std::vector<ToolDefinition>& tools) {
     constexpr std::string_view open = "<atem:function_calls>", close = "</atem:function_calls>";
     const auto first = text.find(open);
     if (first == std::string::npos) { return fallback(text); }
     ParsedToolCallOutput out;
-    out.content = rtrim_ascii(std::string_view(text).substr(0,first));
-    std::size_t pos=first;
-    const auto attribute = [&](std::string_view tag, std::string& name) {
-        if (!starts_with_at(text,pos,tag)) { return false; }
-        pos += tag.size();
-        const auto end = text.find("\">",pos);
+    out.content = rtrim_ascii(std::string_view(text).substr(0, first));
+    std::size_t pos = first;
+    const auto attribute = [&](std::string_view prefix, std::string& value) {
+        if (!starts_with_at(text, pos, prefix)) { return false; }
+        std::size_t cursor = pos + prefix.size();
+        if (cursor >= text.size() || (text[cursor] != '"' && text[cursor] != '\'')) { return false; }
+        const char quote = text[cursor++];
+        const auto end = text.find(quote, cursor);
         if (end == std::string::npos) { return false; }
-        name = text.substr(pos,end-pos); pos=end+2;
-        return !name.empty();
+        std::size_t after = end + 1;
+        skip_ws(text, after);
+        if (after >= text.size() || text[after] != '>') { return false; }
+        value = xml_unescape_attr(std::string_view(text).substr(cursor, end - cursor));
+        pos = after + 1;
+        return !value.empty();
     };
-    while (pos<text.size()) {
-        skip_ws(text,pos);
-        if (pos==text.size()) { break; }
-        if (!starts_with_at(text,pos,open)) {
-            out.content += text.substr(pos); break;
+    while (pos < text.size()) {
+        skip_ws(text, pos);
+        if (pos == text.size()) { break; }
+        if (!starts_with_at(text, pos, open)) {
+            const auto next_open = text.find(open, pos);
+            if (next_open == std::string::npos) {
+                const auto tail = rtrim_ascii(std::string_view(text).substr(pos));
+                if (!tail.empty()) {
+                    if (!out.content.empty()) { out.content.push_back('\n'); }
+                    out.content += tail;
+                }
+                break;
+            }
+            const auto between = trim_ascii(std::string_view(text).substr(pos, next_open - pos));
+            if (!between.empty()) {
+                if (!out.content.empty()) { out.content.push_back('\n'); }
+                out.content += between;
+            }
+            pos = next_open;
         }
-        pos+=open.size();
-        std::size_t count=0;
+        pos += open.size();
+        std::size_t count = 0;
         for (;;) {
-            skip_ws(text,pos);
-            if (starts_with_at(text,pos,close)) { pos+=close.size(); break; }
+            skip_ws(text, pos);
+            if (starts_with_at(text, pos, close)) { pos += close.size(); break; }
             std::string name;
-            if (!attribute("<atem:invoke name=\"",name)) { return fallback(text); }
+            if (!attribute("<atem:invoke name=", name)) { return fallback(text); }
             // Muse's template advertises bare tools as name.*, and the model may
             // emit name.name. Only collapse that exact registered doubled name.
             if (std::none_of(tools.begin(), tools.end(), [&](const auto& tool) { return tool.name == name; })) {
@@ -500,27 +584,27 @@ ParsedToolCallOutput parse_muse_tool_call_output(const std::string& text,
                     }
                 }
             }
-            if (!valid_function_name(name,max_name)) { return fallback(text); }
-            Json args=Json::object();
-            const auto schema=function_schema(name,tools);
+            if (!valid_function_name(name, max_name)) { return fallback(text); }
+            Json args = Json::object();
+            const auto schema = function_schema(name, tools);
             for (;;) {
-                skip_ws(text,pos);
-                constexpr std::string_view end_invoke="</atem:invoke>", end_parameter="</atem:parameter>";
-                if (starts_with_at(text,pos,end_invoke)) { pos+=end_invoke.size(); break; }
+                skip_ws(text, pos);
+                constexpr std::string_view end_invoke = "</atem:invoke>", end_parameter = "</atem:parameter>";
+                if (starts_with_at(text, pos, end_invoke)) { pos += end_invoke.size(); break; }
                 std::string key;
-                if (!attribute("<atem:parameter name=\"",key) || args.contains(key)) { return fallback(text); }
-                const auto end=text.find(end_parameter,pos);
-                if (end==std::string::npos) { return fallback(text); }
+                if (!attribute("<atem:parameter name=", key) || args.contains(key)) { return fallback(text); }
+                const auto end = text.find(end_parameter, pos);
+                if (end == std::string::npos) { return fallback(text); }
                 // ATEM strings are literal parameter bodies, including boundary whitespace.
-                args[key]=argument_value(text.substr(pos,end-pos),schema,key);
-                pos=end+end_parameter.size();
+                args[key] = argument_value(text.substr(pos, end - pos), schema, key);
+                pos = end + end_parameter.size();
             }
-            out.tool_calls.push_back({.id=new_tool_call_id(),.name=name,.arguments_json=args.dump()});
+            out.tool_calls.push_back({.id = new_tool_call_id(), .name = name, .arguments_json = args.dump()});
             ++count;
         }
         if (!count) { return fallback(text); }
     }
-    out.is_tool_call_response=!out.tool_calls.empty();
+    out.is_tool_call_response = !out.tool_calls.empty();
     return out;
 }
 

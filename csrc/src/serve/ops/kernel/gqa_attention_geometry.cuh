@@ -70,6 +70,9 @@ using Gqa128_16q2  = GqaGeometry<128, 16, 2, 2>; // minicpm5
 // reason the other four-KV-head shapes take it -- four KV heads reach the registry's modal
 // KVHeads*DecodeSplits at scale 1, and the grid takes its parallelism from that dimension.
 using Gqa128_32q4  = GqaGeometry<128, 32, 4, 1>; // qwen3-30b-a3b
+// Muse-Glimmer-1.5: 32 query heads over 2 KV heads at head dim 128 (group 16).
+// DecodeSplitScale 2 matches the two-KV-head rule (2 * 170 = 340 CTAs).
+using Gqa128_32q2  = GqaGeometry<128, 32, 2, 2>; // muse-glimmer-1.5
 // DecodeSplitScale 1: the grid is (KVHeads, splits, batch) and the registry's
 // modal KVHeads*DecodeSplits is about 340, which four KV heads reach at scale 1 --
 // the same reasoning, and the same answer, as the other four-KV-head shape above.
@@ -147,6 +150,7 @@ using Gqa128_32q16 = GqaGeometry<128, 32, 16, 1>; // gemma-3-27b
     X(Gqa128_16q8)                                                                                 \
     X(Gqa128_16q2)                                                                                 \
     X(Gqa128_32q4)                                                                                 \
+    X(Gqa128_32q2)                                                                                 \
     X(Gqa64_32q4)                                                                                 \
     X(Gqa64_32q8)                                                                                 \
     X(Gqa256_4q1)                                                                                  \

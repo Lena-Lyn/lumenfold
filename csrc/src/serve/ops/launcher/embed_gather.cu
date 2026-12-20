@@ -131,4 +131,31 @@ void embed_gather_fp8_launch(const Tensor& ids, const Weight& table, Tensor& out
     CUDA_CHECK(cudaGetLastError());
 }
 
+
+void embed_gather_nvfp4_launch(const Tensor& ids, const Weight& table, Tensor& out,
+                               cudaStream_t stream) {
+    const std::int32_t d = out.ne[0];
+    const std::int32_t T = ids.ne[0];
+    const std::int32_t groups_per_row = d / 16;
+    constexpr int kThreads = 256;
+    const dim3 grid(static_cast<unsigned>(T),
+                    static_cast<unsigned>(div_up(groups_per_row, kThreads)));
+    const auto* id_ptr     = static_cast<const std::int32_t*>(ids.data);
+    const auto* codes      = static_cast<const std::uint8_t*>(table.qdata);
+    const auto* scales     = static_cast<const std::uint8_t*>(table.scales);
+    auto* dst              = static_cast<__nv_bfloat16*>(out.data);
+    const std::size_t scale_bytes =
+        static_cast<std::size_t>(table.n) * static_cast<std::size_t>(groups_per_row);
+    const auto* trailing_scale = reinterpret_cast<const float*>(scales + scale_bytes);
+    if (table.qtype == QType::NVFP4_A16) {
+        embed_gather_nvfp4_kernel<true><<<grid, kThreads, 0, stream>>>(
+            id_ptr, codes, scales, trailing_scale, 0.0F, dst, d, T);
+    } else {
+        const float inv_div = 1.0F / table.weight_scale_divisor;
+        embed_gather_nvfp4_kernel<false><<<grid, kThreads, 0, stream>>>(
+            id_ptr, codes, scales, nullptr, inv_div, dst, d, T);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace sinfer::ops::detail

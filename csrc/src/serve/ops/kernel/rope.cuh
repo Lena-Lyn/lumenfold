@@ -17,6 +17,7 @@ namespace sinfer::ops {
 enum class RopeKernelMode : std::int32_t {
     Text1D,
     DflashText1D,
+    Text1D128_500k,
     TextMrope,
     Vision2D,
     // The Qwen3.5 towers are 64 wide (0.8B 12x768, 2B/4B 24x1024), where the
@@ -65,6 +66,25 @@ static __device__ __constant__ double kDflashRopeInvFrequency[64] = {
 };
 
 // theta^(-2i/32) for the 64-wide tower: 32 pairs, 16 per axis.
+static __device__ __constant__ double kRope500kInvFrequency[64] = {
+    1.00000000000000000e+00, 8.14617233856544720e-01, 6.63601237696088475e-01, 5.40581004635766971e-01,
+    4.40366602671780460e-01, 3.58730223751289878e-01, 2.92227822573015106e-01, 2.38053820480350731e-01,
+    1.93922744748685760e-01, 1.57972809909043194e-01, 1.28687373432650520e-01, 1.04830952177969963e-01,
+    8.53971002857656092e-02, 6.95659496141603217e-02, 5.66696214452910504e-02, 4.61640502654605198e-02,
+    3.76060309308639332e-02, 3.06345208932240418e-02, 2.49554086705586937e-02, 2.03291059809701524e-02,
+    1.65604400809944464e-02, 1.34904198902267482e-02, 1.09895285345398257e-02, 8.95225933619439931e-03,
+    7.29266473721710932e-03, 5.94073037567496680e-03, 4.83942134571989282e-03, 3.94227603011665633e-03,
+    3.21144599475259090e-03, 2.61609925292503528e-03, 2.13111953691196530e-03, 1.73604670217686568e-03,
+    1.41421356237309503e-03, 1.15204274026278080e-03, 9.38473870357380241e-04, 7.64496988317174661e-04,
+    6.22772421914595986e-04, 5.07321147662209205e-04, 4.13272549985516503e-04, 3.36658941498042060e-04,
+    2.74248175676207299e-04, 2.23407290259555741e-04, 1.81991428814625464e-04, 1.48253354326570463e-04,
+    1.20769737411465043e-04, 9.83811094237089097e-05, 8.01429472224797935e-05, 6.52858259794875475e-05,
+    5.31829589694498832e-05, 4.33237549239993763e-05, 3.52922773964672333e-05, 2.87496973892079957e-05,
+    2.34199989614093415e-05, 1.90783347708664263e-05, 1.55415402976323441e-05, 1.26604065671272808e-05,
+    1.03133853772124596e-05, 8.40146146768134995e-06, 6.84397530115492753e-06, 5.57522022840933937e-06,
+    4.54167048060786952e-06, 3.69972304400070692e-06, 3.01385815213917120e-06, 2.45514079113160887e-06,
+};
+
 static __device__ __constant__ float kVisionRopeInvFrequency64[16] = {
     1.000000000e+00F, 5.623413252e-01F, 3.162277660e-01F, 1.778279410e-01F, 1.000000000e-01F,
     5.623413252e-02F, 3.162277660e-02F, 1.778279410e-02F, 1.000000000e-02F, 5.623413252e-03F,
@@ -90,6 +110,9 @@ __device__ __forceinline__ void fixed_axis_frequency(int pair, int* axis, float*
     } else if constexpr (Mode == RopeKernelMode::DflashText1D) {
         *axis      = 0;
         *frequency = static_cast<float>(kDflashRopeInvFrequency[pair]);
+    } else if constexpr (Mode == RopeKernelMode::Text1D128_500k) {
+        *axis      = 0;
+        *frequency = static_cast<float>(kRope500kInvFrequency[pair]);
     } else {
         *axis      = Mode == RopeKernelMode::TextMrope ? pair % 3 : 0;
         *frequency = kTextRopeInvFrequency[pair];
@@ -122,10 +145,11 @@ __device__ __forceinline__ void fixed_sincos(const std::int32_t* positions, int 
         const int axis = Mode == RopeKernelMode::TextMrope ? pair % 3 : 0;
         rope_yarn_sincos(positions[static_cast<std::int64_t>(axis) * tokens + token], pair, *yarn,
                          sine, cosine);
-    } else if constexpr (Mode == RopeKernelMode::DflashText1D) {
+    } else if constexpr (Mode == RopeKernelMode::DflashText1D || Mode == RopeKernelMode::Text1D128_500k) {
         constexpr double kInvTwoPi = 1.59154943091895336e-01;
         constexpr double kTwoPi    = 6.28318530717958648e+00;
-        const double angle  = static_cast<double>(positions[token]) * kDflashRopeInvFrequency[pair];
+        const double freq   = Mode == RopeKernelMode::DflashText1D ? kDflashRopeInvFrequency[pair] : kRope500kInvFrequency[pair];
+        const double angle  = static_cast<double>(positions[token]) * freq;
         const double turns  = angle * kInvTwoPi;
         const float reduced = static_cast<float>(angle - nearbyint(turns) * kTwoPi);
         sincosf(reduced, sine, cosine);
@@ -177,7 +201,7 @@ __device__ __forceinline__ void apply_rope_head(__nv_bfloat16* data, std::int64_
 __host__ __device__ constexpr int rope_fixed_head_dim(RopeKernelMode mode) {
     return mode == RopeKernelMode::Vision2D       ? 72
            : mode == RopeKernelMode::Vision2D64   ? 64
-           : mode == RopeKernelMode::DflashText1D ? 128
+           : (mode == RopeKernelMode::DflashText1D || mode == RopeKernelMode::Text1D128_500k) ? 128
                                                   : 256;
 }
 
@@ -185,7 +209,7 @@ __host__ __device__ constexpr int rope_fixed_head_dim(RopeKernelMode mode) {
 __host__ __device__ constexpr int rope_fixed_half(RopeKernelMode mode) {
     return mode == RopeKernelMode::Vision2D       ? 36
            : mode == RopeKernelMode::Vision2D64   ? 32
-           : mode == RopeKernelMode::DflashText1D ? 64
+           : (mode == RopeKernelMode::DflashText1D || mode == RopeKernelMode::Text1D128_500k) ? 64
                                                   : 32;
 }
 
@@ -233,7 +257,7 @@ template <RopeKernelMode Mode, int QHeads, int KHeads, int HeadsPerBlock>
 __global__ void rope_fixed_split_kernel(const std::int32_t* positions, __nv_bfloat16* q,
                                         __nv_bfloat16* k, std::int32_t tokens,
                                         std::int64_t q_token_stride, std::int64_t k_token_stride) {
-    static_assert(Mode == RopeKernelMode::DflashText1D);
+    static_assert(Mode == RopeKernelMode::DflashText1D || Mode == RopeKernelMode::Text1D128_500k);
     constexpr int kHeadDim       = rope_fixed_head_dim(Mode);
     constexpr int kHalf          = rope_fixed_half(Mode);
     constexpr int kCombinedHeads = QHeads + KHeads;

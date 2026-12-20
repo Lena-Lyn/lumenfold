@@ -63,6 +63,10 @@ struct OptimizedProposalWeights {
 struct DFlashLayerWeights {
     Tensor input_norm;
     Weight query_key_value;
+    // Optional unfused projections (e.g. NVFP4_A16 DFlash-2 in Marlin tiles, which cannot be row-sliced).
+    Weight query;
+    Weight key;
+    Weight value;
     Weight context_key;
     Weight context_value;
     Tensor query_norm;
@@ -70,6 +74,8 @@ struct DFlashLayerWeights {
     Weight attention_output;
     Tensor post_attention_norm;
     Weight gate_up;
+    Weight gate;
+    Weight up;
     Weight down;
     // DFlash 2 only (empty otherwise): each sublayer's base kernel [2 stages, 2 taps, hidden]
     // and the projection making a row's per-group dynamic weights from its normed input.

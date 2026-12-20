@@ -182,7 +182,7 @@ inline constexpr bool is_nvfp4_gemv_only_problem(std::int32_t output_rows, std::
 // launch switch expand it, so a new width is one entry here.
 #define SINFER_NVFP4_FOR_EACH_ACTIVATION_K(X) \
     X(256) X(512) X(1024) X(1536) X(2048) X(2112) X(2560) X(2816) X(3584) X(3840) X(4096) \
-    X(5120) X(5376) X(6144) X(8192) X(9216) X(10240) X(12288) X(15360) X(17408) X(21504)
+    X(5120) X(5376) X(6144) X(6656) X(8192) X(9216) X(10240) X(12288) X(15360) X(17408) X(19968) X(21504)
 using Nvfp4Activation512Geometry   = Nvfp4ActivationGeometry<512>;
 using Nvfp4Activation1024Geometry  = Nvfp4ActivationGeometry<1024>;
 using Nvfp4Activation2048Geometry  = Nvfp4ActivationGeometry<2048>;
@@ -216,6 +216,11 @@ using Nvfp4GemvKGeometry = Nvfp4GemvGeometry<128, InputRows>;
 
 inline constexpr bool nvfp4_generic_gemv_k(std::int32_t input_rows) {
     return (input_rows % 256) == 0 && nvfp4_activation_k_instantiated(input_rows);
+}
+
+// Generic K widths with dedicated static-K sliced-K A16 MMA routes for T=2..8 (and A16Only T<=16).
+inline constexpr bool nvfp4_generic_sliced_k(std::int32_t input_rows) {
+    return input_rows == 6656 || input_rows == 19968;
 }
 
 // Byte offset of the UE4M3 scale for (row, 16-wide group) in the 128x4 tiled layout shared by
@@ -321,6 +326,22 @@ struct Nvfp4GenericDecodeSchedule {
     static constexpr int kValuesPerLane = (InputRows % 512) == 0 ? 16 : 8;
     using Type = Nvfp4GemvSchedule<8, 2, kValuesPerLane, 4, Nvfp4ScaleAccess::StagedRaw,
                                    Nvfp4CodeCache::Default, 2>;
+};
+
+// RTX 5090 cold-L2 (128 MiB flush) measured winners for Muse-Glimmer-1.5 MLP widths
+// (K=6656, 19968; qwen4exp K=2560/6144 untouched). Direct scale access removes the StagedRaw
+// preamble + __syncthreads() and shrinks SMEM to 16 B so 4-8 CTAs/SM run concurrently:
+//   [19968, 6656] <4,1,16,4,Direct,Streaming,8>: 0.0545 ms (1,372 GB/s, vs 0.0558 ms old)
+//   [6656, 19968] <8,2,16,4,Direct,Default,4>:   0.0521 ms (1,435 GB/s, vs 0.0646 ms Staged/4-row)
+template <>
+struct Nvfp4GenericDecodeSchedule<6656> {
+    using Type = Nvfp4GemvSchedule<4, 1, 16, 4, Nvfp4ScaleAccess::Direct,
+                                   Nvfp4CodeCache::Streaming, 8>;
+};
+template <>
+struct Nvfp4GenericDecodeSchedule<19968> {
+    using Type = Nvfp4GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::Direct,
+                                   Nvfp4CodeCache::Default, 4>;
 };
 
 // Low-N / deep-K shapes (e.g. [2560, 6144] x 40 layers in qwen4exp) underfill 170 SMs at 16

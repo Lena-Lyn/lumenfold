@@ -257,3 +257,124 @@ PY
   grep -q 'python_float_repr' "$header" || {
     echo "patch_minja: the float repr patch did not apply" >&2; exit 1; }
 fi
+
+# 6. Jinja2 `sameas` test (`x is sameas y` / `x is not sameas y`).
+#    Muse-Glimmer-1.5 chat_template.jinja checks `d is not sameas false` and
+#    `mfn.defer_loading is sameas false` (strict type+value identity, unlike truthiness).
+if ! grep -q "Op::SameAs" "$header"; then
+  python3 - "$header" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+old_enum = "Is, IsNot };"
+new_enum = "Is, IsNot, SameAs, NotSameAs };"
+assert text.count(old_enum) == 1, "patch_minja: BinaryOpExpr::Op anchor not found"
+text = text.replace(old_enum, new_enum)
+
+old_eval = """          if (op == Op::And) {"""
+new_eval = """          if (op == Op::SameAs || op == Op::NotSameAs) {
+            auto r = right->evaluate(context);
+            bool same = false;
+            if (l.is_null() && r.is_null()) same = true;
+            else if (l.is_boolean() && r.is_boolean()) same = (l.get<bool>() == r.get<bool>());
+            else if (l.is_number_integer() && r.is_number_integer()) same = (l.get<int64_t>() == r.get<int64_t>());
+            else if (l.is_number_float() && r.is_number_float()) same = (l.get<double>() == r.get<double>());
+            else if (l.is_string() && r.is_string()) same = (l.get<std::string>() == r.get<std::string>());
+            else if (l.is_array() && r.is_array()) same = (l == r);
+            else if (l.is_object() && r.is_object()) same = (l == r);
+            return Value(op == Op::SameAs ? same : !same);
+          }
+
+          if (op == Op::And) {"""
+assert text.count(old_eval) == 1, "patch_minja: Op::And anchor not found"
+text = text.replace(old_eval, new_eval)
+
+old_parse = """              auto identifier = parseIdentifier();
+              if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+
+              return std::make_shared<BinaryOpExpr>(
+                  left->location,
+                  std::move(left), std::move(identifier),
+                  negated ? BinaryOpExpr::Op::IsNot : BinaryOpExpr::Op::Is);"""
+new_parse = """              auto identifier = parseIdentifier();
+              if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+              if (identifier->get_name() == "sameas") {
+                auto rhs = parseStringConcat();
+                if (!rhs) throw std::runtime_error("Expected right side after 'is sameas'");
+                left = std::make_shared<BinaryOpExpr>(
+                    left->location,
+                    std::move(left), std::move(rhs),
+                    negated ? BinaryOpExpr::Op::NotSameAs : BinaryOpExpr::Op::SameAs);
+                continue;
+              }
+
+              return std::make_shared<BinaryOpExpr>(
+                  left->location,
+                  std::move(left), std::move(identifier),
+                  negated ? BinaryOpExpr::Op::IsNot : BinaryOpExpr::Op::Is);"""
+assert text.count(old_parse) == 1, "patch_minja: parse is anchor not found"
+text = text.replace(old_parse, new_parse)
+open(path, "w").write(text)
+PY
+  grep -q "Op::SameAs" "$header" || {
+    echo "patch_minja: the sameas patch did not apply" >&2; exit 1; }
+fi
+
+# 7. Jinja2 `replace` filter (`s | replace(old, new[, count])`).
+#    minja has `.replace(...)` as a string method but not as a filter;
+#    Muse-Glimmer-1.5 chat_template.jinja calls `value | string | replace('<|', '< |')`.
+if ! grep -q 'globals.set("replace"' "$header"; then
+  python3 - "$header" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+anchor = '  globals.set("trim", simple_function("trim",'
+helper = """  globals.set("replace", Value::callable([](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+    args.expectArgs("replace", {3, 4}, {0, 0});
+    std::string s = args.args[0].is_null() ? std::string() : args.args[0].to_str();
+    const std::string old_s = args.args[1].to_str();
+    const std::string new_s = args.args[2].to_str();
+    int64_t limit = (args.args.size() >= 4 && !args.args[3].is_null()) ? args.args[3].get<int64_t>() : -1;
+    if (!old_s.empty() && limit != 0) {
+      size_t pos = 0;
+      int64_t done = 0;
+      while ((pos = s.find(old_s, pos)) != std::string::npos) {
+        s.replace(pos, old_s.size(), new_s);
+        pos += new_s.size();
+        if (limit > 0 && ++done >= limit) break;
+      }
+    }
+    return Value(s);
+  }));
+"""
+assert text.count(anchor) == 1, "patch_minja: trim anchor not found"
+text = text.replace(anchor, helper + anchor)
+open(path, "w").write(text)
+PY
+  grep -q 'globals.set("replace"' "$header" || {
+    echo "patch_minja: the replace filter patch did not apply" >&2; exit 1; }
+fi
+
+# 8. Jinja2 `unique(case_sensitive=true)` filter optional keyword arg.
+#    Muse-Glimmer-1.5 chat_template.jinja line 175 calls `unique(case_sensitive=true)`.
+if ! grep -q 'case_sensitive' "$header"; then
+  python3 - "$header" <<'PY2'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+old = '  globals.set("unique", simple_function("unique", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {'
+new = '  globals.set("unique", simple_function("unique", { "items", "case_sensitive" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {'
+assert text.count(old) == 1, "patch_minja: unique anchor not found"
+text = text.replace(old, new)
+old_body = """      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      std::unordered_set<Value> seen;"""
+new_body = """      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      (void)args.contains("case_sensitive");
+      std::unordered_set<Value> seen;"""
+assert text.count(old_body) == 1, "patch_minja: unique body anchor not found"
+text = text.replace(old_body, new_body)
+open(path, "w").write(text)
+PY2
+  grep -q 'case_sensitive' "$header" || {
+    echo "patch_minja: the unique case_sensitive patch did not apply" >&2; exit 1; }
+fi

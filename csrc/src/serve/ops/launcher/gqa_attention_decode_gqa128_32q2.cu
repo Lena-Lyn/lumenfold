@@ -1,0 +1,16 @@
+// One head geometry's small-T decode instantiations (Gqa128_32q2: Muse-Glimmer-1.5).
+#include "ops/launcher/gqa_attention_decode_launch.cuh"
+
+namespace sinfer::ops::detail {
+
+template void gqa_attention_small_t_launch_for<Gqa128_32q2, GqaAppendInput>(
+    const Tensor&, GqaAppendInput, const Tensor&, float, PagedKVBatchLayerView,
+    const GqaSmallTInvocation&, GqaExecutionEnvelope, Tensor&, Tensor&, Tensor&, Tensor&,
+    cudaStream_t);
+
+template void gqa_attention_small_t_launch_for<Gqa128_32q2, GqaCachedInput>(
+    const Tensor&, GqaCachedInput, const Tensor&, float, PagedKVBatchLayerView,
+    const GqaSmallTInvocation&, GqaExecutionEnvelope, Tensor&, Tensor&, Tensor&, Tensor&,
+    cudaStream_t);
+
+} // namespace sinfer::ops::detail

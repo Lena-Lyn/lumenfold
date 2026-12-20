@@ -140,7 +140,9 @@ Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptio
                        options.offload_vision, options.offload_embeddings, options.offload_output_head);
     return LoadPlan(std::make_unique<LoadPlan::Impl>(
         weights_profile,
-        detail::bind_artifact(binder, weights_profile, family::startup_features(options))));
+        detail::bind_artifact(binder, weights_profile, family::startup_features(options),
+                              options.ablation_file, options.ablation_scale,
+                              options.no_ablation)));
 }
 
 SINFER_TARGET_CONSTRUCT_LOADED_MODEL();

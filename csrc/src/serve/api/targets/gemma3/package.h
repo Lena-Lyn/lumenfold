@@ -44,6 +44,7 @@ class LoadedModelData;
 /// promise the loader cannot keep.
 enum class WeightsProfile : std::uint8_t {
     GroupwiseInt,
+    Nvfp4Mixed,
 };
 
 using Frontend       = family::Frontend;

@@ -291,7 +291,7 @@ struct ModelConfig {
             kv_owner_mask       = geometry.kv_owner_mask;
             kv_sharing_declared = true;
         }
-        if (geometry.rope_yarn_factor > 0.0F) {
+        if (geometry.rope_yarn_factor > 0.0F && geometry.rope_theta > 0.0F) {
             rope_yarn = ops::rope_yarn(geometry.rotary_dim, geometry.rope_theta,
                                        geometry.rope_yarn_factor, geometry.rope_yarn_original,
                                        geometry.rope_yarn_beta_fast, geometry.rope_yarn_beta_slow,

@@ -21,7 +21,7 @@ constexpr int kLargeBlockWaveCapacity = 1020;
 template <RopeKernelMode Mode>
 inline constexpr bool kTextMode =
     Mode == RopeKernelMode::Text1D || Mode == RopeKernelMode::TextMrope ||
-    Mode == RopeKernelMode::DflashText1D;
+    Mode == RopeKernelMode::DflashText1D || Mode == RopeKernelMode::Text1D128_500k;
 
 std::int64_t token_stride(const Tensor* tensor) {
     return tensor == nullptr ? 0 : tensor->nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
@@ -86,12 +86,12 @@ void launch_fixed(const Tensor& positions, Tensor* q, Tensor* k, cudaStream_t st
     launch_fixed_block<Mode, QHeads, KHeads>(positions, q, k, block, stream, yarn);
 }
 
-template <int HeadsPerBlock, int QHeads, int KHeads>
+template <RopeKernelMode Mode, int HeadsPerBlock, int QHeads, int KHeads>
 void launch_dflash_split(const Tensor& positions, Tensor* q, Tensor* k, cudaStream_t stream) {
     constexpr int kGroups = (QHeads + KHeads + HeadsPerBlock - 1) / HeadsPerBlock;
     constexpr int kBlock  = HeadsPerBlock <= 2 ? 64 : HeadsPerBlock * 32;
     const int tokens      = positions.ne[0];
-    rope_fixed_split_kernel<RopeKernelMode::DflashText1D, QHeads, KHeads, HeadsPerBlock>
+    rope_fixed_split_kernel<Mode, QHeads, KHeads, HeadsPerBlock>
         <<<tokens * kGroups, kBlock, 0, stream>>>(
             static_cast<const std::int32_t*>(positions.data),
             q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
@@ -108,13 +108,36 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
         k.ne[1] == 8) {
         const int tokens = positions.ne[0];
         if (tokens <= 16) {
-            launch_dflash_split<5, 32, 8>(positions, &q, &k, stream);
+            launch_dflash_split<RopeKernelMode::DflashText1D, 5, 32, 8>(positions, &q, &k, stream);
         } else if (tokens <= 400) {
-            launch_dflash_split<8, 32, 8>(positions, &q, &k, stream);
+            launch_dflash_split<RopeKernelMode::DflashText1D, 8, 32, 8>(positions, &q, &k, stream);
         } else {
             launch_fixed_block<RopeKernelMode::DflashText1D, 32, 8>(positions, &q, &k, 160, stream);
         }
         return true;
+    }
+    if (yarn == nullptr && axes == 1 && q.ne[0] == 128 && rotary_dim == 128 && theta == 500000.0F) {
+        const int tokens = positions.ne[0];
+        if (q.ne[1] == 32 && k.ne[1] == 2) {
+            if (tokens <= 16) {
+                launch_dflash_split<RopeKernelMode::Text1D128_500k, 4, 32, 2>(positions, &q, &k, stream);
+            } else if (tokens <= 400) {
+                launch_dflash_split<RopeKernelMode::Text1D128_500k, 6, 32, 2>(positions, &q, &k, stream);
+            } else {
+                launch_fixed_block<RopeKernelMode::Text1D128_500k, 32, 2>(positions, &q, &k, 160, stream);
+            }
+            return true;
+        }
+        if (q.ne[1] == 32 && k.ne[1] == 8) {
+            if (tokens <= 16) {
+                launch_dflash_split<RopeKernelMode::Text1D128_500k, 5, 32, 8>(positions, &q, &k, stream);
+            } else if (tokens <= 400) {
+                launch_dflash_split<RopeKernelMode::Text1D128_500k, 8, 32, 8>(positions, &q, &k, stream);
+            } else {
+                launch_fixed_block<RopeKernelMode::Text1D128_500k, 32, 8>(positions, &q, &k, 160, stream);
+            }
+            return true;
+        }
     }
     const bool text_head_dim = q.ne[0] == rope_fixed_head_dim(RopeKernelMode::Text1D) &&
                                k.ne[0] == rope_fixed_head_dim(RopeKernelMode::Text1D);

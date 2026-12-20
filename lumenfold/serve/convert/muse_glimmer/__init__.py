@@ -1,1 +1,1 @@
-"""Muse-Glimmer GGUF serving conversion."""
+"""Muse-Glimmer GGUF and ModelOpt safetensors serving conversion."""

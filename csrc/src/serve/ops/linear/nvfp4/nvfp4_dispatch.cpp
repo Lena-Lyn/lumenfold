@@ -52,7 +52,13 @@ Nvfp4LinearRoute resolve_route(std::int32_t output_rows, std::int32_t input_rows
         nvfp4_generic_gemv_k(input_rows) && generic_gemv_enabled()) {
         return Nvfp4LinearRoute::A16;
     }
-    if (is_nvfp4_generic_problem(output_rows, input_rows)) { return Nvfp4LinearRoute::W4A4; }
+    if (is_nvfp4_generic_problem(output_rows, input_rows)) {
+        if (nvfp4_generic_sliced_k(input_rows) &&
+            (tokens <= 8 || (policy == LinearPolicy::A16Only && tokens <= 16))) {
+            return Nvfp4LinearRoute::A16;
+        }
+        return Nvfp4LinearRoute::W4A4;
+    }
     if (policy == LinearPolicy::A16Only) { return Nvfp4LinearRoute::A16; }
 
     switch (resolve_nvfp4_problem(output_rows, input_rows)) {
@@ -81,6 +87,9 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
         Tensor output_chunk(output, DType::BF16, {weight.n, active});
         if (active == 1) {
             launch_nvfp4_decode(input_chunk, weight, output_chunk, stream);
+        } else if (is_nvfp4_generic_problem(weight.n, weight.k) &&
+                   nvfp4_generic_sliced_k(weight.k) && active <= 16) {
+            launch_nvfp4_generic_small_t(input_chunk, weight, output_chunk, stream);
         } else {
             launch_nvfp4_small_t(input_chunk, weight, output_chunk, stream);
         }

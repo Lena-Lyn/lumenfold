@@ -301,6 +301,9 @@ struct EngineOptions {
     bool offload_vision = false;
     bool offload_embeddings = false;
     bool offload_output_head = false;
+    std::string ablation_file;
+    float ablation_scale = 1.0F;
+    bool no_ablation = false;
 
     [[nodiscard]] std::optional<std::uint32_t> resident_layer_limit() const noexcept {
         if (gpu_layers == 0 || gpu_layers == 0xFFFFFFFFU) { return std::nullopt; }
