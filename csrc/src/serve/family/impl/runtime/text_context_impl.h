@@ -1937,7 +1937,9 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
                   w, h, T, cache_positions, rope_positions, kv_table_rows, indexer_columns_per_row,
                   static_cast<std::int32_t>(active_gqa_envelope_->max_visible_keys),
                   batch_text_kv_->batch_layer_view(fidx),
-                  active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{});
+                  active_valid_columns_ != nullptr
+                      ? *active_valid_columns_
+                      : (graph_pad_valid_ != nullptr ? *graph_pad_valid_ : Tensor{}));
     if (!mtp && image_attention_end_ &&
         (weights_.vision_geometry.attention_mode == 1 ||
          (weights_.vision_geometry.attention_mode == 2 &&
@@ -4380,7 +4382,7 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                         full, h.slice(1, 0, prefill_cols), prefill_cols, positions_prefill,
                         rope_all.slice(0, 0, prefill_cols), io_.text_kv_table_row, prefill_cols,
                         static_cast<std::int32_t>(prefill_envelope.max_visible_keys),
-                        kv_view);
+                        kv_view, valid);
                     if (owns_kv) {
                         ops::gqa_attention(qa, ka, va, positions_prefill, Tensor{},
                                            io_.text_kv_table_row, cfg_.attention_scale, kv_view,
