@@ -952,11 +952,20 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
     }
     // A plan that still holds an evicted entry keeps its slot until the plan is dropped.
     if (shared_prefix_storage->free.empty()) { return; }
-    // Window-bounded KV: a copy of the window behind the boundary, which forks copy back. No room
-    // in the class's image region (or no window there) means no capture, as for the states.
+    // Window-bounded KV: a copy of the window behind the boundary, which forks copy back.
+    // Evict LRU shared prefixes when the window image region or ledger is full so new prefixes
+    // do not permanently starve once image_windows slots fill up.
     std::shared_ptr<const PagedKVWindowImage> window_image;
     if (window_paging()) {
         window_image = decoder->text_kv.pool().capture_window_image(sequence.kv->text, tokens, device.stream);
+        while (!window_image && !shared_prefixes.empty()) {
+            if (!drop_oldest_shared_prefix_impl(/*allow_borrowed_pages=*/false)) { break; }
+            window_image = decoder->text_kv.pool().capture_window_image(sequence.kv->text, tokens, device.stream);
+        }
+        while (!window_image && !shared_prefixes.empty()) {
+            if (!drop_oldest_shared_prefix_impl(/*allow_borrowed_pages=*/true)) { break; }
+            window_image = decoder->text_kv.pool().capture_window_image(sequence.kv->text, tokens, device.stream);
+        }
         if (!window_image) { return; }
     }
     auto entry = std::make_shared<SharedPrefix>();

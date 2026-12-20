@@ -748,6 +748,9 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     if (prompt_capabilities_.qwen3_coder_tool_calls && !options_.tool_call_format_explicit) {
         options_.tool_call_format = ToolCallFormat::Qwen3Coder;
     }
+    if (prompt_capabilities_.muse_glimmer_tool_calls && !options_.tool_call_format_explicit) {
+        options_.tool_call_format = ToolCallFormat::MuseAtem;
+    }
     if (options_.tool_call_format == ToolCallFormat::Qwen3Coder &&
         options_.reasoning_format == ReasoningFormat::ThinkTags) {
         vllm_qwen3::Vocabulary vocabulary;

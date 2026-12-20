@@ -168,6 +168,9 @@ inline constexpr std::uint32_t kDefaultDFlashSpeculationLanes = 32;
     return sm == 121 ? kSpeculateAtAnyWidth : kDefaultSpeculationLanes;
 }
 
+/// Sentinel requesting the artifact's DFlash block_size - 1 draft window at load.
+inline constexpr std::uint32_t kDraftTokensAuto = std::numeric_limits<std::uint32_t>::max();
+
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     std::uint32_t draft_tokens = 0;
@@ -757,6 +760,8 @@ struct PromptCapabilities {
     /// Qwen3-Coder's `<function=NAME><parameter=KEY>` calls (Qwen3.5 / Qwen3.6): served with vLLM's qwen3_coder
     /// parser unless told otherwise (serve/vllm_qwen3_parser.h).
     bool qwen3_coder_tool_calls = false;
+    /// The artifact's response_template selects Muse-Glimmer ATEM tool calls.
+    bool muse_glimmer_tool_calls = false;
     /// Inkling-2: no chat template; the prompt is rendered token by token from the request body
     /// (PromptOptions::raw_chat_request, family/impl/frontend/inkling_render.h) and the reply is read back with vLLM's
     /// Inkling parser (inkling_parse.h), both token-exact to vLLM. Set when the vocabulary spells Inkling's framing

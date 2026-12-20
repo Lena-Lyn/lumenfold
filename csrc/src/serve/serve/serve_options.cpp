@@ -233,7 +233,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-thinking-requests N] [--max-image-requests N] "
            "[--kv-cache-dtype auto|bf16|fp8|fp8_e4m3|int8|nvfp4] [--kv-cache-dtype-skip-layers L,...] "
            "[--ablation-file PATH] [--ablation-scale F] [--no-ablation] "
-           "[--spec mtp|dflash --draft-tokens N] [--spec-max-lanes N|all] [--spec-adaptive] "
+           "[--spec mtp|dflash --draft-tokens N|auto] [--spec-max-lanes N|all] [--spec-adaptive] "
            "[--default-max-tokens N] [--overlong-max-tokens reject|cap] "
            "[--vision] [--vision-fp8] [--gemma-image-tokens 280|560|1120] [--offload-vision] [--offload-embeddings] [--offload-output-head] "
            "[--enforce-eager] [--no-prefix-reuse] [--batch-invariant] "
@@ -403,6 +403,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     std::optional<std::string> api_key_file; // --api-key-file; read once parsing is done
     bool kv_capacity_explicit        = false;
     bool max_context_explicit        = false;
+    bool draft_tokens_explicit       = false;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         options.help_requested = true;
         return options;
@@ -622,8 +623,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--spec-adaptive") {
             options.speculative.adaptive = true;
         } else if (arg == "--draft-tokens") {
-            options.speculative.draft_tokens = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
+            const std::string text = require_value("--draft-tokens");
+            options.speculative.draft_tokens =
+                text == "auto" ? kDraftTokensAuto
+                               : static_cast<std::uint32_t>(
+                                     parse_nonnegative_int(text.c_str(), "draft-tokens"));
+            draft_tokens_explicit = true;
         } else if (arg == "--spec-max-lanes") {
             // The widest round that still verifies drafts; wider rounds run the head's narrow
             // round. "all" verifies at any width; unset takes the engine's default.
@@ -827,7 +832,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                     }
                     extra.speculative.adaptive = val == "true";
                 } else if (key == "draft-tokens") {
-                    extra.speculative.draft_tokens = parse_model_count(val, "draft-tokens");
+                    extra.speculative.draft_tokens =
+                        val == "auto" ? kDraftTokensAuto : parse_model_count(val, "draft-tokens");
                     draft_explicit = true;
                 } else if (key == "spec-max-lanes") {
                     extra.speculative.max_lanes =
@@ -846,7 +852,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--model expects name=path[,key=value...]");
             }
             if (!draft_explicit && extra.speculative.backend != SpeculativeBackend::None) {
-                extra.speculative.draft_tokens = 3;
+                extra.speculative.draft_tokens =
+                    extra.speculative.backend == SpeculativeBackend::DFlash ? kDraftTokensAuto : 3U;
             }
             product::validate_speculative_cli_options(extra.speculative);
             options.extra_models.push_back(std::move(extra));
@@ -1196,6 +1203,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--max-num-batched-tokens must be a positive multiple of 128");
+    }
+    if (!draft_tokens_explicit && options.speculative.backend == SpeculativeBackend::DFlash) {
+        options.speculative.draft_tokens = kDraftTokensAuto;
     }
     product::validate_speculative_cli_options(options.speculative);
     if (options.batch_invariant) {

@@ -2729,6 +2729,29 @@ private:
         return value;
     }
 
+    [[nodiscard]] static bool coalesce_vision_boundary_valid(
+        const std::vector<family::VisionItem>& items, std::size_t tokens) noexcept {
+        bool saw_suffix = false;
+        for (const family::VisionItem& item : items) {
+            if (item.token_spans.empty()) { return false; }
+            const auto& first = item.token_spans.front();
+            const auto& last  = item.token_spans.back();
+            if (first.count == 0 || last.count == 0 ||
+                last.begin > std::numeric_limits<std::size_t>::max() - last.count) {
+                return false;
+            }
+            const std::size_t end = last.begin + last.count;
+            if (end <= tokens) {
+                if (saw_suffix) { return false; }
+            } else if (first.begin >= tokens) {
+                saw_suffix = true;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool should_coalesce_with_active_prefill(const std::shared_ptr<Request>& request,
                                                            std::uint32_t target_lane) {
         const std::uint64_t max_ms = prefix_coalesce_max_ms();
@@ -2747,7 +2770,7 @@ private:
                           mp.promote_shared_prefix_capture(0U, 0U, std::uint64_t{0});
                       }) {
             const auto& view = family::PreparedPromptAccess::view(request->prompt);
-            if (view.has_media() || !view.identity.reusable || view.token_ids.empty()) {
+            if (!view.identity.reusable || view.token_ids.empty()) {
                 return false;
             }
             const auto hashes = request->base_plan->shared_prefix_page_hashes();
@@ -2777,6 +2800,10 @@ private:
                 for (std::size_t p = max_pages; p >= min_pages; --p) {
                     const std::uint32_t boundary = static_cast<std::uint32_t>(p * page_tokens);
                     if (boundary <= planned_reuse) { break; }
+                    if (view.has_media() &&
+                        !coalesce_vision_boundary_valid(view.vision_items, boundary)) {
+                        continue;
+                    }
                     if (hashes[p - 1] != info->page_hashes[p - 1] ||
                         info->tokens.size() < boundary ||
                         !std::equal(view.token_ids.begin(),
@@ -2851,33 +2878,36 @@ private:
                     continue;
                 }
                 const auto& pview = family::PreparedPromptAccess::view(peer->prompt);
-                if (pview.has_media() || !pview.identity.reusable || pview.token_ids.empty()) {
+                if (!pview.identity.reusable || pview.token_ids.empty()) {
                     continue;
                 }
+                const auto peer_hashes = peer->base_plan
+                                             ? peer->base_plan->shared_prefix_page_hashes()
+                                             : std::span<const std::uint64_t>{};
+                if (peer_hashes.empty()) { continue; }
                 const std::size_t max_shared =
                     std::min<std::size_t>(info->prompt_tokens, pview.token_ids.size());
                 if (max_shared <= 1U) { continue; }
-                const std::size_t cap_pages =
-                    std::min(info->page_hashes.size(), (max_shared - 1U) / page_tokens);
+                const std::size_t cap_pages = std::min({info->page_hashes.size(),
+                                                        peer_hashes.size(),
+                                                        (max_shared - 1U) / page_tokens});
                 if (cap_pages < min_pages || cap_pages <= best_pages) { continue; }
                 if (info->tokens.size() < cap_pages * page_tokens) { continue; }
-                const std::size_t min_boundary = min_pages * page_tokens;
-                if (!std::equal(pview.token_ids.begin(),
-                                pview.token_ids.begin() + min_boundary,
-                                info->tokens.begin())) {
-                    continue;
-                }
-                std::size_t matched = min_pages;
-                while (matched < cap_pages) {
-                    const std::size_t off = matched * page_tokens;
-                    if (!std::equal(pview.token_ids.begin() + off,
-                                    pview.token_ids.begin() + off + page_tokens,
-                                    info->tokens.begin() + off)) {
-                        break;
+                for (std::size_t p = cap_pages; p >= min_pages && p > best_pages; --p) {
+                    const std::size_t boundary = p * page_tokens;
+                    if (pview.has_media() &&
+                        !coalesce_vision_boundary_valid(pview.vision_items, boundary)) {
+                        continue;
                     }
-                    ++matched;
+                    if (peer_hashes[p - 1] != info->page_hashes[p - 1] ||
+                        !std::equal(pview.token_ids.begin(),
+                                    pview.token_ids.begin() + boundary,
+                                    info->tokens.begin())) {
+                        continue;
+                    }
+                    best_pages = p;
+                    break;
                 }
-                if (matched > best_pages) { best_pages = matched; }
             }
             if (best_pages >= min_pages) {
                 const std::uint32_t boundary = static_cast<std::uint32_t>(best_pages * page_tokens);

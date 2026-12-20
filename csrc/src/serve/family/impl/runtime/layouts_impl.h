@@ -402,10 +402,18 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     if (!layer_windows.empty()) {
         const auto window_tokens =
             static_cast<std::uint32_t>(*std::max_element(layer_windows.begin(), layer_windows.end()));
-        static const std::uint32_t image_windows = [] {
+        static const std::uint32_t explicit_image_windows = [] {
             const char* raw = std::getenv("LUMENFOLD_KV_WINDOW_IMAGES");
-            return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 8U;
+            return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 0U;
         }();
+        static const bool has_explicit_image_windows = std::getenv("LUMENFOLD_KV_WINDOW_IMAGES") != nullptr;
+        static const std::uint32_t shared_slots_default = [] {
+            const char* raw = std::getenv("LUMENFOLD_SHARED_PREFIX_SLOTS");
+            return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 16U;
+        }();
+        const std::uint32_t image_windows = has_explicit_image_windows
+            ? explicit_image_windows
+            : ((plan.kv_window_elastic && plan.elastic_kv) ? shared_slots_default : 8U);
         // A pipeline stage holds one round per micro-batch group in flight (PipelineProgram:
         // one group per stage unless LUMENFOLD_PIPELINE_GROUPS says otherwise); 4 covers
         // the 2- and 4-card splits, the env value any other.
@@ -1898,6 +1906,21 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
             mix(static_cast<std::uint64_t>(std::filesystem::file_size(options.artifact_path, error)));
             const auto written = std::filesystem::last_write_time(options.artifact_path, error);
             if (!error) { mix(static_cast<std::uint64_t>(written.time_since_epoch().count())); }
+            if (options.no_ablation || options.ablation_scale != 1.0F || !options.ablation_file.empty()) {
+                mix(0xAB1A7E01ULL);
+                mix(options.no_ablation ? 1ULL : 0ULL);
+                std::uint32_t scale_bits = 0;
+                std::memcpy(&scale_bits, &options.ablation_scale, sizeof(scale_bits));
+                mix(scale_bits);
+                if (!options.ablation_file.empty()) {
+                    for (const unsigned char c : options.ablation_file) { mix(c); }
+                    std::error_code aerr;
+                    const auto afsize = std::filesystem::file_size(options.ablation_file, aerr);
+                    if (!aerr) { mix(static_cast<std::uint64_t>(afsize)); }
+                    const auto awritten = std::filesystem::last_write_time(options.ablation_file, aerr);
+                    if (!aerr) { mix(static_cast<std::uint64_t>(awritten.time_since_epoch().count())); }
+                }
+            }
             return h;
         }(),
     };

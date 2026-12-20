@@ -8,6 +8,7 @@
 
 #include "targets/registry.h"
 
+#include "api/family/round_state.h"
 #include "api/ops/gqa_attention.h"
 
 #include "artifact/binder.h"
@@ -340,18 +341,33 @@ std::uint32_t context_prefill(std::uint32_t requested, std::uint32_t context) {
 /// round scores all its drafts at once, 56 rows at eight lanes, which the full head served in
 /// two passes of 5.5 ms. --full-head-draft opts out.
 EngineOptions with_resolved_proposal_head(const EngineOptions& options, const artifact::Reader& reader) {
-    if ((options.speculative.backend != SpeculativeBackend::Mtp &&
-         options.speculative.backend != SpeculativeBackend::DFlash) ||
-        options.speculative.proposal_head_explicit ||
-        options.speculative.proposal_head != ProposalHead::Full ||
-        reader.find("text/draft_head") == nullptr) {
-        return options;
+    EngineOptions resolved = options;
+    if (resolved.speculative.backend == SpeculativeBackend::DFlash &&
+        resolved.speculative.draft_tokens == kDraftTokensAuto) {
+        const auto& dg = reader.dflash_geometry();
+        const auto it = dg.find("block_size");
+        if (it == dg.end() || !std::isfinite(it->second) || it->second < 2.0) {
+            throw std::invalid_argument(
+                "--spec dflash --draft-tokens auto requires dflash_geometry.block_size >= 2 in the artifact");
+        }
+        const auto drafts = static_cast<std::uint32_t>(std::min<double>(
+            it->second - 1.0, static_cast<double>(family::kDFlashDecodeMaximumDrafts)));
+        resolved.speculative.draft_tokens = std::max<std::uint32_t>(1U, drafts);
+        std::fprintf(stderr,
+                     "engine: DFlash draft window auto-resolved to %u tokens (block_size=%u)\n",
+                     resolved.speculative.draft_tokens, static_cast<std::uint32_t>(it->second));
     }
-    EngineOptions resolved              = options;
+    if ((resolved.speculative.backend != SpeculativeBackend::Mtp &&
+         resolved.speculative.backend != SpeculativeBackend::DFlash) ||
+        resolved.speculative.proposal_head_explicit ||
+        resolved.speculative.proposal_head != ProposalHead::Full ||
+        reader.find("text/draft_head") == nullptr) {
+        return resolved;
+    }
     resolved.speculative.proposal_head = ProposalHead::Optimized;
     std::fprintf(stderr, "engine: %s drafts with the artifact's shortlist head "
                          "(--full-head-draft drafts with the full output head)\n",
-                 options.speculative.backend == SpeculativeBackend::DFlash ? "DFlash" : "MTP");
+                 resolved.speculative.backend == SpeculativeBackend::DFlash ? "DFlash" : "MTP");
     return resolved;
 }
 

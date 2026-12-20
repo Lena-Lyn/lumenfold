@@ -1415,6 +1415,7 @@ public:
             chat_template.rendered_by_tokenizer() && spells_qwen3_coder_tool_calls(*tokenizer) &&
             chat_template.jinja_source().find("<function=") != std::string_view::npos &&
             chat_template.jinja_source().find("<parameter=") != std::string_view::npos;
+        capabilities.muse_glimmer_tool_calls = reasoning.muse_glimmer;
         // How a message's text parts reach the template. Qwen's templates -- and the hand-written
         // reproductions of them -- iterate the parts and write them back to back, which is what
         // vLLM (content format "openai") and transformers render; an artifact's own template is

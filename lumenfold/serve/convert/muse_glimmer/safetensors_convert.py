@@ -391,7 +391,12 @@ def _plan_and_stream(
 ) -> tuple[dict, list[str], dict, dict | None, list[int] | None, list, dict[str, bytes], dict, list]:
     cfg = json.loads((model_dir / "config.json").read_text())
     proc_path = model_dir / "processor_config.json"
-    proc_cfg = json.loads(proc_path.read_text()) if proc_path.is_file() else {}
+    raw_proc = json.loads(proc_path.read_text()) if proc_path.is_file() else {}
+    proc_cfg = dict(raw_proc)
+    for section in ("image_processor", "video_processor"):
+        sub = raw_proc.get(section)
+        if isinstance(sub, dict):
+            proc_cfg.update(sub)
     g, layer_types = _build_text_geometry(cfg)
     h, q, kv, d, m = g["hidden"], g["query_heads"], g["kv_heads"], g["head_dim"], g["intermediate"]
     out_rows, tok_rows = g["output_rows"], g["token_domain"]
