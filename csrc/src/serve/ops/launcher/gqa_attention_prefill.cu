@@ -1,6 +1,7 @@
 // sinfer::ops - gqa_attention prompt-scale launcher: fill k/v at device
 // positions then launch causal attention over absolute cached history.
 #include "ops/launcher/gqa_attention.h"
+#include "ops/launcher/gqa_attention_packed.h"
 #include "ops/kernel/func_attribute.cuh"
 
 #include "ops/common/math.h"
@@ -256,7 +257,7 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                 static_cast<const std::uint8_t*>(cache_k.data),
                 static_cast<const std::uint8_t*>(cache_v.data), metadata,
                 static_cast<const std::int32_t*>(positions.data), scale,
-                static_cast<__nv_bfloat16*>(out.data), tokens, selection);
+                static_cast<__nv_bfloat16*>(out.data), tokens, selection, nullptr);
         };
         const bool gather = selection.tile_blocks != nullptr && selection.tile_counts != nullptr &&
                             selection.tile_rows == kGqaPrefillBr && selection.image_end == 0;
@@ -313,7 +314,7 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                     static_cast<const __nv_bfloat16*>(cache_k.data),
                     static_cast<const __nv_bfloat16*>(cache_v.data), metadata,
                     static_cast<const std::int32_t*>(positions.data), scale,
-                    static_cast<__nv_bfloat16*>(out.data), tokens, selection);
+                    static_cast<__nv_bfloat16*>(out.data), tokens, selection, nullptr);
         } else {
             gqa_attention_prefill_bf16_kernel<Geometry, Metadata>
                 <<<attention_grid, kGqaPrefillThreads, kSmemBytes, stream>>>(
@@ -321,7 +322,7 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                     static_cast<const __nv_bfloat16*>(cache_k.data),
                     static_cast<const __nv_bfloat16*>(cache_v.data), metadata,
                     static_cast<const std::int32_t*>(positions.data), scale,
-                    static_cast<__nv_bfloat16*>(out.data), tokens, selection);
+                    static_cast<__nv_bfloat16*>(out.data), tokens, selection, nullptr);
         }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -391,7 +392,7 @@ void gqa_kv_append_launch_for(const Tensor& k, const Tensor& v, const Tensor& po
                     static_cast<const __nv_bfloat16*>(v.data),
                     static_cast<const std::int32_t*>(positions.data), metadata,
                     static_cast<std::uint8_t*>(cache_k.data),
-                    static_cast<std::uint8_t*>(cache_v.data), tokens);
+                    static_cast<std::uint8_t*>(cache_v.data), tokens, nullptr);
         } else {
             gqa_attention_prefill_fill_bf16_kernel<Geometry, Metadata>
                 <<<fill_grid, kBlock, 0, stream>>>(
@@ -399,7 +400,7 @@ void gqa_kv_append_launch_for(const Tensor& k, const Tensor& v, const Tensor& po
                     static_cast<const __nv_bfloat16*>(v.data),
                     static_cast<const std::int32_t*>(positions.data), metadata,
                     static_cast<__nv_bfloat16*>(cache_k.data),
-                    static_cast<__nv_bfloat16*>(cache_v.data), tokens);
+                    static_cast<__nv_bfloat16*>(cache_v.data), tokens, nullptr);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -566,6 +567,98 @@ void gqa_attention_prompt_launch(const Tensor& q, const Tensor& k, const Tensor&
     } else {
         launch.template operator()<true>();
     }
+}
+
+
+bool gqa_attention_prompt_packed_fp8_launch(
+    const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
+    std::span<const GqaPackedSegmentDevice> segments, std::int32_t max_width, float scale,
+    PagedKVBatchLayerView cache, std::int32_t sliding_window, WorkspaceArena& workspace,
+    Tensor& out, cudaStream_t stream) {
+    if (segments.empty() || max_width <= 0 || cache.dtype != DType::FP8_E4M3FN || q.ne[0] > 256) {
+        return false;
+    }
+    const std::int32_t seg_count = static_cast<std::int32_t>(segments.size());
+    const std::size_t seg_bytes  = static_cast<std::size_t>(seg_count) * sizeof(GqaPackedSegmentDevice);
+    if (workspace.capacity() - workspace.used() < seg_bytes + 512) { return false; }
+    auto scope       = workspace.scope();
+    const DeviceSpan dspan = workspace.alloc_bytes(seg_bytes, 16);
+    auto* d_segs     = static_cast<GqaPackedSegmentDevice*>(dspan.data);
+    CUDA_CHECK(cudaMemcpyAsync(d_segs, segments.data(), seg_bytes, cudaMemcpyHostToDevice, stream));
+
+    const GqaPrefillPackedFp8Metadata metadata{
+        .tables       = static_cast<const std::int32_t*>(cache.block_tables.data),
+        .table_stride = cache.block_tables.ne[0],
+        .window       = sliding_window,
+        .row_override = 0,
+    };
+    const bool append = k.data != nullptr && v.data != nullptr;
+    dispatch_prompt_geometry(q.ne[0], q.ne[1], cache.num_kv_heads, [&]<typename Geometry>() {
+        if constexpr (kGqaPrefillOutSplit<Geometry::HeadDim> == 1) {
+            if (append) {
+                constexpr int kBlock        = Geometry::KVHeads == 4 ? 128 : 96;
+                constexpr int kFillVecElems = 8;
+                const std::int64_t kv_elements =
+                    static_cast<std::int64_t>(max_width) * Geometry::KVHeads *
+                    (Geometry::HeadDim / kFillVecElems);
+                const dim3 fill_grid(
+                    static_cast<unsigned>(div_up(kv_elements, static_cast<std::int64_t>(kBlock))),
+                    static_cast<unsigned>(seg_count), 1u);
+                gqa_attention_prefill_fill_bf16_kernel<Geometry, GqaPrefillPackedFp8Metadata,
+                                                       std::uint8_t, true>
+                    <<<fill_grid, kBlock, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(k.data),
+                        static_cast<const __nv_bfloat16*>(v.data),
+                        static_cast<const std::int32_t*>(positions.data), metadata,
+                        static_cast<std::uint8_t*>(cache.k_pages.data),
+                        static_cast<std::uint8_t*>(cache.v_pages.data), max_width, d_segs);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            const dim3 attn_grid(static_cast<unsigned>(div_up(max_width, kGqaPrefillBr)),
+                                 static_cast<unsigned>(q.ne[1]),
+                                 static_cast<unsigned>(seg_count));
+            constexpr int kFp8Smem = kGqaPrefillFp8SmemBytes<Geometry::HeadDim>;
+            const auto launch_p = [&]<bool QkFp8, bool PvFp8>() {
+                constexpr int bytes =
+                    QkFp8 ? kGqaPrefillFp8QkSmemBytes<Geometry::HeadDim> : kFp8Smem;
+                const auto kernel = gqa_attention_prefill_bf16_kernel<
+                    Geometry, GqaPrefillPackedFp8Metadata, std::uint8_t, false, 4, QkFp8, false,
+                    PvFp8, true>;
+                CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+                if constexpr (QkFp8) {
+                    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                        kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared));
+                }
+                kernel<<<attn_grid, kGqaPrefillThreads, bytes, stream>>>(
+                    static_cast<const __nv_bfloat16*>(q.data),
+                    static_cast<const std::uint8_t*>(cache.k_pages.data),
+                    static_cast<const std::uint8_t*>(cache.v_pages.data), metadata,
+                    static_cast<const std::int32_t*>(positions.data), scale,
+                    static_cast<__nv_bfloat16*>(out.data), max_width, GqaBlockMask{}, d_segs);
+            };
+            constexpr bool kPvCapable = kGqaPrefillBcFor<Geometry::HeadDim> == 32 &&
+                                        kGqaPrefillOutSplit<Geometry::HeadDim> == 1;
+            const bool use_qk = kGqaPrefillFp8QkRegistered<Geometry::HeadDim> &&
+                                ::sinfer::ops::prompt_attention_fp8_query();
+            const bool use_pv = use_qk && kPvCapable && sliding_window <= 0 &&
+                                ::sinfer::ops::prompt_attention_fp8_pv() && device_is_sm12x();
+            if constexpr (kGqaPrefillFp8QkRegistered<Geometry::HeadDim>) {
+                if (use_qk && use_pv) {
+                    launch_p.template operator()<true, true>();
+                } else if (use_qk) {
+                    launch_p.template operator()<true, false>();
+                } else {
+                    launch_p.template operator()<false, false>();
+                }
+            } else {
+                launch_p.template operator()<false, false>();
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+    });
+    return true;
 }
 
 } // namespace sinfer::ops::detail

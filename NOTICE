@@ -61,6 +61,8 @@ UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
        W4A16 MMA and FP32 directional ablation tail patterns from
        iamwavecut/ninfer-all (https://github.com/iamwavecut/ninfer-all,
        Apache License 2.0, derived from Neroued/ninfer, Apache License 2.0).
+     - Warp-per-head D=128 G=16 split-KV decode kernel (gqa_attention_decode_d128_g16_wph.cuh)
+       adapted from iamwavecut/ninfer-all (Apache-2.0) decode_attention_kernel / decode_combine_kernel.
      - Muse-Glimmer-1.5 NVFP4 KV quantization floor verification references
        jesdga95/basalt (MIT License, Copyright (c) 2026 Jesús Gulfo).
      - `csrc/src/serve/ops/launcher/gqa_attention_nvfp4_d128_ws.cuh` adapts the warp-specialized NVFP4 D=128 FlashAttention-2 prompt kernel structure from `jesdga95/basalt` (`src/models/museglimmer/kernels/attn_prompt.cu`, MIT License, Copyright (c) 2026 Jesús Gulfo).
@@ -148,6 +150,7 @@ UPSTREAM PROVENANCE & ATTRIBUTION (Apache License 2.0, Section 4)
      LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
      OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
      SOFTWARE.
+
 
 6. Other Third-Party Components
    Third-party libraries included under csrc/src/third_party/ and referenced

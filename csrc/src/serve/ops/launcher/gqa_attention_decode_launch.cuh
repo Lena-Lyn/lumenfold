@@ -217,14 +217,15 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
         // output value is the same arithmetic on the same operands as before.
         // LUMENFOLD_GQA_RESIDENT_Q=0 keeps the old route: wide cached prompt tiles in two
         // output groups, everything else whole.
-        constexpr bool kResidentCapable = Geometry::HeadDim == 512 || Geometry::HeadDim == 256;
+        constexpr bool kResidentCapable =
+            Geometry::HeadDim == 512 || Geometry::HeadDim == 256 || Geometry::HeadDim == 128;
         constexpr int kRows = TokenTile * Geometry::GroupSize;
         constexpr int kMaxRowWarps = Geometry::HeadDim == 512 ? 2 : 4;
         constexpr int kResidentRowWarps = std::min((kRows + 15) / 16, kMaxRowWarps);
         constexpr int kRowParts = (kRows + 16 * kResidentRowWarps - 1) / (16 * kResidentRowWarps);
         if constexpr (kResidentCapable) {
             if (gqa_resident_query_enabled(Geometry::HeadDim)) {
-                constexpr int kOutputChunk = 128;
+                constexpr int kOutputChunk = Geometry::HeadDim == 128 ? 64 : 128;
                 constexpr int kWarps = kResidentRowWarps * (Geometry::HeadDim / kOutputChunk);
                 static_assert(kWarps <= 8);
                 constexpr int kSmem = GqaSmallTTcResidentSmem<Geometry, kResidentRowWarps>::kBytes;
@@ -599,6 +600,26 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
     constexpr int kReduceBlock = 256;
     const auto launch_reduce = [&]<bool Int8, bool MultiBatch, bool Masked, bool Offset,
                                    bool LaneColumns = false>() {
+      if constexpr (!Int8 && (Geometry::HeadDim % 128 == 0)) {
+          if (splits <= 32) {
+              const dim3 reduce_grid(Geometry::QHeads, Geometry::HeadDim / 128,
+                                     invocation.width * invocation.batch_size);
+              gqa_attention_small_t_reduce_128_w32_kernel<Geometry, MultiBatch, Masked, Offset,
+                                                          LaneColumns>
+                  <<<reduce_grid, 32, 0, stream>>>(
+                      static_cast<const float*>(partial_acc.data),
+                      static_cast<const float*>(partial_m.data),
+                      static_cast<const float*>(partial_l.data),
+                      static_cast<const std::int32_t*>(pos.data),
+                      invocation.valid_columns == nullptr
+                          ? nullptr
+                          : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+                      invocation.width, invocation.full_width, invocation.column_begin,
+                      invocation.batch_size, splits, invocation.sliding_window,
+                      static_cast<__nv_bfloat16*>(out.data), lane_columns_of(invocation));
+              return;
+          }
+      }
       const auto launch_chunk = [&]<int DChunk>() {
         const dim3 reduce_grid(Geometry::QHeads, div_up(Geometry::HeadDim, DChunk),
                                invocation.width * invocation.batch_size);
@@ -621,7 +642,7 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
       // normalization sum. The partials and each output's arithmetic stay identical.
       // Keep narrow decode/verification rounds and the int8 reduction policy unchanged.
       if constexpr (!Int8 && !CacheInput::writes_cache && Geometry::HeadDim > 64) {
-          if (invocation.width >= 8 && invocation.width * invocation.batch_size >= 64) {
+          if (invocation.width * invocation.batch_size >= 64) {
               launch_chunk.template operator()<std::min(Geometry::HeadDim, 256)>();
               return;
           }

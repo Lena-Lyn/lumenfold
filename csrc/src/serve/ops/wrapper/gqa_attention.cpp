@@ -10,6 +10,7 @@
 #include "ops/kernel/gqa_attention_geometry.cuh"
 #include "ops/launcher/gqa_attention.h"
 #include "ops/launcher/gqa_attention_nvfp4.h"
+#include "ops/launcher/gqa_attention_packed.h"
 
 #include <algorithm>
 #include <cmath>
@@ -831,7 +832,9 @@ detail::GqaAttentionRoute resolve_route_for(std::int32_t q_heads, std::int32_t k
     if (width >= 1 && width <= step) { return detail::GqaAttentionRoute::SmallT; }
     if (batch_size > 1) { return detail::GqaAttentionRoute::ChunkedSmallT; }
     const std::uint32_t prompt_visible_keys =
-        width <= 2 * step ? kTwoChunkPromptVisibleKeys : kThreeChunkPromptVisibleKeys;
+        (cache_dtype == DType::NVFP4 && q_heads == 32 && kv_heads == 2)
+            ? 0U
+            : (width <= 2 * step ? kTwoChunkPromptVisibleKeys : kThreeChunkPromptVisibleKeys);
     if ((q_heads == 16 || (q_heads == 32 && kv_heads == 2)) && width <= kMaximumVerifyTokens &&
         envelope.max_visible_keys > prompt_visible_keys) {
         return detail::GqaAttentionRoute::ChunkedSmallT;
@@ -1691,8 +1694,15 @@ void gqa_attention_packed_prompts(const Tensor& q, const Tensor& k, const Tensor
         // table's memory goes back when this scope closes: later work on the stream runs after
         // these appends.
         if (append) {
+            const bool defer_fp8_append =
+                cache.dtype == DType::FP8_E4M3FN && head_dim <= 256;
             for (std::int32_t i = 0; i < segment_count; ++i) {
                 const GqaPackedSegment& segment = segments[i];
+                if (defer_fp8_append &&
+                    !fa3_takes_prompt(head_dim, q_heads, kv_heads, cache.dtype, segment.width) &&
+                    prompt_kernel_takes(head_dim, q_heads, kv_heads, cache.dtype, segment.width)) {
+                    continue;
+                }
                 if (cache.dtype == DType::NVFP4) {
                     detail::gqa_nvfp4_append(
                         k.slice(2, segment.column, segment.width),
@@ -1725,6 +1735,35 @@ void gqa_attention_packed_prompts(const Tensor& q, const Tensor& k, const Tensor
             kernel.push_back(&segment);
         } else {
             tiled.push_back(&segment);
+        }
+    }
+    if (!kernel.empty()) {
+        if (cache.dtype == DType::FP8_E4M3FN && head_dim <= 256) {
+            std::vector<detail::GqaPackedSegmentDevice> segs;
+            segs.reserve(kernel.size());
+            std::int32_t max_w = 0;
+            for (const GqaPackedSegment* sp : kernel) {
+                segs.push_back(detail::GqaPackedSegmentDevice{sp->column, sp->width, sp->table_row});
+                max_w = std::max(max_w, sp->width);
+            }
+            if (detail::gqa_attention_prompt_packed_fp8_launch(
+                    q, k, v, positions, segs, max_w, scale, cache, window, workspace, out, stream)) {
+                kernel.clear();
+            } else if (append) {
+                auto append_scope = workspace.scope();
+                std::vector<std::int32_t> arows(segs.size());
+                for (std::size_t i = 0; i < segs.size(); ++i) { arows[i] = segs[i].table_row; }
+                Tensor arow_table = workspace.alloc(DType::I32, {static_cast<std::int32_t>(arows.size())});
+                CUDA_CHECK(cudaMemcpyAsync(arow_table.data, arows.data(), arows.size() * sizeof(std::int32_t),
+                                           cudaMemcpyHostToDevice, stream));
+                for (std::size_t i = 0; i < segs.size(); ++i) {
+                    detail::gqa_kv_append_batch_launch(
+                        k.slice(2, segs[i].column, segs[i].width),
+                        v.slice(2, segs[i].column, segs[i].width),
+                        positions.slice(0, segs[i].column, segs[i].width), Tensor{},
+                        arow_table.slice(0, static_cast<std::int32_t>(i), 1), cache, stream);
+                }
+            }
         }
     }
     if (!kernel.empty()) {

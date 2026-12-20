@@ -160,6 +160,18 @@ def stream_chat(
             except json.JSONDecodeError:
                 continue
 
+            if isinstance(evt, dict) and evt.get("error"):
+                err_obj = evt["error"]
+                if isinstance(err_obj, dict):
+                    msg = err_obj.get("message") or json.dumps(err_obj)
+                    code = err_obj.get("code") or err_obj.get("type") or ""
+                    res.error = f"SSE error ({code}): {msg}" if code else f"SSE error: {msg}"
+                else:
+                    res.error = f"SSE error: {err_obj}"
+                res.ok = False
+                res.end_ts = time.perf_counter()
+                return res
+
             now = time.perf_counter()
             usage = evt.get("usage")
             if isinstance(usage, dict):

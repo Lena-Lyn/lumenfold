@@ -40,6 +40,18 @@ void launch_fused_typed(const Tensor& x, const Tensor& w, const Tensor* dir, flo
                          aligned_ptr(r_ptr, alignof(ResT) * 2) &&
                          aligned_ptr(w_ptr, alignof(__nv_bfloat162)) &&
                          (!HasDir || aligned_ptr(v_ptr, alignof(float2)));
+    if constexpr (sizeof(XT) == 2) {
+        const bool aligned16 = (d % 8) == 0 && aligned_ptr(x_ptr, 16) && aligned_ptr(w_ptr, 16) &&
+                               aligned_ptr(r_ptr, sizeof(ResT) == 2 ? 16 : 8) &&
+                               (!HasDir || aligned_ptr(v_ptr, 16));
+        if (aligned16 && d <= 8192) {
+            directional_ablate_rmsnorm_add_1pass_vec8_kernel<ResT, UnitOffset, HasDir, 512, 2>
+                <<<static_cast<unsigned>(rows), 512, 0, stream>>>(x_ptr, w_ptr, v_ptr, strength, eps,
+                                                                  r_ptr, d, rows);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     if (aligned && d <= 8192) {
         directional_ablate_rmsnorm_add_fast_kernel<XT, ResT, UnitOffset, HasDir, 512, 8>
             <<<static_cast<unsigned>(rows), 512, 0, stream>>>(x_ptr, w_ptr, v_ptr, strength, eps,

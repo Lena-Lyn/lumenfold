@@ -1,6 +1,9 @@
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 
+#include "core/device.h"
+#include "core/engine_context.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
+#include "ops/linear/nvfp4/nvfp4_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/nvfp4/nvfp4_launch.h"
 #include "ops/linear/nvfp4/nvfp4_w4a4_plan.h"
@@ -8,7 +11,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
+#include <vector>
 
 namespace sinfer::ops::detail {
 namespace {
@@ -21,6 +28,81 @@ bool generic_gemv_enabled() {
         return value == nullptr || value[0] != '0';
     }();
     return enabled;
+}
+
+std::int32_t env_int_default(const char* name, std::int32_t fallback) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') { return fallback; }
+    char* end = nullptr;
+    const long parsed = std::strtol(raw, &end, 10);
+    return (end != raw && parsed > 0) ? static_cast<std::int32_t>(parsed) : fallback;
+}
+
+std::int32_t a16_direct_w4a4_min_t(std::int32_t output_rows, std::int32_t input_rows) {
+    static const std::int32_t kOverride = env_int_default("LUMENFOLD_NVFP4_A16_W4A4_MIN_T", 0);
+    static const std::int32_t kHeadMinT = env_int_default("LUMENFOLD_NVFP4_A16_HEAD_W4A4_MIN_T", 64);
+    if (output_rows >= 100000) { return kHeadMinT; }
+    if (kOverride > 0) { return kOverride; }
+    // RTX 5090 cold-L2 (bench_c1_opt8/probe2): at T=16, sliced-K A16 beats W4A4 cutlass/lt on
+    // K=6656 (qkvg 30.6 vs 49.7 us, gate/up 58.4 vs 58.7 us, no quant/rounding) and K=4096
+    // (attn_o 20.1 vs 23.4 us); down K=19968 & df_fc K=33280 stay on W4A4 Stream-K at T>=16.
+    if (input_rows == 6656 || input_rows == 4096) { return 17; }
+    return 16;
+}
+
+// Preallocated per-engine/per-device scratch for direct BlockScaleK16M128x4 NVFP4_A16 callers
+// that pass workspace == nullptr (e.g. dflash_impl.h). Allocated once at load time so CUDA graph
+// capture never invokes cudaMalloc.
+constexpr std::size_t kDirectCodeBytes  = std::size_t{48} << 20;
+constexpr std::size_t kDirectScaleBytes = std::size_t{6} << 20;
+
+struct DirectScratchState {
+    void* codes  = nullptr;
+    void* scales = nullptr;
+};
+
+struct DirectScratchPlane {
+    std::mutex mutex;
+    std::unordered_map<int, std::unique_ptr<DirectScratchState>> by_device;
+    ~DirectScratchPlane() {
+        for (auto& [dev, st] : by_device) {
+            (void)dev;
+            if (st->codes != nullptr) { (void)cudaFree(st->codes); }
+            if (st->scales != nullptr) { (void)cudaFree(st->scales); }
+        }
+    }
+};
+
+DirectScratchState& direct_scratch_for_current_device() {
+    DirectScratchPlane& plane = engine_slot<DirectScratchPlane>();
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const std::lock_guard<std::mutex> lock(plane.mutex);
+    auto& slot = plane.by_device[device];
+    if (!slot) {
+        auto st = std::make_unique<DirectScratchState>();
+        CUDA_CHECK(cudaMalloc(&st->codes, kDirectCodeBytes));
+        CUDA_CHECK(cudaMalloc(&st->scales, kDirectScaleBytes));
+        slot = std::move(st);
+    }
+    return *slot;
+}
+
+std::int32_t direct_scratch_max_tokens(std::int32_t k) {
+    const std::size_t c_per_t = static_cast<std::size_t>(k) / 2;
+    const std::size_t s_per_t = static_cast<std::size_t>(k) / 16;
+    const std::size_t max_c   = kDirectCodeBytes / c_per_t;
+    const std::size_t max_s   = (kDirectScaleBytes / s_per_t) / 128 * 128;
+    const std::size_t cap     = std::min(max_c, max_s);
+    if (cap >= 128) { return static_cast<std::int32_t>((cap / 128) * 128); }
+    return static_cast<std::int32_t>(std::max<std::size_t>(1, cap));
+}
+
+Weight as_nvfp4_view(const Weight& weight) {
+    Weight view = weight;
+    view.qtype  = QType::NVFP4;
+    if (view.input_scale_divisor <= 0.0F) { view.input_scale_divisor = 1.0F; }
+    return view;
 }
 
 enum class Nvfp4LinearRoute : std::uint8_t {
@@ -36,18 +118,9 @@ Nvfp4LinearRoute resolve_route(std::int32_t output_rows, std::int32_t input_rows
     if (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA4) {
         throw std::invalid_argument("nvfp4 linear: unsupported policy");
     }
-    // Shapes outside the registered geometries have no in-house A16 kernel either (the gemv and
-    // small-T paths are templated on Geometry), so they take W4A4 at every width - quantised
-    // activations throughout, which is what the NVFP4 exports assume anyway (#82).
-    // One token on a hidden-2560 shape: the decode GEMV, which is instantiated for that family
-    // and nothing wider (see Nvfp4GemvOnlyProblem). Every other width of a generic shape stays
-    // on cuBLASLt, so the served wide rounds do not move.
     if (tokens == 1 && is_nvfp4_gemv_only_problem(output_rows, input_rows)) {
         return Nvfp4LinearRoute::A16;
     }
-    // Every other generic shape whose K the GEMV is built for decodes the same way
-    // (`Nvfp4GemvKGeometry`): the dense Gemma sizes and the E-series run all their NVFP4
-    // matrices through here at one token.
     if (tokens == 1 && is_nvfp4_generic_problem(output_rows, input_rows) &&
         nvfp4_generic_gemv_k(input_rows) && generic_gemv_enabled()) {
         return Nvfp4LinearRoute::A16;
@@ -76,9 +149,13 @@ Nvfp4LinearRoute resolve_route(std::int32_t output_rows, std::int32_t input_rows
 }
 
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    constexpr std::int32_t kChunk = kNvfp4LastSmallT;
-    for (std::int32_t token_begin = 0; token_begin < x.ne[1]; token_begin += kChunk) {
-        const std::int32_t active = std::min(kChunk, x.ne[1] - token_begin);
+    constexpr std::int32_t kChunk = 16;
+    const std::int32_t step = is_nvfp4_generic_problem(weight.n, weight.k) &&
+                                      nvfp4_generic_sliced_k(weight.k)
+                                  ? kChunk
+                                  : kNvfp4LastSmallT;
+    for (std::int32_t token_begin = 0; token_begin < x.ne[1]; token_begin += step) {
+        const std::int32_t active = std::min(step, x.ne[1] - token_begin);
         auto* input               = static_cast<std::uint8_t*>(x.data) +
                       static_cast<std::int64_t>(token_begin) * weight.k * sizeof(std::uint16_t);
         auto* output = static_cast<std::uint8_t*>(out.data) +
@@ -96,7 +173,283 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
     }
 }
 
+void launch_w4a4_direct(const Tensor& x, const Weight& weight, Tensor& out,
+                        WorkspaceArena* workspace, cudaStream_t stream) {
+    const std::int32_t tokens = x.ne[1];
+    if (workspace != nullptr) {
+        auto scope                       = workspace->scope();
+        const Nvfp4W4a4Workspace scratch = allocate_nvfp4_w4a4_workspace(*workspace, tokens, weight.k);
+        launch_nvfp4_w4a4(x, weight, out, scratch, stream);
+        return;
+    }
+    DirectScratchState& st = direct_scratch_for_current_device();
+    const std::int32_t max_t = direct_scratch_max_tokens(weight.k);
+    for (std::int32_t t0 = 0; t0 < tokens; t0 += max_t) {
+        const std::int32_t active = std::min(max_t, tokens - t0);
+        auto* in_ptr  = static_cast<std::uint8_t*>(x.data) +
+                        static_cast<std::int64_t>(t0) * weight.k * sizeof(std::uint16_t);
+        auto* out_ptr = static_cast<std::uint8_t*>(out.data) +
+                        static_cast<std::int64_t>(t0) * weight.n * sizeof(std::uint16_t);
+        Tensor xc(in_ptr, DType::BF16, {weight.k, active});
+        Tensor oc(out_ptr, DType::BF16, {weight.n, active});
+        Nvfp4W4a4Workspace scratch{static_cast<std::uint8_t*>(st.codes),
+                                   static_cast<std::uint8_t*>(st.scales)};
+        launch_nvfp4_w4a4_quantize(xc, weight, scratch, stream, Nvfp4ScaleLayout::Tiled);
+        nvfp4_cublaslt_gemm(weight, 0, weight.n, scratch.codes, scratch.scales,
+                            static_cast<__nv_bfloat16*>(oc.data), weight.n, active, 0.0F, stream);
+    }
+}
+
+bool direct_uses_w4a4(std::int32_t output_rows, std::int32_t input_rows, std::int32_t tokens) {
+    return tokens >= a16_direct_w4a4_min_t(output_rows, input_rows);
+}
+
 } // namespace
+
+void launch_nvfp4_split_rows_bf16(const __nv_bfloat16* src, std::int32_t total_rows,
+                                  std::int32_t tokens, __nv_bfloat16* const* ptrs,
+                                  const std::int32_t* offsets, const std::int32_t* rows,
+                                  std::int32_t count, cudaStream_t stream);
+
+namespace {
+bool nvfp4_fuse_projs_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_FUSE_PROJS");
+        return raw == nullptr || raw[0] == '\0' || raw[0] != '0';
+    }();
+    return enabled;
+}
+
+struct FusedProjKey {
+    std::uint64_t p[4] = {};
+    std::int32_t count = 0;
+    bool operator==(const FusedProjKey& o) const noexcept {
+        return count == o.count && p[0] == o.p[0] && p[1] == o.p[1] && p[2] == o.p[2] && p[3] == o.p[3];
+    }
+};
+
+struct FusedProjKeyHash {
+    std::size_t operator()(const FusedProjKey& k) const noexcept {
+        std::size_t h = static_cast<std::size_t>(k.count);
+        for (int i = 0; i < k.count; ++i) {
+            h ^= static_cast<std::size_t>(k.p[i]) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+};
+
+struct FusedProjEntry {
+    void* qdata  = nullptr;
+    void* scales = nullptr;
+    Weight weight{};
+    std::int32_t offsets[4] = {};
+    std::int32_t rows[4]    = {};
+    std::int32_t total_n    = 0;
+    std::int32_t count      = 0;
+};
+
+struct FusedProjDeviceState {
+    std::unordered_map<FusedProjKey, FusedProjEntry, FusedProjKeyHash> entries;
+    __nv_bfloat16* tmp_out = nullptr;
+    std::size_t tmp_bytes  = 0;
+};
+
+struct FusedProjPlane {
+    std::mutex mutex;
+    std::unordered_map<int, std::unique_ptr<FusedProjDeviceState>> by_device;
+    ~FusedProjPlane() {
+        for (auto& [dev, st] : by_device) {
+            (void)dev;
+            if (st->tmp_out != nullptr) { (void)cudaFree(st->tmp_out); }
+            for (auto& [k, e] : st->entries) {
+                (void)k;
+                if (e.qdata != nullptr) { (void)cudaFree(e.qdata); }
+                if (e.scales != nullptr) { (void)cudaFree(e.scales); }
+            }
+        }
+    }
+};
+
+const FusedProjEntry* ensure_fused_proj_entry(std::span<const Weight> weights,
+                                              float shared_div, cudaStream_t stream,
+                                              __nv_bfloat16** tmp_out_ptr) {
+    const std::size_t count = weights.size();
+    if (!nvfp4_fuse_projs_enabled() || count < 3 || count > 4 || shared_div <= 0.0F) {
+        return nullptr;
+    }
+    FusedProjKey key;
+    key.count = static_cast<std::int32_t>(count);
+    std::int32_t total_n = 0;
+    float w_div = 0.0F;
+    const std::int32_t k = weights[0].k;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (weights[i].qdata == nullptr || weights[i].scales == nullptr ||
+            (weights[i].qtype != QType::NVFP4 && weights[i].qtype != QType::NVFP4_A16) ||
+            weights[i].layout != QuantLayout::BlockScaleK16M128x4 ||
+            weights[i].k != k || (weights[i].n % 128) != 0) {
+            return nullptr;
+        }
+        const Weight v = weights[i].qtype == QType::NVFP4_A16 ? as_nvfp4_view(weights[i]) : weights[i];
+        if (i == 0) { w_div = v.weight_scale_divisor; }
+        if (w_div <= 0.0F || v.weight_scale_divisor != w_div || v.input_scale_divisor != shared_div) {
+            return nullptr;
+        }
+        key.p[i] = reinterpret_cast<std::uint64_t>(v.qdata);
+        total_n += v.n;
+    }
+    if (total_n <= 0 || total_n > 16384 || (total_n % 128) != 0) { return nullptr; }
+
+    FusedProjPlane& plane = engine_slot<FusedProjPlane>();
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const std::lock_guard<std::mutex> lock(plane.mutex);
+    auto& slot = plane.by_device[device];
+    if (!slot) { slot = std::make_unique<FusedProjDeviceState>(); }
+    FusedProjDeviceState& st = *slot;
+
+    auto it = st.entries.find(key);
+    if (it == st.entries.end()) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        const std::size_t code_bytes  = static_cast<std::size_t>(total_n) * (k / 2);
+        const std::size_t scale_bytes = static_cast<std::size_t>(total_n) * (k / 16);
+        const std::size_t tmp_need    = static_cast<std::size_t>(16384) * 1024 * sizeof(__nv_bfloat16);
+        std::size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess ||
+            free_b < code_bytes + scale_bytes + (st.tmp_out ? 0 : tmp_need) + (2ULL << 30)) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        FusedProjEntry entry;
+        entry.total_n = total_n;
+        entry.count   = static_cast<std::int32_t>(count);
+        if (st.tmp_out == nullptr) {
+            if (cudaMalloc(&st.tmp_out, tmp_need) != cudaSuccess) {
+                (void)cudaGetLastError();
+                st.tmp_out = nullptr;
+                return nullptr;
+            }
+            st.tmp_bytes = tmp_need;
+        }
+        if (cudaMalloc(&entry.qdata, code_bytes) != cudaSuccess ||
+            cudaMalloc(&entry.scales, scale_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (entry.qdata != nullptr) { (void)cudaFree(entry.qdata); }
+            if (entry.scales != nullptr) { (void)cudaFree(entry.scales); }
+            return nullptr;
+        }
+        std::size_t c_off = 0, s_off = 0;
+        std::int32_t row_off = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const Weight v = weights[i].qtype == QType::NVFP4_A16
+                                 ? as_nvfp4_view(weights[i])
+                                 : weights[i];
+            const std::size_t cb = static_cast<std::size_t>(v.n) * (k / 2);
+            const std::size_t sb = static_cast<std::size_t>(v.n) * (k / 16);
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(entry.qdata) + c_off,
+                                       v.qdata, cb, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(entry.scales) + s_off,
+                                       v.scales, sb, cudaMemcpyDeviceToDevice, stream));
+            entry.offsets[i] = row_off;
+            entry.rows[i]    = v.n;
+            c_off += cb;
+            s_off += sb;
+            row_off += v.n;
+        }
+        // One-time materialization sync so future callers on any stream see initialized weights.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        entry.weight.qtype                = QType::NVFP4;
+        entry.weight.layout               = QuantLayout::BlockScaleK16M128x4;
+        entry.weight.n                    = total_n;
+        entry.weight.k                    = k;
+        entry.weight.qdata                = entry.qdata;
+        entry.weight.scales               = entry.scales;
+        entry.weight.weight_scale_divisor = w_div;
+        entry.weight.input_scale_divisor  = shared_div;
+        it = st.entries.emplace(key, entry).first;
+    }
+    if (tmp_out_ptr != nullptr) { *tmp_out_ptr = st.tmp_out; }
+    return &it->second;
+}
+
+bool try_nvfp4_fused_sliced_k_projections(const Tensor& x,
+                                          std::span<const LinearProjection> projections,
+                                          std::int32_t tokens, float shared_div,
+                                          cudaStream_t stream) {
+    const std::size_t count = projections.size();
+    if (!nvfp4_fuse_projs_enabled() || count < 3 || count > 4 || tokens < 2 || tokens > 16) {
+        return false;
+    }
+    Weight ws[4]{};
+    for (std::size_t i = 0; i < count; ++i) {
+        if (projections[i].row_begin >= 0) { return false; }
+        ws[i] = projections[i].weight;
+    }
+    __nv_bfloat16* tmp_out = nullptr;
+    const FusedProjEntry* ep =
+        ensure_fused_proj_entry(std::span<const Weight>(ws, count), shared_div, stream, &tmp_out);
+    if (ep == nullptr || tmp_out == nullptr) { return false; }
+    const FusedProjEntry& e = *ep;
+    Tensor fused_out(tmp_out, DType::BF16, {e.total_n, tokens});
+    launch_nvfp4_generic_small_t(x, e.weight, fused_out, stream);
+    __nv_bfloat16* ptrs[4]{};
+    for (std::size_t i = 0; i < count; ++i) {
+        ptrs[i] = static_cast<__nv_bfloat16*>(projections[i].out.data);
+    }
+    launch_nvfp4_split_rows_bf16(tmp_out, e.total_n, tokens, ptrs, e.offsets, e.rows, e.count,
+                                 stream);
+    return true;
+}
+
+bool try_nvfp4_fused_w4a4_projections(const Tensor& x,
+                                      std::span<const LinearProjection> projections,
+                                      std::int32_t tokens, float shared_div,
+                                      cudaStream_t stream) {
+    const std::size_t count = projections.size();
+    if (!nvfp4_fuse_projs_enabled() || count < 3 || count > 4 || tokens < 16 || tokens > 1024) {
+        return false;
+    }
+    Weight ws[4]{};
+    for (std::size_t i = 0; i < count; ++i) {
+        if (projections[i].row_begin >= 0) { return false; }
+        ws[i] = projections[i].weight;
+    }
+    __nv_bfloat16* tmp_out = nullptr;
+    const FusedProjEntry* ep =
+        ensure_fused_proj_entry(std::span<const Weight>(ws, count), shared_div, stream, &tmp_out);
+    if (ep == nullptr || tmp_out == nullptr) { return false; }
+    const FusedProjEntry& e = *ep;
+    DirectScratchState& ds  = direct_scratch_for_current_device();
+    Nvfp4W4a4Workspace scratch{static_cast<std::uint8_t*>(ds.codes),
+                               static_cast<std::uint8_t*>(ds.scales)};
+    launch_nvfp4_w4a4_quantize(x, e.weight, scratch, stream, Nvfp4ScaleLayout::Tiled);
+    nvfp4_cublaslt_gemm(e.weight, 0, e.total_n, scratch.codes, scratch.scales, tmp_out,
+                        e.total_n, tokens, 0.0F, stream);
+    __nv_bfloat16* ptrs[4]{};
+    for (std::size_t i = 0; i < count; ++i) {
+        ptrs[i] = static_cast<__nv_bfloat16*>(projections[i].out.data);
+    }
+    launch_nvfp4_split_rows_bf16(tmp_out, e.total_n, tokens, ptrs, e.offsets, e.rows, e.count,
+                                 stream);
+    return true;
+}
+} // namespace
+
+void nvfp4_a16_direct_prewarm() {
+    (void)direct_scratch_for_current_device();
+    nvfp4_cublaslt_prewarm();
+}
+
+void nvfp4_prewarm_fused_projections(std::span<const Weight> weights, cudaStream_t stream) {
+    if (!nvfp4_fuse_projs_enabled() || weights.size() < 3 || weights.size() > 4) { return; }
+    for (const auto& w : weights) {
+        if (w.k != 6656 || (w.n % 128) != 0 || !is_nvfp4_generic_problem(w.n, w.k)) { return; }
+    }
+    const Weight first = weights[0].qtype == QType::NVFP4_A16 ? as_nvfp4_view(weights[0]) : weights[0];
+    (void)ensure_fused_proj_entry(weights, first.input_scale_divisor, stream, nullptr);
+}
 
 std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t output_rows, std::int32_t input_rows,
                                                   LinearPolicy policy, std::int32_t min_tokens,
@@ -127,6 +480,203 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
     auto scope                       = workspace->scope();
     const Nvfp4W4a4Workspace scratch = allocate_nvfp4_w4a4_workspace(*workspace, x.ne[1], weight.k);
     launch_nvfp4_w4a4(x, weight, out, scratch, stream);
+}
+
+void nvfp4_direct_a16_dispatch(const Tensor& x, const Weight& weight, Tensor& out,
+                               WorkspaceArena* workspace, cudaStream_t stream) {
+    const Weight view = as_nvfp4_view(weight);
+    validate_nvfp4_weight(view, "nvfp4_a16 direct linear");
+    const std::int32_t tokens = x.ne[1];
+    if (tokens <= 0 || !is_nvfp4_generic_problem(view.n, view.k)) {
+        throw std::invalid_argument("nvfp4_a16 direct linear: unsupported shape");
+    }
+    if (!direct_uses_w4a4(view.n, view.k, tokens)) {
+        launch_a16(x, view, out, stream);
+        return;
+    }
+    launch_w4a4_direct(x, view, out, workspace, stream);
+}
+
+void nvfp4_linear_projections(const Tensor& x, std::span<const LinearProjection> projections,
+                              WorkspaceArena* workspace, cudaStream_t stream) {
+    const std::int32_t tokens = x.ne[1];
+    const std::size_t count   = projections.size();
+    if (count == 0) { return; }
+
+    bool all_k6656 = true;
+    for (const auto& p : projections) {
+        if (p.row_begin >= 0 || p.weight.k != 6656 || (p.weight.n % 128) != 0 ||
+            !is_nvfp4_generic_problem(p.weight.n, p.weight.k)) {
+            all_k6656 = false;
+            break;
+        }
+    }
+
+    // M=1 fused multi-matrix GEMV (eliminates 52 launches on gate+up and 156 on qkvg).
+    if (tokens == 1 && all_k6656 && generic_gemv_enabled()) {
+        if (count == 2 && projections[0].weight.n == projections[1].weight.n) {
+            const Weight w0 = as_nvfp4_view(projections[0].weight);
+            const Weight w1 = as_nvfp4_view(projections[1].weight);
+            validate_nvfp4_weight(w0, "nvfp4 pair");
+            validate_nvfp4_weight(w1, "nvfp4 pair");
+            Tensor o0 = projections[0].out;
+            Tensor o1 = projections[1].out;
+            launch_nvfp4_generic_pair(x, w0, o0, w1, o1, stream);
+            return;
+        }
+        if (count == 4) {
+            const Weight w0 = as_nvfp4_view(projections[0].weight);
+            const Weight w1 = as_nvfp4_view(projections[1].weight);
+            const Weight w2 = as_nvfp4_view(projections[2].weight);
+            const Weight w3 = as_nvfp4_view(projections[3].weight);
+            validate_nvfp4_weight(w0, "nvfp4 multi4");
+            validate_nvfp4_weight(w1, "nvfp4 multi4");
+            validate_nvfp4_weight(w2, "nvfp4 multi4");
+            validate_nvfp4_weight(w3, "nvfp4 multi4");
+            Tensor o0 = projections[0].out;
+            Tensor o1 = projections[1].out;
+            Tensor o2 = projections[2].out;
+            Tensor o3 = projections[3].out;
+            launch_nvfp4_generic_multi4(x, w0, o0, w1, o1, w2, o2, w3, o3, stream);
+            return;
+        }
+    }
+
+    // T=2..16 fused sliced-K A16 on the prewarmed FusedProjPlane (qkvg/dflash qkv): eliminates
+    // 8-CTA k/v wave tail, W4A4 quantize, and W4A4 rounding error (30.6 vs 49.7 us cold-L2!).
+    if (tokens >= 2 && tokens <= 16 && all_k6656 && count >= 3 && count <= 4 &&
+        nvfp4_generic_sliced_k(6656)) {
+        const Weight first = projections[0].weight.qtype == QType::NVFP4_A16
+                                 ? as_nvfp4_view(projections[0].weight)
+                                 : projections[0].weight;
+        if (try_nvfp4_fused_sliced_k_projections(x, projections, tokens, first.input_scale_divisor,
+                                                 stream)) {
+            return;
+        }
+    }
+
+    // W4A4 shared quantization: quantize activation vector ONCE across all projections that share
+    // K and input_scale_divisor (cuts quantize launches 2x on mlp/gate+up and 4x on attn/qkvg).
+    bool can_share_w4a4 = count >= 2 && all_k6656;
+    float shared_div    = 0.0F;
+    if (can_share_w4a4) {
+        const Weight first = projections[0].weight.qtype == QType::NVFP4_A16
+                                 ? as_nvfp4_view(projections[0].weight)
+                                 : projections[0].weight;
+        shared_div = first.input_scale_divisor;
+        for (const auto& p : projections) {
+            const bool is_direct = p.weight.qtype == QType::NVFP4_A16;
+            const Weight v       = is_direct ? as_nvfp4_view(p.weight) : p.weight;
+            const bool w4a4      = is_direct
+                                       ? direct_uses_w4a4(v.n, v.k, tokens)
+                                       : resolve_route(v.n, v.k, p.policy, tokens) == Nvfp4LinearRoute::W4A4;
+            if (!w4a4 || v.input_scale_divisor != shared_div) {
+                can_share_w4a4 = false;
+                break;
+            }
+        }
+    }
+    if (can_share_w4a4) {
+        if (try_nvfp4_fused_w4a4_projections(x, projections, tokens, shared_div, stream)) {
+            return;
+        }
+        const Weight first_v = projections[0].weight.qtype == QType::NVFP4_A16
+                                   ? as_nvfp4_view(projections[0].weight)
+                                   : projections[0].weight;
+        validate_nvfp4_weight(first_v, "nvfp4 proj");
+        if (workspace != nullptr) {
+            auto scope = workspace->scope();
+            const Nvfp4W4a4Workspace scratch =
+                allocate_nvfp4_w4a4_workspace(*workspace, tokens, first_v.k);
+            launch_nvfp4_w4a4_quantize(x, first_v, scratch, stream, Nvfp4ScaleLayout::Tiled);
+            for (const auto& p : projections) {
+                const Weight v = p.weight.qtype == QType::NVFP4_A16 ? as_nvfp4_view(p.weight) : p.weight;
+                validate_nvfp4_weight(v, "nvfp4 proj");
+                nvfp4_cublaslt_gemm(v, 0, v.n, scratch.codes, scratch.scales,
+                                    static_cast<__nv_bfloat16*>(p.out.data), v.n, tokens, 0.0F,
+                                    stream);
+            }
+            return;
+        }
+        DirectScratchState& st = direct_scratch_for_current_device();
+        const std::int32_t max_t = direct_scratch_max_tokens(first_v.k);
+        for (std::int32_t t0 = 0; t0 < tokens; t0 += max_t) {
+            const std::int32_t active = std::min(max_t, tokens - t0);
+            auto* in_ptr = static_cast<std::uint8_t*>(x.data) +
+                           static_cast<std::int64_t>(t0) * first_v.k * sizeof(std::uint16_t);
+            Tensor xc(in_ptr, DType::BF16, {first_v.k, active});
+            Nvfp4W4a4Workspace scratch{static_cast<std::uint8_t*>(st.codes),
+                                       static_cast<std::uint8_t*>(st.scales)};
+            launch_nvfp4_w4a4_quantize(xc, first_v, scratch, stream, Nvfp4ScaleLayout::Tiled);
+            for (const auto& p : projections) {
+                const Weight v = p.weight.qtype == QType::NVFP4_A16 ? as_nvfp4_view(p.weight) : p.weight;
+                validate_nvfp4_weight(v, "nvfp4 proj");
+                auto* out_ptr = static_cast<std::uint8_t*>(p.out.data) +
+                                static_cast<std::int64_t>(t0) * v.n * sizeof(std::uint16_t);
+                nvfp4_cublaslt_gemm(v, 0, v.n, scratch.codes, scratch.scales,
+                                    reinterpret_cast<__nv_bfloat16*>(out_ptr), v.n, active, 0.0F,
+                                    stream);
+            }
+        }
+        return;
+    }
+
+    for (const auto& p : projections) {
+        Tensor out = p.out;
+        if (p.weight.qtype == QType::NVFP4_A16) {
+            nvfp4_direct_a16_dispatch(x, p.weight, out, workspace, stream);
+        } else {
+            nvfp4_dispatch(x, p.weight, out, p.policy, workspace, stream);
+        }
+    }
+}
+
+bool nvfp4_swiglu_down_admits(const Weight& down, std::int32_t tokens) {
+    if (tokens <= 0 || down.layout != QuantLayout::BlockScaleK16M128x4 ||
+        !is_nvfp4_generic_problem(down.n, down.k)) {
+        return false;
+    }
+    if (down.qtype == QType::NVFP4) { return direct_uses_w4a4(down.n, down.k, tokens); }
+    if (down.qtype == QType::NVFP4_A16) { return direct_uses_w4a4(down.n, down.k, tokens); }
+    return false;
+}
+
+void nvfp4_swiglu_down(const Tensor& gate, const Tensor& up, const Weight& down, Tensor& out,
+                       WorkspaceArena* workspace, cudaStream_t stream) {
+    const Weight view = down.qtype == QType::NVFP4_A16 ? as_nvfp4_view(down) : down;
+    validate_nvfp4_weight(view, "nvfp4 swiglu down");
+    const std::int32_t tokens = gate.ne[1];
+    // For NVFP4_A16, callers may size their arena under A16Only (0 W4A4 bytes), so always route
+    // through the pre-warmed engine-scoped direct scratch plane.
+    if (workspace != nullptr && down.qtype == QType::NVFP4) {
+        auto scope                       = workspace->scope();
+        const Nvfp4W4a4Workspace scratch = allocate_nvfp4_w4a4_workspace(*workspace, tokens, view.k);
+        launch_nvfp4_w4a4_swiglu_quantize_pair(gate, up, view, scratch, 0.0F, stream,
+                                               Nvfp4ScaleLayout::Tiled);
+        nvfp4_cublaslt_gemm(view, 0, view.n, scratch.codes, scratch.scales,
+                            static_cast<__nv_bfloat16*>(out.data), view.n, tokens, 0.0F, stream);
+        return;
+    }
+    DirectScratchState& st   = direct_scratch_for_current_device();
+    const std::int32_t max_t = direct_scratch_max_tokens(view.k);
+    for (std::int32_t t0 = 0; t0 < tokens; t0 += max_t) {
+        const std::int32_t active = std::min(max_t, tokens - t0);
+        auto* g_ptr = static_cast<std::uint8_t*>(gate.data) +
+                      static_cast<std::int64_t>(t0) * view.k * sizeof(std::uint16_t);
+        auto* u_ptr = static_cast<std::uint8_t*>(up.data) +
+                      static_cast<std::int64_t>(t0) * view.k * sizeof(std::uint16_t);
+        auto* o_ptr = static_cast<std::uint8_t*>(out.data) +
+                      static_cast<std::int64_t>(t0) * view.n * sizeof(std::uint16_t);
+        Tensor gc(g_ptr, DType::BF16, {view.k, active});
+        Tensor uc(u_ptr, DType::BF16, {view.k, active});
+        Tensor oc(o_ptr, DType::BF16, {view.n, active});
+        Nvfp4W4a4Workspace scratch{static_cast<std::uint8_t*>(st.codes),
+                                   static_cast<std::uint8_t*>(st.scales)};
+        launch_nvfp4_w4a4_swiglu_quantize_pair(gc, uc, view, scratch, 0.0F, stream,
+                                               Nvfp4ScaleLayout::Tiled);
+        nvfp4_cublaslt_gemm(view, 0, view.n, scratch.codes, scratch.scales,
+                            static_cast<__nv_bfloat16*>(oc.data), view.n, active, 0.0F, stream);
+    }
 }
 
 } // namespace sinfer::ops::detail

@@ -9,6 +9,7 @@
 #include "ops/linear/marlin/marlin_gemm.h"
 #include "ops/linear/marlin/marlin_repack.h"
 #include "ops/linear/marlin/vendor/marlin.cuh"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/plane_storage.h"
 
 #include <cuda_fp16.h>
@@ -157,6 +158,14 @@ Nvfp4MarlinScratch nvfp4_marlin_scratch() {
     return state.view;
 }
 
+static bool nvfp4_a16_direct_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_A16_DIRECT");
+        return raw == nullptr || raw[0] != '0';
+    }();
+    return enabled;
+}
+
 void nvfp4_marlin_adopt(Weight& weight, std::int32_t blocks, const float* multipliers,
                         std::int32_t stride, cudaStream_t stream) {
     if (nvfp4_marlin_ready(weight)) { return; }
@@ -164,6 +173,24 @@ void nvfp4_marlin_adopt(Weight& weight, std::int32_t blocks, const float* multip
         weight.qdata == nullptr || weight.scales == nullptr || blocks <= 0 ||
         weight.n % blocks != 0) {
         throw std::invalid_argument("nvfp4 marlin adopt: expected a stored NVFP4_A16 weight");
+    }
+    // Keep dense Muse-Glimmer NVFP4_A16 weights in native BlockScaleK16M128x4 so M=1 uses GEMV,
+    // M=2..15 uses sliced-K MMA, and M>=16 uses dynamic SM120 W4A4 (2-8.7x faster than Marlin!).
+    if (nvfp4_a16_direct_enabled() && blocks == 1 && multipliers == nullptr &&
+        (weight.n % 128) == 0 && (weight.k % 64) == 0 &&
+        (weight.k == 4096 || weight.k == 6656 || weight.k == 19968 || weight.k == 33280)) {
+        const auto* scales = static_cast<const std::uint8_t*>(weight.scales);
+        const std::size_t scale_bytes = static_cast<std::size_t>(weight.n) * (weight.k / 16);
+        float mult = 0.0F;
+        CUDA_CHECK(cudaMemcpyAsync(&mult, scales + scale_bytes, sizeof(mult),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (std::isfinite(mult) && mult > 0.0F) {
+            weight.weight_scale_divisor = 1.0F / mult;
+            weight.input_scale_divisor  = 1.0F;
+            nvfp4_a16_direct_prewarm();
+            return;
+        }
     }
     const int rows = weight.n / blocks;
     const int k    = weight.k;

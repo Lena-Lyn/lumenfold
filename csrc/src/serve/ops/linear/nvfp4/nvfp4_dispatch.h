@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace sinfer::ops::detail {
 
@@ -16,7 +17,22 @@ namespace sinfer::ops::detail {
                                                                 std::int32_t min_tokens,
                                                                 std::int32_t max_tokens);
 
+void nvfp4_a16_direct_prewarm();
+
+void nvfp4_prewarm_fused_projections(std::span<const Weight> weights, cudaStream_t stream);
+
 void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                     WorkspaceArena* workspace, cudaStream_t stream);
+
+void nvfp4_direct_a16_dispatch(const Tensor& x, const Weight& weight, Tensor& out,
+                               WorkspaceArena* workspace, cudaStream_t stream);
+
+void nvfp4_linear_projections(const Tensor& x, std::span<const LinearProjection> projections,
+                              WorkspaceArena* workspace, cudaStream_t stream);
+
+[[nodiscard]] bool nvfp4_swiglu_down_admits(const Weight& down, std::int32_t tokens);
+
+void nvfp4_swiglu_down(const Tensor& gate, const Tensor& up, const Weight& down, Tensor& out,
+                       WorkspaceArena* workspace, cudaStream_t stream);
 
 } // namespace sinfer::ops::detail

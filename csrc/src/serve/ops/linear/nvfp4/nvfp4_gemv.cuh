@@ -28,6 +28,73 @@ template <Nvfp4CodeCache Cache, int Values>
 __device__ __forceinline__ Nvfp4CodePack<Values> load_nvfp4_codes(const std::uint8_t* pointer) {
     if constexpr (Cache == Nvfp4CodeCache::Default) {
         return load_vec<Nvfp4CodePack<Values>>(pointer);
+    } else if constexpr (Cache == Nvfp4CodeCache::EvictFirst) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        Nvfp4CodePack<Values> result;
+        if constexpr (Values == 8) {
+            asm volatile("ld.global.nc.L1::evict_first.u32 %0, [%1];\n"
+                         : "=r"(result.words[0]) : "l"(pointer));
+        } else if constexpr (Values == 16) {
+            asm volatile("ld.global.nc.L1::evict_first.v2.u32 {%0, %1}, [%2];\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1]) : "l"(pointer));
+        } else {
+            asm volatile("ld.global.nc.L1::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1]), "=r"(result.words[2]),
+                           "=r"(result.words[3]) : "l"(pointer));
+        }
+        return result;
+#else
+        return load_vec<Nvfp4CodePack<Values>>(pointer);
+#endif
+    } else if constexpr (Cache == Nvfp4CodeCache::NoAlloc256B) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        Nvfp4CodePack<Values> result;
+        if constexpr (Values == 8) {
+            asm volatile("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];\n"
+                         : "=r"(result.words[0]) : "l"(pointer));
+        } else if constexpr (Values == 16) {
+            asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1]) : "l"(pointer));
+        } else {
+            asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1]), "=r"(result.words[2]),
+                           "=r"(result.words[3]) : "l"(pointer));
+        }
+        return result;
+#else
+        return load_vec<Nvfp4CodePack<Values>>(pointer);
+#endif
+    } else if constexpr (Cache == Nvfp4CodeCache::EvictFirst256B) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        Nvfp4CodePack<Values> result;
+        if constexpr (Values == 8) {
+            asm volatile("ld.global.nc.L1::evict_first.L2::256B.u32 %0, [%1];\n"
+                         : "=r"(result.words[0]) : "l"(pointer));
+        } else if constexpr (Values == 16) {
+            asm volatile("ld.global.nc.L1::evict_first.L2::256B.v2.u32 {%0, %1}, [%2];\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1]) : "l"(pointer));
+        } else {
+            asm volatile("ld.global.nc.L1::evict_first.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1]), "=r"(result.words[2]),
+                           "=r"(result.words[3]) : "l"(pointer));
+        }
+        return result;
+#else
+        return load_vec<Nvfp4CodePack<Values>>(pointer);
+#endif
+    } else if constexpr (Cache == Nvfp4CodeCache::CacheStream) {
+        Nvfp4CodePack<Values> result;
+        if constexpr (Values == 8) {
+            asm volatile("ld.global.cs.u32 %0, [%1];\n" : "=r"(result.words[0]) : "l"(pointer));
+        } else if constexpr (Values == 16) {
+            asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1]) : "l"(pointer));
+        } else {
+            asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                         : "=r"(result.words[0]), "=r"(result.words[1]), "=r"(result.words[2]),
+                           "=r"(result.words[3]) : "l"(pointer));
+        }
+        return result;
     } else if constexpr (Values == 8) {
         Nvfp4CodePack<Values> result;
         asm volatile("ld.global.cg.u32 %0, [%1];\n" : "=r"(result.words[0]) : "l"(pointer));
@@ -320,6 +387,109 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             }
             output.store(parent_row, 0, epilogue.apply(parent_row, 0, total));
         }
+    }
+}
+
+// Fused multi-matrix M=1 GEMV sharing one activation vector x in L1/L2 (RTX 5090 cold-L2:
+// gate+up [19968,6656]x2 0.0975 ms @ 1,533.5 GB/s; qkvg [4096,4096,256,256]x6656 0.0238 ms
+// vs 0.038 ms separate, cutting 52 or 156 kernel launches per decode token).
+template <class Geometry, class Schedule>
+__global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm)
+void nvfp4_gemv_grid2_kernel(const __nv_bfloat16* __restrict__ x,
+                             const std::uint8_t* __restrict__ codes0,
+                             const std::uint8_t* __restrict__ scales0, float inv_div0,
+                             __nv_bfloat16* __restrict__ out0,
+                             const std::uint8_t* __restrict__ codes1,
+                             const std::uint8_t* __restrict__ scales1, float inv_div1,
+                             __nv_bfloat16* __restrict__ out1) {
+    static_assert(Schedule::kScaleAccess == Nvfp4ScaleAccess::Direct);
+    static_assert(Schedule::kWarpsPerGroup == 1);
+    static_assert((128 % Schedule::kRowsPerCta) == 0);
+
+    const bool second          = blockIdx.y != 0;
+    const std::uint8_t* codes  = second ? codes1 : codes0;
+    const std::uint8_t* scales = second ? scales1 : scales0;
+    const float inv_div        = second ? inv_div1 : inv_div0;
+    __nv_bfloat16* out         = second ? out1 : out0;
+
+    constexpr int kCtasPerM128 = 128 / Schedule::kRowsPerCta;
+    const int m_tile           = static_cast<int>(blockIdx.x) / kCtasPerM128;
+    const int cta_in_tile      = static_cast<int>(blockIdx.x) - m_tile * kCtasPerM128;
+    const int rmod_base        = cta_in_tile * (Schedule::kRowsPerCta / 4);
+    const int tid              = static_cast<int>(threadIdx.x);
+    const int lane             = tid & 31;
+    const int warp             = tid >> 5;
+    const int flat_row0        = warp * Schedule::kRowsPerWarp;
+    int parent_rows[Schedule::kRowsPerWarp];
+#pragma unroll
+    for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+        const int flat_row     = flat_row0 + local_row;
+        parent_rows[local_row] = m_tile * 128 + rmod_base + (flat_row / 4) + (flat_row & 3) * 32;
+    }
+    Nvfp4GemvSharedStorage<Geometry, Schedule> unused_shared;
+    float accumulators[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains] = {};
+    compute_nvfp4_rows<Geometry, Schedule>(x, codes, scales, unused_shared, inv_div, parent_rows,
+                                           flat_row0, 0, lane, accumulators);
+#pragma unroll
+    for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+        float total = 0.0F;
+#pragma unroll
+        for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+            total += accumulators[local_row][chain];
+        }
+        total = warp_reduce_sum(total);
+        if (lane == 0) { out[parent_rows[local_row]] = __float2bfloat16_rn(total); }
+    }
+}
+
+template <class Geometry, class Schedule>
+__global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm)
+void nvfp4_gemv_multi4_kernel(const __nv_bfloat16* __restrict__ x,
+                              const std::uint8_t* __restrict__ c0, const std::uint8_t* __restrict__ s0, float d0, __nv_bfloat16* __restrict__ o0, int b0,
+                              const std::uint8_t* __restrict__ c1, const std::uint8_t* __restrict__ s1, float d1, __nv_bfloat16* __restrict__ o1, int b1,
+                              const std::uint8_t* __restrict__ c2, const std::uint8_t* __restrict__ s2, float d2, __nv_bfloat16* __restrict__ o2, int b2,
+                              const std::uint8_t* __restrict__ c3, const std::uint8_t* __restrict__ s3, float d3, __nv_bfloat16* __restrict__ o3) {
+    static_assert(Schedule::kScaleAccess == Nvfp4ScaleAccess::Direct);
+    static_assert(Schedule::kWarpsPerGroup == 1);
+    static_assert((128 % Schedule::kRowsPerCta) == 0);
+
+    int b = static_cast<int>(blockIdx.x);
+    const std::uint8_t* codes;
+    const std::uint8_t* scales;
+    float inv_div;
+    __nv_bfloat16* out;
+    if (b < b0) { codes = c0; scales = s0; inv_div = d0; out = o0; }
+    else if (b < b0 + b1) { b -= b0; codes = c1; scales = s1; inv_div = d1; out = o1; }
+    else if (b < b0 + b1 + b2) { b -= b0 + b1; codes = c2; scales = s2; inv_div = d2; out = o2; }
+    else { b -= b0 + b1 + b2; codes = c3; scales = s3; inv_div = d3; out = o3; }
+
+    constexpr int kCtasPerM128 = 128 / Schedule::kRowsPerCta;
+    const int m_tile           = b / kCtasPerM128;
+    const int cta_in_tile      = b - m_tile * kCtasPerM128;
+    const int rmod_base        = cta_in_tile * (Schedule::kRowsPerCta / 4);
+    const int tid              = static_cast<int>(threadIdx.x);
+    const int lane             = tid & 31;
+    const int warp             = tid >> 5;
+    const int flat_row0        = warp * Schedule::kRowsPerWarp;
+    int parent_rows[Schedule::kRowsPerWarp];
+#pragma unroll
+    for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+        const int flat_row     = flat_row0 + local_row;
+        parent_rows[local_row] = m_tile * 128 + rmod_base + (flat_row / 4) + (flat_row & 3) * 32;
+    }
+    Nvfp4GemvSharedStorage<Geometry, Schedule> unused_shared;
+    float accumulators[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains] = {};
+    compute_nvfp4_rows<Geometry, Schedule>(x, codes, scales, unused_shared, inv_div, parent_rows,
+                                           flat_row0, 0, lane, accumulators);
+#pragma unroll
+    for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+        float total = 0.0F;
+#pragma unroll
+        for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+            total += accumulators[local_row][chain];
+        }
+        total = warp_reduce_sum(total);
+        if (lane == 0) { out[parent_rows[local_row]] = __float2bfloat16_rn(total); }
     }
 }
 

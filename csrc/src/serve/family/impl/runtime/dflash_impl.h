@@ -29,6 +29,7 @@
 #include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear/fp8/fp8_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_cublaslt.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8/cert_w8_head.h"
 #include "ops/linear/w8/w8_dispatch.h"
@@ -376,6 +377,30 @@ SuffixRuntimeSlab* ensure_suffix_slab(DFlashBatchContext& state, bool allocate_o
     reg.entries.push_back(std::move(slab));
     tls_suffix = {dev_id, key, raw};
     return raw;
+}
+
+inline bool dflash_is_direct_nvfp4(const Weight& w) noexcept {
+    return w.qtype == QType::NVFP4 ||
+           (w.qtype == QType::NVFP4_A16 && w.layout == QuantLayout::BlockScaleK16M128x4);
+}
+
+inline void dflash_nvfp4_mlp_down(const Tensor& x, const Weight& gate, const Weight& up,
+                                  const Weight& down, Tensor& intermediate, Tensor& out,
+                                  std::int32_t columns, WorkspaceArena& work,
+                                  cudaStream_t stream) {
+    auto gu_scope = work.scope();
+    Tensor g_out  = work.alloc(DType::BF16, {gate.n, columns});
+    Tensor u_out  = work.alloc(DType::BF16, {up.n, columns});
+    WorkspaceArena* gu_work =
+        (gate.qtype == QType::NVFP4_A16 && up.qtype == QType::NVFP4_A16) ? nullptr : &work;
+    ops::linear_projections(x, {{gate, g_out}, {up, u_out}}, gu_work, stream);
+    if (!ops::lora_active() && ops::detail::nvfp4_swiglu_down_admits(down, columns)) {
+        WorkspaceArena* down_work = down.qtype == QType::NVFP4_A16 ? nullptr : &work;
+        ops::detail::nvfp4_swiglu_down(g_out, u_out, down, out, down_work, stream);
+    } else {
+        ops::silu_mul(g_out, u_out, intermediate, stream);
+        ops::linear(intermediate, down, out, ops::LinearPolicy::A16Only, work, stream);
+    }
 }
 
 inline void dflash_q4_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
@@ -997,6 +1022,16 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                 ops::linear(layer_context, weight.context_value, value_flat,
                             ops::LinearPolicy::AllowA8, state.execution.work,
                             state.execution.device.stream);
+            } else if (dflash_is_direct_nvfp4(weight.context_key) &&
+                       dflash_is_direct_nvfp4(weight.context_value)) {
+                WorkspaceArena* kv_work = (weight.context_key.qtype == QType::NVFP4_A16 &&
+                                           weight.context_value.qtype == QType::NVFP4_A16)
+                                              ? nullptr
+                                              : &state.execution.work;
+                ops::linear_projections(layer_context,
+                                        {{weight.context_key, key_flat},
+                                         {weight.context_value, value_flat}},
+                                        kv_work, state.execution.device.stream);
             } else {
                 dflash_q4_linear(layer_context, weight.context_key, key_flat,
                                  state.execution.device.stream);
@@ -1152,12 +1187,27 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                 Tensor key_flat   = key_raw.view({config.kv_size(), columns});
                 Tensor value_flat = value.view({config.kv_size(), columns});
                 if (weight.query.qdata != nullptr) {
-                    dflash_q4_linear(attention_input, weight.query, query_flat,
-                                     state.execution.device.stream);
-                    dflash_q4_linear(attention_input, weight.key, key_flat,
-                                     state.execution.device.stream);
-                    dflash_q4_linear(attention_input, weight.value, value_flat,
-                                     state.execution.device.stream);
+                    if (dflash_is_direct_nvfp4(weight.query) &&
+                        dflash_is_direct_nvfp4(weight.key) &&
+                        dflash_is_direct_nvfp4(weight.value)) {
+                        WorkspaceArena* qkv_work = (weight.query.qtype == QType::NVFP4_A16 &&
+                                                    weight.key.qtype == QType::NVFP4_A16 &&
+                                                    weight.value.qtype == QType::NVFP4_A16)
+                                                       ? nullptr
+                                                       : &state.execution.work;
+                        ops::linear_projections(attention_input,
+                                                {{weight.query, query_flat},
+                                                 {weight.key, key_flat},
+                                                 {weight.value, value_flat}},
+                                                qkv_work, state.execution.device.stream);
+                    } else {
+                        dflash_q4_linear(attention_input, weight.query, query_flat,
+                                         state.execution.device.stream);
+                        dflash_q4_linear(attention_input, weight.key, key_flat,
+                                         state.execution.device.stream);
+                        dflash_q4_linear(attention_input, weight.value, value_flat,
+                                         state.execution.device.stream);
+                    }
                 } else {
                     dflash_q4_qkv(attention_input, weight.query_key_value, query_flat, key_flat,
                                   value_flat, state.execution.work, state.execution.device.stream);
@@ -1244,19 +1294,26 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                                      state.execution.device.stream);
                     ops::dflash_conv(mlp_norm_hidden, conv.dynamic, weight.mlp_conv_base, 0, width,
                                      nullptr, conv.convolved, state.execution.device.stream);
-                    if (weight.gate.qdata != nullptr) {
-                        auto gu_scope = state.execution.work.scope();
-                        Tensor g_out = state.execution.work.alloc(DType::BF16, {weight.gate.n, columns});
-                        Tensor u_out = state.execution.work.alloc(DType::BF16, {weight.up.n, columns});
-                        dflash_q4_linear(conv.convolved, weight.gate, g_out, state.execution.device.stream);
-                        dflash_q4_linear(conv.convolved, weight.up, u_out, state.execution.device.stream);
-                        ops::silu_mul(g_out, u_out, roots.intermediate, state.execution.device.stream);
+                    if (weight.gate.qdata != nullptr && dflash_is_direct_nvfp4(weight.gate) &&
+                        dflash_is_direct_nvfp4(weight.up) && dflash_is_direct_nvfp4(weight.down)) {
+                        dflash_nvfp4_mlp_down(conv.convolved, weight.gate, weight.up, weight.down,
+                                              roots.intermediate, conv.projected, columns,
+                                              state.execution.work, state.execution.device.stream);
                     } else {
-                        dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
-                                         state.execution.work, state.execution.device.stream);
+                        if (weight.gate.qdata != nullptr) {
+                            auto gu_scope = state.execution.work.scope();
+                            Tensor g_out = state.execution.work.alloc(DType::BF16, {weight.gate.n, columns});
+                            Tensor u_out = state.execution.work.alloc(DType::BF16, {weight.up.n, columns});
+                            dflash_q4_linear(conv.convolved, weight.gate, g_out, state.execution.device.stream);
+                            dflash_q4_linear(conv.convolved, weight.up, u_out, state.execution.device.stream);
+                            ops::silu_mul(g_out, u_out, roots.intermediate, state.execution.device.stream);
+                        } else {
+                            dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
+                                             state.execution.work, state.execution.device.stream);
+                        }
+                        dflash_q4_linear(roots.intermediate, weight.down, conv.projected,
+                                         state.execution.device.stream);
                     }
-                    dflash_q4_linear(roots.intermediate, weight.down, conv.projected,
-                                     state.execution.device.stream);
                     const Tensor& next_norm =
                         (layer + 1 < config.layers)
                             ? state.execution.model.dflash->layers
@@ -1272,19 +1329,26 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                                      state.execution.device.stream);
                     ops::dflash_conv(roots.hidden, conv.dynamic, weight.mlp_conv_base, 0, width,
                                      nullptr, conv.convolved, state.execution.device.stream);
-                    if (weight.gate.qdata != nullptr) {
-                        auto gu_scope = state.execution.work.scope();
-                        Tensor g_out = state.execution.work.alloc(DType::BF16, {weight.gate.n, columns});
-                        Tensor u_out = state.execution.work.alloc(DType::BF16, {weight.up.n, columns});
-                        dflash_q4_linear(conv.convolved, weight.gate, g_out, state.execution.device.stream);
-                        dflash_q4_linear(conv.convolved, weight.up, u_out, state.execution.device.stream);
-                        ops::silu_mul(g_out, u_out, roots.intermediate, state.execution.device.stream);
+                    if (weight.gate.qdata != nullptr && dflash_is_direct_nvfp4(weight.gate) &&
+                        dflash_is_direct_nvfp4(weight.up) && dflash_is_direct_nvfp4(weight.down)) {
+                        dflash_nvfp4_mlp_down(conv.convolved, weight.gate, weight.up, weight.down,
+                                              roots.intermediate, conv.projected, columns,
+                                              state.execution.work, state.execution.device.stream);
                     } else {
-                        dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
-                                         state.execution.work, state.execution.device.stream);
+                        if (weight.gate.qdata != nullptr) {
+                            auto gu_scope = state.execution.work.scope();
+                            Tensor g_out = state.execution.work.alloc(DType::BF16, {weight.gate.n, columns});
+                            Tensor u_out = state.execution.work.alloc(DType::BF16, {weight.up.n, columns});
+                            dflash_q4_linear(conv.convolved, weight.gate, g_out, state.execution.device.stream);
+                            dflash_q4_linear(conv.convolved, weight.up, u_out, state.execution.device.stream);
+                            ops::silu_mul(g_out, u_out, roots.intermediate, state.execution.device.stream);
+                        } else {
+                            dflash_q4_swiglu(conv.convolved, weight.gate_up, roots.intermediate,
+                                             state.execution.work, state.execution.device.stream);
+                        }
+                        dflash_q4_linear(roots.intermediate, weight.down, conv.projected,
+                                         state.execution.device.stream);
                     }
-                    dflash_q4_linear(roots.intermediate, weight.down, conv.projected,
-                                     state.execution.device.stream);
                     ops::dflash_conv(conv.projected, conv.dynamic, weight.mlp_conv_base, 1, width,
                                      &residual, residual, state.execution.device.stream);
                 } else {
@@ -1469,37 +1533,7 @@ struct ScopedSpeculativeTierHint {
     ~ScopedSpeculativeTierHint() { ops::detail::speculative_round_set_tier_hint(previous); }
 };
 
-inline int classify_dflash_speculative_tier(const family::DFlashDecodeIngress& ingress,
-                                            std::int32_t batch_size) noexcept {
-    bool any_temp_pos      = false;
-    bool any_narrow        = false;
-    bool any_untruncated   = false;
-    bool any_filtered_wide = false;
-    for (std::int32_t r = 0; r < batch_size; ++r) {
-        const ops::SamplingConfig& c = ingress.sampling[static_cast<std::size_t>(r)];
-        if (!(c.temperature > 0.0F)) { continue; }
-        any_temp_pos = true;
-        if (c.top_k > 0 && c.top_k <= ops::kSamplerFastCandidates) {
-            any_narrow = true;
-        } else if (c.top_k <= 0 && c.top_p >= 1.0F) {
-            any_untruncated = true;
-        } else {
-            any_filtered_wide = true;
-        }
-    }
-    if (!any_temp_pos) { return 1; }                          // GreedyOnly
-    if (!any_untruncated && !any_filtered_wide) { return 2; } // NarrowTopK (+ greedy)
-    if (!any_filtered_wide && !any_narrow) { return 3; }      // UntruncatedWide (+ greedy)
-    return 0;                                                 // Full (mixed / filtered wide)
-}
 
-inline bool any_dflash_want_logprobs(const family::DFlashDecodeIngress& ingress,
-                                     std::int32_t batch_size) noexcept {
-    for (std::int32_t r = 0; r < batch_size; ++r) {
-        if (ingress.sampling[static_cast<std::size_t>(r)].top_logprobs >= 0) { return true; }
-    }
-    return false;
-}
 
 struct DFlashVariantGraphEntry {
     int device_id                = -1;
@@ -1613,12 +1647,18 @@ inline void invalidate_dflash_variant_graphs(const DFlashBatchContext& state) {
     invalidate_dflash_solo_caches(dev_id, state);
 }
 
+inline bool& dflash_round_cold_flag() noexcept {
+    thread_local bool cold = false;
+    return cold;
+}
+
 template <class Body>
 void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* base_exec,
                               int variant_key, std::int32_t batch_size, std::uint32_t k,
                               DFlashEnvelopes envelopes, ops::GqaExecutionEnvelope target_envelope,
                               Body&& body) {
     if (base_exec == nullptr) {
+        dflash_round_cold_flag() = true;
         body();
         return;
     }
@@ -1824,6 +1864,7 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
     built->target_min       = target_envelope.min_visible_keys;
     built->target_max       = target_envelope.max_visible_keys;
     state.execution.work.reset();
+    dflash_round_cold_flag() = true;
     built->def.capture(stream, body);
     built->exec.instantiate(built->def);
     built->exec.upload(stream);
@@ -2429,7 +2470,7 @@ inline bool dflash_fusedblock_enabled() noexcept {
 inline bool dflash_solo_cond_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_SOLO_COND");
-        return raw != nullptr && std::atoi(raw) != 0;
+        return !(raw != nullptr && std::atoi(raw) == 0);
     }();
     return enabled;
 }
@@ -4318,6 +4359,45 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
 
 } // namespace
 
+inline bool consume_dflash_round_cold() noexcept {
+    bool& cold = dflash_round_cold_flag();
+    const bool was_cold = cold;
+    cold = false;
+    return was_cold;
+}
+
+inline int classify_dflash_speculative_tier(const family::DFlashDecodeIngress& ingress,
+                                            std::int32_t batch_size) noexcept {
+    bool any_temp_pos      = false;
+    bool any_narrow        = false;
+    bool any_untruncated   = false;
+    bool any_filtered_wide = false;
+    for (std::int32_t r = 0; r < batch_size; ++r) {
+        const ops::SamplingConfig& c = ingress.sampling[static_cast<std::size_t>(r)];
+        if (!(c.temperature > 0.0F)) { continue; }
+        any_temp_pos = true;
+        if (c.top_k > 0 && c.top_k <= ops::kSamplerFastCandidates) {
+            any_narrow = true;
+        } else if (c.top_k <= 0 && c.top_p >= 1.0F) {
+            any_untruncated = true;
+        } else {
+            any_filtered_wide = true;
+        }
+    }
+    if (!any_temp_pos) { return 1; }                          // GreedyOnly
+    if (!any_untruncated && !any_filtered_wide) { return 2; } // NarrowTopK (+ greedy)
+    if (!any_filtered_wide && !any_narrow) { return 3; }      // UntruncatedWide (+ greedy)
+    return 0;                                                 // Full (mixed / filtered wide)
+}
+
+inline bool any_dflash_want_logprobs(const family::DFlashDecodeIngress& ingress,
+                                     std::int32_t batch_size) noexcept {
+    for (std::int32_t r = 0; r < batch_size; ++r) {
+        if (ingress.sampling[static_cast<std::size_t>(r)].top_logprobs >= 0) { return true; }
+    }
+    return false;
+}
+
 DFlashFeatureSink dflash_feature_sink(PrefillContext& state,
                                       DFlashFeatureSink::PrefillConsumer consume_prefill) {
     return prefill_feature_sink_impl<Variant>(state, std::move(consume_prefill));
@@ -4369,6 +4449,7 @@ void capture_dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_s
 void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                          DFlashEnvelopes envelopes, ops::GqaExecutionEnvelope target_envelope,
                          DecodeGraphExecutable* executable) {
+    dflash_round_cold_flag() = (executable == nullptr);
     ensure_draft_dist_buffers<Variant>(state, std::max<std::int32_t>(1, batch_size));
     const std::int32_t max_shortlist_k = std::max<std::int32_t>(
         {std::int32_t{1}, state.frame.append_positions.ne[0] - 1, state.frame.draft_tokens.ne[0]});

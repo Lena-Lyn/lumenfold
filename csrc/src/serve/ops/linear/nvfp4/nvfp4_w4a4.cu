@@ -55,6 +55,28 @@ void launch_quantize_exact(const Tensor& x, const Weight& weight, Nvfp4W4a4Works
 }
 
 template <class ActivationGeometry>
+void launch_swiglu_quantize_pair_exact(const Tensor& gate, const Tensor& up, const Weight& weight,
+                                       Nvfp4W4a4Workspace workspace, float limit,
+                                       cudaStream_t stream, Nvfp4ScaleLayout layout) {
+    const std::int32_t tokens = gate.ne[1];
+    constexpr int kThreads    = 256;
+    const std::int32_t tasks  = tokens * ActivationGeometry::kGroupsPerRow;
+    const dim3 grid((tasks + kThreads - 1) / kThreads);
+    const auto* g_ptr = static_cast<const __nv_bfloat16*>(gate.data);
+    const auto* u_ptr = static_cast<const __nv_bfloat16*>(up.data);
+    if (layout == Nvfp4ScaleLayout::Tiled) {
+        nvfp4_w4a4_swiglu_quantize_pair_kernel<ActivationGeometry, kThreads, true>
+            <<<grid, kThreads, 0, stream>>>(g_ptr, u_ptr, workspace.codes, workspace.scales, tokens,
+                                            weight.input_scale_divisor, limit);
+    } else {
+        nvfp4_w4a4_swiglu_quantize_pair_kernel<ActivationGeometry, kThreads, false>
+            <<<grid, kThreads, 0, stream>>>(g_ptr, u_ptr, workspace.codes, workspace.scales, tokens,
+                                            weight.input_scale_divisor, limit);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class ActivationGeometry>
 void launch_swiglu_quantize_exact(const Tensor& projected, const Weight& weight,
                                   Nvfp4W4a4Workspace workspace, float limit, cudaStream_t stream,
                                   Nvfp4ScaleLayout layout) {
@@ -151,6 +173,30 @@ void launch_nvfp4_w4a4_swiglu_quantize(const Tensor& projected, const Weight& we
 #undef SINFER_NVFP4_K_CASE
     default:
         throw std::invalid_argument("nvfp4 W4A4 swiglu quantize: unsupported K");
+    }
+}
+
+void launch_nvfp4_w4a4_swiglu_quantize_pair(const Tensor& gate, const Tensor& up,
+                                            const Weight& weight, Nvfp4W4a4Workspace workspace,
+                                            float limit, cudaStream_t stream,
+                                            Nvfp4ScaleLayout layout) {
+    if (workspace.codes == nullptr || workspace.scales == nullptr) {
+        throw std::invalid_argument("nvfp4 W4A4 requires caller workspace");
+    }
+    if (gate.dtype != DType::BF16 || up.dtype != DType::BF16 || gate.ne[0] != weight.k ||
+        up.ne[0] != weight.k || gate.ne[1] != up.ne[1]) {
+        throw std::invalid_argument("nvfp4 W4A4 swiglu pair: gate/up must be BF16 [K, T]");
+    }
+    switch (weight.k) {
+#define SINFER_NVFP4_K_CASE(K)                                                                    \
+    case K:                                                                                       \
+        launch_swiglu_quantize_pair_exact<Nvfp4ActivationGeometry<K>>(                            \
+            gate, up, weight, workspace, limit, stream, layout);                                  \
+        return;
+        SINFER_NVFP4_FOR_EACH_ACTIVATION_K(SINFER_NVFP4_K_CASE)
+#undef SINFER_NVFP4_K_CASE
+    default:
+        throw std::invalid_argument("nvfp4 W4A4 swiglu pair: unsupported K");
     }
 }
 

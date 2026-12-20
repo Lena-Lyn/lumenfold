@@ -4,6 +4,7 @@
 #include "api/ops/linear.h"
 #include "api/ops/rmsnorm.h"
 #include "api/ops/silu_mul.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "core/layout.h"
 #include "family/impl/dflash_profiles.h"
 #include "family/impl/lora_hook.h"
@@ -85,10 +86,15 @@ void Variant::attention_projection(const Tensor& hidden,
                                    Tensor& gate, Tensor& key, Tensor& value,
                                    family::TextPhase phase, WorkspaceArena& work,
                                    cudaStream_t stream) {
-    gemma3_270m::detail::Variant::attention_projection(hidden, weights, query, gate, key, value,
-                                                       phase, work, stream);
-    ops::linear(hidden, weights.output_gate, gate, linear_policy_for(weights.output_gate.qtype),
-                work, stream);
+    (void)phase;
+    ops::linear_projections(hidden, {{weights.query, query, linear_policy_for(weights.query.qtype)},
+                                     {weights.output_gate, gate, linear_policy_for(weights.output_gate.qtype)},
+                                     {weights.key, key, linear_policy_for(weights.key.qtype)},
+                                     {weights.value, value, linear_policy_for(weights.value.qtype)}},
+                            &work, stream);
+    family::apply_lora(weights.query, 0, hidden, query, stream);
+    family::apply_lora(weights.key, 1, hidden, key, stream);
+    family::apply_lora(weights.value, 2, hidden, value, stream);
     family::apply_lora(weights.output_gate, 7, hidden, gate, stream);
 }
 
@@ -121,10 +127,15 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
                             &work, stream);
     family::apply_lora(weights.gate, 5, hidden, gate, stream);
     family::apply_lora(weights.up, 6, hidden, up, stream);
-    ops::silu_mul(gate, up, activation, stream);
-    ops::linear(activation, weights.down, projected, linear_policy_for(weights.down.qtype), work,
-                stream);
-    family::apply_lora(weights.down, 4, activation, projected, stream);
+    if (!family::lora_bound(weights.down, family::kDownPort) &&
+        ops::detail::nvfp4_swiglu_down_admits(weights.down, hidden.ne[1])) {
+        ops::detail::nvfp4_swiglu_down(gate, up, weights.down, projected, &work, stream);
+    } else {
+        ops::silu_mul(gate, up, activation, stream);
+        ops::linear(activation, weights.down, projected, linear_policy_for(weights.down.qtype),
+                    work, stream);
+        family::apply_lora(weights.down, 4, activation, projected, stream);
+    }
     const Tensor* vec = weights.ablation_vector.data != nullptr ? &weights.ablation_vector : nullptr;
     ops::directional_ablate_rmsnorm_add(projected, weights.post_feedforward_norm, vec,
                                         weights.ablation_strength, weights.rms_epsilon, false,

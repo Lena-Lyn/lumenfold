@@ -70,6 +70,11 @@ void launch_nvfp4_w4a4_swiglu_quantize(const Tensor& projected, const Weight& we
                                        cudaStream_t stream,
                                        Nvfp4ScaleLayout layout = Nvfp4ScaleLayout::TokenMajor);
 
+void launch_nvfp4_w4a4_swiglu_quantize_pair(const Tensor& gate, const Tensor& up,
+                                            const Weight& weight, Nvfp4W4a4Workspace workspace,
+                                            float limit, cudaStream_t stream,
+                                            Nvfp4ScaleLayout layout = Nvfp4ScaleLayout::TokenMajor);
+
 void launch_nvfp4_w4a4(const Tensor& x, const Weight& weight, Tensor& out,
                        Nvfp4W4a4Workspace workspace, cudaStream_t stream);
 

@@ -67,10 +67,46 @@ struct Plan {
     cublasLtMatmulAlgo_t algo{};
 };
 
+struct TuneKey {
+    std::int32_t rows   = 0;
+    std::int32_t k      = 0;
+    std::int32_t bucket = 0;
+    bool packed         = true;
+    bool operator==(const TuneKey& other) const noexcept {
+        return rows == other.rows && k == other.k && bucket == other.bucket &&
+               packed == other.packed;
+    }
+};
+
+struct TuneKeyHash {
+    std::size_t operator()(const TuneKey& key) const noexcept {
+        std::size_t h = static_cast<std::size_t>(key.rows);
+        h = h * 1315423911ULL ^ static_cast<std::size_t>(key.k);
+        h = h * 1315423911ULL ^ static_cast<std::size_t>(key.bucket);
+        return h * 1315423911ULL ^ static_cast<std::size_t>(key.packed);
+    }
+};
+
+std::int32_t tune_token_bucket(std::int32_t tokens) noexcept {
+    if (tokens <= 32) { return 32; }
+    if (tokens <= 64) { return 64; }
+    if (tokens <= 128) { return 128; }
+    if (tokens <= 192) { return 192; }
+    if (tokens <= 256) { return 256; }
+    if (tokens <= 384) { return 384; }
+    if (tokens <= 512) { return 512; }
+    if (tokens <= 768) { return 768; }
+    if (tokens <= 1024) { return 1024; }
+    if (tokens <= 2048) { return 2048; }
+    if (tokens <= 4096) { return 4096; }
+    return 8192;
+}
+
 struct DeviceState {
     cublasLtHandle_t handle = nullptr;
     void* workspace         = nullptr;
     std::unordered_map<PlanKey, Plan, PlanKeyHash> plans;
+    std::unordered_map<TuneKey, cublasLtMatmulAlgo_t, TuneKeyHash> tuned_algos;
     std::mutex mutex;
 };
 
@@ -112,7 +148,8 @@ DeviceState& state_for_current_device() {
 // The heuristic validates the whole descriptor, so the scale pointers must be bound before
 // it runs; they are rebound per call anyway.
 const Plan& plan_for(DeviceState& state, const PlanKey& key, const void* a_scale,
-                     const void* b_scale) {
+                     const void* b_scale, const void* weight_codes, const void* activation_codes,
+                     void* out, float alpha, float beta, cudaStream_t stream) {
     const auto found = state.plans.find(key);
     if (found != state.plans.end()) { return found->second; }
     Plan plan;
@@ -151,10 +188,10 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key, const void* a_scale
                                                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                &workspace_bytes, sizeof(workspace_bytes)),
           "workspace");
-    cublasLtMatmulHeuristicResult_t result{};
+    cublasLtMatmulHeuristicResult_t results[8]{};
     int found_count = 0;
     check(cublasLtMatmulAlgoGetHeuristic(state.handle, plan.op, plan.a, plan.b, plan.c, plan.c,
-                                         preference, 1, &result, &found_count),
+                                         preference, 8, results, &found_count),
           "heuristic");
     cublasLtMatmulPreferenceDestroy(preference);
     if (found_count == 0) {
@@ -162,7 +199,64 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key, const void* a_scale
                                  std::to_string(key.rows) + " k=" + std::to_string(key.k) +
                                  " tokens=" + std::to_string(key.tokens));
     }
-    plan.algo = result.algo;
+    plan.algo = results[0].algo;
+    // One-time heuristic selection per coarse (rows, k, token_bucket, packed) bucket so batch
+    // drain across integer B=31..1 never runs redundant GPU timing probes. Skipped during CUDA
+    // graph capture and for beta!=0 to avoid mutating caller residual output.
+    const TuneKey tkey{key.rows, key.k, tune_token_bucket(key.tokens), key.out_ld == key.rows};
+    if (const auto tfound = state.tuned_algos.find(tkey); tfound != state.tuned_algos.end()) {
+        cublasLtMatmulHeuristicResult_t check_res{};
+        if (cublasLtMatmulAlgoCheck(state.handle, plan.op, plan.a, plan.b, plan.c, plan.c,
+                                    &tfound->second, &check_res) == CUBLAS_STATUS_SUCCESS &&
+            check_res.workspaceSize <= kWorkspaceBytes) {
+            plan.algo = tfound->second;
+            return state.plans.emplace(key, plan).first->second;
+        }
+    }
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    if (found_count > 1 && beta == 0.0F && out != nullptr && weight_codes != nullptr &&
+        activation_codes != nullptr &&
+        cudaStreamIsCapturing(stream, &capturing) == cudaSuccess &&
+        capturing == cudaStreamCaptureStatusNone) {
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+            float best_ms = 1e30F;
+            bool picked   = false;
+            for (int i = 0; i < found_count; ++i) {
+                if (cublasLtMatmul(state.handle, plan.op, &alpha, weight_codes, plan.a,
+                                   activation_codes, plan.b, &beta, out, plan.c, out, plan.c,
+                                   &results[i].algo, state.workspace, kWorkspaceBytes,
+                                   stream) != CUBLAS_STATUS_SUCCESS) {
+                    continue;
+                }
+                if (cudaEventRecord(ev0, stream) != cudaSuccess) { break; }
+                bool ok = true;
+                for (int rep = 0; rep < 3; ++rep) {
+                    if (cublasLtMatmul(state.handle, plan.op, &alpha, weight_codes, plan.a,
+                                       activation_codes, plan.b, &beta, out, plan.c, out, plan.c,
+                                       &results[i].algo, state.workspace, kWorkspaceBytes,
+                                       stream) != CUBLAS_STATUS_SUCCESS) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok || cudaEventRecord(ev1, stream) != cudaSuccess ||
+                    cudaEventSynchronize(ev1) != cudaSuccess) {
+                    continue;
+                }
+                float ms = 0.0F;
+                if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms < best_ms) {
+                    best_ms   = ms;
+                    plan.algo = results[i].algo;
+                    picked    = true;
+                }
+            }
+            if (picked) { state.tuned_algos[tkey] = plan.algo; }
+            (void)cudaGetLastError();
+        }
+        if (ev0 != nullptr) { (void)cudaEventDestroy(ev0); }
+        if (ev1 != nullptr) { (void)cudaEventDestroy(ev1); }
+    }
     return state.plans.emplace(key, plan).first->second;
 }
 
@@ -246,13 +340,38 @@ int nvfp4_cutlass_tile_for(std::int32_t rows, std::int32_t k, std::int32_t token
     const int setting = cutlass_tile_setting();
     if (setting != kCutlassPolicy && setting != kRowsPolicy) { return setting; }
     if (setting == kCutlassPolicy && device_is_gb10()) { return gb10_tile(rows, k, tokens); }
-    if (k == 6656 || k == 19968) {
-        if (tokens <= 64) { return rows >= 8192 ? 5 : 6; }
-        if (tokens <= 128) { return rows / 128 >= 170 ? 5 : 6; }
-        const std::int64_t tiles_256 =
-            static_cast<std::int64_t>((tokens + 255) / 256) * ((rows + 127) / 128);
-        if (tokens >= 512 && tiles_256 < 170) { return 2; }
-        return rows >= 4096 ? 1 : -1;
+    // RTX 5090 cold-L2 (256 MiB flush) measured winners across Muse-Glimmer-1.5 shapes
+    // (qwen4exp K=2560/6144/17408 untouched).
+    if (k == 6656) {
+        if (rows >= 100000) { // lm_head [202112, 6656]
+            if (tokens <= 192) { return 4; }
+            if (tokens <= 384) { return -1; }
+            return 4;
+        }
+        if (rows >= 8192) { // mlp gate/up [19968, 6656]
+            if (tokens <= 48) { return 4; }
+            if (tokens <= 160) { return -1; }
+            if (tokens <= 320) { return 4; }
+            return 1;
+        }
+        if (rows >= 2048) { // attn q/gate [4096, 6656]
+            if (tokens <= 384) { return -1; }
+            if (tokens <= 2560) { return 1; }
+            return 2;
+        }
+        return -1; // attn k/v, dflash k/v
+    }
+    if (k == 19968) { // mlp down [6656, 19968]
+        if (tokens <= 288) { return -1; }
+        if (tokens <= 640) { return 3; }
+        if (tokens <= 2560) { return 2; }
+        return 1;
+    }
+    if (k == 4096) { // attn o [6656, 4096]
+        return tokens <= 384 ? -1 : 1;
+    }
+    if (k == 33280) { // dflash feature_projection [6656, 33280]
+        return tokens <= 320 ? -1 : 3;
     }
     return rows >= 4096 ? 1 : -1;
 }
@@ -289,8 +408,10 @@ void nvfp4_cublaslt_gemm(const Weight& weight, std::int32_t row_begin, std::int3
     const std::lock_guard<std::mutex> lock(state.mutex);
     const void* a_scale = weight_scales;
     const void* b_scale = activation_tiled_scales;
+    const float alpha_probe = 1.0F / (weight.input_scale_divisor * weight.weight_scale_divisor);
     const Plan& plan = plan_for(state, PlanKey{rows, weight.k, tokens, out_ld, beta != 0.0F},
-                                a_scale, b_scale);
+                                a_scale, b_scale, weight_codes, activation_codes, out,
+                                alpha_probe, beta, stream);
     check(cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale,
                                          sizeof(a_scale)),
           "a scale pointer");

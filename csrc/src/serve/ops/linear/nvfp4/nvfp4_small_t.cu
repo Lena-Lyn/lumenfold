@@ -74,14 +74,44 @@ namespace {
 template <int K>
 void launch_generic_sliced_k(const Tensor& x, const Weight& weight, Tensor& out,
                              cudaStream_t stream) {
-    using Sliced8  = Nvfp4SlicedKMmaSchedule<K, 8, 8, 2, 2, 2>;
-    using Sliced16 = Nvfp4SlicedKMmaSchedule<K, 16, 4, 2, 2, 2>;
+    using Sliced8      = Nvfp4SlicedKMmaSchedule<K, 8, 8, 2, 2, 2>;
+    using Sliced16     = Nvfp4SlicedKMmaSchedule<K, 16, 4, 2, 2, 2>;
+    using Sliced16R1   = Nvfp4SlicedKMmaSchedule<K, 16, 4, 2, 1, 2>;
+    using Sliced16W8S1 = Nvfp4SlicedKMmaSchedule<K, 16, 8, 1, 2, 2>;
     const std::int32_t tokens = x.ne[1];
     const float alpha         = 1.0F / weight.weight_scale_divisor;
     if (tokens <= 8) {
         const dim3 grid(weight.n / Sliced8::kBlockRows,
                         (tokens + Sliced8::kTileTokens - 1) / Sliced8::kTileTokens);
         nvfp4_sliced_k_mma_kernel<Sliced8><<<grid, Sliced8::kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
+            static_cast<__nv_bfloat16*>(out.data));
+    } else if constexpr (K == 6656) {
+        // RTX 5090 cold-L2: W8S1R2 wins N>=16384 (gate/up 58.4 vs 66.9 us, lm_head 494.3 vs 498.6);
+        // W4S2R2 wins qkvg/q/gate (30.6 us vs 49.7 us W4A4 cutlass tile=4).
+        if (weight.n >= 16384) {
+            const dim3 grid(weight.n / Sliced16W8S1::kBlockRows,
+                            (tokens + Sliced16W8S1::kTileTokens - 1) / Sliced16W8S1::kTileTokens);
+            nvfp4_sliced_k_mma_kernel<Sliced16W8S1><<<grid, Sliced16W8S1::kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const std::uint8_t*>(weight.qdata),
+                static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
+                static_cast<__nv_bfloat16*>(out.data));
+        } else {
+            const dim3 grid(weight.n / Sliced16::kBlockRows,
+                            (tokens + Sliced16::kTileTokens - 1) / Sliced16::kTileTokens);
+            nvfp4_sliced_k_mma_kernel<Sliced16><<<grid, Sliced16::kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const std::uint8_t*>(weight.qdata),
+                static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
+                static_cast<__nv_bfloat16*>(out.data));
+        }
+    } else if constexpr (K == 4096) {
+        const dim3 grid(weight.n / Sliced16R1::kBlockRows,
+                        (tokens + Sliced16R1::kTileTokens - 1) / Sliced16R1::kTileTokens);
+        nvfp4_sliced_k_mma_kernel<Sliced16R1><<<grid, Sliced16R1::kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint8_t*>(weight.qdata),
             static_cast<const std::uint8_t*>(weight.scales), weight.n, tokens, alpha,
@@ -105,15 +135,73 @@ void launch_nvfp4_generic_small_t(const Tensor& x, const Weight& weight, Tensor&
         throw std::invalid_argument("nvfp4 generic small-T: invalid shape or token count");
     }
     switch (weight.k) {
+    case 4096:
+        launch_generic_sliced_k<4096>(x, weight, out, stream);
+        return;
     case 6656:
         launch_generic_sliced_k<6656>(x, weight, out, stream);
         return;
     case 19968:
         launch_generic_sliced_k<19968>(x, weight, out, stream);
         return;
+    case 33280:
+        launch_generic_sliced_k<33280>(x, weight, out, stream);
+        return;
     default:
         throw std::invalid_argument("nvfp4 generic small-T: unsupported K");
     }
+}
+
+
+namespace {
+struct SplitDest4 {
+    __nv_bfloat16* ptr[4];
+    std::int32_t offset[4];
+    std::int32_t rows[4];
+    std::int32_t count;
+};
+
+__global__ void nvfp4_split_rows_bf16_kernel(const __nv_bfloat16* __restrict__ src,
+                                             std::int32_t total_rows, std::int32_t tokens,
+                                             SplitDest4 dst) {
+    const std::int32_t row8   = static_cast<std::int32_t>(blockIdx.x) * static_cast<std::int32_t>(blockDim.x) +
+                                static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t total8 = total_rows >> 3;
+    const std::int32_t tok    = static_cast<std::int32_t>(blockIdx.y);
+    if (row8 >= total8 || tok >= tokens) { return; }
+    const std::int32_t row = row8 << 3;
+    const auto* s_row = reinterpret_cast<const uint4*>(
+        src + static_cast<std::int64_t>(tok) * total_rows + row);
+    const uint4 v = s_row[0];
+    for (int i = 0; i < dst.count; ++i) {
+        const std::int32_t off = dst.offset[i];
+        const std::int32_t n   = dst.rows[i];
+        if (row >= off && row < off + n) {
+            auto* d_row = reinterpret_cast<uint4*>(
+                dst.ptr[i] + static_cast<std::int64_t>(tok) * n + (row - off));
+            d_row[0] = v;
+            return;
+        }
+    }
+}
+} // namespace
+
+void launch_nvfp4_split_rows_bf16(const __nv_bfloat16* src, std::int32_t total_rows,
+                                  std::int32_t tokens, __nv_bfloat16* const* ptrs,
+                                  const std::int32_t* offsets, const std::int32_t* rows,
+                                  std::int32_t count, cudaStream_t stream) {
+    SplitDest4 dst{};
+    dst.count = count;
+    for (int i = 0; i < count; ++i) {
+        dst.ptr[i]    = ptrs[i];
+        dst.offset[i] = offsets[i];
+        dst.rows[i]   = rows[i];
+    }
+    const std::int32_t total8 = total_rows >> 3;
+    constexpr int kThreads    = 256;
+    const dim3 grid((total8 + kThreads - 1) / kThreads, static_cast<unsigned>(tokens), 1u);
+    nvfp4_split_rows_bf16_kernel<<<grid, kThreads, 0, stream>>>(src, total_rows, tokens, dst);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace sinfer::ops::detail

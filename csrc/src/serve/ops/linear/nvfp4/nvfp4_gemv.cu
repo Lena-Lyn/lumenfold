@@ -135,4 +135,44 @@ void launch_nvfp4_decode(const Tensor& x, const Weight& weight, Tensor& out, cud
     }
 }
 
+void launch_nvfp4_generic_pair(const Tensor& x, const Weight& w0, Tensor& o0,
+                               const Weight& w1, Tensor& o1, cudaStream_t stream) {
+    using Geometry = Nvfp4GemvKGeometry<6656>;
+    using Schedule = Nvfp4GemvSchedule<4, 1, 16, 4, Nvfp4ScaleAccess::Direct,
+                                        Nvfp4CodeCache::EvictFirst256B, 8>;
+    const dim3 grid(static_cast<unsigned>(w0.n / Schedule::kRowsPerCta), 2u);
+    nvfp4_gemv_grid2_kernel<Geometry, Schedule><<<grid, Schedule::kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data),
+        static_cast<const std::uint8_t*>(w0.qdata), static_cast<const std::uint8_t*>(w0.scales),
+        1.0F / w0.weight_scale_divisor, static_cast<__nv_bfloat16*>(o0.data),
+        static_cast<const std::uint8_t*>(w1.qdata), static_cast<const std::uint8_t*>(w1.scales),
+        1.0F / w1.weight_scale_divisor, static_cast<__nv_bfloat16*>(o1.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_nvfp4_generic_multi4(const Tensor& x,
+                                 const Weight& w0, Tensor& o0, const Weight& w1, Tensor& o1,
+                                 const Weight& w2, Tensor& o2, const Weight& w3, Tensor& o3,
+                                 cudaStream_t stream) {
+    using Geometry = Nvfp4GemvKGeometry<6656>;
+    using Schedule = Nvfp4GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::Direct,
+                                        Nvfp4CodeCache::NoAlloc256B, 4>;
+    const int b0 = w0.n / Schedule::kRowsPerCta;
+    const int b1 = w1.n / Schedule::kRowsPerCta;
+    const int b2 = w2.n / Schedule::kRowsPerCta;
+    const int b3 = w3.n / Schedule::kRowsPerCta;
+    nvfp4_gemv_multi4_kernel<Geometry, Schedule>
+        <<<static_cast<unsigned>(b0 + b1 + b2 + b3), Schedule::kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(w0.qdata), static_cast<const std::uint8_t*>(w0.scales),
+            1.0F / w0.weight_scale_divisor, static_cast<__nv_bfloat16*>(o0.data), b0,
+            static_cast<const std::uint8_t*>(w1.qdata), static_cast<const std::uint8_t*>(w1.scales),
+            1.0F / w1.weight_scale_divisor, static_cast<__nv_bfloat16*>(o1.data), b1,
+            static_cast<const std::uint8_t*>(w2.qdata), static_cast<const std::uint8_t*>(w2.scales),
+            1.0F / w2.weight_scale_divisor, static_cast<__nv_bfloat16*>(o2.data), b2,
+            static_cast<const std::uint8_t*>(w3.qdata), static_cast<const std::uint8_t*>(w3.scales),
+            1.0F / w3.weight_scale_divisor, static_cast<__nv_bfloat16*>(o3.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace sinfer::ops::detail

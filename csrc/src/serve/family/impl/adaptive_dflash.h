@@ -23,7 +23,7 @@ inline std::vector<std::uint32_t> dflash_draft_windows(std::uint32_t maximum, bo
             if (width < maximum) { windows.push_back(width); }
         }
     } else {
-        for (auto width : {1U, 3U, 7U, 15U}) {
+        for (auto width : {1U, 2U, 3U, 7U, 15U}) {
             if (width < maximum) { windows.push_back(width); }
         }
     }
@@ -31,43 +31,158 @@ inline std::vector<std::uint32_t> dflash_draft_windows(std::uint32_t maximum, bo
     return windows;
 }
 
-// Bounded online calibration. Each exact batch size and context band learns its own
-// elapsed time per committed token. For non-DSpark GPU DFlash, single-stream and 2-way
-// decode stay memory-bandwidth-bound so maximum draft width always dominates (locked
-// with zero probe overhead); concurrent batches (B >= 3) adapt across >= 3 windows
-// (e.g. {3, 7}) without dragging throughput down on k=0/1 probes. Overflow above
-// --spec-max-lanes still routes to k=0 in the runtime scheduler.
+// Bounded online calibration over coarse batch buckets and context bands.
+// Each bucket learns per-lane EMA (seconds / committed_token) across the full
+// draft window set {0, 1, 2, 3, 7, 15, max} with monotonic cross-bucket warm-start
+// and adjacent-only neighbor probing so dense and MoE targets converge naturally
+// from measured GPU timings without hardcoded model-name cutoffs. For non-DSpark
+// GPU DFlash, B == 1 stays at `maximum` so SoloDraftPolicy adapts k_eff per round
+// (including full block on structured text and shorter k_eff at T=1.0), while
+// B >= 2 adapts across all windows including k=0 plain decode.
 class AdaptiveDFlash {
+    static constexpr std::size_t kBatchBuckets = 11;
+    static constexpr std::size_t kContextBands = 4;
+    static constexpr std::uint64_t kBaseReprobe = 32;
+    static constexpr std::uint64_t kMaxReprobe  = 64;
+    static constexpr std::uint64_t kShiftCooldown = 8;
+
     struct Arm {
-        double seconds = 0, tokens = 0;
-        std::uint64_t samples = 0, last = 0;
-        double cost() const { return seconds / tokens; }
+        double seconds              = 0.0;
+        double tokens               = 0.0;
+        double slow_seconds         = 0.0;
+        double slow_tokens          = 0.0;
+        std::uint64_t samples       = 0;
+        std::uint64_t last          = 0;
+        std::uint64_t next_reprobe  = 0;
+        std::uint32_t reject_streak = 0;
+        double cost() const noexcept {
+            return tokens > 0.0 ? seconds / tokens : std::numeric_limits<double>::infinity();
+        }
+        double slow_cost() const noexcept {
+            return slow_tokens > 0.0 ? slow_seconds / slow_tokens
+                                     : std::numeric_limits<double>::infinity();
+        }
     };
 
     struct History {
         std::array<Arm, 16> arms{};
-        std::uint64_t rounds    = 0;
-        std::uint64_t decisions = 0;
-        std::uint32_t incumbent = 3;
+        std::uint64_t rounds             = 0;
+        std::uint64_t decisions          = 0;
+        std::uint64_t next_shift_reprobe = 0;
+        std::uint32_t incumbent          = 3;
+        std::uint32_t shift_streak       = 0;
+        bool initialized                 = false;
+        bool shift_reprobe               = false;
     };
 
     bool dspark_ = false;
     std::uint32_t maximum_ = 1;
     std::vector<std::uint32_t> windows_;
-    std::vector<std::uint32_t> concurrent_windows_;
-    std::array<std::array<History, 5>, kMaximumBatchColumns> histories_{};
+    std::array<std::array<History, kContextBands>, kBatchBuckets> histories_{};
+
+    static constexpr std::size_t batch_bucket(std::uint32_t batch) noexcept {
+        if (batch <= 1U) { return 0; }
+        if (batch <= 2U) { return 1; }
+        if (batch <= 4U) { return 2; }
+        if (batch <= 8U) { return 3; }
+        if (batch <= 12U) { return 4; }
+        if (batch <= 16U) { return 5; }
+        if (batch <= 24U) { return 6; }
+        if (batch <= 32U) { return 7; }
+        if (batch <= 48U) { return 8; }
+        if (batch <= 64U) { return 9; }
+        return 10;
+    }
+
+    static constexpr std::size_t context_band(std::uint32_t context) noexcept {
+        if (context < 2048U) { return 0; }
+        if (context < 8192U) { return 1; }
+        if (context < 32768U) { return 2; }
+        return 3;
+    }
 
     History& history(std::uint32_t batch, std::uint32_t context) {
-        if (batch == 0 || batch > histories_.size()) {
+        if (batch == 0 || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) {
             throw std::invalid_argument("adaptive DFlash batch size is out of bounds");
         }
-        const auto band = context < 512     ? 0
-                          : context < 2048  ? 1
-                          : context < 8192  ? 2
-                          : context < 32768 ? 3
-                                            : 4;
-        return histories_[batch - 1][band];
+        return histories_[batch_bucket(batch)][context_band(context)];
     }
+
+    std::size_t window_index(std::uint32_t width) const noexcept {
+        for (std::size_t i = 0; i < windows_.size(); ++i) {
+            if (windows_[i] == width) { return i; }
+        }
+        return 0;
+    }
+
+    std::uint32_t snap_window(std::uint32_t target) const noexcept {
+        std::uint32_t best = windows_.front();
+        std::uint32_t diff = target > best ? target - best : best - target;
+        for (auto w : windows_) {
+            const std::uint32_t d = target > w ? target - w : w - target;
+            if (d < diff || (d == diff && w < best)) {
+                best = w;
+                diff = d;
+            }
+        }
+        return best;
+    }
+
+    void ensure_initialized(History& h, std::size_t bucket, std::size_t band) noexcept {
+        if (h.initialized) { return; }
+        h.initialized = true;
+        if (dspark_) {
+            h.incumbent = bucket < 7 ? maximum_ : std::min(3U, maximum_);
+            return;
+        }
+        if (bucket == 0) {
+            h.incumbent = maximum_;
+            return;
+        }
+        // Monotonic cross-bucket prior: optimal draft width is non-increasing with batch size.
+        int lo = -1;
+        int hi = -1;
+        for (std::size_t j = 1; j < kBatchBuckets; ++j) {
+            if (!histories_[j][band].initialized || &histories_[j][band] == &h) { continue; }
+            if (j < bucket) {
+                lo = static_cast<int>(j);
+            } else if (hi < 0) {
+                hi = static_cast<int>(j);
+            }
+        }
+        std::uint32_t guess = bucket <= 3 ? std::min(7U, maximum_) : std::min(3U, maximum_);
+        if (lo >= 0 && hi >= 0) {
+            const std::uint32_t w_lo = histories_[static_cast<std::size_t>(lo)][band].incumbent;
+            const std::uint32_t w_hi = histories_[static_cast<std::size_t>(hi)][band].incumbent;
+            const std::size_t d_lo   = bucket - static_cast<std::size_t>(lo);
+            const std::size_t d_hi   = static_cast<std::size_t>(hi) - bucket;
+            if (w_hi <= w_lo) {
+                guess = d_hi <= d_lo ? w_hi : w_lo;
+            } else {
+                guess = std::min(w_lo, w_hi);
+            }
+        } else if (lo >= 0) {
+            const std::uint32_t w_lo = histories_[static_cast<std::size_t>(lo)][band].incumbent;
+            guess = (lo <= 3 && bucket >= 5) ? std::min(w_lo, std::min(3U, maximum_)) : w_lo;
+        } else if (hi >= 0) {
+            guess = histories_[static_cast<std::size_t>(hi)][band].incumbent;
+        }
+        h.incumbent = snap_window(guess);
+    }
+
+    void reset_neighbor_cooldowns(History& h, std::size_t inc_idx) noexcept {
+        if (inc_idx > 0) {
+            auto& lo         = h.arms[windows_[inc_idx - 1]];
+            lo.reject_streak = 0;
+            lo.next_reprobe  = h.decisions + kBaseReprobe;
+        }
+        if (inc_idx + 1 < windows_.size()) {
+            auto& hi         = h.arms[windows_[inc_idx + 1]];
+            hi.reject_streak = 0;
+            hi.next_reprobe  = h.decisions + kBaseReprobe;
+        }
+    }
+
 public:
     explicit AdaptiveDFlash(std::uint32_t maximum, bool dspark = false)
         : dspark_(dspark), maximum_(maximum), windows_(dflash_draft_windows(maximum, true, dspark)) {
@@ -75,59 +190,196 @@ public:
             throw std::invalid_argument("adaptive DFlash maximum must be in [1,15]");
         }
         if (dspark_) {
-            concurrent_windows_ = windows_;
-        } else {
-            const auto floor_width = std::min(3U, maximum);
-            for (auto width : windows_) {
-                if (width >= floor_width) { concurrent_windows_.push_back(width); }
+            for (std::size_t b = 0; b < kBatchBuckets; ++b) {
+                const auto initial = b < 7 ? maximum : std::min(3U, maximum);
+                for (auto& h : histories_[b]) {
+                    h.incumbent   = initial;
+                    h.initialized = true;
+                }
             }
-            if (concurrent_windows_.empty()) { concurrent_windows_.push_back(maximum); }
-        }
-        for (std::size_t b = 0; b < histories_.size(); ++b) {
-            const auto initial = b < 32 ? maximum : std::min(3U, maximum);
-            for (auto& h : histories_[b]) { h.incumbent = initial; }
         }
     }
 
     std::uint32_t choose(std::uint32_t batch, std::uint32_t context) {
-        auto& h = history(batch, context);
+        if (batch == 0 || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) {
+            throw std::invalid_argument("adaptive DFlash batch size is out of bounds");
+        }
+        const std::size_t bucket = batch_bucket(batch);
+        const std::size_t band   = context_band(context);
+        auto& h                  = histories_[bucket][band];
+        ensure_initialized(h, bucket, band);
         ++h.decisions;
-        if (!dspark_ && batch <= 2) { return maximum_; }
-        const auto& candidates = dspark_ ? windows_ : concurrent_windows_;
-        const std::uint64_t min_samples   = dspark_ ? 2 : 4;
-        const std::uint64_t reprobe_every = dspark_ ? 32 : 48;
-        const double switch_ratio         = dspark_ ? 0.9 : 0.97;
-        if (h.arms[h.incumbent].samples < min_samples) { return h.incumbent; }
-        for (auto width : candidates) {
-            if (h.arms[width].samples < min_samples) { return width; }
+
+        if (dspark_) {
+            const std::uint64_t min_samples   = 2;
+            const std::uint64_t reprobe_every = 32;
+            const double switch_ratio         = 0.9;
+            if (h.arms[h.incumbent].samples < min_samples) { return h.incumbent; }
+            for (auto width : windows_) {
+                if (h.arms[width].samples < min_samples) { return width; }
+            }
+            auto best = h.incumbent;
+            for (auto width : windows_) {
+                if (h.arms[width].cost() < h.arms[best].cost()) { best = width; }
+            }
+            if (h.arms[best].cost() < h.arms[h.incumbent].cost() * switch_ratio) {
+                h.incumbent = best;
+            }
+            if (h.decisions % reprobe_every == 0) {
+                return *std::min_element(windows_.begin(), windows_.end(), [&](auto a, auto b) {
+                    return h.arms[a].last < h.arms[b].last;
+                });
+            }
+            return h.incumbent;
         }
+
+        if (batch == 1U) { return maximum_; }
+
+        const std::uint64_t kMinSamples = bucket <= 3 ? 4ULL : 2ULL;
+        constexpr double kSwitchRatio   = 0.97;
+        if (h.arms[h.incumbent].samples < kMinSamples) { return h.incumbent; }
+
+        std::size_t inc_idx = window_index(h.incumbent);
+        std::array<std::uint32_t, 2> neighbors{};
+        std::size_t n_neighbors = 0;
+        const bool down_first   = bucket >= 5; // B >= 13 sheds excess width downward first.
+        if (down_first) {
+            if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
+            if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
+        } else {
+            if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
+            if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
+        }
+
+        // First settle immediate adjacent arms; if the preferred neighbor already beats the
+        // incumbent clearly, pivot immediately instead of sampling the opposite side first.
+        for (std::size_t i = 0; i < n_neighbors; ++i) {
+            const std::uint32_t w = neighbors[i];
+            if (h.arms[w].samples < kMinSamples) {
+                h.arms[w].next_reprobe = h.decisions + kBaseReprobe;
+                return w;
+            }
+            if (i == 0 && h.arms[w].cost() < h.arms[h.incumbent].cost() * kSwitchRatio) {
+                break;
+            }
+        }
+
         auto best = h.incumbent;
-        for (auto width : candidates) {
-            if (h.arms[width].cost() < h.arms[best].cost()) { best = width; }
+        for (auto width : windows_) {
+            if (h.arms[width].samples >= kMinSamples &&
+                h.arms[width].cost() < h.arms[best].cost()) {
+                best = width;
+            }
         }
-        if (h.arms[best].cost() < h.arms[h.incumbent].cost() * switch_ratio) { h.incumbent = best; }
-        if (h.decisions % reprobe_every == 0) {
-            return *std::min_element(candidates.begin(), candidates.end(), [&](auto a, auto b) {
-                return h.arms[a].last < h.arms[b].last;
-            });
+        if (best != h.incumbent &&
+            h.arms[best].cost() < h.arms[h.incumbent].cost() * kSwitchRatio) {
+            h.incumbent     = best;
+            h.shift_reprobe = false;
+            inc_idx         = window_index(h.incumbent);
+            reset_neighbor_cooldowns(h, inc_idx);
+            n_neighbors = 0;
+            if (down_first) {
+                if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
+                if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
+            } else {
+                if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
+                if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
+            }
+            for (std::size_t i = 0; i < n_neighbors; ++i) {
+                if (h.arms[neighbors[i]].samples < kMinSamples) {
+                    h.arms[neighbors[i]].next_reprobe = h.decisions + kBaseReprobe;
+                    return neighbors[i];
+                }
+            }
+        }
+
+        std::uint32_t probe = h.incumbent;
+        std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+        for (std::size_t i = 0; i < n_neighbors; ++i) {
+            const std::uint32_t w = neighbors[i];
+            const auto& arm       = h.arms[w];
+            if ((h.shift_reprobe || h.decisions >= arm.next_reprobe) && arm.last < oldest) {
+                oldest = arm.last;
+                probe  = w;
+            }
+        }
+        if (probe != h.incumbent) {
+            h.shift_reprobe = false;
+            auto& arm       = h.arms[probe];
+            const std::uint64_t interval =
+                std::min(kMaxReprobe, kBaseReprobe << std::min<std::uint32_t>(arm.reject_streak, 1U));
+            arm.next_reprobe = h.decisions + interval;
+            return probe;
         }
         return h.incumbent;
     }
 
     void observe(std::uint32_t batch, std::uint32_t context, std::uint32_t drafts, double seconds,
                  std::uint32_t committed) {
-        if (!std::isfinite(seconds) || seconds <= 0 || committed == 0) { return; }
+        if (!std::isfinite(seconds) || seconds <= 0.0 || committed == 0 || batch == 0) { return; }
         if (std::find(windows_.begin(), windows_.end(), drafts) == windows_.end()) {
             throw std::invalid_argument("unconfigured adaptive DFlash window");
         }
-        auto& h           = history(batch, context);
-        auto& arm         = h.arms[drafts];
+        const std::size_t bucket = batch_bucket(batch);
+        const std::size_t band   = context_band(context);
+        auto& h                  = histories_[bucket][band];
+        ensure_initialized(h, bucket, band);
+        auto& arm = h.arms[drafts];
+
+        if (dspark_) {
+            arm.seconds = arm.samples == 0 ? seconds : 0.25 * seconds + 0.75 * arm.seconds;
+            arm.tokens  = arm.samples == 0 ? committed : 0.25 * committed + 0.75 * arm.tokens;
+            ++arm.samples;
+            arm.last = ++h.rounds;
+            return;
+        }
+
+        // Normalize per lane so drift inside a batch bucket weights rounds evenly.
+        double sec_per_lane = seconds / static_cast<double>(batch);
+        const double tok_per_lane =
+            static_cast<double>(committed) / static_cast<double>(batch);
+        if (arm.samples >= 2 && arm.seconds > 0.0) {
+            sec_per_lane = std::clamp(sec_per_lane, 0.35 * arm.seconds, 2.5 * arm.seconds);
+        }
+        const double alpha      = arm.samples < 6 ? 0.30 : 0.18;
+        const double slow_alpha = arm.samples < 8 ? 0.20 : 0.05;
         // Ratio of accumulated time and tokens measures throughput. Averaging
         // time/token ratios instead penalizes windows with variable acceptance.
-        arm.seconds = arm.samples == 0 ? seconds : 0.25 * seconds + 0.75 * arm.seconds;
-        arm.tokens = arm.samples == 0 ? committed : 0.25 * committed + 0.75 * arm.tokens;
+        arm.seconds      = arm.samples == 0 ? sec_per_lane
+                                            : alpha * sec_per_lane + (1.0 - alpha) * arm.seconds;
+        arm.tokens       = arm.samples == 0 ? tok_per_lane
+                                            : alpha * tok_per_lane + (1.0 - alpha) * arm.tokens;
+        arm.slow_seconds = arm.samples == 0 ? sec_per_lane
+                                            : slow_alpha * sec_per_lane + (1.0 - slow_alpha) * arm.slow_seconds;
+        arm.slow_tokens  = arm.samples == 0 ? tok_per_lane
+                                            : slow_alpha * tok_per_lane + (1.0 - slow_alpha) * arm.slow_tokens;
         ++arm.samples;
         arm.last = ++h.rounds;
+
+        const std::uint64_t min_s = bucket <= 3 ? 4ULL : 2ULL;
+        if (drafts == h.incumbent && arm.samples >= 8 && h.decisions >= h.next_shift_reprobe) {
+            const double fast_c = arm.cost();
+            const double slow_c = arm.slow_cost();
+            if (std::isfinite(fast_c) && std::isfinite(slow_c) && slow_c > 0.0 &&
+                std::abs(fast_c - slow_c) > 0.25 * slow_c) {
+                if (++h.shift_streak >= 2U) {
+                    h.shift_reprobe      = true;
+                    h.shift_streak       = 0;
+                    h.next_shift_reprobe = h.decisions + kShiftCooldown;
+                }
+            } else {
+                h.shift_streak = 0;
+            }
+        } else if (drafts != h.incumbent && h.arms[h.incumbent].samples >= min_s &&
+                   std::isfinite(h.arms[h.incumbent].cost())) {
+            const double inc_cost = h.arms[h.incumbent].cost();
+            if (arm.cost() > inc_cost * 1.15) {
+                arm.reject_streak = std::min(arm.reject_streak + 1U, 1U);
+            } else {
+                arm.reject_streak = 0;
+                arm.next_reprobe  = std::min(arm.next_reprobe, h.decisions + kBaseReprobe);
+            }
+        }
     }
 };
 

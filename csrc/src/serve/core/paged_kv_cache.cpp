@@ -930,17 +930,60 @@ void PagedKVPool::transfer_planes(const std::vector<std::size_t>& plane_set, std
             throw std::out_of_range("prefix image page is outside the KV pool");
         }
     }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    thread_local std::vector<void*> tl_dsts;
+    thread_local std::vector<const void*> tl_srcs;
+    thread_local std::vector<std::size_t> tl_sizes;
+    tl_dsts.clear();
+    tl_srcs.clear();
+    tl_sizes.clear();
+    const int page_axis = spec_.plane_order == PagedKVPlaneOrder::PageMajor ? 3 : 2;
     for (std::size_t i = 0; i < plane_set.size(); ++i) {
         const auto& plane = planes_[plane_set[i]];
-        const int page_axis = spec_.plane_order == PagedKVPlaneOrder::PageMajor ? 3 : 2;
         const auto stride = static_cast<std::size_t>(plane.nb[page_axis]);
-        const auto heads = page_axis == 3 ? 1 : plane.ne[3];
+        const std::size_t heads = page_axis == 3 ? 1 : static_cast<std::size_t>(plane.ne[3]);
         std::byte* host = hosts[i];
         for (std::size_t first = 0; first < ids.size();) {
             std::size_t last = first + 1;
             while (last < ids.size() && ids[last] == ids[last - 1] + 1) { ++last; }
             std::byte* device = static_cast<std::byte*>(plane.data) + ids[first] * stride;
-            const std::size_t device_pitch = page_axis == 3 ? (last - first) * stride : plane.nb[3];
+            const std::size_t width = (last - first) * stride;
+            const std::size_t host_pitch = std::size_t(image_pages) * stride;
+            const std::size_t device_pitch = page_axis == 3 ? width : static_cast<std::size_t>(plane.nb[3]);
+            std::byte* h0 = host + first * stride;
+            for (std::size_t hd = 0; hd < heads; ++hd) {
+                std::byte* hh = h0 + hd * host_pitch;
+                std::byte* dd = device + hd * device_pitch;
+                tl_dsts.push_back(to_device ? dd : hh);
+                tl_srcs.push_back(to_device ? hh : dd);
+                tl_sizes.push_back(width);
+            }
+            first = last;
+        }
+    }
+    if (!tl_dsts.empty()) {
+        cudaMemcpyAttributes attr{};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        attr.flags          = cudaMemcpyFlagDefault;
+        const cudaError_t be =
+            cudaMemcpyBatchAsync(tl_dsts.data(), tl_srcs.data(), tl_sizes.data(), tl_dsts.size(),
+                                 attr, stream);
+        if (be == cudaSuccess) { return; }
+        if (be != cudaErrorNotSupported) { CUDA_CHECK(be); }
+        (void)cudaGetLastError();
+    }
+#endif
+    for (std::size_t i = 0; i < plane_set.size(); ++i) {
+        const auto& plane = planes_[plane_set[i]];
+        const int pa = spec_.plane_order == PagedKVPlaneOrder::PageMajor ? 3 : 2;
+        const auto stride = static_cast<std::size_t>(plane.nb[pa]);
+        const auto heads = pa == 3 ? 1 : plane.ne[3];
+        std::byte* host = hosts[i];
+        for (std::size_t first = 0; first < ids.size();) {
+            std::size_t last = first + 1;
+            while (last < ids.size() && ids[last] == ids[last - 1] + 1) { ++last; }
+            std::byte* device = static_cast<std::byte*>(plane.data) + ids[first] * stride;
+            const std::size_t device_pitch = pa == 3 ? (last - first) * stride : plane.nb[3];
             if (to_device) {
                 CUDA_CHECK(cudaMemcpy2DAsync(device, device_pitch, host + first * stride,
                     std::size_t(image_pages) * stride, (last - first) * stride, heads,

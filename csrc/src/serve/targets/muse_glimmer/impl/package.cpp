@@ -3,6 +3,7 @@
 #include "artifact/linear_storage.h"
 #include "family/impl/runtime/target_support.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 
 namespace sinfer::targets::muse_glimmer {
 namespace {
@@ -49,6 +50,32 @@ Package::WeightsProfile Package::resolve_weights(const artifact::ArtifactIdentit
 Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptions& options,
                                      WeightsProfile weights_profile) {
     return gemma3_270m::Package::plan_load(binder, options, weights_profile);
+}
+
+Package::Frontend Package::make_frontend(const LoadedModel& model, const EngineOptions& options) {
+    // Materialize fused qkvg W4A4 weight planes before KV capacity auto sizes the device pool
+    // (registry.cpp reads free_after_adapter_banks immediately after make_frontend), so neither
+    // startup nor elastic KV expansion can collide with lazy allocations.
+    const auto& runtime = loaded_data(model).runtime;
+    for (const auto& layer : runtime.full_layers) {
+        if (layer.input_norm.data == nullptr) { continue; }
+        const auto& p = layer.projection;
+        if (p.query.qdata != nullptr && p.output_gate.qdata != nullptr &&
+            p.key.qdata != nullptr && p.value.qdata != nullptr) {
+            const Weight ws[4] = {p.query, p.output_gate, p.key, p.value};
+            ops::detail::nvfp4_prewarm_fused_projections(ws, nullptr);
+        }
+    }
+    if (runtime.dflash.has_value()) {
+        for (const auto& layer : runtime.dflash->layers) {
+            if (layer.query.qdata != nullptr && layer.key.qdata != nullptr &&
+                layer.value.qdata != nullptr) {
+                const Weight ws[3] = {layer.query, layer.key, layer.value};
+                ops::detail::nvfp4_prewarm_fused_projections(ws, nullptr);
+            }
+        }
+    }
+    return gemma3_270m::Package::make_frontend(model, options);
 }
 
 Package::SequencePlanner

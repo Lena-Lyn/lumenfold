@@ -11,51 +11,113 @@ using sinfer::family::SoloDraftPolicy;
 using sinfer::family::dflash_draft_windows;
 
 int main() {
-    assert((dflash_draft_windows(15, true) == std::vector<std::uint32_t>{0, 1, 3, 7, 15}));
-    assert((dflash_draft_windows(5, true) == std::vector<std::uint32_t>{0, 1, 3, 5}));
+    assert((dflash_draft_windows(15, true) == std::vector<std::uint32_t>{0, 1, 2, 3, 7, 15}));
+    assert((dflash_draft_windows(7, true) == std::vector<std::uint32_t>{0, 1, 2, 3, 7}));
+    assert((dflash_draft_windows(5, true) == std::vector<std::uint32_t>{0, 1, 2, 3, 5}));
     assert((dflash_draft_windows(15, false) == std::vector<std::uint32_t>{15}));
 
-    // Non-DSpark GPU DFlash: single-stream and 2-way lock directly onto maximum with zero probes.
-    AdaptiveDFlash gpu(7);
-    for (int round = 0; round < 128; ++round) {
-        assert(gpu.choose(1, 100) == 7);
-        gpu.observe(1, 100, 7, 0.01, 4);
-        assert(gpu.choose(2, 4096) == 7);
-        gpu.observe(2, 4096, 7, 0.015, 8);
+    // Non-DSpark GPU DFlash: B==1 stays at maximum (SoloDraftPolicy adapts k_eff per round).
+    AdaptiveDFlash gpu(15);
+    for (int round = 0; round < 64; ++round) {
+        assert(gpu.choose(1, 100) == 15);
+        gpu.observe(1, 100, 15, 0.018, 4);
     }
 
     // Overflow k=0 observations (B > spec_max_lanes) remain accepted without throwing.
     gpu.observe(9, 100, 0, 0.02, 9);
 
-    // Concurrent batches (B >= 3) start at k=3 and adapt strictly across {3, 7} (never probing 0/1).
-    std::array<unsigned, 16> chosen{};
-    for (int round = 0; round < 300; ++round) {
-        auto width = gpu.choose(4, 100);
-        assert(width == 3 || width == 7);
-        if (round >= 172) { ++chosen[width]; }
-        gpu.observe(4, 100, width, width == 7 ? 0.012 : 0.020, width == 7 ? 20 : 12);
+    // Dense C=32 profile (measured RTX 5090 T=1.0 xhigh): k=3 beats k=0, k=2, k=7, k=15.
+    // Must start at k=3, converge quickly, NEVER probe k=15 when k=7 loses, and share
+    // the learned optimum across the coarse [25..32] bucket (drain B=32->30->28->25).
+    {
+        AdaptiveDFlash dense(15);
+        auto sim_c32 = [](std::uint32_t k, std::uint32_t b) -> std::pair<double, std::uint32_t> {
+            const double scale = static_cast<double>(b) / 32.0;
+            if (k == 0) { return {0.0204 * scale, b}; }
+            if (k == 1) { return {0.0253 * scale, static_cast<std::uint32_t>(std::lround(1.75 * b))}; }
+            if (k == 2) { return {0.0315 * scale, static_cast<std::uint32_t>(std::lround(2.30 * b))}; }
+            if (k == 3) { return {0.0352 * scale, static_cast<std::uint32_t>(std::lround(2.70 * b))}; }
+            if (k == 7) { return {0.0539 * scale, static_cast<std::uint32_t>(std::lround(3.49 * b))}; }
+            return {0.0876 * scale, static_cast<std::uint32_t>(std::lround(3.83 * b))};
+        };
+        std::array<unsigned, 16> counts{};
+        for (int round = 0; round < 160; ++round) {
+            const std::uint32_t b = 32U - static_cast<std::uint32_t>(round % 6); // 27..32
+            const auto w = dense.choose(b, 512);
+            if (round == 0) { assert(w == 3); }
+            assert(w != 15); // never jumps past losing k=7
+            if (round >= 16) { ++counts[w]; }
+            const auto [sec, tok] = sim_c32(w, b);
+            dense.observe(b, 512, w, sec, tok);
+        }
+        assert(counts[3] > 120);
+        // Monotonic cross-bucket warm start: B=20 inherits k=3 (never starts at k=15).
+        assert(dense.choose(20, 512) == 3);
     }
-    assert(chosen[7] > 115);
-    assert(gpu.choose(sinfer::kMaximumBatchColumns, 100) == 3);
-    assert(gpu.choose(3, 100) == 7);   // B<=32 starts at k=7; no cross-batch contamination
-    assert(gpu.choose(4, 3000) == 7);  // B<=32 starts at k=7; no cross-context contamination
 
-    // Recovers back to k=3 when workload shifts.
-    chosen = {};
-    for (int round = 0; round < 1400; ++round) {
-        auto width = gpu.choose(4, 100);
-        assert(width == 3 || width == 7);
-        if (round >= 1272) { ++chosen[width]; }
-        gpu.observe(4, 100, width, width == 3 ? 0.010 : 0.030, 12);
+    // Drop cleanly to k=0 when drafting loses to plain decode at high batch.
+    {
+        AdaptiveDFlash high_b(15);
+        std::array<unsigned, 16> counts{};
+        for (int round = 0; round < 160; ++round) {
+            const auto w = high_b.choose(64, 1024);
+            if (round >= 40) { ++counts[w]; }
+            const double sec = 0.025 + 0.012 * w;
+            const std::uint32_t tok = static_cast<std::uint32_t>(64.0 * (1.0 + 0.15 * std::min(w, 4U)));
+            high_b.observe(64, 1024, w, sec, tok);
+        }
+        assert(counts[0] > 95);
     }
-    assert(chosen[3] > 115);
+
+    // MoE-like B=4 profile: climbs from k=3 to k=7 (and recovers back to k=3 on workload shift).
+    {
+        AdaptiveDFlash moe(7);
+        std::array<unsigned, 16> chosen{};
+        for (int round = 0; round < 200; ++round) {
+            const auto w = moe.choose(4, 100);
+            if (round >= 40) { ++chosen[w]; }
+            const double sec = w == 7 ? 0.012 : (w == 3 ? 0.020 : 0.022);
+            const std::uint32_t tok = w == 7 ? 20 : (w == 3 ? 12 : 4 + 2 * w);
+            moe.observe(4, 100, w, sec, tok);
+        }
+        assert(chosen[7] > 135);
+
+        // Shift: k=3 beats k=7 sharply; must detect shift & return to k=3 swiftly.
+        chosen = {};
+        for (int round = 0; round < 200; ++round) {
+            const auto w = moe.choose(4, 100);
+            if (round >= 60) { ++chosen[w]; }
+            const double sec = w == 3 ? 0.010 : (w == 7 ? 0.030 : 0.025);
+            moe.observe(4, 100, w, sec, 12);
+        }
+        assert(chosen[3] > 110);
+    }
+
+    // B=2 adapts (not locked at k=15).
+    {
+        AdaptiveDFlash b2(15);
+        std::array<unsigned, 16> counts{};
+        for (int round = 0; round < 160; ++round) {
+            const auto w = b2.choose(2, 512);
+            if (round == 0) { assert(w == 7); }
+            if (round >= 30) { ++counts[w]; }
+            const double sec = w == 7 ? 0.018 : (w == 15 ? 0.025 : 0.017);
+            const std::uint32_t tok = w == 7 ? 8 : (w == 15 ? 8 : 5);
+            b2.observe(2, 512, w, sec, tok);
+        }
+        assert(counts[7] > 110);
+        assert(counts[15] < 10);
+    }
 
     // Invalid observations do not perturb state.
-    const auto before = gpu.choose(4, 100);
-    gpu.observe(4, 100, before, std::numeric_limits<double>::quiet_NaN(), 1);
-    gpu.observe(4, 100, before, 0, 1);
-    gpu.observe(4, 100, before, 1, 0);
-    assert(gpu.choose(4, 100) == before);
+    {
+        AdaptiveDFlash inv(7);
+        const auto before = inv.choose(4, 100);
+        inv.observe(4, 100, before, std::numeric_limits<double>::quiet_NaN(), 1);
+        inv.observe(4, 100, before, 0, 1);
+        inv.observe(4, 100, before, 1, 0);
+        assert(inv.choose(4, 100) == before);
+    }
 
     // DSpark keeps full window exploration including k=0 on B=1.
     AdaptiveDFlash dspark(7, true);
@@ -81,9 +143,7 @@ int main() {
         assert(std::abs(policy.cost_ms(8) - 7.4) < 1e-2);
     }
 
-    // SoloDraftPolicy: cold graph-capture timing (elapsed <= 0 or NaN) does not poison cost_ms,
-    // while still updating acceptance calibration; request boundaries (n_accept == -1) update
-    // timing without distorting acceptance bins.
+    // SoloDraftPolicy: cold graph-capture timing does not poison cost_ms.
     {
         SoloDraftPolicy policy;
         const std::array<float, 7> mid_conf{0.55f, 0.50f, 0.20f, 0.12f, 0.10f, 0.10f, 0.10f};
@@ -99,9 +159,7 @@ int main() {
         assert(std::abs(policy.chance_rate(0.55f) - rate_after_accept) < 1e-6f);
     }
 
-    // SoloDraftPolicy: learns 5090 verify-cliff cost curve (~5.8ms at T=2..4, ~7.4ms at T=6..8)
-    // and picks t in [2..4] on conversational drafts (even when conf[0] is sharp ~0.92 with a
-    // decaying tail, or initially overconfident) while keeping t=8 on struct-grade confidence.
+    // SoloDraftPolicy: learns 5090 verify-cliff cost curve and picks t in [2..4] on conversational drafts.
     {
         SoloDraftPolicy policy;
         auto sim_cost = [](int t) -> double {
@@ -124,8 +182,7 @@ int main() {
         assert(policy.window(struct_conf.data(), 2) <= 3);
     }
 
-    // SoloDraftPolicy: recalibrates overconfident selector bins (e.g. conf ~0.93 when empirical
-    // acceptance on prose is only ~35-45%) quickly into short T=2..4 windows.
+    // SoloDraftPolicy: recalibrates overconfident selector bins.
     {
         SoloDraftPolicy policy;
         auto sim_cost = [](int t) -> double {
@@ -137,15 +194,14 @@ int main() {
         for (int round = 0; round < 160; ++round) {
             const int t = policy.window(overconf.data(), 7);
             if (round >= 64) { ++prose_counts[static_cast<std::size_t>(t)]; }
-            const int accept = std::min(t - 1, round % 2); // ~35-45% empirical per step
+            const int accept = std::min(t - 1, round % 2);
             policy.observe_window(t, accept, overconf.data(), 7, sim_cost(t));
         }
         assert(prose_counts[2] + prose_counts[3] + prose_counts[4] > 80);
         assert(prose_counts[8] < 10);
     }
 
-    // SoloDraftPolicy: linear cost interpolation & calibrated #520 5090 curve minimize probes and
-    // select competitive conv/prose windows even in rep-1 (first 60 rounds) while holding struct t=8.
+    // SoloDraftPolicy: linear cost interpolation & calibrated #520 5090 curve.
     {
         SoloDraftPolicy policy;
         policy.observe_window(2, -1, nullptr, 7, 4.58);
@@ -170,4 +226,5 @@ int main() {
         const std::array<float, 7> struct_conf{0.996f, 0.992f, 0.990f, 0.988f, 0.985f, 0.982f, 0.980f};
         assert(policy.window(struct_conf.data(), 7) == 8);
     }
+    return 0;
 }

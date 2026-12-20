@@ -25,6 +25,7 @@ struct Package : gemma3_270m::Package {
     static WeightsProfile resolve_weights(const artifact::ArtifactIdentity& identity);
     static LoadPlan plan_load(artifact::Binder& binder, const EngineOptions& options,
                               WeightsProfile weights_profile);
+    static Frontend make_frontend(const LoadedModel& model, const EngineOptions& options);
     static SequencePlanner
     make_sequence_planner(DeviceContext& device, const EngineOptions& options,
                           WeightsProfile profile, const family::TextGeometry& geometry,

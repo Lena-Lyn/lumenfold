@@ -7,6 +7,7 @@
 // generated from the geometry registry, so a shape registered without its
 // translation unit fails at link rather than silently landing on another shape.
 #include "ops/launcher/gqa_attention_decode_launch.cuh"
+#include "ops/launcher/gqa_attention_packed.h"
 
 #include <atomic>
 
@@ -36,14 +37,15 @@ bool gqa_resident_query_enabled(std::int32_t head_dim) {
     if (widths < 0) {
         const char* raw         = std::getenv("LUMENFOLD_GQA_RESIDENT_Q");
         const std::string value = raw == nullptr ? "1" : raw;
-        widths = value == "0" ? 0 : value == "256" ? 1 : value == "512" ? 2 : 3;
+        widths = value == "0" ? 0 : value == "256" ? 1 : value == "512" ? 2 : value == "128" ? 4 : 7;
         g_resident_query.store(widths, std::memory_order_relaxed);
     }
-    return (head_dim == 256 && (widths & 1) != 0) || (head_dim == 512 && (widths & 2) != 0);
+    return (head_dim == 256 && (widths & 1) != 0) || (head_dim == 512 && (widths & 2) != 0) ||
+           (head_dim == 128 && (widths & 4) != 0);
 }
 
 void set_gqa_resident_query_enabled(bool enabled) {
-    g_resident_query.store(enabled ? 3 : 0, std::memory_order_relaxed);
+    g_resident_query.store(enabled ? 7 : 0, std::memory_order_relaxed);
 }
 
 std::int32_t gqa_attention_small_t_max_width(std::int32_t q_heads, std::int32_t kv_heads) {
@@ -68,9 +70,19 @@ std::int32_t gqa_attention_split_capacity(std::int32_t head_dim, std::int32_t q_
     // Sizes the split buffers the launcher writes, so it has to resolve the same
     // geometry the launcher will: the split count follows DecodeSplitScale, and
     // two shapes sharing a query count need not share it.
-    return gqa_dispatch_geometry(head_dim, q_heads, kv_heads, [&]<typename Geometry>() {
+    std::int32_t cap = gqa_dispatch_geometry(head_dim, q_heads, kv_heads, [&]<typename Geometry>() {
         return gqa_small_t_launch_capacity<Geometry>(envelope, tokens, cache_dtype);
     });
+    if (tokens == 1 && head_dim == 128 && q_heads == 32 && kv_heads == 2 &&
+        (cache_dtype == DType::FP8_E4M3FN || cache_dtype == DType::NVFP4)) {
+        const std::uint32_t span = envelope.sliding_window > 0
+            ? std::min(envelope.max_visible_keys, static_cast<std::uint32_t>(envelope.sliding_window))
+            : envelope.max_visible_keys;
+        const std::int32_t wph_cap = std::min<std::int32_t>(
+            32, std::max<std::int32_t>(1, div_up(static_cast<std::int32_t>(span), 32)));
+        cap = std::max(cap, wph_cap);
+    }
+    return cap;
 }
 
 void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -80,6 +92,12 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
                                   std::int32_t column_begin, std::int32_t width,
                                   Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
                                   Tensor& out, cudaStream_t stream, GqaBlockMask selection) {
+    if (width == 1 && column_begin == 0 && valid_columns.data == nullptr &&
+        selection.words == nullptr && try_gqa_wph_d128_g16_launch(
+            q, &k, &v, pos, table_rows, scale, cache, envelope, partial_acc, partial_m,
+            partial_l, out, stream)) {
+        return;
+    }
     const GqaAppendInput input{static_cast<const __nv_bfloat16*>(k.data),
                                static_cast<const __nv_bfloat16*>(v.data)};
     const GqaSmallTInvocation invocation{
@@ -113,6 +131,12 @@ void gqa_attention_cached_batch_small_t_launch(const Tensor& q, const Tensor& po
                                                Tensor& partial_acc, Tensor& partial_m,
                                                Tensor& partial_l, Tensor& out,
                                                cudaStream_t stream, GqaBlockMask selection) {
+    if (width == 1 && column_begin == 0 && valid_columns.data == nullptr &&
+        selection.words == nullptr && try_gqa_wph_d128_g16_launch(
+            q, nullptr, nullptr, pos, table_rows, scale, cache, envelope, partial_acc, partial_m,
+            partial_l, out, stream)) {
+        return;
+    }
     const GqaCachedInput input{};
     const GqaSmallTInvocation invocation{
         .valid_columns = valid_columns.data == nullptr ? nullptr : &valid_columns,

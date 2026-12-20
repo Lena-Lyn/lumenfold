@@ -48,6 +48,8 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <condition_variable>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -628,6 +630,7 @@ public:
     [[nodiscard]] std::span<const TokenId> retained_prefix_tokens(std::uint32_t lane) const noexcept;
     void evict_retained_lane(std::uint32_t lane) noexcept;
     void release_anonymous_completed_lane(std::uint32_t lane) noexcept;
+    void flush_deferred_anonymous_lanes(bool wait_for_copies) noexcept;
     void reclaim_idle_transient_vram() noexcept;
     /// The KV pool needs a retained lane's pages back. With the host tier its conversation goes
     /// to host memory first (when it fits) and the other snapshots stay; without it this is
@@ -1422,11 +1425,24 @@ struct ProgramImplCore::HostTier {
     struct DiskPut {
         kvtier::Ticket ticket = 0;
         std::shared_ptr<family::detail::HostKvPool::Lease> lease;
-        std::vector<std::vector<std::byte>> staging;
+        std::vector<std::unique_ptr<std::byte[]>> staging;
+        std::vector<kvtier::Key> keys;
+    };
+    struct DiskStageJob {
+        std::weak_ptr<const ArchivedSequence> archived;
+        std::shared_ptr<family::detail::HostKvPool::Lease> lease;
         std::vector<kvtier::Key> keys;
     };
     std::shared_ptr<family::detail::FileKvStore> disk_store;
     std::deque<DiskPut> disk_puts;
+    std::mutex disk_stage_mutex;
+    std::condition_variable disk_stage_cv;
+    bool disk_stage_stop = false;
+    bool disk_stage_busy = false;
+    std::deque<DiskStageJob> disk_stage_queue;
+    std::vector<kvtier::Key> disk_stage_active_keys;
+    std::deque<DiskPut> disk_stage_done;
+    std::thread disk_stage_thread;
     std::mutex disk_mutex;
     std::vector<kvtier::Key> disk_evicted;
     std::vector<kvtier::Key> pending_disk_erases;

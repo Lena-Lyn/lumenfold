@@ -223,6 +223,102 @@ __device__ __forceinline__ void gqa_small_t_tc_row_to_qt(int row, int tokens, in
     q_head            = kv_head * Geometry::GroupSize + local_q;
 }
 
+// Zero-barrier single-warp reducer for DChunk == 128 and split_count <= 32: each lane handles
+// four contiguous output dims (float4 load / bf16x4 store) with warp shuffles instead of 256
+// threads, 5 KiB shared memory, and eight block barriers. Preserves exact split-0..N sum order.
+template <typename Geometry, bool MultiBatch, bool Masked, bool Offset, bool LaneColumns = false>
+__launch_bounds__(32) __global__ void gqa_attention_small_t_reduce_128_w32_kernel(
+    const float* __restrict__ partial_acc, const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ valid_columns, std::int32_t tokens, std::int32_t full_width,
+    std::int32_t column_begin, std::int32_t batch_size, std::int32_t split_count,
+    std::int32_t sliding_window, __nv_bfloat16* __restrict__ out,
+    const std::int32_t* __restrict__ lane_columns = nullptr) {
+    static_assert(Geometry::HeadDim % 128 == 0);
+    static_assert(!LaneColumns || (MultiBatch && !Offset));
+    const int q_head      = static_cast<int>(blockIdx.x);
+    const int d_base      = static_cast<int>(blockIdx.y) * 128 + static_cast<int>(threadIdx.x) * 4;
+    const int flat_column = static_cast<int>(blockIdx.z);
+    int batch             = 0;
+    int token             = flat_column;
+    if constexpr (MultiBatch) {
+        batch = flat_column / tokens;
+        token = flat_column - batch * tokens;
+        if (batch >= batch_size) { return; }
+    }
+    if (q_head >= Geometry::QHeads || token >= tokens) { return; }
+    if constexpr (LaneColumns) {
+        positions += lane_columns[batch];
+    } else {
+        if constexpr (Offset) { positions += column_begin; }
+        if constexpr (MultiBatch) { positions += batch * full_width; }
+    }
+    const int last_pos  = positions[tokens - 1];
+    const int first_pos = positions[0];
+    int output_column   = token;
+    if constexpr (LaneColumns) {
+        output_column += lane_columns[batch];
+    } else {
+        if constexpr (Offset) { output_column += column_begin; }
+        if constexpr (MultiBatch) { output_column += batch * full_width; }
+    }
+    if constexpr (MultiBatch) {
+        const std::int64_t stat_row =
+            static_cast<std::int64_t>(batch) * Geometry::QHeads * tokens * split_count;
+        partial_acc += stat_row * Geometry::HeadDim;
+        partial_m += stat_row;
+        partial_l += stat_row;
+    }
+    const int key_lo = gqa_small_t_key_lo(first_pos, sliding_window);
+    const int active = min(split_count, gqa_key_partition(last_pos) + 1 - gqa_key_partition(key_lo));
+    const int lane   = static_cast<int>(threadIdx.x);
+    float m_s        = -CUDART_INF_F;
+    float l_s        = 0.0f;
+    if (lane < active) {
+        const auto idx = gqa_partial_stat_index<Geometry>(q_head, token, lane, tokens);
+        m_s = partial_m[idx];
+        l_s = partial_l[idx];
+    }
+    float head_m = m_s;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        head_m = fmaxf(head_m, __shfl_xor_sync(0xffffffffu, head_m, off));
+    }
+    auto* out_ptr = &out[gqa_q_index<Geometry>(q_head, d_base, output_column)];
+    if (head_m == -CUDART_INF_F) {
+        *reinterpret_cast<uint2*>(out_ptr) = make_uint2(0u, 0u);
+        return;
+    }
+    const float w_s = l_s > 0.0f ? expf(m_s - head_m) : 0.0f;
+    const float lw  = l_s > 0.0f ? l_s * w_s : 0.0f;
+    float head_l = 0.0f;
+    float num0 = 0.0f, num1 = 0.0f, num2 = 0.0f, num3 = 0.0f;
+    for (int s = 0; s < active; ++s) {
+        const float ls = __shfl_sync(0xffffffffu, l_s, s);
+        if (ls <= 0.0f) { continue; }
+        head_l += __shfl_sync(0xffffffffu, lw, s);
+        const float w  = __shfl_sync(0xffffffffu, w_s, s);
+        const float4 a = load_vec<float4>(
+            &partial_acc[gqa_partial_acc_index<Geometry>(q_head, d_base, token, s, tokens)]);
+        num0 += a.x * w;
+        num1 += a.y * w;
+        num2 += a.z * w;
+        num3 += a.w * w;
+    }
+    bool valid = true;
+    if constexpr (Masked) {
+        int abs_col = token;
+        if constexpr (Offset) { abs_col += column_begin; }
+        valid = abs_col < valid_columns[batch];
+    }
+    const bool ok = valid && head_l > 0.0f;
+    const float inv = ok ? (1.0f / head_l) : 0.0f;
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(ok ? num0 * inv : 0.0f, ok ? num1 * inv : 0.0f);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(ok ? num2 * inv : 0.0f, ok ? num3 * inv : 0.0f);
+    *reinterpret_cast<uint2*>(out_ptr) = make_uint2(*reinterpret_cast<const unsigned*>(&b0),
+                                                    *reinterpret_cast<const unsigned*>(&b1));
+}
+
 template <typename Geometry, int DChunk, bool Int8, bool MultiBatch, bool Masked, bool Offset,
           bool LaneColumns = false>
 __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kernel(

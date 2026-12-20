@@ -136,6 +136,10 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::nvfp4_dispatch(x, w, out, policy, workspace, stream);
         return;
     case QType::NVFP4_A16:
+        if (w.layout == QuantLayout::BlockScaleK16M128x4) {
+            detail::nvfp4_direct_a16_dispatch(x, w, out, workspace, stream);
+            return;
+        }
         // Weight-only by construction: the activations stay BF16 whatever the policy, and the
         // weight reduces through the per-device Marlin scratch rather than the caller's.
         detail::nvfp4_marlin_linear(x, w, out, stream);
@@ -339,20 +343,30 @@ void linear_projections(const Tensor& x, std::span<const LinearProjection> proje
             }
         }
     }
+    const auto is_direct_nvfp4 = [](const Weight& w) noexcept {
+        return w.qtype == QType::NVFP4 ||
+               (w.qtype == QType::NVFP4_A16 && w.layout == QuantLayout::BlockScaleK16M128x4);
+    };
     for (std::size_t i = 0; i < projections.size();) {
-        const bool ggml = detail::ggml::is_ggml_qtype(projections[i].weight.qtype);
-        const bool fp8 = detail::fp8_block::is_fp8_block_qtype(projections[i].weight.qtype);
-        std::size_t end = i;
+        const bool ggml  = detail::ggml::is_ggml_qtype(projections[i].weight.qtype);
+        const bool fp8   = detail::fp8_block::is_fp8_block_qtype(projections[i].weight.qtype);
+        const bool nvfp4 = projections[i].row_begin < 0 && is_direct_nvfp4(projections[i].weight);
+        std::size_t end  = i;
         while (end < projections.size() &&
                ((ggml && detail::ggml::is_ggml_qtype(projections[end].weight.qtype)) ||
-                (fp8 && detail::fp8_block::is_fp8_block_qtype(projections[end].weight.qtype)))) {
+                (fp8 && detail::fp8_block::is_fp8_block_qtype(projections[end].weight.qtype)) ||
+                (nvfp4 && projections[end].row_begin < 0 &&
+                 is_direct_nvfp4(projections[end].weight) &&
+                 projections[end].weight.k == projections[i].weight.k))) {
             ++end;
         }
         if (end - i >= 2) {
             if (ggml) {
                 detail::ggml::ggml_linear_projections(x, projections.subspan(i, end - i), workspace, stream);
-            } else {
+            } else if (fp8) {
                 detail::fp8_block::linear_projections(x, projections.subspan(i, end - i), workspace, stream);
+            } else {
+                detail::nvfp4_linear_projections(x, projections.subspan(i, end - i), workspace, stream);
             }
             for (; i < end; ++i) {
                 const auto& p = projections[i];

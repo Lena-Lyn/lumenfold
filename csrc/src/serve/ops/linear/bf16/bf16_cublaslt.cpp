@@ -58,11 +58,46 @@ struct Plan {
     bool valid = true; // false: cuBLASLt offered no algorithm (cached so the miss is asked once)
 };
 
+struct TuneKey {
+    std::int32_t rows     = 0;
+    std::int32_t k        = 0;
+    std::int32_t bucket   = 0;
+    bool packed           = true;
+    std::int32_t epilogue = 0;
+    bool operator==(const TuneKey& o) const noexcept {
+        return rows == o.rows && k == o.k && bucket == o.bucket && packed == o.packed &&
+               epilogue == o.epilogue;
+    }
+};
+
+struct TuneKeyHash {
+    std::size_t operator()(const TuneKey& k) const noexcept {
+        std::size_t h = static_cast<std::size_t>(k.rows) * 0x9E3779B1u;
+        h ^= static_cast<std::size_t>(k.k) * 0x85EBCA77u;
+        h ^= static_cast<std::size_t>(k.bucket) * 0xC2B2AE3Du;
+        h ^= static_cast<std::size_t>(k.packed) * 0x27D4EB2Fu;
+        return h ^ (static_cast<std::size_t>(k.epilogue) * 0x165667B1u);
+    }
+};
+
+std::int32_t bf16_tune_bucket(std::int32_t tokens) noexcept {
+    if (tokens <= 8) { return 8; }
+    if (tokens <= 16) { return 16; }
+    if (tokens <= 32) { return 32; }
+    if (tokens <= 64) { return 64; }
+    if (tokens <= 128) { return 128; }
+    if (tokens <= 256) { return 256; }
+    if (tokens <= 512) { return 512; }
+    if (tokens <= 1024) { return 1024; }
+    return 2048;
+}
+
 struct DeviceState {
     cublasLtHandle_t handle = nullptr;
     void* workspace         = nullptr;
     std::mutex mutex;
     std::unordered_map<PlanKey, Plan, PlanKeyHash> plans;
+    std::unordered_map<TuneKey, cublasLtMatmulAlgo_t, TuneKeyHash> tuned_algos;
 };
 
 // Homed per engine (core/engine_context.h), not per process: two models in one process must
@@ -118,7 +153,9 @@ DeviceState& state_for_current_device() {
     return *slot;
 }
 
-const Plan& plan_for(DeviceState& state, const PlanKey& key) {
+const Plan& plan_for(DeviceState& state, const PlanKey& key,
+                     const void* a_ptr = nullptr, const void* b_ptr = nullptr,
+                     void* c_ptr = nullptr, float beta = 0.0F, cudaStream_t stream = nullptr) {
     const auto found = state.plans.find(key);
     if (found != state.plans.end()) { return found->second; }
     Plan plan;
@@ -157,10 +194,10 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key) {
                                                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                &workspace_bytes, sizeof(workspace_bytes)),
           "workspace");
-    cublasLtMatmulHeuristicResult_t result{};
+    cublasLtMatmulHeuristicResult_t results[16]{};
     int found_count = 0;
     check(cublasLtMatmulAlgoGetHeuristic(state.handle, plan.op, plan.a, plan.b, plan.c, plan.c,
-                                         preference, 1, &result, &found_count),
+                                         preference, 16, results, &found_count),
           "heuristic");
     cublasLtMatmulPreferenceDestroy(preference);
     if (found_count == 0 && key.epilogue != 0) {
@@ -173,7 +210,63 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key) {
                                  std::to_string(key.rows) + " k=" + std::to_string(key.k) +
                                  " tokens=" + std::to_string(key.tokens));
     }
-    plan.algo = result.algo;
+    plan.algo = results[0].algo;
+    const TuneKey tkey{key.rows, key.k, bf16_tune_bucket(key.tokens), key.ldc == key.rows,
+                       key.epilogue};
+    if (const auto tf = state.tuned_algos.find(tkey); tf != state.tuned_algos.end()) {
+        cublasLtMatmulHeuristicResult_t chk{};
+        if (cublasLtMatmulAlgoCheck(state.handle, plan.op, plan.a, plan.b, plan.c, plan.c,
+                                    &tf->second, &chk) == CUBLAS_STATUS_SUCCESS &&
+            chk.workspaceSize <= kWorkspaceBytes) {
+            plan.algo = tf->second;
+            return state.plans.emplace(key, plan).first->second;
+        }
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (found_count > 1 && key.epilogue == 0 && beta == 0.0F && a_ptr != nullptr &&
+        b_ptr != nullptr && c_ptr != nullptr &&
+        cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+        cap == cudaStreamCaptureStatusNone) {
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+            const float alpha = 1.0F;
+            float best_ms     = 1e30F;
+            bool picked       = false;
+            for (int i = 0; i < found_count; ++i) {
+                if (cublasLtMatmul(state.handle, plan.op, &alpha, a_ptr, plan.a, b_ptr, plan.b,
+                                   &beta, c_ptr, plan.c, c_ptr, plan.c, &results[i].algo,
+                                   state.workspace, kWorkspaceBytes,
+                                   stream) != CUBLAS_STATUS_SUCCESS) {
+                    continue;
+                }
+                if (cudaEventRecord(ev0, stream) != cudaSuccess) { break; }
+                bool ok = true;
+                for (int rep = 0; rep < 3; ++rep) {
+                    if (cublasLtMatmul(state.handle, plan.op, &alpha, a_ptr, plan.a, b_ptr, plan.b,
+                                       &beta, c_ptr, plan.c, c_ptr, plan.c, &results[i].algo,
+                                       state.workspace, kWorkspaceBytes,
+                                       stream) != CUBLAS_STATUS_SUCCESS) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok || cudaEventRecord(ev1, stream) != cudaSuccess ||
+                    cudaEventSynchronize(ev1) != cudaSuccess) {
+                    continue;
+                }
+                float ms = 0.0F;
+                if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms < best_ms) {
+                    best_ms   = ms;
+                    plan.algo = results[i].algo;
+                    picked    = true;
+                }
+            }
+            if (picked) { state.tuned_algos[tkey] = plan.algo; }
+            (void)cudaGetLastError();
+        }
+        if (ev0 != nullptr) { (void)cudaEventDestroy(ev0); }
+        if (ev1 != nullptr) { (void)cudaEventDestroy(ev1); }
+    }
     return state.plans.emplace(key, plan).first->second;
 }
 
@@ -224,7 +317,7 @@ void gemm_with_beta(const Weight& weight, const Tensor& x, Tensor& out, float be
     }
     DeviceState& state = state_for_current_device();
     const std::lock_guard<std::mutex> lock(state.mutex);
-    const Plan& plan  = plan_for(state, PlanKey{weight.n, weight.k, x.ne[1], weight.n});
+    const Plan& plan  = plan_for(state, PlanKey{weight.n, weight.k, x.ne[1], weight.n}, weight.qdata, x.data, out.data, beta, stream);
     const float alpha = 1.0F;
     check(cublasLtMatmul(state.handle, plan.op, &alpha, weight.qdata, plan.a, x.data, plan.b,
                          &beta, out.data, plan.c, out.data, plan.c, &plan.algo, state.workspace,

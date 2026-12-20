@@ -73,6 +73,21 @@ inline std::vector<GraphExecutionProfile> dflash_graph_profiles(std::uint32_t ca
         profile.topology_class = dflash_verify_topology_class(
             profile.max, target_max, draft_window + 1U, batch_size);
     }
+    if (batch_size >= 2U && profiles.size() > 1U) {
+        std::vector<GraphExecutionProfile> merged;
+        merged.reserve(profiles.size());
+        for (const GraphExecutionProfile& profile : profiles) {
+            const std::uint32_t target_max = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                capacity, static_cast<std::uint64_t>(profile.max) + draft_window + 1ULL));
+            if (!merged.empty() && merged.back().topology_class == profile.topology_class &&
+                merged.back().min >= 97U && target_max <= 2051U) {
+                merged.back().max = profile.max;
+            } else {
+                merged.push_back(profile);
+            }
+        }
+        profiles = std::move(merged);
+    }
     return profiles;
 }
 

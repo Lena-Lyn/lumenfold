@@ -26,6 +26,7 @@
 
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
+#include "ops/launcher/gqa_attention_packed.h"
 
 // ldmatrix .m16n16 .trans .b8, which the e4m3 P V product reads V's codes with, is an sm_12x
 // family instruction (120a, 121a and the family targets); the launcher gates the path on the
@@ -37,14 +38,34 @@
 
 namespace sinfer::ops {
 
-template <typename Geometry, typename Metadata, typename CacheT = __nv_bfloat16>
+struct GqaPrefillPackedFp8Metadata {
+    const std::int32_t* tables = nullptr;
+    std::int32_t table_stride  = 0;
+    std::int32_t window        = 0;
+    std::int32_t row_override  = 0;
+    __device__ __forceinline__ std::int32_t valid_tokens(std::int32_t width) const { return width; }
+    __device__ __forceinline__ const std::int32_t* block_table() const {
+        return tables + static_cast<std::int64_t>(row_override) * table_stride;
+    }
+};
+
+template <typename Geometry, typename Metadata, typename CacheT = __nv_bfloat16, bool Packed = false>
 __global__ void gqa_attention_prefill_fill_bf16_kernel(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     const std::int32_t* __restrict__ positions, Metadata metadata,
-    CacheT* __restrict__ cache_k, CacheT* __restrict__ cache_v, std::int32_t width) {
+    CacheT* __restrict__ cache_k, CacheT* __restrict__ cache_v, std::int32_t width,
+    const detail::GqaPackedSegmentDevice* __restrict__ segs = nullptr) {
     constexpr bool kFp8Cache = GqaKvIsFp8<CacheT>::value;
     constexpr int D        = Geometry::HeadDim;
     constexpr int VecElems = 8; // 8 bf16 == 16 B, matching the cache row alignment.
+    if constexpr (Packed) {
+        const detail::GqaPackedSegmentDevice seg = segs[static_cast<int>(blockIdx.y)];
+        k         += static_cast<std::int64_t>(seg.column) * Geometry::KVHeads * D;
+        v         += static_cast<std::int64_t>(seg.column) * Geometry::KVHeads * D;
+        positions += seg.column;
+        width      = seg.width;
+        metadata.row_override = seg.table_row;
+    }
     const int tokens       = metadata.valid_tokens(width);
     const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t n =
@@ -319,7 +340,7 @@ __device__ __forceinline__ void gqa_prefill_widen_fp8_slice(__nv_bfloat16* dst,
 // long as the whole kernel.
 template <typename Geometry, typename Metadata, typename CacheT = __nv_bfloat16,
           bool Sparse = false, int SparseBlock = 4, bool QkFp8 = false, bool Gather = false,
-          bool PvFp8 = false>
+          bool PvFp8 = false, bool Packed = false>
 __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     void gqa_attention_prefill_bf16_kernel(const __nv_bfloat16* __restrict__ q,
                                            const CacheT* __restrict__ cache_k,
@@ -327,7 +348,8 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
                                            Metadata metadata,
                                            const std::int32_t* __restrict__ positions, float scale,
                                            __nv_bfloat16* __restrict__ out, std::int32_t width,
-                                           GqaBlockMask block_mask = GqaBlockMask{}) {
+                                           GqaBlockMask block_mask = GqaBlockMask{},
+                                           const detail::GqaPackedSegmentDevice* __restrict__ segs = nullptr) {
     constexpr int D             = Geometry::HeadDim;
     constexpr int Br            = kGqaPrefillBr;      // 64 query rows
     constexpr int Bc            = kGqaPrefillBcFor<Geometry::HeadDim>;      // 64 key cols
@@ -403,14 +425,23 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
         v_raw = k_raw + 2 * Bc * D;
     }
 
+    static_assert(!Packed || OutSplit == 1, "packed segments require OutSplit == 1");
     const int q_block = static_cast<int>(blockIdx.x);
     const int q_head  = static_cast<int>(blockIdx.y);
-    const int d_out0  = static_cast<int>(blockIdx.z) * DOut;
+    const int d_out0  = Packed ? 0 : static_cast<int>(blockIdx.z) * DOut;
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
     const int q0      = q_block * Br;
     const int q_heads = static_cast<int>(gridDim.y);
+    if constexpr (Packed) {
+        const detail::GqaPackedSegmentDevice seg = segs[static_cast<int>(blockIdx.z)];
+        q         += static_cast<std::int64_t>(seg.column) * q_heads * D;
+        out       += static_cast<std::int64_t>(seg.column) * q_heads * D;
+        positions += seg.column;
+        width      = seg.width;
+        metadata.row_override = seg.table_row;
+    }
     const int kv_head = q_head / (q_heads / Geometry::KVHeads);
     const int tokens  = metadata.valid_tokens(width);
 

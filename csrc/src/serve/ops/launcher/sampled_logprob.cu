@@ -167,6 +167,7 @@ __global__ void score_kernel(const LogitT* all_logits, const int* tokens,
     __shared__ float values[512];
     __shared__ int indices[512];
     __shared__ float normalizer;
+    __shared__ int stop_top;
     const int tid = threadIdx.x;
     float best = -INFINITY;
     for (int i = tid; i < domain; i += 512) best = fmaxf(best, logit_value(logits[i]));
@@ -182,8 +183,10 @@ __global__ void score_kernel(const LogitT* all_logits, const int* tokens,
     const float selected = logit_value(logits[token]);
     for (int i = tid; i < domain; i += 512) {
         const float value = logit_value(logits[i]);
-        sum += expf(value - maximum);
-        rank += value >= selected;
+        if (!isnan(value)) {
+            sum += expf(value - maximum);
+            rank += value >= selected;
+        }
     }
     __syncthreads();
     values[tid] = sum;
@@ -197,16 +200,18 @@ __global__ void score_kernel(const LogitT* all_logits, const int* tokens,
         normalizer = maximum + logf(values[0]);
         out.selected = {token, selected - normalizer, indices[0]};
         out.count = min(min(count, domain), 20);
+        stop_top = 0;
     }
     __syncthreads();
-    for (int k = 0; k < out.count; ++k) {
+    const int target_count = out.count;
+    for (int k = 0; k < target_count; ++k) {
         float value = -INFINITY;
         int index = domain;
         for (int i = tid; i < domain; i += 512) {
             bool used = false;
             for (int j = 0; j < k; ++j) used |= top[j].token_id == i;
             float v = logit_value(logits[i]);
-            if (!used && (v > value || (v == value && i < index))) { value = v; index = i; }
+            if (!used && !isnan(v) && (v > value || (v == value && i < index))) { value = v; index = i; }
         }
         values[tid] = value; indices[tid] = index;
         __syncthreads();
@@ -217,8 +222,16 @@ __global__ void score_kernel(const LogitT* all_logits, const int* tokens,
             }
             __syncthreads();
         }
-        if (tid == 0) top[k] = {indices[0], values[0] - normalizer, k + 1};
+        if (tid == 0) {
+            if (indices[0] >= domain) {
+                out.count = k;
+                stop_top = 1;
+            } else {
+                top[k] = {indices[0], values[0] - normalizer, k + 1};
+            }
+        }
         __syncthreads();
+        if (stop_top) break;
     }
 }
 }

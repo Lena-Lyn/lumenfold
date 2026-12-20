@@ -224,7 +224,7 @@ struct ScopedCudaDeviceNoThrow {
     tier.disk_store->contains(refs, present);
     std::vector<kvtier::ObjectRef> put_refs;
     std::vector<kvtier::Span> put_spans;
-    std::vector<std::vector<std::byte>> staging;
+    std::vector<std::unique_ptr<std::byte[]>> staging;
     for (std::size_t i = 0; i < refs.size(); ++i) {
         if (present[i] != 0) { continue; }
         const auto oid = obj_ids[i];
@@ -234,16 +234,17 @@ struct ScopedCudaDeviceNoThrow {
             put_spans.push_back(kvtier::Span{
                 tier.pool->block(oid, 0).data(), refs[i].bytes});
         } else if (bc > 1) {
-            staging.emplace_back(refs[i].bytes);
+            auto buf = std::make_unique_for_overwrite<std::byte[]>(refs[i].bytes);
             std::size_t copied = 0;
             for (std::size_t b = 0; b < bc && copied < refs[i].bytes; ++b) {
                 auto blk = tier.pool->block(oid, b);
                 const std::size_t n = std::min<std::size_t>(blk.size(), refs[i].bytes - copied);
-                std::memcpy(staging.back().data() + copied, blk.data(), n);
+                std::memcpy(buf.get() + copied, blk.data(), n);
                 copied += n;
             }
             put_refs.push_back(refs[i]);
-            put_spans.push_back(kvtier::Span{staging.back().data(), refs[i].bytes});
+            put_spans.push_back(kvtier::Span{buf.get(), refs[i].bytes});
+            staging.push_back(std::move(buf));
         }
     }
     if (put_refs.empty()) { return false; }
@@ -259,6 +260,64 @@ struct ScopedCudaDeviceNoThrow {
     out.keys    = std::move(disk_keys);
     out.ticket  = tier.disk_store->put(put_refs, put_spans);
     return true;
+}
+
+inline void splice_staged_disk_puts(ProgramImplCore::HostTier& tier) noexcept {
+    std::deque<ProgramImplCore::HostTier::DiskPut> ready;
+    {
+        std::lock_guard lock(tier.disk_stage_mutex);
+        if (tier.disk_stage_done.empty()) { return; }
+        ready.swap(tier.disk_stage_done);
+    }
+    while (!ready.empty()) {
+        tier.disk_puts.push_back(std::move(ready.front()));
+        ready.pop_front();
+        ++tier.disk_spills;
+    }
+}
+
+inline void drain_disk_stage(ProgramImplCore::HostTier& tier) noexcept {
+    {
+        std::unique_lock lock(tier.disk_stage_mutex);
+        tier.disk_stage_cv.wait(lock, [&] {
+            return tier.disk_stage_queue.empty() && !tier.disk_stage_busy;
+        });
+    }
+    splice_staged_disk_puts(tier);
+}
+
+inline void run_disk_stage_worker(ProgramImplCore::HostTier* tier) noexcept {
+    for (;;) {
+        ProgramImplCore::HostTier::DiskStageJob job;
+        {
+            std::unique_lock lock(tier->disk_stage_mutex);
+            tier->disk_stage_cv.wait(lock, [&] {
+                return tier->disk_stage_stop || !tier->disk_stage_queue.empty();
+            });
+            if (tier->disk_stage_stop && tier->disk_stage_queue.empty()) { return; }
+            job = std::move(tier->disk_stage_queue.front());
+            tier->disk_stage_queue.pop_front();
+            tier->disk_stage_busy        = true;
+            tier->disk_stage_active_keys = std::move(job.keys);
+        }
+        ProgramImplCore::HostTier::DiskPut dp;
+        bool staged = false;
+        try {
+            if (const auto image = job.archived.lock(); image && image->tier) {
+                staged = stage_disk_put_for_snapshot(*image->tier, *tier, dp);
+            }
+        } catch (...) {
+            staged = false;
+        }
+        job.lease.reset();
+        {
+            std::lock_guard lock(tier->disk_stage_mutex);
+            if (staged) { tier->disk_stage_done.push_back(std::move(dp)); }
+            tier->disk_stage_active_keys.clear();
+            tier->disk_stage_busy = false;
+        }
+        tier->disk_stage_cv.notify_all();
+    }
 }
 
 inline constexpr std::uint32_t kChunkPages = kvtier::kChunkTokens / static_cast<std::uint32_t>(kPagedKVPageSize);
@@ -283,6 +342,50 @@ inline void copy_pages(const PagedKVPool& pool, std::span<const std::int32_t> id
     const bool page_major = pool.occupancy().granule_pages != 0;
     // The full-context planes: all of them without a window class (window pages travel in the
     // boundary objects, never in chunks).
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    thread_local std::vector<void*> tl_dsts;
+    thread_local std::vector<const void*> tl_srcs;
+    thread_local std::vector<std::size_t> tl_sizes;
+    tl_dsts.clear();
+    tl_srcs.clear();
+    tl_sizes.clear();
+    for (std::size_t i = 0; i < pool.full_plane_count(); ++i) {
+        const Tensor& plane     = pool.full_plane(i);
+        const int page_axis     = page_major ? 3 : 2;
+        const auto stride       = static_cast<std::size_t>(plane.nb[page_axis]);
+        const std::size_t heads = page_major ? 1 : static_cast<std::size_t>(plane.ne[3]);
+        std::byte* image        = host(i);
+        auto* device_base       = static_cast<std::byte*>(plane.data);
+        for (std::uint32_t run = first; run < last;) {
+            std::uint32_t end = run + 1;
+            while (end < last && ids[end] == ids[end - 1] + 1) { ++end; }
+            std::byte* h = image + static_cast<std::size_t>(run - image_first) * stride;
+            std::byte* d = device_base + static_cast<std::size_t>(ids[run]) * stride;
+            const std::size_t width        = static_cast<std::size_t>(end - run) * stride;
+            const std::size_t host_pitch   = static_cast<std::size_t>(image_pages) * stride;
+            const std::size_t device_pitch = page_major ? width : static_cast<std::size_t>(plane.nb[3]);
+            for (std::size_t hd = 0; hd < heads; ++hd) {
+                std::byte* hh = h + hd * host_pitch;
+                std::byte* dd = d + hd * device_pitch;
+                tl_dsts.push_back(to_host ? hh : dd);
+                tl_srcs.push_back(to_host ? dd : hh);
+                tl_sizes.push_back(width);
+            }
+            run = end;
+        }
+    }
+    if (!tl_dsts.empty()) {
+        cudaMemcpyAttributes attr{};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        attr.flags          = cudaMemcpyFlagDefault;
+        const cudaError_t be =
+            cudaMemcpyBatchAsync(tl_dsts.data(), tl_srcs.data(), tl_sizes.data(), tl_dsts.size(),
+                                 attr, stream);
+        if (be == cudaSuccess) { return; }
+        if (be != cudaErrorNotSupported) { CUDA_CHECK(be); }
+        (void)cudaGetLastError();
+    }
+#endif
     for (std::size_t i = 0; i < pool.full_plane_count(); ++i) {
         const Tensor& plane     = pool.full_plane(i);
         const int page_axis     = page_major ? 3 : 2;
@@ -380,6 +483,15 @@ struct ProgramImplCore::HostTier::ActiveSpill {
 
 ProgramImplCore::HostTier::~HostTier() {
     if (copy_stream != nullptr) { (void)cudaStreamSynchronize(copy_stream); }
+    if (disk_stage_thread.joinable()) {
+        {
+            std::lock_guard lock(disk_stage_mutex);
+            disk_stage_stop = true;
+        }
+        disk_stage_cv.notify_all();
+        disk_stage_thread.join();
+    }
+    host_tier_detail::splice_staged_disk_puts(*this);
     if (disk_store) {
         disk_store->set_listener({});
         while (!disk_puts.empty()) {
@@ -515,6 +627,8 @@ void ProgramImplCore::configure_host_tier(const std::optional<std::size_t>& budg
                                  "disk prefix cache: %.1f GiB at %s (O_DIRECT=%s, xxHash64, LRU)\n",
                                  static_cast<double>(*resolved_disk_budget) / (1ULL << 30), dir.c_str(),
                                  tier->disk_store->direct_io() ? "on" : "fallback");
+                    tier->disk_stage_thread =
+                        std::thread(host_tier_detail::run_disk_stage_worker, tier.get());
                 } catch (const std::exception& err) {
                     std::fprintf(stderr, "disk prefix cache disabled (%s): %s\n", dir.c_str(), err.what());
                     tier->disk_store.reset();
@@ -576,11 +690,26 @@ void ProgramImplCore::poll_host_copies() noexcept {
         try {
             if (!copy.created.empty() && tier.pool) { tier.pool->mark_ready(copy.created); }
             if (!copy.skip_disk && copy.reason != host_tier_detail::kRestore && tier.disk_store && tier.pool) {
-                if (const auto image = copy.archived.lock(); image && image->tier) {
-                    HostTier::DiskPut dp;
-                    if (host_tier_detail::stage_disk_put_for_snapshot(*image->tier, tier, dp)) {
-                        tier.disk_puts.push_back(std::move(dp));
-                        ++tier.disk_spills;
+                if (const auto image = copy.archived.lock(); image && image->tier &&
+                    image->tier->resident_in_ram && !image->tier->disk_objects.empty() &&
+                    tier.pool->alive(image->tier->entry)) {
+                    std::vector<kvtier::Key> keys;
+                    keys.reserve(image->tier->disk_objects.size());
+                    for (const auto& obj : image->tier->disk_objects) { keys.push_back(obj.key); }
+                    if (tier.disk_stage_thread.joinable()) {
+                        auto lease = copy.lease;
+                        {
+                            std::lock_guard lock(tier.disk_stage_mutex);
+                            tier.disk_stage_queue.push_back(
+                                HostTier::DiskStageJob{copy.archived, std::move(lease), std::move(keys)});
+                        }
+                        tier.disk_stage_cv.notify_one();
+                    } else {
+                        HostTier::DiskPut dp;
+                        if (host_tier_detail::stage_disk_put_for_snapshot(*image->tier, tier, dp)) {
+                            tier.disk_puts.push_back(std::move(dp));
+                            ++tier.disk_spills;
+                        }
                     }
                 }
             }
@@ -593,6 +722,7 @@ void ProgramImplCore::poll_host_copies() noexcept {
         tier.copies.pop_front();
     }
     if (tier.disk_store) {
+        host_tier_detail::splice_staged_disk_puts(tier);
         for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
             if (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
                 ++it;
@@ -757,6 +887,16 @@ void ProgramImplCore::flush_pending_disk_erases() noexcept {
         }
         for (const auto& dp : tier.disk_puts) {
             for (const auto& key : dp.keys) { in_flight_keys.push_back(key); }
+        }
+        {
+            std::lock_guard lock(tier.disk_stage_mutex);
+            for (const auto& key : tier.disk_stage_active_keys) { in_flight_keys.push_back(key); }
+            for (const auto& job : tier.disk_stage_queue) {
+                for (const auto& key : job.keys) { in_flight_keys.push_back(key); }
+            }
+            for (const auto& dp : tier.disk_stage_done) {
+                for (const auto& key : dp.keys) { in_flight_keys.push_back(key); }
+            }
         }
         for (const auto& key : tier.in_flight_disk_reads) { in_flight_keys.push_back(key); }
         std::sort(in_flight_keys.begin(), in_flight_keys.end(), key_less);
@@ -1528,6 +1668,11 @@ void ProgramImplCore::restore_host_snapshot(SequenceState& sequence, const Reque
 bool ProgramImplCore::has_pending_background_offload() const noexcept {
     if (!host_tier_state || !host_tier_state->pool) { return false; }
     if (!host_tier_state->copies.empty() || !host_tier_state->disk_puts.empty()) { return true; }
+    {
+        std::lock_guard lock(host_tier_state->disk_stage_mutex);
+        if (host_tier_state->disk_stage_busy || !host_tier_state->disk_stage_queue.empty() ||
+            !host_tier_state->disk_stage_done.empty()) { return true; }
+    }
     static const std::uint32_t min_tokens = [] {
         const char* raw = std::getenv("LUMENFOLD_HOST_TIER_MIN_TOKENS");
         return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10))
@@ -2716,6 +2861,7 @@ family::ControlProgramResult ProgramImplCore::control_park_lane(
         if (!session_id.empty()) { record_control_archive(image, true); }
 
         if (target == family::ControlTierTarget::Disk) {
+            host_tier_detail::drain_disk_stage(tier);
             for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
                 while (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -2856,6 +3002,7 @@ family::ControlProgramResult ProgramImplCore::control_park_session(
         return res;
     }
 
+    host_tier_detail::drain_disk_stage(tier);
     for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
         while (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -3131,6 +3278,7 @@ family::ControlProgramResult ProgramImplCore::control_evict_session(
             }
             poll_host_copies();
             if (tier.disk_store) {
+                host_tier_detail::drain_disk_stage(tier);
                 for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
                     while (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -3343,6 +3491,7 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
             }
         }
         poll_host_copies();
+        host_tier_detail::drain_disk_stage(tier);
         for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
             while (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
