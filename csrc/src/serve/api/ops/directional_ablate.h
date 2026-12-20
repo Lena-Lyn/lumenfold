@@ -36,4 +36,16 @@ void directional_ablate_rmsnorm_add(const Tensor& x, const Tensor& norm_weight,
                                     const Tensor* unit_vec_fp32, float strength, float eps,
                                     bool unit_offset, Tensor& residual, cudaStream_t stream);
 
+/**
+ * Fused directional ablation + post RMSNorm + residual add + next RMSNorm in one launch:
+ * updates `residual` identically to `directional_ablate_rmsnorm_add` and writes
+ * `norm_out = rmsnorm(residual, next_norm_weight, eps, unit_offset)` from registers (no
+ * residual re-read, eliminates 103 rmsnorm launches/round on 52-layer models).
+ */
+void directional_ablate_rmsnorm_add_and_norm(const Tensor& x, const Tensor& norm_weight,
+                                             const Tensor* unit_vec_fp32, float strength,
+                                             float eps, bool unit_offset, Tensor& residual,
+                                             const Tensor& next_norm_weight, Tensor& norm_out,
+                                             cudaStream_t stream);
+
 } // namespace sinfer::ops

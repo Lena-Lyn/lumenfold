@@ -985,7 +985,7 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
             scores, ids + col0_off, k, eval_t, sh_tmp_ids, sh_tmp_probs, 4, p0_uncooled, sh_ord);
         const bool stoch_or_forced =
             tree.force_tree ||
-            (use_stochastic && cfg.top_k != 1 &&
+            ((!use_stochastic || cfg.top_k != 1) &&
              isfinite(p0_uncooled) && p0_uncooled < tree.conf_threshold && root_cnt >= 2);
         const bool can_tree = tree.verify_ids != nullptr && tree.parents != nullptr &&
                               tree.depths != nullptr && tree.ancestor_masks != nullptr &&
@@ -1349,6 +1349,21 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                 ? (cfg.temperature * (draw_temp_scale > 0.0F ? draw_temp_scale : 1.0F))
                 : 1.0F;
         const bool apply_target_filters = aligned_walk && (cfg.temperature > 0.0F);
+        const auto pick_branch_tokens = [&](const std::int32_t* q_ids, const float* q_probs,
+                                            int support, int count, int rng_pos,
+                                            unsigned int rng_sub_base,
+                                            std::int32_t* out_tokens) -> int {
+            if (!use_stochastic) {
+                const int target = min(count, support);
+                int drawn        = 0;
+                for (int i = 0; i < target; ++i) {
+                    if (q_ids[i] >= 0) { out_tokens[drawn++] = q_ids[i]; }
+                }
+                return drawn;
+            }
+            return dflash_sample_without_replacement(
+                q_ids, q_probs, support, count, cfg.seed, rng_pos, rng_sub_base, out_tokens);
+        };
         const int cap_m =
             (tree.node_cap != nullptr)
                 ? min(tree.max_nodes, max(2, tree.node_cap[lane_index]))
@@ -1395,8 +1410,8 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                 want_b1 = (cap_m >= 14) ? 4 : 3;
             }
             want_b1 = max(1, min(want_b1, min(q0_supp, cap_m - 1)));
-            sh_actual_b1 = dflash_sample_without_replacement(
-                sh_node_q_ids[0], sh_node_q_probs[0], q0_supp, want_b1, cfg.seed,
+            sh_actual_b1 = pick_branch_tokens(
+                sh_node_q_ids[0], sh_node_q_probs[0], q0_supp, want_b1,
                 base_frontier + 1, 0u, sh_root_toks);
 
             for (int b = 0; b < 4; ++b) { sh_sub_extra[b] = 0; }
@@ -1464,8 +1479,8 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
 
                     int want_deg2 = (b <= 1 && budget >= 3) ? 2 : 1;
                     want_deg2     = max(1, min(want_deg2, min(budget, supp)));
-                    sh_drawn2     = dflash_sample_without_replacement(
-                        sh_node_q_ids[r_node], sh_node_q_probs[r_node], supp, want_deg2, cfg.seed,
+                    sh_drawn2     = pick_branch_tokens(
+                        sh_node_q_ids[r_node], sh_node_q_probs[r_node], supp, want_deg2,
                         base_frontier + 2, static_cast<unsigned>(r_node) * 16u, sh_d2_toks);
 
                     const int rem_b   = max(0, budget - sh_drawn2);
@@ -1503,8 +1518,8 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                         sh_node_q_cnt[par] = static_cast<std::int8_t>(supp);
                         if (b == 0 && pos < kDFlashTreeMaxNodes) { sh_spine_conf[pos] = p_conf; }
                         std::int32_t next_tok = sh_node_q_ids[par][0];
-                        (void)dflash_sample_without_replacement(
-                            sh_node_q_ids[par], sh_node_q_probs[par], supp, 1, cfg.seed,
+                        (void)pick_branch_tokens(
+                            sh_node_q_ids[par], sh_node_q_probs[par], supp, 1,
                             base_frontier + pos + 1, static_cast<unsigned>(par) * 16u, &next_tok);
                         const int child_idx    = sh_tree_n++;
                         sh_tree_tok[child_idx] = next_tok;
@@ -1549,8 +1564,8 @@ __global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t
                                 sh_node_q_ids[par], sh_node_q_probs[par], p_conf, sh_ord);
                             sh_node_q_cnt[par] = static_cast<std::int8_t>(supp);
                             std::int32_t next_tok = sh_node_q_ids[par][0];
-                            (void)dflash_sample_without_replacement(
-                                sh_node_q_ids[par], sh_node_q_probs[par], supp, 1, cfg.seed,
+                            (void)pick_branch_tokens(
+                                sh_node_q_ids[par], sh_node_q_probs[par], supp, 1,
                                 base_frontier + pos + 1, static_cast<unsigned>(par) * 16u, &next_tok);
                             const int child_idx    = sh_tree_n++;
                             sh_tree_tok[child_idx] = next_tok;
@@ -2693,7 +2708,13 @@ __global__ void __launch_bounds__(512) dflash_walk_parallel_kernel(
 #pragma unroll
         for (int it = 0; it < kIter; ++it) {
             const int dv = lane + it * 32;
-            if (dv < dvec) { pv_reg[it] = __ldg(p4 + dv); }
+            if (dv < dvec) {
+                uint4 v;
+                asm volatile("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                             : "l"(p4 + dv));
+                pv_reg[it] = v;
+            }
         }
     }
     if (need_s) {
@@ -2704,7 +2725,13 @@ __global__ void __launch_bounds__(512) dflash_walk_parallel_kernel(
 #pragma unroll
         for (int it = 0; it < kIter; ++it) {
             const int dv = lane + it * 32;
-            if (dv < dvec) { sv_reg[it] = __ldg(s4 + dv); }
+            if (dv < dvec) {
+                uint4 v;
+                asm volatile("ld.global.nc.L1::evict_first.v4.u32 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                             : "l"(s4 + dv));
+                sv_reg[it] = v;
+            }
         }
     }
 

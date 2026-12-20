@@ -17,7 +17,21 @@ namespace sinfer::ops::detail {
                                                                 std::int32_t min_tokens,
                                                                 std::int32_t max_tokens);
 
+[[nodiscard]] int nvfp4_current_stream_slot() noexcept;
+
+class ScopedNvfp4StreamSlot {
+public:
+    explicit ScopedNvfp4StreamSlot(int slot) noexcept;
+    ~ScopedNvfp4StreamSlot() noexcept;
+    ScopedNvfp4StreamSlot(const ScopedNvfp4StreamSlot&)            = delete;
+    ScopedNvfp4StreamSlot& operator=(const ScopedNvfp4StreamSlot&) = delete;
+
+private:
+    int prev_ = 0;
+};
+
 void nvfp4_a16_direct_prewarm();
+void nvfp4_a16_direct_prewarm_slot(int slot, cudaStream_t stream = nullptr);
 
 void nvfp4_prewarm_fused_projections(std::span<const Weight> weights, cudaStream_t stream);
 

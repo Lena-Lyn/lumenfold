@@ -1,6 +1,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "ops/kernel/directional_ablate.cuh"
+#include "ops/launcher/rmsnorm.h"
 
 #include <cstdint>
 
@@ -109,6 +110,52 @@ void directional_ablate_rmsnorm_add_launch(const Tensor& x, const Tensor& w, con
     } else {
         dispatch.template operator()<float, float>();
     }
+}
+
+void directional_ablate_rmsnorm_add_and_norm_launch(const Tensor& x, const Tensor& w,
+                                                    const Tensor* dir, float strength, float eps,
+                                                    bool unit_offset, Tensor& res,
+                                                    const Tensor& next_w, Tensor& norm_out,
+                                                    cudaStream_t stream) {
+    const std::int32_t d    = x.ne[0];
+    const std::int64_t rows = x.numel() / d;
+    const bool has_dir      = dir != nullptr && dir->data != nullptr && strength != 0.0F;
+    const auto* x_ptr       = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* w_ptr       = static_cast<const __nv_bfloat16*>(w.data);
+    const auto* nw_ptr      = static_cast<const __nv_bfloat16*>(next_w.data);
+    const auto* v_ptr       = has_dir ? static_cast<const float*>(dir->data) : nullptr;
+    auto* r_ptr             = static_cast<__nv_bfloat16*>(res.data);
+    auto* o_ptr             = static_cast<__nv_bfloat16*>(norm_out.data);
+    const bool fast_ok =
+        x.dtype == DType::BF16 && res.dtype == DType::BF16 && norm_out.dtype == DType::BF16 &&
+        (d % 8) == 0 && d <= 8192 &&
+        aligned_ptr(x_ptr, 16) && aligned_ptr(w_ptr, 16) && aligned_ptr(nw_ptr, 16) &&
+        aligned_ptr(r_ptr, 16) && aligned_ptr(o_ptr, 16) && (!has_dir || aligned_ptr(v_ptr, 16));
+    if (fast_ok) {
+        if (unit_offset) {
+            if (has_dir) {
+                directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<true, true, 512, 2>
+                    <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+                        x_ptr, w_ptr, v_ptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows);
+            } else {
+                directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<true, false, 512, 2>
+                    <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+                        x_ptr, w_ptr, nullptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows);
+            }
+        } else if (has_dir) {
+            directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<false, true, 512, 2>
+                <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+                    x_ptr, w_ptr, v_ptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows);
+        } else {
+            directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel<false, false, 512, 2>
+                <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+                    x_ptr, w_ptr, nullptr, strength, eps, r_ptr, nw_ptr, o_ptr, d, rows);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    directional_ablate_rmsnorm_add_launch(x, w, dir, strength, eps, unit_offset, res, stream);
+    rmsnorm_launch(res, next_w, eps, unit_offset, nullptr, norm_out, stream);
 }
 
 } // namespace sinfer::ops::detail

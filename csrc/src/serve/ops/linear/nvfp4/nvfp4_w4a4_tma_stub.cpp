@@ -9,6 +9,7 @@
 // build is a dispatch/admission bug and fails loudly.
 
 #include "ops/linear/nvfp4/nvfp4_w4a4_tma_launch.h"
+#include "ops/linear/nvfp4/nvfp4_window_gemm.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_w4a4_tma_launch.h"
 
 #include <cstdio>
@@ -56,6 +57,22 @@ void launch_nvfp4_linear_swiglu_w4a4_tma(const std::uint8_t*, const std::uint8_t
                                          const std::uint8_t*, const std::uint8_t*,
                                          __nv_bfloat16*, std::int32_t, float, cudaStream_t) {
     w4a4_unavailable("launch_nvfp4_linear_swiglu_w4a4_tma");
+}
+
+bool nvfp4_window_gemm_enabled() noexcept { return false; }
+bool nvfp4_window_gemm_admits(const Weight&, std::int32_t) noexcept { return false; }
+bool nvfp4_window_swiglu_admits(const Weight&, const Weight&, std::int32_t) noexcept { return false; }
+void nvfp4_window_gemm_prewarm_slot(int) {}
+void launch_nvfp4_window_gemm(const Tensor&, const Weight&, Tensor&, cudaStream_t) {
+    w4a4_unavailable("launch_nvfp4_window_gemm");
+}
+void launch_nvfp4_window_swiglu(const Tensor&, const Weight&, const Weight&, Tensor&, cudaStream_t) {
+    w4a4_unavailable("launch_nvfp4_window_swiglu");
+}
+void launch_nvfp4_window_fused_split(const Tensor&, const Weight&, __nv_bfloat16* const*,
+                                     const std::int32_t*, const std::int32_t*, std::int32_t,
+                                     cudaStream_t) {
+    w4a4_unavailable("launch_nvfp4_window_fused_split");
 }
 
 } // namespace sinfer::ops::detail

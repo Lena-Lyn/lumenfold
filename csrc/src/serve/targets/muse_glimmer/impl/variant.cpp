@@ -5,6 +5,7 @@
 #include "api/ops/rmsnorm.h"
 #include "api/ops/silu_mul.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/linear/nvfp4/nvfp4_window_gemm.h"
 #include "core/layout.h"
 #include "family/impl/dflash_profiles.h"
 #include "family/impl/lora_hook.h"
@@ -100,46 +101,88 @@ void Variant::attention_projection(const Tensor& hidden,
 
 void Variant::attention_output_projection(const Tensor& attention, const Weight& weight,
                                           const FullAttentionProjectionWeights& weights,
-                                          Tensor& residual, family::TextPhase, WorkspaceArena& work,
-                                          cudaStream_t stream) {
+                                          Tensor& residual, family::TextPhase phase,
+                                          WorkspaceArena& work, cudaStream_t stream) {
+    attention_output_projection_fused(attention, nullptr, weight, weights, residual, nullptr,
+                                      nullptr, phase, work, stream);
+}
+
+void Variant::attention_output_projection_fused(const Tensor& attention, const Tensor* gate,
+                                                const Weight& weight,
+                                                const FullAttentionProjectionWeights& weights,
+                                                Tensor& residual, const Tensor* next_norm,
+                                                Tensor* next_hidden, family::TextPhase,
+                                                WorkspaceArena& work, cudaStream_t stream) {
     auto scope       = work.scope();
     Tensor projected = work.alloc(DType::BF16, {residual.ne[0], attention.ne[1]});
+    (void)gate;
     ops::linear(attention, weight, projected, linear_policy_for(weight.qtype), work, stream);
     family::apply_lora(weight, 3, attention, projected, stream);
     const Tensor* vec = weights.ablation_vector.data != nullptr ? &weights.ablation_vector : nullptr;
-    ops::directional_ablate_rmsnorm_add(projected, weights.post_attention_norm, vec,
-                                        weights.ablation_strength, weights.rms_epsilon, false,
-                                        residual, stream);
+    if (next_norm != nullptr && next_hidden != nullptr) {
+        ops::directional_ablate_rmsnorm_add_and_norm(
+            projected, weights.post_attention_norm, vec, weights.ablation_strength,
+            weights.rms_epsilon, false, residual, *next_norm, *next_hidden, stream);
+    } else {
+        ops::directional_ablate_rmsnorm_add(projected, weights.post_attention_norm, vec,
+                                            weights.ablation_strength, weights.rms_epsilon, false,
+                                            residual, stream);
+    }
 }
 
 void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
-                         family::TextPhase, WorkspaceArena& work, cudaStream_t stream) {
+                         family::TextPhase phase, WorkspaceArena& work, cudaStream_t stream) {
+    post_mixer_and_norm(hidden, weights, residual, nullptr, nullptr, phase, work, stream);
+}
+
+void Variant::post_mixer_and_norm(const Tensor& hidden, const PostMixerWeights& weights,
+                                  Tensor& residual, const Tensor* next_norm, Tensor* next_hidden,
+                                  family::TextPhase, WorkspaceArena& work, cudaStream_t stream) {
     if (weights.fused_gate_up.qdata != nullptr) {
         throw std::invalid_argument("muse_glimmer: unexpected fused mlp/gate_up weight; gate and up must stay unfused");
     }
-    auto scope        = work.scope();
-    Tensor gate       = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
-    Tensor up         = work.alloc(DType::BF16, {weights.up.n, hidden.ne[1]});
-    Tensor activation = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
-    Tensor projected  = work.alloc(DType::BF16, {residual.ne[0], hidden.ne[1]});
-    ops::linear_projections(hidden, {{weights.gate, gate, linear_policy_for(weights.gate.qtype)},
-                                     {weights.up, up, linear_policy_for(weights.up.qtype)}},
-                            &work, stream);
-    family::apply_lora(weights.gate, 5, hidden, gate, stream);
-    family::apply_lora(weights.up, 6, hidden, up, stream);
-    if (!family::lora_bound(weights.down, family::kDownPort) &&
-        ops::detail::nvfp4_swiglu_down_admits(weights.down, hidden.ne[1])) {
-        ops::detail::nvfp4_swiglu_down(gate, up, weights.down, projected, &work, stream);
-    } else {
-        ops::silu_mul(gate, up, activation, stream);
+    auto scope       = work.scope();
+    Tensor projected = work.alloc(DType::BF16, {residual.ne[0], hidden.ne[1]});
+    const bool use_window_swiglu =
+        !family::lora_bound(weights.gate, 5) && !family::lora_bound(weights.up, 6) &&
+        ops::detail::nvfp4_window_swiglu_admits(weights.gate, weights.up, hidden.ne[1]) &&
+        !ops::detail::nvfp4_swiglu_down_admits(weights.down, hidden.ne[1]);
+    if (use_window_swiglu) {
+        Tensor activation = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
+        ops::detail::launch_nvfp4_window_swiglu(hidden, weights.gate, weights.up, activation,
+                                                stream);
         ops::linear(activation, weights.down, projected, linear_policy_for(weights.down.qtype),
                     work, stream);
         family::apply_lora(weights.down, 4, activation, projected, stream);
+    } else {
+        Tensor gate       = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
+        Tensor up         = work.alloc(DType::BF16, {weights.up.n, hidden.ne[1]});
+        Tensor activation = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
+        ops::linear_projections(hidden, {{weights.gate, gate, linear_policy_for(weights.gate.qtype)},
+                                         {weights.up, up, linear_policy_for(weights.up.qtype)}},
+                                &work, stream);
+        family::apply_lora(weights.gate, 5, hidden, gate, stream);
+        family::apply_lora(weights.up, 6, hidden, up, stream);
+        if (!family::lora_bound(weights.down, family::kDownPort) &&
+            ops::detail::nvfp4_swiglu_down_admits(weights.down, hidden.ne[1])) {
+            ops::detail::nvfp4_swiglu_down(gate, up, weights.down, projected, &work, stream);
+        } else {
+            ops::silu_mul(gate, up, activation, stream);
+            ops::linear(activation, weights.down, projected, linear_policy_for(weights.down.qtype),
+                        work, stream);
+            family::apply_lora(weights.down, 4, activation, projected, stream);
+        }
     }
     const Tensor* vec = weights.ablation_vector.data != nullptr ? &weights.ablation_vector : nullptr;
-    ops::directional_ablate_rmsnorm_add(projected, weights.post_feedforward_norm, vec,
-                                        weights.ablation_strength, weights.rms_epsilon, false,
-                                        residual, stream);
+    if (next_norm != nullptr && next_hidden != nullptr) {
+        ops::directional_ablate_rmsnorm_add_and_norm(
+            projected, weights.post_feedforward_norm, vec, weights.ablation_strength,
+            weights.rms_epsilon, false, residual, *next_norm, *next_hidden, stream);
+    } else {
+        ops::directional_ablate_rmsnorm_add(projected, weights.post_feedforward_norm, vec,
+                                            weights.ablation_strength, weights.rms_epsilon, false,
+                                            residual, stream);
+    }
 }
 
 std::size_t Variant::attention_projection_workspace_capacity_bytes(

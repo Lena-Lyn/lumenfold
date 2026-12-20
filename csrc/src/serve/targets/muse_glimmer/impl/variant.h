@@ -31,8 +31,18 @@ struct Variant : gemma3_270m::detail::Variant {
                                             const FullAttentionProjectionWeights& weights,
                                             Tensor& residual, family::TextPhase phase,
                                             WorkspaceArena& workspace, cudaStream_t stream);
+    static void attention_output_projection_fused(const Tensor& attention, const Tensor* gate,
+                                                  const Weight& weight,
+                                                  const FullAttentionProjectionWeights& weights,
+                                                  Tensor& residual, const Tensor* next_norm,
+                                                  Tensor* next_hidden, family::TextPhase phase,
+                                                  WorkspaceArena& workspace, cudaStream_t stream);
     static void post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                            family::TextPhase phase, WorkspaceArena& workspace, cudaStream_t stream);
+    static void post_mixer_and_norm(const Tensor& hidden, const PostMixerWeights& weights,
+                                    Tensor& residual, const Tensor* next_norm,
+                                    Tensor* next_hidden, family::TextPhase phase,
+                                    WorkspaceArena& workspace, cudaStream_t stream);
 
     [[nodiscard]] static std::size_t
     attention_projection_workspace_capacity_bytes(const family::TextGeometry& geometry,

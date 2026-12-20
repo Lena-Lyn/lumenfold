@@ -43,6 +43,7 @@
 #include "api/ops/logit_softcap.h"
 #include "api/ops/qk_norm_rope.h"
 #include "api/ops/rmsnorm.h"
+#include "ops/linear/nvfp4/nvfp4_window_gemm.h"
 #include "api/ops/rope.h"
 #include "family/impl/runtime/target_support.h"
 #include "api/ops/scatter.h"
@@ -326,6 +327,32 @@ inline void flush_pending_dflash_tap(int expected_layer, const Tensor& hidden,
         (expected_layer < 0 || g_pending_dflash_tap.layer == expected_layer)) {
         g_pending_dflash_tap.sink->capture_layer(g_pending_dflash_tap.layer, hidden, stream);
         g_pending_dflash_tap = {};
+    }
+}
+
+template <typename V, typename = void>
+struct has_fused_attn_out_proj : std::false_type {};
+template <typename V>
+struct has_fused_attn_out_proj<V, std::void_t<decltype(&V::attention_output_projection_fused)>>
+    : std::true_type {};
+
+template <typename V, typename = void>
+struct has_post_mixer_and_norm : std::false_type {};
+template <typename V>
+struct has_post_mixer_and_norm<V, std::void_t<decltype(&V::post_mixer_and_norm)>>
+    : std::true_type {};
+
+template <typename V, typename... Args>
+inline void dispatch_fused_attn_out_proj(Args&&... args) {
+    if constexpr (has_fused_attn_out_proj<V>::value) {
+        V::attention_output_projection_fused(std::forward<Args>(args)...);
+    }
+}
+
+template <typename V, typename... Args>
+inline void dispatch_post_mixer_and_norm(Args&&... args) {
+    if constexpr (has_post_mixer_and_norm<V>::value) {
+        V::post_mixer_and_norm(std::forward<Args>(args)...);
     }
 }
 
@@ -1733,7 +1760,8 @@ inline void print_verify_timing(const VerifyFamilyTimer& t) {
 
 
 void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, Phase ph,
-                           KvPlane plane) {
+                           KvPlane plane, const Tensor* next_norm, Tensor* next_hidden,
+                           const Tensor* precomputed_hidden) {
     // The caller counts attending layers; a model that shares planes needs the *plane* index,
     // which for a sharing layer is the one its source owns.
     //
@@ -1766,9 +1794,13 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
 
     const auto projection = workspace_recipe::text_attention_projection(
         work_, cfg_.hidden, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), T);
-    Tensor h              = projection.hidden;
+    Tensor h              = (precomputed_hidden != nullptr && precomputed_hidden->data != nullptr)
+                                ? *precomputed_hidden
+                                : projection.hidden;
     debug_probe<Variant>("residual_in", x, cfg_.n_layers, s);
-    Hooks::attention_norm(x, *w.input_norm, cfg_.rms_eps, *w.projection, h, work_, s);
+    if (precomputed_hidden == nullptr || precomputed_hidden->data == nullptr) {
+        Hooks::attention_norm(x, *w.input_norm, cfg_.rms_eps, *w.projection, h, work_, s);
+    }
     flush_pending_dflash_tap(layer - 1, h, s);
     debug_probe<Variant>("post_input_norm", h, cfg_.n_layers, s);
 
@@ -1961,14 +1993,28 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
                                   cfg_.attention_scale, kv_view, layer_envelope, work_, a, s,
                                   selection, nullptr, gate_ptr, &gate_fused, false);
     }
+    constexpr bool kHasFusedAttnOut = has_fused_attn_out_proj<Variant>::value;
+    // HasGate fusion inside the kAhead TMA window GEMM stalls expf across chunks;
+    // keep vectorized sigmoid_gate_mul outside the GEMM.
+    const bool fuse_gate_in_o = false;
     // A dense stack writes no gate rows; see attention_output_gate<Variant>().
     if constexpr (kAttentionOutputGate) {
-        if (!gate_fused) { apply_attention_gate<Variant>(gate, a, s); }
+        if (!gate_fused && !fuse_gate_in_o) { apply_attention_gate<Variant>(gate, a, s); }
     }
     if (v_sub) { v_lap(vtimer->a_attend, sub_a_attend); }
 
     debug_probe<Variant>("attn_core", a.view({layer_q_size, T}), cfg_.n_layers, s);
-    Hooks::attention_output(a.view({layer_q_size, T}), *w.o_proj, *w.projection, x, ph, work_, s);
+    if constexpr (kHasFusedAttnOut) {
+        const Tensor* gate_arg = fuse_gate_in_o ? &gate : nullptr;
+        dispatch_fused_attn_out_proj<Variant>(
+            a.view({layer_q_size, T}), gate_arg, *w.o_proj, *w.projection, x, next_norm,
+            next_hidden, ph, work_, s);
+    } else {
+        (void)next_norm;
+        (void)next_hidden;
+        Hooks::attention_output(a.view({layer_q_size, T}), *w.o_proj, *w.projection, x, ph, work_,
+                                s);
+    }
     if (v_sub) {
         v_lap(vtimer->a_out, sub_a_out);
         vtimer->t_a_proj += sub_a_proj;
@@ -2572,11 +2618,16 @@ void TextContext::capture_per_layer_source(const Tensor& x, cudaStream_t stream)
 }
 
 void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, int layer,
-                           Phase ph) {
+                           Phase ph, const Tensor* next_norm, Tensor* next_hidden,
+                           const Tensor* precomputed_hidden) {
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
-    Tensor h       = workspace_recipe::post_mixer_hidden(work_, cfg_geometry(), T);
-    Hooks::post_mixer_norm(x, *post_norm, cfg_.rms_eps, *m.payload, h, work_, s);
+    Tensor h       = (precomputed_hidden != nullptr && precomputed_hidden->data != nullptr)
+                         ? *precomputed_hidden
+                         : workspace_recipe::post_mixer_hidden(work_, cfg_geometry(), T);
+    if (precomputed_hidden == nullptr || precomputed_hidden->data == nullptr) {
+        Hooks::post_mixer_norm(x, *post_norm, cfg_.rms_eps, *m.payload, h, work_, s);
+    }
     debug_probe<Variant>("post_attention_norm", h, cfg_.n_layers, s);
 
     {
@@ -2593,7 +2644,13 @@ void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, in
                               io_.routing_capture_columns, io_.routing_capture_top_k};
         }
         ops::ScopedSparseMoeCapture routing_scope(capture_routing ? &routing_target : nullptr);
-        Variant::post_mixer(h, *m.payload, x, ph, work_, s);
+        if constexpr (has_post_mixer_and_norm<Variant>::value) {
+            dispatch_post_mixer_and_norm<Variant>(h, *m.payload, x, next_norm, next_hidden, ph, work_, s);
+        } else {
+            (void)next_norm;
+            (void)next_hidden;
+            Variant::post_mixer(h, *m.payload, x, ph, work_, s);
+        }
     }
     // What a block does after its feed-forward, for a family that does anything: Gemma 4's
     // E-series folds in this layer's per-layer input here, between the feed-forward's residual
@@ -2731,6 +2788,19 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
     const int begin = first_layer < 0 ? stage_first_ : std::max(stage_first_, first_layer);
     const int end = last_layer < 0 ? stage_last_ : std::min(stage_last_, last_layer);
     attention_round_.begin();
+    constexpr bool kCanFuseNorms = has_fused_attn_out_proj<Variant>::value;
+    const bool use_fused_norms = kCanFuseNorms && !prefill && x.ne[1] <= 16 &&
+                                 deepstack == nullptr;
+    auto fused_norm_scope = work_.scope();
+    Tensor fused_mlp_h;
+    Tensor fused_attn_h;
+    if constexpr (kCanFuseNorms) {
+        if (use_fused_norms) {
+            fused_mlp_h  = work_.alloc(DType::BF16, {cfg_.hidden, x.ne[1]});
+            fused_attn_h = work_.alloc(DType::BF16, {cfg_.hidden, x.ne[1]});
+        }
+    }
+    bool have_attn_h = false;
     for (int layer = begin; layer < end; ++layer) {
         if (verify_timing) { cudaEventRecord(vtimer->begin, ctx_.stream); }
         Hooks::layer_prologue(weights_, layer, x, prologue_, ple_state_, work_, ctx_.stream);
@@ -2748,7 +2818,13 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
                 auto mixer_scope = work_.scope();
                 if (timing) { cudaEventRecord(timer.begin, ctx_.stream); }
                 if (verify_timing) { cudaEventRecord(vtimer->begin, ctx_.stream); }
-                attn_mix(full, x, fidx, layer, ph);
+                const Tensor* pre_a = (use_fused_norms && have_attn_h)
+                                          ? &fused_attn_h
+                                          : nullptr;
+                const Tensor* next_m_norm = use_fused_norms ? full.post_attn_norm : nullptr;
+                Tensor* next_m_h          = use_fused_norms ? &fused_mlp_h : nullptr;
+                attn_mix(full, x, fidx, layer, ph, KvPlane::Text, next_m_norm, next_m_h, pre_a);
+                have_attn_h = false;
                 if (timing) { lap(timer.begin, timer.attn, acc_attn); }
                 if (verify_timing) { lap(vtimer->begin, vtimer->attn, acc_v_attn); }
             }
@@ -2759,7 +2835,16 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
                 auto mlp_scope = work_.scope();
                 if (timing) { cudaEventRecord(timer.begin, ctx_.stream); }
                 if (verify_timing) { cudaEventRecord(vtimer->begin, ctx_.stream); }
-                mlp_tail(full.post_attn_norm, full.mlp, x, layer, ph);
+                const bool fuse_next_a =
+                    use_fused_norms && (layer + 1 < end) && cfg_.is_full(layer + 1);
+                const Tensor* next_a_norm =
+                    fuse_next_a
+                        ? full_.at(static_cast<std::size_t>(cfg_.full_idx(layer + 1))).input_norm
+                        : nullptr;
+                Tensor* next_a_h = fuse_next_a ? &fused_attn_h : nullptr;
+                mlp_tail(full.post_attn_norm, full.mlp, x, layer, ph, next_a_norm, next_a_h,
+                         use_fused_norms ? &fused_mlp_h : nullptr);
+                if (fuse_next_a) { have_attn_h = true; }
                 if (timing) { lap(timer.begin, timer.mlp_full, acc_mlp_full); }
                 if (verify_timing) { lap(vtimer->begin, vtimer->mlp_full, acc_v_mlp_full); }
             }

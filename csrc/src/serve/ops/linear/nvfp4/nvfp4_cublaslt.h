@@ -34,6 +34,7 @@ int nvfp4_cutlass_tile_for(std::int32_t rows, std::int32_t k, std::int32_t token
 // and a first use inside a CUDA graph capture cannot cudaMalloc: capture fails with
 // cudaErrorStreamCaptureUnsupported instead of the route quietly initialising (#85).
 void nvfp4_cublaslt_prewarm();
+void nvfp4_cublaslt_prewarm_slot(int slot);
 
 // out[rows x tokens] (token-major, leading dimension out_ld) =
 //     alpha * W[row_begin, row_begin + rows) * X + beta * out

@@ -230,29 +230,41 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                 static_assert(kWarps <= 8);
                 constexpr int kSmem = GqaSmallTTcResidentSmem<Geometry, kResidentRowWarps>::kBytes;
                 static_assert(kSmem <= 99 * 1024, "a resident tile must fit a block's shared memory");
-                const auto kernel = gqa_attention_small_t_tc_partial_bf16_kernel<
-                    Geometry, TokenTile, kWarps, MultiBatch, Masked, CacheInput, CacheT, false, 4,
-                    LaneColumns, kOutputChunk, true, Nvfp4>;
-                CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
-                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
                 const dim3 resident_grid(Geometry::KVHeads * kRowParts, splits,
                                          invocation.batch_size);
-                kernel<<<resident_grid, 32 * kWarps, kSmem, stream>>>(
-                    static_cast<const __nv_bfloat16*>(q.data), input,
-                    static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
-                    static_cast<CacheT*>(cache_v.data),
-                    static_cast<const std::int32_t*>(cache.block_tables.data),
-                    invocation.valid_columns == nullptr
-                        ? nullptr
-                        : static_cast<const std::int32_t*>(invocation.valid_columns->data),
-                    invocation.table_rows == nullptr
-                        ? nullptr
-                        : static_cast<const std::int32_t*>(invocation.table_rows->data),
-                    cache.block_tables.ne[0], invocation.width, invocation.full_width,
-                    invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
-                    static_cast<float*>(partial_acc.data),
-                    static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-                    GqaBlockMask{}, lane_columns_of(invocation), scale_k, scale_v);
+                const auto run_res = [&](auto tree_tag) {
+                    constexpr bool kTree = decltype(tree_tag)::value;
+                    const auto kernel = gqa_attention_small_t_tc_partial_bf16_kernel<
+                        Geometry, TokenTile, kWarps, MultiBatch, Masked, CacheInput, CacheT, false, 4,
+                        LaneColumns, kOutputChunk, true, Nvfp4, kTree>;
+                    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+                    kernel<<<resident_grid, 32 * kWarps, kSmem, stream>>>(
+                        static_cast<const __nv_bfloat16*>(q.data), input,
+                        static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
+                        static_cast<CacheT*>(cache_v.data),
+                        static_cast<const std::int32_t*>(cache.block_tables.data),
+                        invocation.valid_columns == nullptr
+                            ? nullptr
+                            : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+                        invocation.table_rows == nullptr
+                            ? nullptr
+                            : static_cast<const std::int32_t*>(invocation.table_rows->data),
+                        cache.block_tables.ne[0], invocation.width, invocation.full_width,
+                        invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
+                        static_cast<float*>(partial_acc.data),
+                        static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
+                        invocation.selection, lane_columns_of(invocation), scale_k, scale_v);
+                };
+                if constexpr (!MultiBatch && !Nvfp4 && Geometry::HeadDim == 128 && Geometry::GroupSize == 16 && Geometry::KVHeads == 2) {
+                    if (invocation.selection.tree_ancestor_mask != nullptr) {
+                        run_res(std::true_type{});
+                    } else {
+                        run_res(std::false_type{});
+                    }
+                } else {
+                    run_res(std::false_type{});
+                }
                 CUDA_CHECK(cudaGetLastError());
                 return;
             }
@@ -263,27 +275,39 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
         constexpr int kOutputChunk  = kSplitOutput ? 256 : (kSplit256 ? 128 : Geometry::HeadDim);
         constexpr int kDenseSmem    = GqaSmallTTcSmem<Geometry, kDenseWarps>::kBytes;
         static_assert(kDenseSmem <= 99 * 1024, "a dense tile must fit a block's shared memory");
-        const auto kernel = gqa_attention_small_t_tc_partial_bf16_kernel<
-            Geometry, TokenTile, kDenseWarps, MultiBatch, Masked, CacheInput, CacheT, false, 4,
-            LaneColumns, kOutputChunk, false, Nvfp4>;
-        CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDenseSmem));
-        kernel<<<grid, 32 * kDenseWarps, kDenseSmem, stream>>>(
-            static_cast<const __nv_bfloat16*>(q.data), input,
-            static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
-            static_cast<CacheT*>(cache_v.data),
-            static_cast<const std::int32_t*>(cache.block_tables.data),
-            invocation.valid_columns == nullptr
-                ? nullptr
-                : static_cast<const std::int32_t*>(invocation.valid_columns->data),
-            invocation.table_rows == nullptr
-                ? nullptr
-                : static_cast<const std::int32_t*>(invocation.table_rows->data),
-            cache.block_tables.ne[0], invocation.width, invocation.full_width,
-            invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
-            static_cast<float*>(partial_acc.data),
-            static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-            GqaBlockMask{}, lane_columns_of(invocation), scale_k, scale_v);
+        const auto run_dense = [&](auto tree_tag) {
+            constexpr bool kTree = decltype(tree_tag)::value;
+            const auto kernel = gqa_attention_small_t_tc_partial_bf16_kernel<
+                Geometry, TokenTile, kDenseWarps, MultiBatch, Masked, CacheInput, CacheT, false, 4,
+                LaneColumns, kOutputChunk, false, Nvfp4, kTree>;
+            CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDenseSmem));
+            kernel<<<grid, 32 * kDenseWarps, kDenseSmem, stream>>>(
+                static_cast<const __nv_bfloat16*>(q.data), input,
+                static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
+                static_cast<CacheT*>(cache_v.data),
+                static_cast<const std::int32_t*>(cache.block_tables.data),
+                invocation.valid_columns == nullptr
+                    ? nullptr
+                    : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+                invocation.table_rows == nullptr
+                    ? nullptr
+                    : static_cast<const std::int32_t*>(invocation.table_rows->data),
+                cache.block_tables.ne[0], invocation.width, invocation.full_width,
+                invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
+                static_cast<float*>(partial_acc.data),
+                static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
+                invocation.selection, lane_columns_of(invocation), scale_k, scale_v);
+        };
+        if constexpr (!MultiBatch && !Nvfp4 && Geometry::HeadDim == 128 && Geometry::GroupSize == 16 && Geometry::KVHeads == 2) {
+            if (invocation.selection.tree_ancestor_mask != nullptr) {
+                run_dense(std::true_type{});
+            } else {
+                run_dense(std::false_type{});
+            }
+        } else {
+            run_dense(std::false_type{});
+        }
     };
     if (invocation.lane_columns != nullptr) {
         if constexpr (MultiBatch && Masked && !CacheInput::writes_cache) {

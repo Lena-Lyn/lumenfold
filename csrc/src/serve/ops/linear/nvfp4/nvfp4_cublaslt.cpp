@@ -1,4 +1,5 @@
 #include "ops/linear/nvfp4/nvfp4_cublaslt.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/w8a8/w4fp4_cutlass_gemm.h"
 
 #include "core/device.h"
@@ -118,24 +119,31 @@ struct DeviceState {
 // device inside: pipeline stages on several devices each run this route.
 struct PlaneState {
     std::mutex mutex;
-    std::unordered_map<int, std::unique_ptr<DeviceState>> by_device;
+    // Keyed by (stream_slot << 32) | device so concurrent side-stream commits (e.g. DFlash
+    // commit_dev->stream overlapping target layers 50-51) never share a cuBLASLt workspace
+    // (Stream-K cross-CTA barriers deadlock if two streams share one workspace) or mutate
+    // plan.op scale-pointer attributes concurrently.
+    std::unordered_map<std::uint64_t, std::unique_ptr<DeviceState>> by_device;
     ~PlaneState() {
         // The device buffers go back. The cuBLASLt objects are left to the library: destroying
         // a handle during static teardown of the process-default context races the driver's
         // own shutdown, and an engine's handful of descriptors is not worth that.
-        for (auto& [device, state] : by_device) {
-            (void)device;
+        for (auto& [key, state] : by_device) {
+            (void)key;
             if (state->workspace != nullptr) { (void)cudaFree(state->workspace); }
         }
     }
 };
 
-DeviceState& state_for_current_device() {
+DeviceState& state_for_current_device(int stream_slot = nvfp4_current_stream_slot()) {
     PlaneState& plane = engine_slot<PlaneState>();
     int device        = 0;
     CUDA_CHECK(cudaGetDevice(&device));
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(stream_slot)) << 32) |
+        static_cast<std::uint32_t>(device);
     const std::lock_guard<std::mutex> lock(plane.mutex);
-    auto& slot = plane.by_device[device];
+    auto& slot = plane.by_device[key];
     if (!slot) {
         auto state = std::make_unique<DeviceState>();
         check(cublasLtCreate(&state->handle), "create");
@@ -262,7 +270,8 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key, const void* a_scale
 
 } // namespace
 
-void nvfp4_cublaslt_prewarm() { (void)state_for_current_device(); }
+void nvfp4_cublaslt_prewarm() { (void)state_for_current_device(0); }
+void nvfp4_cublaslt_prewarm_slot(int slot) { (void)state_for_current_device(slot); }
 
 bool nvfp4_cublaslt_route(std::int32_t tokens) {
     static const bool enabled = [] {

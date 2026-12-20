@@ -245,6 +245,7 @@ if(LUMENFOLD_FP4_ARCHS)
   set(SINFER_NVFP4_TMA_REAL ON)
   add_library(sinfer_nvfp4_tma STATIC EXCLUDE_FROM_ALL
     ${SERVE_ROOT}/ops/linear/nvfp4/nvfp4_w4a4_tma.cu
+    ${SERVE_ROOT}/ops/linear/nvfp4/nvfp4_window_gemm.cu
     ${SERVE_ROOT}/ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_w4a4_tma.cu)
 else()
   add_library(sinfer_nvfp4_tma STATIC EXCLUDE_FROM_ALL
@@ -628,6 +629,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/linear/bf16/bf16_gemm_mma.cu
   ${SERVE_ROOT}/ops/linear/bf16/bf16_small_t.cu
   ${SERVE_ROOT}/ops/linear/bf16/bf16_dispatch.cpp
+  ${SERVE_ROOT}/ops/linear/bf16/bf16_sliced_k.cu
   ${SERVE_ROOT}/ops/linear/bf16/bf16_invariant_gemm.cu
   ${SERVE_ROOT}/ops/linear/fp8/fp8_format.cpp
   ${SERVE_ROOT}/ops/linear/fp8/fp8_gemv.cu

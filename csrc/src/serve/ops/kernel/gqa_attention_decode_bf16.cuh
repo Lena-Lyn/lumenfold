@@ -317,7 +317,7 @@ struct GqaSmallTTcResidentSmem {
 template <typename Geometry, int TokenTile, int WarpsPerCta, bool MultiBatch, bool Masked,
           typename CacheInput, typename CacheT = __nv_bfloat16, bool Sparse = false,
           int SparseBlock = 4, bool LaneColumns = false, int OutputChunk = Geometry::HeadDim,
-          bool QResident = false, bool Nvfp4 = false>
+          bool QResident = false, bool Nvfp4 = false, bool TreeMask = false>
 __launch_bounds__(WarpsPerCta > 4 ? 256 : 128, WarpsPerCta > 4 ? 1 : 2)
 __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     const __nv_bfloat16* q, CacheInput input, const std::int32_t* pos, CacheT* cache_k,
@@ -930,6 +930,31 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
         const bool row0_valid = row0 < row_count;
         const bool row1_valid = row1 < row_count;
         const bool same_mask  = (mask1 == mask0);
+        constexpr bool kUseTree = TreeMask && !Sparse && !MultiBatch;
+        const int tree_base = kUseTree
+                                  ? (block_mask.tree_base_pos >= 0 ? block_mask.tree_base_pos : first_pos)
+                                  : 0;
+        const std::uint16_t tree_mask0 =
+            (kUseTree && row0_valid) ? block_mask.tree_ancestor_mask[token0] : 0xFFFFU;
+        const std::uint16_t tree_mask1 =
+            (kUseTree && row1_valid) ? block_mask.tree_ancestor_mask[token1] : 0xFFFFU;
+        const int qlog0 = (kUseTree && block_mask.tree_depths != nullptr && row0_valid)
+                              ? (tree_base + static_cast<int>(block_mask.tree_depths[token0]))
+                              : qabs0;
+        const int qlog1 = (kUseTree && block_mask.tree_depths != nullptr && row1_valid)
+                              ? (tree_base + static_cast<int>(block_mask.tree_depths[token1]))
+                              : qabs1;
+        const auto tree_vis = [&](int key, int qabs, int qlog, std::uint16_t tmask) -> bool {
+            if constexpr (!kUseTree) {
+                (void)qlog; (void)tmask;
+                return key <= qabs && gqa_within_window(qabs, key, sliding_window);
+            } else {
+                if (!gqa_within_window(qlog, key, sliding_window)) { return false; }
+                if (key < tree_base) { return true; }
+                const int slot = key - tree_base;
+                return slot < 16 && ((tmask >> slot) & 1U) != 0U;
+            }
+        };
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
@@ -957,19 +982,19 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                                                       : (row1_valid && key1_in_split &&
                                                          gqa_block_visible<Sparse, SparseBlock>(mask1, key1))));
             score[nt][0] = (row0_valid && key0_in_split &&
-                            key0 <= qabs0 && gqa_within_window(qabs0, key0, sliding_window) && vis00)
+                            tree_vis(key0, qabs0, qlog0, tree_mask0) && vis00)
                                ? score[nt][0] * scale
                                : -CUDART_INF_F;
             score[nt][1] = (row0_valid && key1_in_split &&
-                            key1 <= qabs0 && gqa_within_window(qabs0, key1, sliding_window) && vis01)
+                            tree_vis(key1, qabs0, qlog0, tree_mask0) && vis01)
                                ? score[nt][1] * scale
                                : -CUDART_INF_F;
             score[nt][2] = (row1_valid && key0_in_split &&
-                            key0 <= qabs1 && gqa_within_window(qabs1, key0, sliding_window) && vis10)
+                            tree_vis(key0, qabs1, qlog1, tree_mask1) && vis10)
                                ? score[nt][2] * scale
                                : -CUDART_INF_F;
             score[nt][3] = (row1_valid && key1_in_split &&
-                            key1 <= qabs1 && gqa_within_window(qabs1, key1, sliding_window) && vis11)
+                            tree_vis(key1, qabs1, qlog1, tree_mask1) && vis11)
                                ? score[nt][3] * scale
                                : -CUDART_INF_F;
             bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));

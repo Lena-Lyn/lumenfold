@@ -30,6 +30,7 @@
 #include "ops/linear/fp8/fp8_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/linear/nvfp4/nvfp4_window_gemm.h"
 #include "ops/launcher/dflash_io.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8/cert_w8_head.h"
@@ -389,6 +390,12 @@ inline void dflash_nvfp4_mlp_down(const Tensor& x, const Weight& gate, const Wei
                                   const Weight& down, Tensor& intermediate, Tensor& out,
                                   std::int32_t columns, WorkspaceArena& work,
                                   cudaStream_t stream) {
+    if (!ops::lora_active() && ops::detail::nvfp4_window_swiglu_admits(gate, up, columns) &&
+        !ops::detail::nvfp4_swiglu_down_admits(down, columns)) {
+        ops::detail::launch_nvfp4_window_swiglu(x, gate, up, intermediate, stream);
+        ops::linear(intermediate, down, out, ops::LinearPolicy::A16Only, work, stream);
+        return;
+    }
     auto gu_scope = work.scope();
     Tensor g_out  = work.alloc(DType::BF16, {gate.n, columns});
     Tensor u_out  = work.alloc(DType::BF16, {up.n, columns});
@@ -576,6 +583,7 @@ struct DFlashCommitDevice {
     std::unique_ptr<DeviceArena> arena;
     void* pre_frontiers            = nullptr;
     std::int32_t pre_frontiers_cap = 0;
+    std::atomic<bool> nvfp4_side_prewarmed{false};
 };
 
 struct DFlashCommitRegistry {
@@ -720,6 +728,23 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
                 }
             }
         }
+        if (ensure_elastic_now && dev != nullptr &&
+            !dev->nvfp4_side_prewarmed.load(std::memory_order_acquire)) {
+            const auto& df_model = *state.execution.model.dflash;
+            if (df_model.feature_projection.qtype == QType::NVFP4_A16 ||
+                df_model.feature_projection.qtype == QType::NVFP4) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(state.execution.device.stream, &cap) == cudaSuccess &&
+                    cap == cudaStreamCaptureStatusNone) {
+                    ops::detail::nvfp4_a16_direct_prewarm_slot(1, state.execution.device.stream);
+                    dev->nvfp4_side_prewarmed.store(true, std::memory_order_release);
+                } else {
+                    (void)cudaGetLastError();
+                }
+            } else {
+                dev->nvfp4_side_prewarmed.store(true, std::memory_order_release);
+            }
+        }
         return dev;
     }
 }
@@ -757,7 +782,7 @@ inline void dflash_side_linear(const Tensor& x, const Weight& w, Tensor& out,
 inline bool dflash_overlap_nvfp4_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_OVERLAP_NVFP4");
-        return raw != nullptr && std::atoi(raw) != 0;
+        return !(raw != nullptr && *raw != '\0' && std::atoi(raw) == 0);
     }();
     return enabled;
 }
@@ -801,6 +826,9 @@ void launch_dflash_side_stream_commit(void* raw_ctx, cudaStream_t main_stream) {
     if (plan == nullptr || plan->state == nullptr || plan->dev == nullptr) { return; }
     DFlashBatchContext& state = *plan->state;
     DFlashCommitDevice& dev   = *plan->dev;
+    // Isolate side-stream NVFP4 cuBLASLt workspace/handle, DirectScratchState, and FusedProjPlane
+    // tmp_out from concurrent main_stream target layers (e.g. layers 50-51 behind tap layer 49).
+    ops::detail::ScopedNvfp4StreamSlot nvfp4_slot_guard(1);
     const auto& config        = state.execution.model.geometry.dflash;
     const std::int32_t cols   = plan->width * plan->batch_size;
 
@@ -1864,7 +1892,7 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
 inline bool dflash_tree_verify_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_VERIFY");
-        return raw != nullptr && std::strcmp(raw, "1") == 0;
+        return !(raw != nullptr && std::strcmp(raw, "0") == 0);
     }();
     return enabled;
 }
@@ -1879,9 +1907,30 @@ inline std::int32_t dflash_tree_verify_max_nodes() noexcept {
                 return static_cast<std::int32_t>(value);
             }
         }
-        return std::int32_t{8};
+        return std::int32_t{16};
     }();
     return max_n;
+}
+
+inline float dflash_tree_verify_p1_threshold() noexcept {
+    static const float thresh = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_P1");
+        if (raw != nullptr && *raw != '\0') {
+            char* end         = nullptr;
+            const float value = std::strtof(raw, &end);
+            if (end != raw && *end == '\0' && value > 0.0F && value <= 1.0F) { return value; }
+        }
+        return 0.82F;
+    }();
+    return thresh;
+}
+
+inline bool dflash_tree_verify_force() noexcept {
+    static const bool forced = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_FORCE");
+        return raw != nullptr && std::strcmp(raw, "1") == 0;
+    }();
+    return forced;
 }
 
 inline float dflash_tree_verify_conf_threshold() noexcept {
@@ -2140,6 +2189,9 @@ struct DFlashSoloState {
     bool prev_was_cond                      = false;
     bool cond_disabled                      = false;
     bool last_round_valid                   = false;
+    bool prev_was_tree                      = false;
+    bool tree_mode_active                   = false;
+    int tree_exit_streak                    = 0;
     const void* frame_key                   = nullptr;
     int full_accept_streak                  = 0;
     std::int32_t prev_lane                  = -1;
@@ -2275,6 +2327,9 @@ inline void clear_dflash_solo_pending(const DFlashBatchContext& state) noexcept 
             entry->prev_was_fused_block = false;
             entry->prev_was_cond      = false;
             entry->last_round_valid   = false;
+            entry->prev_was_tree      = false;
+            entry->tree_mode_active   = false;
+            entry->tree_exit_streak   = 0;
             entry->full_accept_streak = 0;
         }
     }
@@ -2589,6 +2644,9 @@ inline void invalidate_dflash_solo_caches(int dev_id, const DFlashBatchContext& 
                 entry->prev_was_fused_block = false;
                 entry->prev_was_cond      = false;
                 entry->last_round_valid   = false;
+                entry->prev_was_tree      = false;
+                entry->tree_mode_active   = false;
+                entry->tree_exit_streak   = 0;
                 entry->full_accept_streak = 0;
                 entry->gpu_c_ok.fill(0.0f);
                 entry->gpu_c_n.fill(0.0f);
@@ -2980,18 +3038,18 @@ void execute_dflash_verify_and_commit(
         can_overlap_dflash_commit_with_head<V>(state, width * batch_size);
     DFlashSideCommitPlan side_commit{};
     if (commit_dev != nullptr) {
-        Tensor commit_frontiers = frontiers;
-        if (!will_overlap_commit) {
-            if (commit_dev->pre_frontiers == nullptr ||
-                commit_dev->pre_frontiers_cap < batch_size) {
-                throw std::logic_error("DFlash commit pre-verify frontiers buffer is unavailable");
-            }
-            CUDA_CHECK(cudaMemcpyAsync(
-                commit_dev->pre_frontiers, frontiers.data,
-                static_cast<std::size_t>(batch_size) * sizeof(std::int32_t),
-                cudaMemcpyDeviceToDevice, stream));
-            commit_frontiers = Tensor(commit_dev->pre_frontiers, DType::I32, {batch_size});
+        // Always snapshot pre-verify frontiers: speculative_accept_greedy_drafts_kernel mutates
+        // execution_frontiers in place on main_stream while dflash_prepare_commit_kernel reads them
+        // on commit_dev->stream when will_overlap_commit is true.
+        if (commit_dev->pre_frontiers == nullptr ||
+            commit_dev->pre_frontiers_cap < batch_size) {
+            throw std::logic_error("DFlash commit pre-verify frontiers buffer is unavailable");
         }
+        CUDA_CHECK(cudaMemcpyAsync(
+            commit_dev->pre_frontiers, frontiers.data,
+            static_cast<std::size_t>(batch_size) * sizeof(std::int32_t),
+            cudaMemcpyDeviceToDevice, stream));
+        Tensor commit_frontiers(commit_dev->pre_frontiers, DType::I32, {batch_size});
         side_commit.state         = &state;
         side_commit.dev           = commit_dev;
         side_commit.lanes         = lanes;
@@ -3539,7 +3597,9 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     if (solo->has_pending_obs) {
         solo->has_pending_obs = false;
         const bool was_fused_block = solo->prev_was_fused_block;
+        const bool was_tree        = solo->prev_was_tree;
         solo->prev_was_fused_block = false;
+        solo->prev_was_tree        = false;
         if (solo->prev_was_cond) {
             solo->prev_was_cond = false;
             if (*solo->h_chosen_t >= 2 &&
@@ -3579,10 +3639,12 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     obs_k = std::min<int>(solo->prev_eff_k, static_cast<int>(solo->prev_k));
                 }
             }
-            solo->policy.observe_window(solo->prev_t, same_sequence ? accepted : -1, obs_conf,
-                                        obs_k, elapsed_ms);
-            if (same_sequence) {
-                solo->observe_chance_bins(solo->prev_t, accepted, obs_conf, obs_k);
+            if (!was_tree) {
+                solo->policy.observe_window(solo->prev_t, same_sequence ? accepted : -1, obs_conf,
+                                            obs_k, elapsed_ms);
+                if (same_sequence) {
+                    solo->observe_chance_bins(solo->prev_t, accepted, obs_conf, obs_k);
+                }
             }
         }
         can_adapt_inter_round = same_sequence && was_fused_block && solo->prev_eff_k > 0;
@@ -3621,13 +3683,16 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     const std::int32_t tree_eff_cap =
         std::min<std::int32_t>(tree_max_nodes_cfg, static_cast<std::int32_t>(mapped_room_u));
     const auto& scfg = state.host_ingress.sampling[0];
-    const bool use_tree_verify =
-        dflash_tree_verify_enabled() && dflash_sampled_drafts_enabled() &&
-        dflash_runtime_draw_temp_scale() > 0.0F &&
+    const bool tree_is_greedy = (scfg.temperature == 0.0F);
+    const bool tree_eligible =
+        dflash_tree_verify_enabled() &&
+        (tree_is_greedy ||
+         (dflash_sampled_drafts_enabled() && dflash_runtime_draw_temp_scale() > 0.0F &&
+          scfg.top_k != 1)) &&
         state.execution.model.geometry.dflash.selector_top_k > 0 &&
         tree_max_nodes_cfg >= 4 && tree_max_nodes_cfg <= ops::kSpeculativeTreeMaxNodes &&
-        k >= 2U && orig_ext_u >= 2U && speculative_tier != 1 &&
-        scfg.temperature > 0.0F && scfg.top_k != 1 && scfg.speculative_coupled == 0 &&
+        k >= 2U && orig_ext_u >= 2U &&
+        scfg.speculative_coupled == 0 &&
         scfg.phase_switch_armed == 0 && scfg.repetition_penalty == 1.0F &&
         scfg.frequency_penalty == 0.0F && scfg.presence_penalty == 0.0F &&
         scfg.logit_bias == nullptr && !include_logprobs &&
@@ -3635,6 +3700,32 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         executable != nullptr &&
         target_envelope.max_visible_keys + static_cast<std::uint32_t>(tree_max_nodes_cfg) <=
             ops::kGqaAttentionMaximumVisibleKeys;
+    if (tree_eligible) {
+        if (dflash_tree_verify_force()) {
+            solo->tree_mode_active = true;
+            solo->tree_exit_streak = 0;
+        } else if (can_adapt_inter_round && solo->prev_eff_k >= 2) {
+            const float p0 = solo->h_conf[0];
+            const float p1 = solo->h_conf[1];
+            const bool confident =
+                (p0 >= dflash_tree_verify_conf_threshold()) &&
+                (p1 >= dflash_tree_verify_p1_threshold());
+            if (!confident) {
+                solo->tree_mode_active = true;
+                solo->tree_exit_streak = 0;
+            } else if (solo->tree_mode_active && ++solo->tree_exit_streak >= 2) {
+                solo->tree_mode_active = false;
+                solo->tree_exit_streak = 0;
+            }
+        } else {
+            solo->tree_mode_active = false;
+            solo->tree_exit_streak = 0;
+        }
+    } else {
+        solo->tree_mode_active = false;
+        solo->tree_exit_streak = 0;
+    }
+    const bool use_tree_verify = tree_eligible && solo->tree_mode_active;
     if (use_tree_verify) {
         if (!solo->tree_slab) { solo->tree_slab = std::make_unique<DFlashTreeVerifySlab>(); }
         solo->tree_slab->ensure(state, tree_max_nodes_cfg);
@@ -3870,6 +3961,7 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         solo->has_pending_obs       = true;
         solo->prev_was_fused        = false;
         solo->prev_was_fused_block  = true;
+        solo->prev_was_tree         = use_tree_verify;
         solo->prev_was_cond         = false;
         solo->prev_timing_valid     = warm_fused_hit;
         solo->prev_lane             = state.host_ingress.lanes[0];

@@ -13,6 +13,11 @@ void directional_ablate_inplace_launch(Tensor& x, const Tensor& dir, float stren
 void directional_ablate_rmsnorm_add_launch(const Tensor& x, const Tensor& w, const Tensor* dir,
                                            float strength, float eps, bool unit_offset,
                                            Tensor& res, cudaStream_t stream);
+void directional_ablate_rmsnorm_add_and_norm_launch(const Tensor& x, const Tensor& w,
+                                                    const Tensor* dir, float strength, float eps,
+                                                    bool unit_offset, Tensor& res,
+                                                    const Tensor& next_w, Tensor& norm_out,
+                                                    cudaStream_t stream);
 } // namespace detail
 
 namespace {
@@ -100,6 +105,40 @@ void directional_ablate_rmsnorm_add(const Tensor& x, const Tensor& norm_weight,
     }
     detail::directional_ablate_rmsnorm_add_launch(x, norm_weight, has_dir ? unit_vec_fp32 : nullptr,
                                                 strength, eps, unit_offset, residual, stream);
+}
+
+void directional_ablate_rmsnorm_add_and_norm(const Tensor& x, const Tensor& norm_weight,
+                                             const Tensor* unit_vec_fp32, float strength,
+                                             float eps, bool unit_offset, Tensor& residual,
+                                             const Tensor& next_norm_weight, Tensor& norm_out,
+                                             cudaStream_t stream) {
+    if (!std::isfinite(strength)) {
+        throw std::invalid_argument("directional_ablate_rmsnorm_add_and_norm: strength must be finite");
+    }
+    const bool has_dir =
+        unit_vec_fp32 != nullptr && unit_vec_fp32->data != nullptr && strength != 0.0F;
+    if (x.numel() == 0) { return; }
+    const std::int32_t d    = x.ne[0];
+    const std::int64_t rows = x.numel() / d;
+    if (has_dir) {
+        require_direction(*unit_vec_fp32, d, "directional_ablate_rmsnorm_add_and_norm");
+    }
+    if (rows > std::numeric_limits<int>::max()) {
+        throw std::overflow_error("directional_ablate_rmsnorm_add_and_norm: row count overflow");
+    }
+    if (x.dtype == DType::BF16 && residual.dtype == DType::BF16 &&
+        norm_out.dtype == DType::BF16 && norm_weight.dtype == DType::BF16 &&
+        next_norm_weight.dtype == DType::BF16 && x.is_contiguous() && residual.is_contiguous() &&
+        norm_out.is_contiguous() && norm_weight.is_contiguous() &&
+        next_norm_weight.is_contiguous()) {
+        detail::directional_ablate_rmsnorm_add_and_norm_launch(
+            x, norm_weight, has_dir ? unit_vec_fp32 : nullptr, strength, eps, unit_offset, residual,
+            next_norm_weight, norm_out, stream);
+        return;
+    }
+    directional_ablate_rmsnorm_add(x, norm_weight, unit_vec_fp32, strength, eps, unit_offset,
+                                   residual, stream);
+    rmsnorm(residual, next_norm_weight, eps, unit_offset, norm_out, stream);
 }
 
 } // namespace sinfer::ops

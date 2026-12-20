@@ -54,7 +54,7 @@ bool dflash_parallel_walk_enabled() noexcept {
 int dflash_parallel_walk_split() noexcept {
     static const int split = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_WALK_SPLIT");
-        if (raw == nullptr || raw[0] == '\0') { return 4; }
+        if (raw == nullptr || raw[0] == '\0') { return 1; }
         const int v = std::atoi(raw);
         if (v == 1 || v == 2 || v == 4 || v == 8) { return v; }
         return 2;

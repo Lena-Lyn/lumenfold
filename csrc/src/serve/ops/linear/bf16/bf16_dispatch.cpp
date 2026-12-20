@@ -15,6 +15,9 @@ namespace sinfer::ops::detail {
 // what the two registered shapes fall back to past their small-T ladders anyway. A weight
 // stored BF16 by a quantized export -- the modules its config left alone -- is the first
 // caller to reach this route off the table.
+bool bf16_sliced_k_admits(std::int32_t n, std::int32_t k, std::int32_t t) noexcept;
+void launch_bf16_sliced_k(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
+
 void launch_bf16_cublaslt(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     bf16_cublaslt_gemm(weight, x, out, stream);
 }
@@ -29,6 +32,9 @@ Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t
     if (!supported_problem || batch_invariant()) {
         if ((n % 8) != 0 || ((k % 8) != 0 && k != 588)) {
             throw std::invalid_argument("bf16 linear: unsupported shape or T");
+        }
+        if (!batch_invariant() && bf16_sliced_k_admits(n, k, t)) {
+            return launch_bf16_sliced_k;
         }
         return launch_bf16_cublaslt;
     }

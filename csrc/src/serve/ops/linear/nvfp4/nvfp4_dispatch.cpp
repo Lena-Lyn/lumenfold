@@ -7,6 +7,7 @@
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/nvfp4/nvfp4_launch.h"
 #include "ops/linear/nvfp4/nvfp4_w4a4_plan.h"
+#include "ops/linear/nvfp4/nvfp4_window_gemm.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -47,52 +48,67 @@ std::int32_t a16_direct_w4a4_min_t(std::int32_t output_rows, std::int32_t input_
     // K=6656 (qkvg 30.6 vs 49.7 us, gate/up 58.4 vs 58.7 us, no quant/rounding) and K=4096
     // (attn_o 20.1 vs 23.4 us); down K=19968 & df_fc K=33280 stay on W4A4 Stream-K at T>=16.
     if (input_rows == 6656 || input_rows == 4096) { return 17; }
+    if (nvfp4_window_gemm_enabled() && (input_rows == 19968 || input_rows == 33280)) { return 17; }
     return 16;
 }
 
 // Preallocated per-engine/per-device scratch for direct BlockScaleK16M128x4 NVFP4_A16 callers
 // that pass workspace == nullptr (e.g. dflash_impl.h). Allocated once at load time so CUDA graph
 // capture never invokes cudaMalloc.
-constexpr std::size_t kDirectCodeBytes  = std::size_t{48} << 20;
-constexpr std::size_t kDirectScaleBytes = std::size_t{6} << 20;
+thread_local int g_nvfp4_stream_slot = 0;
+
+constexpr std::size_t kDirectCodeBytes      = std::size_t{48} << 20;
+constexpr std::size_t kDirectScaleBytes     = std::size_t{6} << 20;
+constexpr std::size_t kDirectSideCodeBytes  = std::size_t{4} << 20;
+constexpr std::size_t kDirectSideScaleBytes = std::size_t{512} << 10;
+
+std::uint64_t device_slot_key(int device, int stream_slot) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(stream_slot)) << 32) |
+           static_cast<std::uint32_t>(device);
+}
 
 struct DirectScratchState {
-    void* codes  = nullptr;
-    void* scales = nullptr;
+    void* codes             = nullptr;
+    void* scales            = nullptr;
+    std::size_t code_bytes  = 0;
+    std::size_t scale_bytes = 0;
 };
 
 struct DirectScratchPlane {
     std::mutex mutex;
-    std::unordered_map<int, std::unique_ptr<DirectScratchState>> by_device;
+    std::unordered_map<std::uint64_t, std::unique_ptr<DirectScratchState>> by_device;
     ~DirectScratchPlane() {
-        for (auto& [dev, st] : by_device) {
-            (void)dev;
+        for (auto& [key, st] : by_device) {
+            (void)key;
             if (st->codes != nullptr) { (void)cudaFree(st->codes); }
             if (st->scales != nullptr) { (void)cudaFree(st->scales); }
         }
     }
 };
 
-DirectScratchState& direct_scratch_for_current_device() {
+DirectScratchState& direct_scratch_for_current_device(int stream_slot = g_nvfp4_stream_slot) {
     DirectScratchPlane& plane = engine_slot<DirectScratchPlane>();
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
+    const std::uint64_t key = device_slot_key(device, stream_slot);
     const std::lock_guard<std::mutex> lock(plane.mutex);
-    auto& slot = plane.by_device[device];
+    auto& slot = plane.by_device[key];
     if (!slot) {
         auto st = std::make_unique<DirectScratchState>();
-        CUDA_CHECK(cudaMalloc(&st->codes, kDirectCodeBytes));
-        CUDA_CHECK(cudaMalloc(&st->scales, kDirectScaleBytes));
+        st->code_bytes  = stream_slot == 0 ? kDirectCodeBytes : kDirectSideCodeBytes;
+        st->scale_bytes = stream_slot == 0 ? kDirectScaleBytes : kDirectSideScaleBytes;
+        CUDA_CHECK(cudaMalloc(&st->codes, st->code_bytes));
+        CUDA_CHECK(cudaMalloc(&st->scales, st->scale_bytes));
         slot = std::move(st);
     }
     return *slot;
 }
 
-std::int32_t direct_scratch_max_tokens(std::int32_t k) {
+std::int32_t direct_scratch_max_tokens(const DirectScratchState& st, std::int32_t k) {
     const std::size_t c_per_t = static_cast<std::size_t>(k) / 2;
     const std::size_t s_per_t = static_cast<std::size_t>(k) / 16;
-    const std::size_t max_c   = kDirectCodeBytes / c_per_t;
-    const std::size_t max_s   = (kDirectScaleBytes / s_per_t) / 128 * 128;
+    const std::size_t max_c   = st.code_bytes / c_per_t;
+    const std::size_t max_s   = (st.scale_bytes / s_per_t) / 128 * 128;
     const std::size_t cap     = std::min(max_c, max_s);
     if (cap >= 128) { return static_cast<std::int32_t>((cap / 128) * 128); }
     return static_cast<std::int32_t>(std::max<std::size_t>(1, cap));
@@ -127,7 +143,11 @@ Nvfp4LinearRoute resolve_route(std::int32_t output_rows, std::int32_t input_rows
     }
     if (is_nvfp4_generic_problem(output_rows, input_rows)) {
         if (nvfp4_generic_sliced_k(input_rows) &&
-            (tokens <= 8 || (policy == LinearPolicy::A16Only && tokens <= 16))) {
+            (tokens <= 8 || ((policy == LinearPolicy::A16Only ||
+                              (nvfp4_window_gemm_enabled() && output_rows <= 16384 &&
+                               (input_rows == 19968 || input_rows == 33280 ||
+                                input_rows == 6656 || input_rows == 4096))) &&
+                             tokens <= 16))) {
             return Nvfp4LinearRoute::A16;
         }
         return Nvfp4LinearRoute::W4A4;
@@ -164,6 +184,8 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
         Tensor output_chunk(output, DType::BF16, {weight.n, active});
         if (active == 1) {
             launch_nvfp4_decode(input_chunk, weight, output_chunk, stream);
+        } else if (nvfp4_window_gemm_admits(weight, active)) {
+            launch_nvfp4_window_gemm(input_chunk, weight, output_chunk, stream);
         } else if (is_nvfp4_generic_problem(weight.n, weight.k) &&
                    nvfp4_generic_sliced_k(weight.k) && active <= 16) {
             launch_nvfp4_generic_small_t(input_chunk, weight, output_chunk, stream);
@@ -183,7 +205,7 @@ void launch_w4a4_direct(const Tensor& x, const Weight& weight, Tensor& out,
         return;
     }
     DirectScratchState& st = direct_scratch_for_current_device();
-    const std::int32_t max_t = direct_scratch_max_tokens(weight.k);
+    const std::int32_t max_t = direct_scratch_max_tokens(st, weight.k);
     for (std::int32_t t0 = 0; t0 < tokens; t0 += max_t) {
         const std::int32_t active = std::min(max_t, tokens - t0);
         auto* in_ptr  = static_cast<std::uint8_t*>(x.data) +
@@ -248,10 +270,14 @@ struct FusedProjEntry {
     std::int32_t count      = 0;
 };
 
+struct FusedProjTmpBuffer {
+    __nv_bfloat16* ptr = nullptr;
+    std::size_t bytes  = 0;
+};
+
 struct FusedProjDeviceState {
     std::unordered_map<FusedProjKey, FusedProjEntry, FusedProjKeyHash> entries;
-    __nv_bfloat16* tmp_out = nullptr;
-    std::size_t tmp_bytes  = 0;
+    std::unordered_map<int, FusedProjTmpBuffer> tmp_by_slot;
 };
 
 struct FusedProjPlane {
@@ -260,7 +286,10 @@ struct FusedProjPlane {
     ~FusedProjPlane() {
         for (auto& [dev, st] : by_device) {
             (void)dev;
-            if (st->tmp_out != nullptr) { (void)cudaFree(st->tmp_out); }
+            for (auto& [slot, tmp] : st->tmp_by_slot) {
+                (void)slot;
+                if (tmp.ptr != nullptr) { (void)cudaFree(tmp.ptr); }
+            }
             for (auto& [k, e] : st->entries) {
                 (void)k;
                 if (e.qdata != nullptr) { (void)cudaFree(e.qdata); }
@@ -270,9 +299,42 @@ struct FusedProjPlane {
     }
 };
 
+std::size_t fused_proj_tmp_bytes_for_slot(int slot) noexcept {
+    const std::size_t cols = slot == 0 ? 1024U : 64U;
+    return std::size_t{16384} * cols * sizeof(__nv_bfloat16);
+}
+
+FusedProjTmpBuffer ensure_fused_proj_tmp_locked(FusedProjDeviceState& st, int slot,
+                                                cudaStream_t stream,
+                                                std::size_t extra_reserve_bytes = 0) {
+    auto it = st.tmp_by_slot.find(slot);
+    if (it != st.tmp_by_slot.end() && it->second.ptr != nullptr) { return it->second; }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        (void)cudaGetLastError();
+        return {};
+    }
+    const std::size_t tmp_need = fused_proj_tmp_bytes_for_slot(slot);
+    std::size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess ||
+        free_b < extra_reserve_bytes + tmp_need + (2ULL << 30)) {
+        (void)cudaGetLastError();
+        return {};
+    }
+    FusedProjTmpBuffer buf{};
+    if (cudaMalloc(&buf.ptr, tmp_need) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return {};
+    }
+    buf.bytes = tmp_need;
+    st.tmp_by_slot[slot] = buf;
+    return buf;
+}
+
 const FusedProjEntry* ensure_fused_proj_entry(std::span<const Weight> weights,
                                               float shared_div, cudaStream_t stream,
-                                              __nv_bfloat16** tmp_out_ptr) {
+                                              __nv_bfloat16** tmp_out_ptr,
+                                              std::size_t* tmp_bytes_ptr = nullptr) {
     const std::size_t count = weights.size();
     if (!nvfp4_fuse_projs_enabled() || count < 2 || count > 4 || shared_div <= 0.0F) {
         return nullptr;
@@ -307,6 +369,7 @@ const FusedProjEntry* ensure_fused_proj_entry(std::span<const Weight> weights,
     if (!slot) { slot = std::make_unique<FusedProjDeviceState>(); }
     FusedProjDeviceState& st = *slot;
 
+    const int stream_slot = g_nvfp4_stream_slot;
     auto it = st.entries.find(key);
     if (it == st.entries.end()) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -315,24 +378,18 @@ const FusedProjEntry* ensure_fused_proj_entry(std::span<const Weight> weights,
         }
         const std::size_t code_bytes  = static_cast<std::size_t>(total_n) * (k / 2);
         const std::size_t scale_bytes = static_cast<std::size_t>(total_n) * (k / 16);
-        const std::size_t tmp_need    = static_cast<std::size_t>(16384) * 1024 * sizeof(__nv_bfloat16);
+        const FusedProjTmpBuffer tmp =
+            ensure_fused_proj_tmp_locked(st, stream_slot, stream, code_bytes + scale_bytes);
+        if (tmp.ptr == nullptr) { return nullptr; }
         std::size_t free_b = 0, tot_b = 0;
         if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess ||
-            free_b < code_bytes + scale_bytes + (st.tmp_out ? 0 : tmp_need) + (2ULL << 30)) {
+            free_b < code_bytes + scale_bytes + (2ULL << 30)) {
             (void)cudaGetLastError();
             return nullptr;
         }
         FusedProjEntry entry;
         entry.total_n = total_n;
         entry.count   = static_cast<std::int32_t>(count);
-        if (st.tmp_out == nullptr) {
-            if (cudaMalloc(&st.tmp_out, tmp_need) != cudaSuccess) {
-                (void)cudaGetLastError();
-                st.tmp_out = nullptr;
-                return nullptr;
-            }
-            st.tmp_bytes = tmp_need;
-        }
         if (cudaMalloc(&entry.qdata, code_bytes) != cudaSuccess ||
             cudaMalloc(&entry.scales, scale_bytes) != cudaSuccess) {
             (void)cudaGetLastError();
@@ -370,7 +427,12 @@ const FusedProjEntry* ensure_fused_proj_entry(std::span<const Weight> weights,
         entry.weight.input_scale_divisor  = shared_div;
         it = st.entries.emplace(key, entry).first;
     }
-    if (tmp_out_ptr != nullptr) { *tmp_out_ptr = st.tmp_out; }
+    if (tmp_out_ptr != nullptr) {
+        const FusedProjTmpBuffer tmp = ensure_fused_proj_tmp_locked(st, stream_slot, stream);
+        if (tmp.ptr == nullptr) { return nullptr; }
+        *tmp_out_ptr = tmp.ptr;
+        if (tmp_bytes_ptr != nullptr) { *tmp_bytes_ptr = tmp.bytes; }
+    }
     return &it->second;
 }
 
@@ -388,16 +450,26 @@ bool try_nvfp4_fused_sliced_k_projections(const Tensor& x,
         ws[i] = projections[i].weight;
     }
     __nv_bfloat16* tmp_out = nullptr;
-    const FusedProjEntry* ep =
-        ensure_fused_proj_entry(std::span<const Weight>(ws, count), shared_div, stream, &tmp_out);
+    std::size_t tmp_bytes  = 0;
+    const FusedProjEntry* ep = ensure_fused_proj_entry(std::span<const Weight>(ws, count),
+                                                       shared_div, stream, &tmp_out, &tmp_bytes);
     if (ep == nullptr || tmp_out == nullptr) { return false; }
     const FusedProjEntry& e = *ep;
-    Tensor fused_out(tmp_out, DType::BF16, {e.total_n, tokens});
-    launch_nvfp4_generic_small_t(x, e.weight, fused_out, stream);
+    if (static_cast<std::size_t>(e.total_n) * static_cast<std::size_t>(tokens) *
+            sizeof(__nv_bfloat16) >
+        tmp_bytes) {
+        return false;
+    }
     __nv_bfloat16* ptrs[4]{};
     for (std::size_t i = 0; i < count; ++i) {
         ptrs[i] = static_cast<__nv_bfloat16*>(projections[i].out.data);
     }
+    if (nvfp4_window_gemm_admits(e.weight, tokens)) {
+        launch_nvfp4_window_fused_split(x, e.weight, ptrs, e.offsets, e.rows, e.count, stream);
+        return true;
+    }
+    Tensor fused_out(tmp_out, DType::BF16, {e.total_n, tokens});
+    launch_nvfp4_generic_small_t(x, e.weight, fused_out, stream);
     launch_nvfp4_split_rows_bf16(tmp_out, e.total_n, tokens, ptrs, e.offsets, e.rows, e.count,
                                  stream);
     return true;
@@ -417,11 +489,17 @@ bool try_nvfp4_fused_w4a4_projections(const Tensor& x,
         ws[i] = projections[i].weight;
     }
     __nv_bfloat16* tmp_out = nullptr;
-    const FusedProjEntry* ep =
-        ensure_fused_proj_entry(std::span<const Weight>(ws, count), shared_div, stream, &tmp_out);
+    std::size_t tmp_bytes  = 0;
+    const FusedProjEntry* ep = ensure_fused_proj_entry(std::span<const Weight>(ws, count),
+                                                       shared_div, stream, &tmp_out, &tmp_bytes);
     if (ep == nullptr || tmp_out == nullptr) { return false; }
     const FusedProjEntry& e = *ep;
-    DirectScratchState& ds  = direct_scratch_for_current_device();
+    if (static_cast<std::size_t>(e.total_n) * static_cast<std::size_t>(tokens) *
+            sizeof(__nv_bfloat16) >
+        tmp_bytes) {
+        return false;
+    }
+    DirectScratchState& ds = direct_scratch_for_current_device();
     Nvfp4W4a4Workspace scratch{static_cast<std::uint8_t*>(ds.codes),
                                static_cast<std::uint8_t*>(ds.scales)};
     launch_nvfp4_w4a4_quantize(x, e.weight, scratch, stream, Nvfp4ScaleLayout::Tiled);
@@ -437,9 +515,29 @@ bool try_nvfp4_fused_w4a4_projections(const Tensor& x,
 }
 } // namespace
 
-void nvfp4_a16_direct_prewarm() {
-    (void)direct_scratch_for_current_device();
-    nvfp4_cublaslt_prewarm();
+int nvfp4_current_stream_slot() noexcept { return g_nvfp4_stream_slot; }
+
+ScopedNvfp4StreamSlot::ScopedNvfp4StreamSlot(int slot) noexcept : prev_(g_nvfp4_stream_slot) {
+    g_nvfp4_stream_slot = slot;
+}
+
+ScopedNvfp4StreamSlot::~ScopedNvfp4StreamSlot() noexcept { g_nvfp4_stream_slot = prev_; }
+
+void nvfp4_a16_direct_prewarm() { nvfp4_a16_direct_prewarm_slot(0, nullptr); }
+
+void nvfp4_a16_direct_prewarm_slot(int slot, cudaStream_t stream) {
+    (void)direct_scratch_for_current_device(slot);
+    nvfp4_window_gemm_prewarm_slot(slot);
+    nvfp4_cublaslt_prewarm_slot(slot);
+    if (nvfp4_fuse_projs_enabled()) {
+        FusedProjPlane& plane = engine_slot<FusedProjPlane>();
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        const std::lock_guard<std::mutex> lock(plane.mutex);
+        auto& dev_slot = plane.by_device[device];
+        if (!dev_slot) { dev_slot = std::make_unique<FusedProjDeviceState>(); }
+        (void)ensure_fused_proj_tmp_locked(*dev_slot, slot, stream);
+    }
 }
 
 void nvfp4_prewarm_fused_projections(std::span<const Weight> weights, cudaStream_t stream) {
@@ -599,7 +697,7 @@ void nvfp4_linear_projections(const Tensor& x, std::span<const LinearProjection>
             return;
         }
         DirectScratchState& st = direct_scratch_for_current_device();
-        const std::int32_t max_t = direct_scratch_max_tokens(first_v.k);
+        const std::int32_t max_t = direct_scratch_max_tokens(st, first_v.k);
         for (std::int32_t t0 = 0; t0 < tokens; t0 += max_t) {
             const std::int32_t active = std::min(max_t, tokens - t0);
             auto* in_ptr = static_cast<std::uint8_t*>(x.data) +
@@ -664,7 +762,7 @@ void nvfp4_swiglu_down(const Tensor& gate, const Tensor& up, const Weight& down,
         return;
     }
     DirectScratchState& st   = direct_scratch_for_current_device();
-    const std::int32_t max_t = direct_scratch_max_tokens(view.k);
+    const std::int32_t max_t = direct_scratch_max_tokens(st, view.k);
     for (std::int32_t t0 = 0; t0 < tokens; t0 += max_t) {
         const std::int32_t active = std::min(max_t, tokens - t0);
         auto* g_ptr = static_cast<std::uint8_t*>(gate.data) +

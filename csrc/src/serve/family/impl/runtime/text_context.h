@@ -717,7 +717,8 @@ private:
     /// numerical superset and the target verifies the draft either way.
     enum class KvPlane { Text, Mtp };
     void attn_mix(const FullLayerW& weights, Tensor& x, int index, int layer, Phase phase,
-                  KvPlane plane = KvPlane::Text);
+                  KvPlane plane = KvPlane::Text, const Tensor* next_norm = nullptr,
+                  Tensor* next_hidden = nullptr, const Tensor* precomputed_hidden = nullptr);
     /// A layer's per-head query/key norm and its RoPE in one launch (ops::qk_norm_rope), into the
     /// normalised planes `qn`/`kn`: true when it ran, false where the variant has no such norm,
     /// the layer doesn't rotate, parity probes are armed or the op declines the geometry -- the
@@ -741,7 +742,9 @@ private:
     /// Keep the embedded input for a family whose blocks read it. A no-op for the rest.
     void capture_per_layer_source(const Tensor& x, cudaStream_t stream);
 
-    void mlp_tail(const Tensor* post_norm, const MlpW& weights, Tensor& x, int layer, Phase phase);
+    void mlp_tail(const Tensor* post_norm, const MlpW& weights, Tensor& x, int layer, Phase phase,
+                  const Tensor* next_norm = nullptr, Tensor* next_hidden = nullptr,
+                  const Tensor* precomputed_hidden = nullptr);
     void run_layers(Tensor& x, Phase phase);
     template <class Tap>
     void run_layers(Tensor& x, Phase phase, Tap& tap, const Tensor* deepstack = nullptr,
