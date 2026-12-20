@@ -157,6 +157,15 @@ __host__ __device__ inline int gqa_key_partition_begin(int partition) {
     return 16384 + (partition - 56) * 2048;
 }
 
+__host__ __device__ inline int gqa_uniform_page_active_splits(int key_lo, int last_pos,
+                                                              int split_count) {
+    if (split_count <= 0 || last_pos < key_lo) { return 0; }
+    const int first_page  = key_lo >> kPagedKVPageShift;
+    const int end_page    = (last_pos >> kPagedKVPageShift) + 1;
+    const int total_pages = end_page - first_page;
+    return min(split_count, max(1, total_pages));
+}
+
 template <typename Geometry>
 __device__ __forceinline__ int gqa_small_t_default_splits(int window) {
     int target_keys_per_split = 480 / Geometry::DecodeSplitScale;
@@ -226,7 +235,8 @@ __device__ __forceinline__ void gqa_small_t_tc_row_to_qt(int row, int tokens, in
 // Zero-barrier single-warp reducer for DChunk == 128 and split_count <= 32: each lane handles
 // four contiguous output dims (float4 load / bf16x4 store) with warp shuffles instead of 256
 // threads, 5 KiB shared memory, and eight block barriers. Preserves exact split-0..N sum order.
-template <typename Geometry, bool MultiBatch, bool Masked, bool Offset, bool LaneColumns = false>
+template <typename Geometry, bool MultiBatch, bool Masked, bool Offset, bool LaneColumns = false,
+          bool UniformPages = false>
 __launch_bounds__(32) __global__ void gqa_attention_small_t_reduce_128_w32_kernel(
     const float* __restrict__ partial_acc, const float* __restrict__ partial_m,
     const float* __restrict__ partial_l, const std::int32_t* __restrict__ positions,
@@ -270,7 +280,9 @@ __launch_bounds__(32) __global__ void gqa_attention_small_t_reduce_128_w32_kerne
         partial_l += stat_row;
     }
     const int key_lo = gqa_small_t_key_lo(first_pos, sliding_window);
-    const int active = min(split_count, gqa_key_partition(last_pos) + 1 - gqa_key_partition(key_lo));
+    const int active = UniformPages
+        ? gqa_uniform_page_active_splits(key_lo, last_pos, split_count)
+        : min(split_count, gqa_key_partition(last_pos) + 1 - gqa_key_partition(key_lo));
     const int lane   = static_cast<int>(threadIdx.x);
     float m_s        = -CUDART_INF_F;
     float l_s        = 0.0f;
@@ -320,7 +332,7 @@ __launch_bounds__(32) __global__ void gqa_attention_small_t_reduce_128_w32_kerne
 }
 
 template <typename Geometry, int DChunk, bool Int8, bool MultiBatch, bool Masked, bool Offset,
-          bool LaneColumns = false>
+          bool LaneColumns = false, bool UniformPages = false>
 __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kernel(
     const float* partial_acc, const float* partial_m, const float* partial_l,
     const std::int32_t* positions, const std::int32_t* valid_columns, std::int32_t tokens,
@@ -376,7 +388,9 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
     const int window = (last_pos + 1) - key_lo;
     const int active_split_count = Int8
         ? gqa_small_t_active_splits<Geometry, true>(window, split_count, tokens)
-        : min(split_count, gqa_key_partition(last_pos) + 1 - gqa_key_partition(key_lo));
+        : (UniformPages
+               ? gqa_uniform_page_active_splits(key_lo, last_pos, split_count)
+               : min(split_count, gqa_key_partition(last_pos) + 1 - gqa_key_partition(key_lo)));
 
     __shared__ float reduce[256];
 

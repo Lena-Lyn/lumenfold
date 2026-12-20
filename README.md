@@ -103,6 +103,21 @@ Binary: `/home/lena/lumenfold/build/lumenfold-engine` (`86e4f60`, `--kv-cache-dt
 | `prose` (`T=0.6, top_p=0.95, top_k=20, low, max_tokens=1200`) | 5 | **167.0** | 167.6 | 163.4 | 170.5 | 162.1 | 172.1 | 2.29 (2.29) | 26.0 (25.7) | 13.70 (13.68) | 1052–1200 |
 | `prose` (`T=1.0, top_p=0.95, top_k=64, xhigh, max_tokens=1200`) | 5 | **188.3** | 184.8 | 182.3 | 195.9 | 182.0 | 195.9 | 2.61 (2.55) | 25.8 (25.6) | 13.84 (13.80) | 1200–1200 |
 
+**Honest long-context decode note (`UniformPages` fix, `LUMENFOLD_NVFP4_UNIFORM_SPLITS=1`, default ON):** Prior to this fix, `gqa_key_partition` on `sm_120a` jumped from `128` keys/partition (`<4K`) to `512` (`4K–16K`) and `2,048` (`>=16K`), collapsing the 39 `FP8_E4M3FN` SWA (`window=2,048`) layers to `1–2` active partitions past `16K` (`11.4 → 119.9 µs/call`, `+16.1 ms/round` wasted). Replacing that with balanced 64-key page splits (capped at `32` splits for SWA to keep the `1.6 µs` single-warp reducer, `sm_cap=85` for dense global layers) eliminated the cliff completely (CUPTI-13 `jp_25k`: SWA `17.82 → 1.72 ms/round`, **`10.5×`**, total `220.8 → 471.2 tok/s`):
+
+| Workload (`T=0.0, gen=128, cache=0`) | `P` | Before (`=0`) `tok/s` (`ms/r`) | After (`=1`) `tok/s` (`ms/r`) | Speedup / Δ `ms/r` |
+|---|---:|---:|---:|---:|
+| `py_6K` (repetitive code) | 5,925 | 288.0 (`19.03`) | **429.5** (`16.44`) | `+49.1%` (`-2.59 ms`) |
+| `py_18.7K` (repetitive code) | 17,867 | 216.7 (`26.44`) | **390.2** (`18.09`) | **`+80.1%`** (`-8.35 ms`) |
+| `py_25K` (repetitive code) | 23,815 | 226.3 (`25.32`) | **408.7** (`16.22`) | **`+80.6%`** (`-9.10 ms`) |
+| `py_50K` (repetitive code) | 50,165 | 187.9 (`29.16`) | **273.3** (`18.59`) | `+45.4%` (`-10.57 ms`) |
+| `jp_25K` (repetitive JP) | 25,451 | 269.5 (`33.40`) | **553.2** (`18.98`) | **`+105.3%`** (`-14.42 ms`) |
+| `jp_40K` (repetitive JP) | 39,671 | 270.6 (`31.04`) | **577.8** (`16.91`) | **`+113.5%`** (`-14.13 ms`) |
+| `jp_hard_30K` (varied JP) | 20,588 | 201.3 (`26.28`) | **300.4** (`16.15`) | `+49.2%` (`-10.13 ms`) |
+| `needle_131K` (`PASS` on both) | 92,567 | 185.5 (`30.89`) | **311.0** (`19.29`) | `+67.7%` (`-11.60 ms`) |
+
+*Do NOT generalize short `conv` (`271.8 tok/s`) or repetitive-pattern `T=0` (`300–675 tok/s`) to all tasks: real non-repetitive prose/Japanese novel generation accepts only `~1.62–2.23 tok/round` (~`110–150 tok/s` at `15–16 ms/r`), and real non-repetitive long Python accepts `~2.27–2.93 tok/round` (~`150–195 tok/s` at `15–16 ms/r`).*
+
 ### 3.2 `Muse-Glimmer-1.5-30B` Concurrent Throughput (`C=1..32`, Single Commit `86e4f60`) vs `Basalt` Official 5090
 
 ![Concurrent Throughput Comparison](docs/assets/concurrent-throughput.svg)
@@ -120,7 +135,7 @@ Binary: `/home/lena/lumenfold/build/lumenfold-engine` (`86e4f60`, `--kv-cache-dt
 
 *\*Honest `C4` note: the first-ever batched decode wave triggered a ~458 ms one-time pause between prefill finish (`SRV TTFT 124.5 ms`) and the first SSE chunk (`CLI TTFT 582.1 ms`); subsequent `C8–C32` deltas were `+32..+47 ms`.*
 
-> **Fair comparison footnote (`Basalt` official 5090 @ 400 W):** Upstream `jesdga95/basalt` [`docs/models/museglimmer.md`](https://github.com/jesdga95/basalt) reports `tools/batch_identity.py` at **`236 / 388 / 476 / 635 / 921 / 1,276 / 1,545 tok/s`** (`C=1 / 2 / 4 / 8 / 16 / 32 / 64`, `--spec 16 --kv int8`, `256` tokens/slot; undrafted `--spec 0`: `90 / 176 / 336 / 620 / 985 / 1,277 / 1,433`). Our `86e4f60` matrix differs in three material ways disclosed plainly: **(1)** `--kv-cache-dtype nvfp4` (hybrid global NVFP4 + FP16 SWA rings) instead of `--kv int8`; **(2)** `512` completion tokens/request at explicit `T=1.0, top_p=0.95, top_k=64, reasoning_effort=xhigh` with `104` FP32 ablation vectors enabled; **(3)** WSL2 driver/power envelope vs. Basalt's 400 W official box (community 500–600 W Basalt single-stream runs hit `12.3–13.9K tok/s` at 16K prefill).
+> **Fair comparison footnote (`Basalt` official 5090 @ 400 W):** Upstream `jesdga95/basalt` [`docs/models/museglimmer.md`](https://github.com/jesdga95/basalt) reports `tools/batch_identity.py` at **`236 / 388 / 476 / 635 / 921 / 1,276 / 1,545 tok/s`** (`C=1 / 2 / 4 / 8 / 16 / 32 / 64`, `--spec 16 --kv int8`, `256` tokens/slot; undrafted `--spec 0`: `90 / 176 / 336 / 620 / 985 / 1,277 / 1,433`). Our `86e4f60` matrix differs in three material ways disclosed plainly: **(1)** `--kv-cache-dtype nvfp4` (hybrid global NVFP4 + `FP8_E4M3FN` SWA rings) instead of `--kv int8`; **(2)** `512` completion tokens/request at explicit `T=1.0, top_p=0.95, top_k=64, reasoning_effort=xhigh` with `104` FP32 ablation vectors enabled; **(3)** WSL2 driver/power envelope vs. Basalt's 400 W official box (community 500–600 W Basalt single-stream runs hit `12.3–13.9K tok/s` at 16K prefill).
 
 ### 3.3 `Muse-Glimmer-1.5-30B` Cold Prompt Prefill Curve (`2K–128K`, `cache=0`)
 

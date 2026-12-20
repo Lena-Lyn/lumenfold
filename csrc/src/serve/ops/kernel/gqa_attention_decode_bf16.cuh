@@ -317,7 +317,8 @@ struct GqaSmallTTcResidentSmem {
 template <typename Geometry, int TokenTile, int WarpsPerCta, bool MultiBatch, bool Masked,
           typename CacheInput, typename CacheT = __nv_bfloat16, bool Sparse = false,
           int SparseBlock = 4, bool LaneColumns = false, int OutputChunk = Geometry::HeadDim,
-          bool QResident = false, bool Nvfp4 = false, bool TreeMask = false>
+          bool QResident = false, bool Nvfp4 = false, bool TreeMask = false,
+          bool UniformPages = false>
 __launch_bounds__(WarpsPerCta > 4 ? 256 : 128, WarpsPerCta > 4 ? 1 : 2)
 __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     const __nv_bfloat16* q, CacheInput input, const std::int32_t* pos, CacheT* cache_k,
@@ -335,6 +336,8 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     static_assert(!QResident || !Sparse, "the resident-query layout has no QSA block list");
     static_assert(!LaneColumns || (MultiBatch && !CacheInput::writes_cache && !Sparse),
                   "lane columns are for batched launches over a populated cache");
+    static_assert(!UniformPages || !Sparse,
+                  "uniform page splits are for dense launches");
 
     constexpr bool kNvfp4Cache = Nvfp4;
     constexpr bool kFp8Cache   = GqaKvIsFp8<CacheT>::value && !kNvfp4Cache;
@@ -498,18 +501,44 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     // Below `key_lo` the window excludes every token in the tile, so those keys
     // were staged and scored only to be masked away.
     // Absolute partitions keep each query's arithmetic independent of its batch or tile.
-    const int orig_split         = split;
-    const int first_partition    = gqa_key_partition(gqa_small_t_key_lo(first_pos, sliding_window));
-    const int key_hi             = last_pos + 1;
-    const int total_partitions   = gqa_key_partition(last_pos) + 1 - first_partition;
-    const int active_split_count = min(split_count, total_partitions);
-    if (orig_split >= active_split_count) { return; }
-    // Widest partitions first. CTAs start roughly in block order, and past 16K keys the last
-    // partitions are the 2048-key ones: started last, they ran on after everything else had
-    // finished, a few CTAs streaming alone. Taken first, the short ones fill the end instead.
-    // When split_count < total_partitions (capped NVFP4 launches at long context), each CTA
-    // handles strided partitions and folds them into the same online-softmax accumulator.
-    split = active_split_count - 1 - orig_split;
+    const int orig_split   = split;
+    const int key_lo       = gqa_small_t_key_lo(first_pos, sliding_window);
+    const int key_hi       = last_pos + 1;
+    int first_partition    = 0;
+    int total_partitions   = 0;
+    int active_split_count = 0;
+    int part_loop_count    = 0;
+    int u_p0               = 0;
+    int u_p1               = 0;
+    int u_range_start      = 0;
+    int u_range_end        = 0;
+    if constexpr (UniformPages) {
+        const int u_first_page  = key_lo >> kPagedKVPageShift;
+        const int u_end_page    = (last_pos >> kPagedKVPageShift) + 1;
+        const int u_total_pages = u_end_page - u_first_page;
+        active_split_count      = gqa_uniform_page_active_splits(key_lo, last_pos, split_count);
+        if (orig_split >= active_split_count) { return; }
+        split                = orig_split;
+        const int base_pages = u_total_pages / active_split_count;
+        const int rem_pages  = u_total_pages - base_pages * active_split_count;
+        u_p0                 = u_first_page + orig_split * base_pages + min(orig_split, rem_pages);
+        u_p1                 = u_p0 + base_pages + (orig_split < rem_pages ? 1 : 0);
+        u_range_start        = max(key_lo, u_p0 << kPagedKVPageShift);
+        u_range_end          = min(key_hi, u_p1 << kPagedKVPageShift);
+        part_loop_count      = (u_p1 - u_p0 + PageIds - 1) / PageIds;
+    } else {
+        first_partition    = gqa_key_partition(key_lo);
+        total_partitions   = gqa_key_partition(last_pos) + 1 - first_partition;
+        active_split_count = min(split_count, total_partitions);
+        if (orig_split >= active_split_count) { return; }
+        // Widest partitions first. CTAs start roughly in block order, and past 16K keys the last
+        // partitions are the 2048-key ones: started last, they ran on after everything else had
+        // finished, a few CTAs streaming alone. Taken first, the short ones fill the end instead.
+        // When split_count < total_partitions (capped NVFP4 launches at long context), each CTA
+        // handles strided partitions and folds them into the same online-softmax accumulator.
+        split           = active_split_count - 1 - orig_split;
+        part_loop_count = (total_partitions - 1 - orig_split) / active_split_count + 1;
+    }
 
     const int gid = lane >> 2;
     const int lid = lane & 3;
@@ -563,10 +592,20 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     unsigned sp_nv_vs[kSparsePrefetchNv ? kSparseScaleWords : 1];
     unsigned sp_nv_valid_mask = 0U;
 
-    for (int part_idx = orig_split; part_idx < total_partitions; part_idx += active_split_count) {
-    const int rel_part    = total_partitions - 1 - part_idx;
-    const int split_start = gqa_key_partition_begin(first_partition + rel_part);
-    const int split_end   = min(gqa_key_partition_begin(first_partition + rel_part + 1), key_hi);
+    for (int step_idx = 0; step_idx < part_loop_count; ++step_idx) {
+    int split_start = 0;
+    int split_end   = 0;
+    if constexpr (UniformPages) {
+        const int cp     = u_p0 + step_idx * PageIds;
+        const int cp_end = min(cp + PageIds, u_p1);
+        split_start      = max(u_range_start, cp << kPagedKVPageShift);
+        split_end        = min(u_range_end, cp_end << kPagedKVPageShift);
+    } else {
+        const int part_idx = orig_split + step_idx * active_split_count;
+        const int rel_part = total_partitions - 1 - part_idx;
+        split_start        = gqa_key_partition_begin(first_partition + rel_part);
+        split_end          = min(gqa_key_partition_begin(first_partition + rel_part + 1), key_hi);
+    }
     if (split_start >= split_end) { continue; }
 
     if constexpr (CacheInput::writes_cache) {
