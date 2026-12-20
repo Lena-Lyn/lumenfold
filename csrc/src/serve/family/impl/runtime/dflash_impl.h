@@ -1929,7 +1929,7 @@ inline std::int32_t dflash_tree_verify_long_ctx_max_nodes(std::uint32_t max_visi
             const unsigned long v = std::strtoul(raw, &end, 10);
             if (end != raw && *end == '\0') { return static_cast<std::uint32_t>(v); }
         }
-        return std::uint32_t{98304U}; // 96K
+        return std::uint32_t{49152U}; // 48K
     }();
     static const std::int32_t long_m = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_LONG_CTX_MAX_NODES");

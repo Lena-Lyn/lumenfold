@@ -547,7 +547,7 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
             implementation_window > 0 ? div_up(implementation_window, kKeysPerSplitCap) : 1;
         const std::int32_t needed = occupancy_split > page_floor ? occupancy_split : page_floor;
         splits                    = splits < needed ? splits : needed;
-    } else if (cache.dtype == DType::NVFP4 && invocation.batch_size > 1) {
+    } else if ((cache.dtype == DType::NVFP4 || cache.dtype == DType::FP8_E4M3FN) && invocation.batch_size > 1) {
         // Batched NVFP4 already fans across blockIdx.z; the BF16/NVFP4 partial kernel loops over
         // strided partitions per CTA, so no 64-page floor is required and splits can clamp cleanly
         // to target waves without dropping keys.

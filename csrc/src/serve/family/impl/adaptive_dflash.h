@@ -250,7 +250,7 @@ class AdaptiveDFlash {
                 hi = static_cast<int>(j);
             }
         }
-        std::uint32_t guess = (bucket == 1) ? maximum_ : (bucket <= 3 ? std::min(7U, maximum_) : std::min(3U, maximum_));
+        std::uint32_t guess = bucket <= 3 ? std::min(7U, maximum_) : std::min(3U, maximum_);
         if (lo >= 0 && hi >= 0) {
             const std::uint32_t w_lo = histories_[static_cast<std::size_t>(lo)][band].incumbent;
             const std::uint32_t w_hi = histories_[static_cast<std::size_t>(hi)][band].incumbent;
