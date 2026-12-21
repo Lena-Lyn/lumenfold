@@ -4,119 +4,119 @@
     .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
   </style>
   <rect x="0" y="0" width="1120" height="796" rx="12" fill="#ffffff"/>
-  <text x="560" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">RTX 5090 Dual-Flagship Benchmark — Muse-Glimmer-1.5-30B vs Qwen4-35B-A3B (commit 65873c5)</text>
-  <text x="560" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Single RTX 5090 (32 GiB GDDR7, CUDA 13.0+) · --max-num-seqs auto · --kv-cache-dtype nvfp4 · --offload-vision · cache=0 verified</text>
+  <text x="560" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">RTX 5090 Dual-Flagship Benchmark — Muse-Glimmer-1.5-30B vs Qwen4-35B-A3B (v5 RC · 43f08f09)</text>
+  <text x="560" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Single RTX 5090 (32 GiB GDDR7, CUDA 13.0+) · 100% Default Flags · --max-num-seqs auto · --kv-cache-dtype nvfp4 · cache=0 verified</text>
   <rect x="164" y="65" width="12" height="12" rx="2" fill="#2563eb"/>
   <text x="182" y="75" font-size="9.6" font-weight="600" fill="#1e293b">Muse-Glimmer-1.5-30B-Uncensored-NVFP4 (52L Dense SWA, 104 Ablation ON, 16.15 GiB)</text>
   <rect x="618" y="65" width="12" height="12" rx="2" fill="#d97706"/>
-  <text x="636" y="75" font-size="9.6" font-weight="600" fill="#1e293b">Qwen4-35B-A3B-UNCENSORED-NVFP4 (40L MoE GDN/QSA, 21.19 GiB)</text>
+  <text x="636" y="75" font-size="9.6" font-weight="600" fill="#1e293b">Qwen4-35B-A3B-UNCENSORED-NVFP4 (40L MoE GDN/QSA, SoloCond, 21.19 GiB)</text>
   <rect x="24" y="92" width="522" height="218" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="40" y="114" font-size="11.5" font-weight="700" fill="#0f172a">1. Single-Stream Decode (Server Mean tok/s, cache=0)</text>
-  <rect x="442.4" y="101.0" width="89.6" height="17.0" rx="8.5" fill="#dbeafe" stroke="#3b82f6" stroke-width="0.95"/>
-  <text x="487.2" y="112.3" font-size="8.0" font-weight="700" fill="#1e40af" text-anchor="middle">65873c5 · srv mean</text>
+  <rect x="451.4" y="101.0" width="80.6" height="17.0" rx="8.5" fill="#dbeafe" stroke="#3b82f6" stroke-width="0.95"/>
+  <text x="491.7" y="112.3" font-size="8.0" font-weight="700" fill="#1e40af" text-anchor="middle">v5 RC · srv mean</text>
   <line x1="150.0" y1="126" x2="150.0" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
   <text x="150.0" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">0</text>
-  <line x1="219.6" y1="126" x2="219.6" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="219.6" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">250</text>
-  <line x1="289.1" y1="126" x2="289.1" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="289.1" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">500</text>
-  <line x1="358.7" y1="126" x2="358.7" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="358.7" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">750</text>
-  <line x1="428.3" y1="126" x2="428.3" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="428.3" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">1,000</text>
+  <line x1="231.5" y1="126" x2="231.5" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="231.5" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">300</text>
+  <line x1="313.0" y1="126" x2="313.0" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="313.0" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">600</text>
+  <line x1="394.5" y1="126" x2="394.5" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="394.5" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">900</text>
+  <line x1="476.0" y1="126" x2="476.0" y2="278" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="476.0" y="289" font-size="7.8" fill="#64748b" text-anchor="middle">1,200</text>
   <text x="142" y="144.5" font-size="8.6" font-weight="700" fill="#334155" text-anchor="end">conv (T=0.0)</text>
-  <rect x="150.0" y="130" width="320.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="130" width="81.6" height="10.5" rx="2.5" fill="#2563eb"/>
-  <text x="237.6" y="138.3" font-size="7.9" font-weight="700" fill="#1e40af">293.3 (+4.8% vs OLD)</text>
-  <rect x="150.0" y="142.5" width="320.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="142.5" width="86.7" height="10.5" rx="2.5" fill="#d97706"/>
-  <text x="242.7" y="150.8" font-size="7.9" font-weight="700" fill="#b45309">311.7 (med 321.3, +15.2%)</text>
+  <rect x="150.0" y="130" width="326.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="130" width="86.1" height="10.5" rx="2.5" fill="#2563eb"/>
+  <text x="242.1" y="138.3" font-size="7.9" font-weight="700" fill="#1e40af">316.8 (14.02ms, r1==r2)</text>
+  <rect x="150.0" y="142.5" width="326.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="142.5" width="126.3" height="10.5" rx="2.5" fill="#d97706"/>
+  <text x="282.3" y="150.8" font-size="7.9" font-weight="700" fill="#b45309">464.9 (500 med / 522 pk)</text>
   <text x="142" y="174.5" font-size="8.6" font-weight="700" fill="#334155" text-anchor="end">conv (T=0.6)</text>
-  <rect x="150.0" y="160" width="320.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="160" width="76.8" height="10.5" rx="2.5" fill="#2563eb"/>
-  <text x="232.8" y="168.3" font-size="7.9" font-weight="700" fill="#1e40af">275.9 (med 274.0)</text>
-  <rect x="150.0" y="172.5" width="320.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="172.5" width="86.0" height="10.5" rx="2.5" fill="#d97706"/>
-  <text x="242.0" y="180.8" font-size="7.9" font-weight="700" fill="#b45309">309.2 (med 308.8)</text>
+  <rect x="150.0" y="160" width="326.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="160" width="75.1" height="10.5" rx="2.5" fill="#2563eb"/>
+  <text x="231.1" y="168.3" font-size="7.9" font-weight="700" fill="#1e40af">276.4 (peak 308.4)</text>
+  <rect x="150.0" y="172.5" width="326.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="172.5" width="127.4" height="10.5" rx="2.5" fill="#d97706"/>
+  <text x="283.4" y="180.8" font-size="7.9" font-weight="700" fill="#b45309">469.0 (495 med / 508 pk)</text>
   <text x="142" y="204.5" font-size="8.6" font-weight="700" fill="#334155" text-anchor="end">prose (0.6 / 0*)</text>
-  <rect x="150.0" y="190" width="320.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="190" width="56.2" height="10.5" rx="2.5" fill="#2563eb"/>
-  <text x="212.2" y="198.3" font-size="7.9" font-weight="700" fill="#1e40af">202.1 (beats Basalt 199)</text>
-  <rect x="150.0" y="202.5" width="320.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="202.5" width="73.0" height="10.5" rx="2.5" fill="#d97706"/>
-  <text x="229.0" y="210.8" font-size="7.9" font-weight="700" fill="#b45309">262.5 (T=0*, med 262.6)</text>
+  <rect x="150.0" y="190" width="326.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="190" width="59.3" height="10.5" rx="2.5" fill="#2563eb"/>
+  <text x="215.3" y="198.3" font-size="7.9" font-weight="700" fill="#1e40af">218.3 (+9.7% vs Basalt 199!)</text>
+  <rect x="150.0" y="202.5" width="326.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="202.5" width="106.0" height="10.5" rx="2.5" fill="#d97706"/>
+  <text x="262.0" y="210.8" font-size="7.9" font-weight="700" fill="#b45309">390.2 (T=0*, 5.09ms)</text>
   <text x="142" y="234.5" font-size="8.6" font-weight="700" fill="#334155" text-anchor="end">struct JSON</text>
-  <rect x="150.0" y="220" width="320.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="220" width="283.4" height="10.5" rx="2.5" fill="#2563eb"/>
-  <text x="427.4" y="228.3" font-size="7.9" font-weight="700" fill="#ffffff" text-anchor="end">1,018.3 (beats Basalt 999!)</text>
-  <rect x="150.0" y="232.5" width="320.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="232.5" width="169.1" height="10.5" rx="2.5" fill="#d97706"/>
-  <text x="313.1" y="240.8" font-size="7.9" font-weight="700" fill="#ffffff" text-anchor="end">607.8 (med 601.9)</text>
+  <rect x="150.0" y="220" width="326.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="220" width="242.8" height="10.5" rx="2.5" fill="#2563eb"/>
+  <text x="386.8" y="228.3" font-size="7.9" font-weight="700" fill="#ffffff" text-anchor="end">893.6 (13.97ms, r1==r2)</text>
+  <rect x="150.0" y="232.5" width="326.0" height="10.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="232.5" width="278.0" height="10.5" rx="2.5" fill="#d97706"/>
+  <text x="422.0" y="240.8" font-size="7.9" font-weight="700" fill="#ffffff" text-anchor="end">1,023.3 (6.89ms, 7.05 tpr)</text>
   <text x="142" y="261.5" font-size="8.6" font-weight="700" fill="#6b21a8" text-anchor="end">verbatim_copy</text>
-  <rect x="150.0" y="252" width="320.0" height="12.5" rx="2.5" fill="#e2e8f0"/>
-  <rect x="150.0" y="252" width="294.5" height="12.5" rx="2.5" fill="#7c3aed"/>
-  <text x="438.5" y="261.4" font-size="8.0" font-weight="700" fill="#ffffff" text-anchor="end">1,058.2 (13.05ms, +10.7% Suffix)</text>
-  <text x="285" y="303" font-size="7.8" fill="#64748b" text-anchor="middle">*prose: Glimmer T=0.6 (T=0=269.0); Qwen4 T=0. struct = 200-obj JSON array; verbatim_copy = T=0 SUFFIX=1.</text>
+  <rect x="150.0" y="252" width="326.0" height="12.5" rx="2.5" fill="#e2e8f0"/>
+  <rect x="150.0" y="252" width="304.2" height="12.5" rx="2.5" fill="#7c3aed"/>
+  <text x="448.2" y="261.4" font-size="8.0" font-weight="700" fill="#ffffff" text-anchor="end">1,119.9 (12.67ms, 14.19 tpr, RECORD)</text>
+  <text x="285" y="303" font-size="7.8" fill="#64748b" text-anchor="middle">*prose: Glimmer T=0.6 (zh_T0=218.4, r1==r2); Qwen4 T=0. struct = 200-obj JSON; verbatim_copy = T=0.</text>
   <rect x="574" y="92" width="522" height="218" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="590" y="114" font-size="11.5" font-weight="700" fill="#0f172a">2. Deep-Context Needle (&gt;114K, T=0.0, cache=0, YaRN=OFF)</text>
   <rect x="1024.9" y="101.0" width="57.1" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
   <text x="1053.5" y="112.3" font-size="8.0" font-weight="700" fill="#166534" text-anchor="middle">BOTH PASS</text>
   <line x1="720.0" y1="134" x2="720.0" y2="220" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
   <text x="720.0" y="232" font-size="8.0" fill="#64748b" text-anchor="middle">0K</text>
-  <line x1="806.7" y1="134" x2="806.7" y2="220" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="806.7" y="232" font-size="8.0" fill="#64748b" text-anchor="middle">10K</text>
-  <line x1="893.3" y1="134" x2="893.3" y2="220" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="893.3" y="232" font-size="8.0" fill="#64748b" text-anchor="middle">20K</text>
-  <line x1="980.0" y1="134" x2="980.0" y2="220" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="980.0" y="232" font-size="8.0" fill="#64748b" text-anchor="middle">30K</text>
+  <line x1="805.3" y1="134" x2="805.3" y2="220" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="805.3" y="232" font-size="8.0" fill="#64748b" text-anchor="middle">10K</text>
+  <line x1="890.7" y1="134" x2="890.7" y2="220" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="890.7" y="232" font-size="8.0" fill="#64748b" text-anchor="middle">20K</text>
+  <line x1="976.0" y1="134" x2="976.0" y2="220" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="976.0" y="232" font-size="8.0" fill="#64748b" text-anchor="middle">30K</text>
   <text x="712" y="157" font-size="9.2" font-weight="700" fill="#1e40af" text-anchor="end">Glimmer (134.9K)</text>
-  <rect x="720.0" y="142" width="260.0" height="22" rx="4" fill="#e2e8f0"/>
-  <rect x="720.0" y="142" width="77.2" height="22" rx="4" fill="#2563eb"/>
-  <text x="804.2" y="156.5" font-size="9.2" font-weight="700" fill="#1e40af">8,906 PP · 305.9 TG (15.36s)</text>
+  <rect x="720.0" y="142" width="256.0" height="22" rx="4" fill="#e2e8f0"/>
+  <rect x="720.0" y="142" width="77.4" height="22" rx="4" fill="#2563eb"/>
+  <text x="804.4" y="156.5" font-size="9.1" font-weight="700" fill="#1e40af">9,066 PP · 339.8 TG (15.08s)</text>
   <text x="712" y="196" font-size="9.2" font-weight="700" fill="#b45309" text-anchor="end">Qwen4 (114.4K)</text>
-  <rect x="720.0" y="181" width="260.0" height="22" rx="4" fill="#e2e8f0"/>
-  <rect x="720.0" y="181" width="236.6" height="22" rx="4" fill="#d97706"/>
-  <text x="949.6" y="195.5" font-size="8.6" font-weight="700" fill="#ffffff" text-anchor="end">27,213–27,300 PP (+7.1%)</text>
-  <text x="962.6" y="195.5" font-size="8.6" font-weight="700" fill="#b45309">248.7–290.6 TG</text>
+  <rect x="720.0" y="181" width="256.0" height="22" rx="4" fill="#e2e8f0"/>
+  <rect x="720.0" y="181" width="236.9" height="22" rx="4" fill="#d97706"/>
+  <text x="949.9" y="195.5" font-size="8.6" font-weight="700" fill="#ffffff" text-anchor="end">27,679–27,756 PP (4.22s)</text>
+  <text x="962.9" y="195.5" font-size="8.6" font-weight="700" fill="#b45309">352.7 TG (R2)</text>
   <rect x="590" y="246" width="490" height="50" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="602" y="264" font-size="8.7" font-weight="700" fill="#0f172a">Idle auto KV Pool (mapped_slot=0):  <tspan fill="#1e40af">Glimmer 2.83M (1M native PASS)</tspan></text>
-  <text x="602" y="283" font-size="8.4" font-weight="600" fill="#9d174d">Qwen4: 1.18M idle* (7.25 GiB free) — 32 GiB workspace tight for full E2E 1M prefill</text>
+  <text x="602" y="264" font-size="8.7" font-weight="700" fill="#0f172a">Idle auto KV (boot &amp; post mapped_slot=0):  <tspan fill="#1e40af">Glimmer 2.83M (1M PASS)</tspan></text>
+  <text x="602" y="283" font-size="8.4" font-weight="600" fill="#9d174d">Qwen4: 1.18M idle* (7.21 GiB boot free) — 32 GiB workspace tight for full E2E 1M prefill</text>
   <rect x="24" y="328" width="522" height="190" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="40" y="350" font-size="11.5" font-weight="700" fill="#0f172a">3. Batching &amp; Concurrency Highlights (cache=0, 0 Preempt)</text>
-  <rect x="448.2" y="337.0" width="83.8" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
-  <text x="490.1" y="348.2" font-size="7.8" font-weight="700" fill="#166534" text-anchor="middle">0 LAZY CAPTURES</text>
+  <text x="40" y="350" font-size="11.4" font-weight="700" fill="#0f172a">3. Batching &amp; Qwen4 C=64 Zero-Cliff Scaling (cache=0)</text>
+  <rect x="415.5" y="337.0" width="116.5" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
+  <text x="473.8" y="348.1" font-size="7.5" font-weight="700" fill="#166534" text-anchor="middle">64/64 DFLASH · 0 PREEMPT</text>
   <line x1="152.0" y1="364" x2="152.0" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
   <text x="152.0" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">0</text>
-  <line x1="220.5" y1="364" x2="220.5" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="220.5" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">400</text>
-  <line x1="289.0" y1="364" x2="289.0" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="289.0" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">800</text>
-  <line x1="357.5" y1="364" x2="357.5" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="357.5" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">1,200</text>
-  <line x1="426.0" y1="364" x2="426.0" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="426.0" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">1,600</text>
-  <text x="144" y="382" font-size="8.9" font-weight="700" fill="#1e40af" text-anchor="end">Glimmer Cold B=2</text>
-  <rect x="152.0" y="369" width="274.0" height="19" rx="3.5" fill="#e2e8f0"/>
-  <rect x="152.0" y="369" width="82.6" height="19" rx="3.5" fill="#2563eb"/>
-  <rect x="152.0" y="369" width="17.8" height="19" rx="3.5" fill="#94a3b8"/>
-  <text x="241.6" y="382" font-size="8.8" font-weight="700" fill="#166534">482.3 sum (+363% vs OLD 104.2!)</text>
-  <text x="144" y="418" font-size="8.9" font-weight="700" fill="#1e40af" text-anchor="end">Glimmer Warm B=8</text>
-  <rect x="152.0" y="405" width="274.0" height="19" rx="3.5" fill="#e2e8f0"/>
-  <rect x="152.0" y="405" width="211.0" height="19" rx="3.5" fill="#60a5fa"/>
-  <rect x="152.0" y="405" width="158.0" height="19" rx="3.5" fill="#2563eb"/>
-  <text x="305.0" y="418" font-size="8.2" font-weight="700" fill="#ffffff" text-anchor="end">922.5 Dec-Win</text>
-  <text x="369.0" y="418" font-size="8.6" font-weight="700" fill="#1e40af">1,232.3 sum</text>
-  <text x="144" y="454" font-size="8.9" font-weight="700" fill="#b45309" text-anchor="end">Qwen4 C=16</text>
-  <rect x="152.0" y="441" width="274.0" height="19" rx="3.5" fill="#e2e8f0"/>
-  <rect x="152.0" y="441" width="241.2" height="19" rx="3.5" fill="#fcd34d" stroke="#d97706" stroke-width="0.8"/>
-  <rect x="152.0" y="441" width="191.1" height="19" rx="3.5" fill="#d97706"/>
-  <text x="338.1" y="454" font-size="8.2" font-weight="700" fill="#ffffff" text-anchor="end">1,115.7 E2E</text>
-  <text x="399.2" y="454" font-size="8.6" font-weight="700" fill="#b45309">1,408 Dec-Win</text>
-  <text x="285" y="507" font-size="7.9" fill="#64748b" text-anchor="middle">Glimmer B=2/8: T=0, 128t Python (Cold B=8 1,174.5); Qwen4 C=16: T=1.0, 256t (wall 3.671s, +1.5% vs OLD).</text>
+  <line x1="218.9" y1="364" x2="218.9" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="218.9" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">1,500</text>
+  <line x1="285.8" y1="364" x2="285.8" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="285.8" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">3,000</text>
+  <line x1="352.8" y1="364" x2="352.8" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="352.8" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">4,500</text>
+  <line x1="419.7" y1="364" x2="419.7" y2="480" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="419.7" y="491" font-size="7.8" fill="#64748b" text-anchor="middle">6,000</text>
+  <text x="144" y="382" font-size="8.8" font-weight="700" fill="#1e40af" text-anchor="end">Glimmer Warm B=8</text>
+  <rect x="152.0" y="369" width="290.0" height="19" rx="3.5" fill="#e2e8f0"/>
+  <rect x="152.0" y="369" width="60.3" height="19" rx="3.5" fill="#60a5fa"/>
+  <rect x="152.0" y="369" width="49.2" height="19" rx="3.5" fill="#2563eb"/>
+  <text x="219.3" y="382" font-size="8.5" font-weight="700" fill="#1e40af">1,353 sum / 1,103 dW (Cold B=2: 430.6)</text>
+  <text x="144" y="418" font-size="8.8" font-weight="700" fill="#b45309" text-anchor="end">Qwen4 conv C=64</text>
+  <rect x="152.0" y="405" width="290.0" height="19" rx="3.5" fill="#e2e8f0"/>
+  <rect x="152.0" y="405" width="153.8" height="19" rx="3.5" fill="#fcd34d" stroke="#d97706" stroke-width="0.8"/>
+  <rect x="152.0" y="405" width="96.4" height="19" rx="3.5" fill="#d97706"/>
+  <text x="243.4" y="418" font-size="8.1" font-weight="700" fill="#ffffff" text-anchor="end">2,160 E2E</text>
+  <text x="311.8" y="418" font-size="8.5" font-weight="700" fill="#b45309">3,448 dW (sum 4,812)</text>
+  <text x="144" y="454" font-size="8.8" font-weight="700" fill="#166534" text-anchor="end">Qwen4 struct C=64</text>
+  <rect x="152.0" y="441" width="290.0" height="19" rx="3.5" fill="#e2e8f0"/>
+  <rect x="152.0" y="441" width="265.7" height="19" rx="3.5" fill="#86efac" stroke="#16a34a" stroke-width="0.8"/>
+  <rect x="152.0" y="441" width="176.9" height="19" rx="3.5" fill="#16a34a"/>
+  <text x="323.9" y="454" font-size="8.1" font-weight="700" fill="#ffffff" text-anchor="end">3,965 E2E</text>
+  <text x="423.7" y="454" font-size="8.5" font-weight="700" fill="#166534">5,954 dW</text>
+  <text x="285" y="507" font-size="7.8" fill="#64748b" text-anchor="middle">Qwen4 C=64 struct: sum 8,151 tok/s, TTFT 1,381–1,384 ms (3 ms flat spread!), freeMin 1,237 MiB.</text>
   <rect x="574" y="328" width="522" height="190" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="590" y="350" font-size="11.5" font-weight="700" fill="#0f172a">4. Speculative Round Latency &amp; Acceptance (65873c5)</text>
-  <rect x="990.9" y="337.0" width="91.1" height="17.0" rx="8.5" fill="#f3e8ff" stroke="#a855f7" stroke-width="0.95"/>
-  <text x="1036.5" y="348.2" font-size="7.8" font-weight="700" fill="#6b21a8" text-anchor="middle">DFlash-2 · Adaptive</text>
+  <text x="590" y="350" font-size="11.5" font-weight="700" fill="#0f172a">4. Speculative Round Latency &amp; Acceptance (v5 RC)</text>
+  <rect x="990.1" y="337.0" width="91.9" height="17.0" rx="8.5" fill="#f3e8ff" stroke="#a855f7" stroke-width="0.95"/>
+  <text x="1036.0" y="348.2" font-size="7.8" font-weight="700" fill="#6b21a8" text-anchor="middle">DFlash-2 · SoloCond</text>
   <rect x="590" y="366" width="490" height="22" rx="4" fill="#e2e8f0"/>
   <text x="600" y="380.5" font-size="8.4" font-weight="700" fill="#334155" text-anchor="start">Workload</text>
   <text x="742" y="380.5" font-size="8.4" font-weight="700" fill="#334155" text-anchor="middle">Glimmer tpr</text>
@@ -124,55 +124,55 @@
   <text x="924" y="380.5" font-size="8.4" font-weight="700" fill="#334155" text-anchor="middle">Qwen4 tpr</text>
   <text x="1026" y="380.5" font-size="8.4" font-weight="700" fill="#334155" text-anchor="middle">Qwen4 ms/r</text>
   <rect x="590" y="392" width="490" height="19" rx="3" fill="#ffffff"/>
-  <text x="600" y="405" font-size="8.5" font-weight="600" fill="#1e293b">conv (T=0.0)</text>
-  <text x="742" y="405" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">4.22</text>
-  <text x="822" y="405" font-size="8.5" fill="#1e40af" text-anchor="middle">14.39 ms</text>
-  <text x="924" y="405" font-size="8.5" font-weight="700" fill="#b45309" text-anchor="middle">3.52</text>
-  <text x="1026" y="405" font-size="8.5" fill="#b45309" text-anchor="middle">11.33 ms</text>
+  <text x="600" y="405" font-size="8.4" font-weight="600" fill="#1e293b">conv (T=0.0)</text>
+  <text x="742" y="405" font-size="8.4" font-weight="700" fill="#1e40af" text-anchor="middle">4.44</text>
+  <text x="822" y="405" font-size="8.4" fill="#1e40af" text-anchor="middle">14.02 ms</text>
+  <text x="924" y="405" font-size="8.4" font-weight="700" fill="#b45309" text-anchor="middle">2.64</text>
+  <text x="1026" y="405" font-size="8.4" fill="#b45309" text-anchor="middle">5.72 ms</text>
   <rect x="590" y="413" width="490" height="19" rx="3" fill="#f1f5f9"/>
-  <text x="600" y="426" font-size="8.5" font-weight="600" fill="#1e293b">conv (T=0.6)</text>
-  <text x="742" y="426" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">4.00</text>
-  <text x="822" y="426" font-size="8.5" fill="#1e40af" text-anchor="middle">14.50 ms</text>
-  <text x="924" y="426" font-size="8.5" font-weight="700" fill="#b45309" text-anchor="middle">3.44</text>
-  <text x="1026" y="426" font-size="8.5" fill="#b45309" text-anchor="middle">11.14 ms</text>
+  <text x="600" y="426" font-size="8.4" font-weight="600" fill="#1e293b">conv (T=0.6)</text>
+  <text x="742" y="426" font-size="8.4" font-weight="700" fill="#1e40af" text-anchor="middle">3.87</text>
+  <text x="822" y="426" font-size="8.4" fill="#1e40af" text-anchor="middle">14.02 ms</text>
+  <text x="924" y="426" font-size="8.4" font-weight="700" fill="#b45309" text-anchor="middle">2.70</text>
+  <text x="1026" y="426" font-size="8.4" fill="#b45309" text-anchor="middle">5.78 ms</text>
   <rect x="590" y="434" width="490" height="19" rx="3" fill="#ffffff"/>
-  <text x="600" y="447" font-size="8.5" font-weight="600" fill="#1e293b">prose (T=0.0)</text>
-  <text x="742" y="447" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">3.84</text>
-  <text x="822" y="447" font-size="8.5" fill="#1e40af" text-anchor="middle">14.27 ms</text>
-  <text x="924" y="447" font-size="8.5" font-weight="700" fill="#b45309" text-anchor="middle">2.85</text>
-  <text x="1026" y="447" font-size="8.5" fill="#b45309" text-anchor="middle">10.87 ms</text>
+  <text x="600" y="447" font-size="8.4" font-weight="600" fill="#1e293b">prose (0.6 / 0)</text>
+  <text x="742" y="447" font-size="8.4" font-weight="700" fill="#1e40af" text-anchor="middle">3.04</text>
+  <text x="822" y="447" font-size="8.4" fill="#1e40af" text-anchor="middle">13.95 ms</text>
+  <text x="924" y="447" font-size="8.4" font-weight="700" fill="#b45309" text-anchor="middle">1.98</text>
+  <text x="1026" y="447" font-size="8.4" fill="#b45309" text-anchor="middle">5.09 ms</text>
   <rect x="590" y="455" width="490" height="19" rx="3" fill="#f1f5f9"/>
-  <text x="600" y="468" font-size="8.5" font-weight="600" fill="#1e293b">struct (JSON 200)</text>
-  <text x="742" y="468" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">14.83 (92.4%)</text>
-  <text x="822" y="468" font-size="8.5" fill="#1e40af" text-anchor="middle">14.56 ms</text>
-  <text x="924" y="468" font-size="8.5" font-weight="700" fill="#b45309" text-anchor="middle">7.06</text>
-  <text x="1026" y="468" font-size="8.5" fill="#b45309" text-anchor="middle">11.61 ms</text>
+  <text x="600" y="468" font-size="8.4" font-weight="600" fill="#1e293b">struct (JSON 200)</text>
+  <text x="742" y="468" font-size="8.4" font-weight="700" fill="#1e40af" text-anchor="middle">12.48</text>
+  <text x="822" y="468" font-size="8.4" fill="#1e40af" text-anchor="middle">13.97 ms</text>
+  <text x="924" y="468" font-size="8.4" font-weight="700" fill="#b45309" text-anchor="middle">7.05</text>
+  <text x="1026" y="468" font-size="8.4" fill="#b45309" text-anchor="middle">6.89 ms</text>
   <rect x="590" y="476" width="490" height="19" rx="3" fill="#ffffff"/>
-  <text x="600" y="489" font-size="8.5" font-weight="600" fill="#1e293b">Deep Needle (&gt;114K)</text>
-  <text x="742" y="489" font-size="8.5" font-weight="700" fill="#1e40af" text-anchor="middle">6.35 (134.9K)</text>
-  <text x="822" y="489" font-size="8.5" fill="#1e40af" text-anchor="middle">20.76 ms</text>
-  <text x="924" y="489" font-size="8.5" font-weight="700" fill="#b45309" text-anchor="middle">2.50 (114.4K)</text>
-  <text x="1026" y="489" font-size="8.5" fill="#b45309" text-anchor="middle">8.60 ms</text>
-  <text x="835" y="507" font-size="7.9" fill="#64748b" text-anchor="middle">Glimmer 5L DFlash-2 (k≤15) hits 14.83 tpr on struct; Qwen4 5L DFlash-2 (k≤7) runs 8.60–11.61 ms/r.</text>
+  <text x="600" y="489" font-size="8.4" font-weight="600" fill="#1e293b">verbatim / 135K Ndl</text>
+  <text x="742" y="489" font-size="8.4" font-weight="700" fill="#1e40af" text-anchor="middle">14.19 / 5.89</text>
+  <text x="822" y="489" font-size="8.4" fill="#1e40af" text-anchor="middle">12.67 / 17.33</text>
+  <text x="924" y="489" font-size="8.4" font-weight="700" fill="#b45309" text-anchor="middle">C=64: 3.57</text>
+  <text x="1026" y="489" font-size="8.4" fill="#b45309" text-anchor="middle">C=64: 28.00</text>
+  <text x="835" y="507" font-size="7.9" fill="#64748b" text-anchor="middle">Qwen4 SoloCond runs 5.09–6.89 ms/r at B=1 (500 med / 1,023 struct); Glimmer hits 12.67 ms/r on copy.</text>
   <rect x="24" y="536" width="522" height="184" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="40" y="558" font-size="11.5" font-weight="700" fill="#0f172a">5. Vision M-RoPE, Tool Calling &amp; Startup Stability (65873c5)</text>
+  <text x="40" y="558" font-size="11.5" font-weight="700" fill="#0f172a">5. Vision M-RoPE, Option A &amp; Startup Stability (v5 RC)</text>
   <rect x="452.6" y="545.0" width="79.4" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
   <text x="492.3" y="556.2" font-size="7.8" font-weight="700" fill="#166534" text-anchor="middle">ALL GATES PASS</text>
   <rect x="40" y="574" width="236" height="116" rx="7" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.1"/>
-  <text x="52" y="593" font-size="9.5" font-weight="700" fill="#1e40af">Glimmer-1.5 Features (65873c5)</text>
-  <text x="52" y="611" font-size="8.5" font-weight="600" fill="#1e293b">Vision 2-Turn: <tspan font-weight="700" fill="#166534">484.5 tok/s (T2)</tspan></text>
-  <text x="52" y="627" font-size="8.3" fill="#334155">T1 275.7 t/s · T2 TTFT 55.5 ms cli</text>
-  <text x="52" y="644" font-size="8.4" fill="#1e293b">Tools + Logprobs: <tspan font-weight="700" fill="#166534">200 PASS (229ms)</tspan></text>
-  <text x="52" y="661" font-size="8.3" fill="#334155">SUFFIX=1 vs 0: 4/4 SHA-256 exact</text>
-  <text x="52" y="678" font-size="7.8" fill="#64748b">4K switchback: 312.1 t/s (SHA exact)</text>
+  <text x="52" y="593" font-size="9.5" font-weight="700" fill="#1e40af">Glimmer-1.5 Features (43f08f09)</text>
+  <text x="52" y="611" font-size="8.4" font-weight="600" fill="#1e293b">Load: <tspan font-weight="700" fill="#166534">16.30s</tspan> (graphs 66/256 MiB)</text>
+  <text x="52" y="627" font-size="8.4" fill="#1e293b">Vision: <tspan font-weight="700" fill="#166534">331.9 / 499.5 t/s</tspan> (t2 37.5ms)</text>
+  <text x="52" y="644" font-size="8.3" fill="#334155">Option A date guard: 144t / +11t</text>
+  <text x="52" y="661" font-size="8.3" fill="#334155">Tools (226ms) · Logprobs (387.9 t/s)</text>
+  <text x="52" y="678" font-size="7.8" fill="#64748b">r1==r2 4/4 exact · 4K switchback 269.3</text>
   <rect x="294" y="574" width="236" height="116" rx="7" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.1"/>
-  <text x="306" y="593" font-size="9.5" font-weight="700" fill="#b45309">Qwen4-35B Startup &amp; Ops (65873c5)</text>
-  <text x="306" y="611" font-size="8.5" font-weight="600" fill="#1e293b">Default Load: <tspan font-weight="700" fill="#166534">27.10 s (-18.9%)</tspan></text>
-  <text x="306" y="627" font-size="8.3" fill="#334155">vs OLD 33.40s · spec-off 13.35 s</text>
-  <text x="306" y="644" font-size="8.4" fill="#1e293b">Idle Slot VRAM: <tspan font-weight="700" fill="#166534">0 B (5/5 runs)</tspan></text>
-  <text x="306" y="661" font-size="8.3" fill="#334155">--full-head-draft load: 14.62 s</text>
-  <text x="306" y="678" font-size="7.8" fill="#64748b">0 CUDA / OOM / segfault · 0 preempt</text>
-  <text x="285" y="709" font-size="7.9" fill="#64748b" text-anchor="middle">Both models use --offload-vision (0 idle ViT VRAM); Glimmer B=2 precapture adds +6–11 s one-time load.</text>
+  <text x="306" y="593" font-size="9.5" font-weight="700" fill="#b45309">Qwen4-35B Startup &amp; C=64 Ops</text>
+  <text x="306" y="611" font-size="8.4" font-weight="600" fill="#1e293b">Load: <tspan font-weight="700" fill="#166534">22.54s</tspan> (res 13.75s, 7.05 GiB)</text>
+  <text x="306" y="627" font-size="8.4" fill="#1e293b">C=64 slot: <tspan font-weight="700" fill="#166534">5,346 MiB (-924 MiB)</tspan></text>
+  <text x="306" y="644" font-size="8.3" fill="#334155">C=64 freeMin: 1,243 MiB (3.3× vs v4)</text>
+  <text x="306" y="661" font-size="8.3" fill="#334155">CHECKPOINT_MAX_CONC=16 active</text>
+  <text x="306" y="678" font-size="7.8" fill="#64748b">Idle mapped_slot=0 (boot &amp; post)</text>
+  <text x="285" y="709" font-size="7.9" fill="#64748b" text-anchor="middle">100% default flags · --offload-vision (0 idle ViT VRAM) · 0 failures &amp; 0 CUDA/OOM/segfault errors.</text>
   <rect x="574" y="536" width="522" height="184" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="590" y="558" font-size="11.5" font-weight="700" fill="#0f172a">6. 3-Tier Prefix Cache Speedup (Server TTFT ms, lower = faster)</text>
   <rect x="1010.1" y="545.0" width="71.9" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
@@ -187,26 +187,26 @@
   <text x="890.0" y="687" font-size="7.8" fill="#64748b" text-anchor="middle">300</text>
   <line x1="943.3" y1="572" x2="943.3" y2="676" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
   <text x="943.3" y="687" font-size="7.8" fill="#64748b" text-anchor="middle">400</text>
-  <text x="722" y="585.5" font-size="8.1" font-weight="600" fill="#334155" text-anchor="end">Glimmer cold (4,284t)</text>
-  <rect x="730.0" y="576.0" width="194.7" height="11.5" rx="2.5" fill="#94a3b8"/>
-  <text x="930.7" y="585.3" font-size="8.0" font-weight="700" fill="#334155">365 ms (cli 389)</text>
+  <text x="722" y="585.5" font-size="8.1" font-weight="600" fill="#334155" text-anchor="end">Glimmer cold (4,273t)</text>
+  <rect x="730.0" y="576.0" width="193.6" height="11.5" rx="2.5" fill="#94a3b8"/>
+  <text x="929.6" y="585.3" font-size="8.0" font-weight="700" fill="#334155">363 ms (cli 385.6)</text>
   <text x="722" y="602.0" font-size="8.1" font-weight="600" fill="#1e40af" text-anchor="end">Glimmer VRAM hit</text>
-  <rect x="730.0" y="592.5" width="4.8" height="11.5" rx="2.5" fill="#2563eb"/>
-  <text x="740.8" y="601.8" font-size="8.0" font-weight="700" fill="#1e40af">9 ms (cli 31.9) · 6/6 exact</text>
+  <rect x="730.0" y="592.5" width="5.3" height="11.5" rx="2.5" fill="#2563eb"/>
+  <text x="741.3" y="601.8" font-size="8.0" font-weight="700" fill="#1e40af">10 ms (cli 29.9) · 6/6 exact</text>
   <text x="722" y="618.5" font-size="8.1" font-weight="600" fill="#1e40af" text-anchor="end">Glimmer host/disk thaw</text>
   <rect x="730.0" y="609.0" width="4.5" height="11.5" rx="2.5" fill="#1d4ed8"/>
-  <text x="740.5" y="618.3" font-size="8.0" font-weight="700" fill="#1e40af">6 ms (cli 27.8) · b037af01</text>
+  <text x="740.5" y="618.3" font-size="8.0" font-weight="700" fill="#1e40af">6 ms (cli 25.6/26.4) · 89c10ef8</text>
   <text x="722" y="635.0" font-size="8.1" font-weight="600" fill="#334155" text-anchor="end">Qwen4 cold (3,498t B4)</text>
-  <rect x="730.0" y="625.5" width="93.3" height="11.5" rx="2.5" fill="#94a3b8"/>
-  <text x="829.3" y="634.8" font-size="8.0" font-weight="700" fill="#334155">175 ms (cli 176)</text>
+  <rect x="730.0" y="625.5" width="94.9" height="11.5" rx="2.5" fill="#94a3b8"/>
+  <text x="830.9" y="634.8" font-size="8.0" font-weight="700" fill="#334155">178 ms (cli 179.0)</text>
   <text x="722" y="651.5" font-size="8.1" font-weight="600" fill="#b45309" text-anchor="end">Qwen4 VRAM hit (B4)</text>
   <rect x="730.0" y="642.0" width="4.5" height="11.5" rx="2.5" fill="#d97706"/>
-  <text x="740.5" y="651.3" font-size="8.0" font-weight="700" fill="#b45309">8 ms (cli 9.0) · 6/6 exact</text>
+  <text x="740.5" y="651.3" font-size="8.0" font-weight="700" fill="#b45309">8 ms (cli 8.4) · 6/6 exact</text>
   <text x="722" y="668.0" font-size="8.1" font-weight="600" fill="#b45309" text-anchor="end">Qwen4 host/disk (B4)†</text>
   <rect x="730.0" y="658.5" width="4.5" height="11.5" rx="2.5" fill="#b45309"/>
-  <text x="740.5" y="667.8" font-size="8.0" font-weight="700" fill="#b45309">5–6 ms (cli 6.0–6.5) · 3419cfef</text>
-  <text x="835" y="709" font-size="7.7" fill="#64748b" text-anchor="middle">†Qwen4 B4 (--spec off, PREFILL_GRAPH=1) 6/6 SHA exact; VRAM==DDR5==NVMe 3/3 exact in all 4 modes.</text>
-  <text x="560" y="742" font-size="8.8" fill="#64748b" text-anchor="middle">100% verbatim commit 65873c5 (liblumenfold.so 1bf5c39d) measurements on single RTX 5090 (32 GiB) · 0 CUDA/OOM/segfault errors · 0 lazy captures · preempted=0.</text>
-  <text x="560" y="758" font-size="8.8" fill="#64748b" text-anchor="middle">Same-session OLD 171d83a anchor verified on identical GPU · Zero cache cheating (prefix-cache cleared before every cold run) · Non-batch-invariant Qwen4 DFlash caveat disclosed.</text>
-  <text x="560" y="774" font-size="8.8" fill="#64748b" text-anchor="middle">Zero k=0 headlines · FileKvStore does not auto-hydrate across cold restarts · mapped_slot_vram_bytes=0 verified at idle on all 7 launches.</text>
+  <text x="740.5" y="667.8" font-size="8.0" font-weight="700" fill="#b45309">5–6 ms (cli 7.0/6.3) · f6388940</text>
+  <text x="835" y="709" font-size="7.7" fill="#64748b" text-anchor="middle">†Qwen4 B4 (--spec off, PREFILL_GRAPH=1) 6/6 SHA-256 bit-exact; host thaw 5.2 ms / disk thaw 74.2 ms.</text>
+  <text x="560" y="742" font-size="8.8" fill="#64748b" text-anchor="middle">100% verbatim v5 RC (liblumenfold.so 43f08f09 · engine 5b5110af) measurements on single RTX 5090 (32 GiB) · OVERALL: PASS · 0 failures · 0 CUDA/OOM errors.</text>
+  <text x="560" y="758" font-size="8.8" fill="#64748b" text-anchor="middle">Zero cache cheating (prefix-cache cleared + cache=0 asserted before every cold probe) · boot_idle &amp; post_run_idle mapped_slot_vram_bytes = 0 on 3/3 launches.</text>
+  <text x="560" y="774" font-size="8.8" fill="#64748b" text-anchor="middle">Zero k=0 headlines · FileKvStore does not auto-hydrate across cold restarts · Glimmer struct 893.6 (12.48 tpr, 13.97 ms/r) disclosed transparently vs v3 1,018.3.</text>
 </svg>

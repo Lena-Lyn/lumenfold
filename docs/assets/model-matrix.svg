@@ -4,40 +4,40 @@
     .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
   </style>
   <rect x="0" y="0" width="1120" height="772" rx="12" fill="#ffffff"/>
-  <text x="560" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Model Matrix — All 15 Compiled Targets + 2 Embedding Models (registry.cpp @ 65873c5)</text>
+  <text x="560" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Model Matrix — All 15 Compiled Targets + 2 Embedding Models (v5 RC · 43f08f09)</text>
   <text x="560" y="51" font-size="10.5" fill="#475569" text-anchor="middle">2 RTX 5090 Benchmarked Flagships + 13 Additional Architecture Targets · Single-GPU &amp; Multi-GPU Pipeline · Zero-Python C++20/CUDA</text>
   <rect x="24" y="66" width="1072" height="140" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
-  <text x="36" y="82" font-size="11" font-weight="600" fill="#64748b">RTX 5090 Benchmarked Flagships (2 / 15) — Verified Commit 65873c5 · NVFP4 + DFlash-2 + Offloaded Vision + Zero-Floor VMM</text>
+  <text x="36" y="82" font-size="11" font-weight="600" fill="#64748b">RTX 5090 Benchmarked Flagships (2 / 15) — Verified v5 RC (43f08f09) · 100% Default Flags · Zero-Floor VMM</text>
   <rect x="40" y="93" width="506" height="100" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.8"/>
   <text x="54" y="114" font-size="12.5" font-weight="700" fill="#1e40af" class="mono">1. muse_glimmer</text>
-  <rect x="462.6" y="101.0" width="69.4" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
-  <text x="497.3" y="112.3" font-size="8.0" font-weight="700" fill="#166534" text-anchor="middle">65873c5 PASS</text>
+  <rect x="471.6" y="101.0" width="60.4" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
+  <text x="501.8" y="112.3" font-size="8.0" font-weight="700" fill="#166534" text-anchor="middle">v5 RC PASS</text>
   <text x="54" y="131" font-size="10.0" font-weight="600" fill="#1e293b">Muse-Glimmer-1.5-30B-Uncensored-NVFP4 · 16.15 GiB weights</text>
   <text x="54" y="146" font-size="9.0" fill="#334155">52L Dense Hybrid: 39 SWA (2,048) + 13 Global · 2.83M auto KV (234 KiB/p)</text>
-  <text x="54" y="160" font-size="8.7" font-weight="600" fill="#1e40af">65873c5: 1,018.3 struct · 1,058.2 copy · Cold B=2 482.3 · Warm B=8 1,232.3</text>
-  <rect x="54.0" y="169.0" width="60.6" height="16.5" rx="8.2" fill="#e0e7ff" stroke="#6366f1" stroke-width="0.95"/>
-  <text x="84.3" y="180.0" font-size="7.9" font-weight="700" fill="#3730a3" text-anchor="middle">Vision: BF16</text>
-  <rect x="120.6" y="169.0" width="79.8" height="16.5" rx="8.2" fill="#f3e8ff" stroke="#a855f7" stroke-width="0.95"/>
-  <text x="160.5" y="180.0" font-size="7.9" font-weight="700" fill="#6b21a8" text-anchor="middle">DFlash-2 5L k≤15</text>
-  <rect x="206.4" y="169.0" width="87.1" height="16.5" rx="8.2" fill="#fce7f3" stroke="#ec4899" stroke-width="0.95"/>
-  <text x="249.9" y="180.0" font-size="7.9" font-weight="700" fill="#9d174d" text-anchor="middle">FP32 Ablation ×104</text>
-  <rect x="299.5" y="169.0" width="88.5" height="16.5" rx="8.2" fill="#d1fae5" stroke="#22c55e" stroke-width="0.95"/>
-  <text x="343.8" y="180.0" font-size="7.9" font-weight="700" fill="#166534" text-anchor="middle">6/6 SHA · 1M VRAM</text>
+  <text x="54" y="160" font-size="8.7" font-weight="600" fill="#1e40af">v5: 316.8 conv · 1,119.9 copy · 196.3 @ 172K · Warm B=8 1,352.6 · 6/6 SHA</text>
+  <rect x="54.0" y="169.0" width="59.0" height="16.5" rx="8.2" fill="#e0e7ff" stroke="#6366f1" stroke-width="0.95"/>
+  <text x="83.5" y="180.0" font-size="7.8" font-weight="700" fill="#3730a3" text-anchor="middle">Vision: BF16</text>
+  <rect x="118.5" y="169.0" width="82.5" height="16.5" rx="8.2" fill="#f3e8ff" stroke="#a855f7" stroke-width="0.95"/>
+  <text x="159.8" y="180.0" font-size="7.8" font-weight="700" fill="#6b21a8" text-anchor="middle">W16 + DFlash-2 5L</text>
+  <rect x="206.5" y="169.0" width="93.7" height="16.5" rx="8.2" fill="#fce7f3" stroke="#ec4899" stroke-width="0.95"/>
+  <text x="253.3" y="180.0" font-size="7.8" font-weight="700" fill="#9d174d" text-anchor="middle">DSMEM Ablation ×104</text>
+  <rect x="305.7" y="169.0" width="86.6" height="16.5" rx="8.2" fill="#d1fae5" stroke="#22c55e" stroke-width="0.95"/>
+  <text x="349.0" y="180.0" font-size="7.8" font-weight="700" fill="#166534" text-anchor="middle">6/6 SHA · 1M VRAM</text>
   <rect x="574" y="93" width="506" height="100" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.8"/>
   <text x="588" y="114" font-size="12.5" font-weight="700" fill="#b45309" class="mono">2. qwen4exp</text>
-  <rect x="996.6" y="101.0" width="69.4" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
-  <text x="1031.3" y="112.3" font-size="8.0" font-weight="700" fill="#166534" text-anchor="middle">65873c5 PASS</text>
+  <rect x="1005.6" y="101.0" width="60.4" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
+  <text x="1035.8" y="112.3" font-size="8.0" font-weight="700" fill="#166534" text-anchor="middle">v5 RC PASS</text>
   <text x="588" y="131" font-size="10.0" font-weight="600" fill="#1e293b">Qwen4-35B-A3B-UNCENSORED-NVFP4 (qwen3.8-flash-next) · 21.19 GiB</text>
   <text x="588" y="146" font-size="9.0" fill="#334155">40L MoE Hybrid: 30 GDN + 10 QSA · 256E top-8 + shared · 1.18M idle KV*</text>
-  <text x="588" y="160" font-size="8.7" font-weight="600" fill="#b45309">65873c5: 311.7 conv (321.3 med) · 114K 27.3K PP / 290.6 TG · C=16 1,115.7 E2E</text>
-  <rect x="588.0" y="169.0" width="69.1" height="16.5" rx="8.2" fill="#e0e7ff" stroke="#6366f1" stroke-width="0.95"/>
-  <text x="622.5" y="180.0" font-size="7.9" font-weight="700" fill="#3730a3" text-anchor="middle">Vision: MXFP8</text>
-  <rect x="663.1" y="169.0" width="87.6" height="16.5" rx="8.2" fill="#f3e8ff" stroke="#a855f7" stroke-width="0.95"/>
-  <text x="706.9" y="180.0" font-size="7.9" font-weight="700" fill="#6b21a8" text-anchor="middle">DFlash-2 5L / MTP</text>
-  <rect x="756.7" y="169.0" width="80.3" height="16.5" rx="8.2" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.95"/>
-  <text x="796.9" y="180.0" font-size="7.9" font-weight="700" fill="#b45309" text-anchor="middle">HC + n-gram PLE</text>
-  <rect x="843.0" y="169.0" width="67.5" height="16.5" rx="8.2" fill="#fce7f3" stroke="#ec4899" stroke-width="0.95"/>
-  <text x="876.8" y="180.0" font-size="7.9" font-weight="700" fill="#9d174d" text-anchor="middle">Tight 32G 1M*</text>
+  <text x="588" y="160" font-size="8.7" font-weight="600" fill="#b45309">v5: 500.0 med conv · 1,023.3 struct · C=64 3,965 E2E / 5,954 dW · B4 6/6</text>
+  <rect x="588.0" y="169.0" width="67.4" height="16.5" rx="8.2" fill="#e0e7ff" stroke="#6366f1" stroke-width="0.95"/>
+  <text x="621.7" y="180.0" font-size="7.8" font-weight="700" fill="#3730a3" text-anchor="middle">Vision: MXFP8</text>
+  <rect x="660.9" y="169.0" width="75.2" height="16.5" rx="8.2" fill="#f3e8ff" stroke="#a855f7" stroke-width="0.95"/>
+  <text x="698.5" y="180.0" font-size="7.8" font-weight="700" fill="#6b21a8" text-anchor="middle">SoloCond + C=64</text>
+  <rect x="741.6" y="169.0" width="85.6" height="16.5" rx="8.2" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.95"/>
+  <text x="784.4" y="180.0" font-size="7.8" font-weight="700" fill="#b45309" text-anchor="middle">DFlash-2 5L / MTP</text>
+  <rect x="832.7" y="169.0" width="65.8" height="16.5" rx="8.2" fill="#fce7f3" stroke="#ec4899" stroke-width="0.95"/>
+  <text x="865.6" y="180.0" font-size="7.8" font-weight="700" fill="#9d174d" text-anchor="middle">Tight 32G 1M*</text>
   <rect x="24" y="224" width="340" height="392" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
   <text x="36" y="240" font-size="11" font-weight="600" fill="#64748b">Qwen Family (+4 Targets · 5 w/ qwen4exp)</text>
   <rect x="38" y="252" width="312" height="72" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.1"/>
@@ -199,5 +199,5 @@
   <rect x="804.8" y="690" width="11" height="11" rx="2" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1"/>
   <text x="819.8" y="699" font-size="9.2" fill="#334155">Text-only / No Spec</text>
   <text x="560" y="726" font-size="8.8" font-weight="600" fill="#9d174d" text-anchor="middle">*Qwen4-35B-A3B idle auto kv_cap=1,179,648 tokens does NOT guarantee end-to-end 1M prefill on 32 GiB (998,976t + text_prefill_b1 + 512 MiB headroom &gt; 32 GiB).</text>
-  <text x="560" y="742" font-size="8.7" fill="#64748b" text-anchor="middle">All 15 targets compile into single binary lumenfold-engine (single-GPU &amp; pipeline-parallel). Flagships #1 &amp; #2 verified live on RTX 5090 @ commit 65873c5; #3–#15 verified from C++ target bindings.</text>
+  <text x="560" y="742" font-size="8.7" fill="#64748b" text-anchor="middle">All 15 targets compile into single binary lumenfold-engine (single-GPU &amp; pipeline-parallel). Flagships #1 &amp; #2 verified live on RTX 5090 @ v5 RC (43f08f09); #3–#15 verified from C++ target bindings.</text>
 </svg>

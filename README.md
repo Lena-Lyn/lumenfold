@@ -2,7 +2,7 @@
 
 **Zero-Python C++20 / CUDA 20 universal elastic local inference engine — turning consumer and workstation GPUs (`sm_120a` Blackwell, `sm_90a` Hopper, `sm_89` Ada) into extreme-performance local compute workers for cloud SOTA orchestrators.**
 
-English | [简体中文](README.zh-CN.md) · **Benchmarked Commit:** `65873c5` *(dual-model audit `PASS`, build `1bf5c39d`)*
+English | [简体中文](README.zh-CN.md) · **Verified Release Build:** `v5` RC (`liblumenfold.so` `43f08f09`, **`OVERALL: PASS`** — `0` failures, `0` errors, 100% default flags)
 
 - **Deep-dive docs:** [Architecture (EN)](docs/architecture.md) · [架构设计 (ZH)](docs/architecture.zh-CN.md) · [Control Plane API (EN)](docs/control-plane.md) · [控制面 API 手册 (ZH)](docs/control-plane.zh-CN.md)
 
@@ -12,15 +12,15 @@ English | [简体中文](README.zh-CN.md) · **Benchmarked Commit:** `65873c5` *
 
 ## 1. Why Lumenfold
 
-Conventional local engines force a false trade-off: optimize for one chat stream while DDR5 and NVMe sit idle, or pre-slice VRAM into fixed concurrency slots that slash context ceilings and force restarts whenever traffic shifts between solo reasoning and multi-agent bursts.
+Conventional local inference stacks force an artificial choice: optimize for one low-latency chat window while DDR5 and NVMe sit idle, or pre-slice VRAM into fixed concurrency slots that slash context ceilings and force restarts whenever traffic shifts between solo deep reasoning and multi-agent bursts.
 
-Lumenfold unifies GPU VRAM, pinned host DDR5, and `O_DIRECT` NVMe into **one zero-floor elastic compute worker** steered by external cloud SOTA orchestrators (or interactive clients) over a physically isolated HTTP control plane:
+Lumenfold unifies GPU VRAM, pinned host DDR5, and `O_DIRECT` NVMe into **one zero-floor elastic compute worker** steered by cloud SOTA orchestrators (or interactive clients) over a physically isolated HTTP control plane:
 
-1. **Zero-Preset Elastic CUDA VMM (`--max-num-seqs auto`, `floor_slots = 0`)**: Exposes **`128` virtual lanes** via CUDA Driver VMM (`cuMemMap`/`cuMemUnmap`) with zero idle per-slot VRAM lock-in (`mapped_slot_vram_bytes = 0` verified at idle). Scale seamlessly from solo `1M` reasoning to `C=16/32` bursts inside the same process — **zero restarts, zero preemptions**.
-2. **Native `1M` Pure-VRAM Context (`--max-model-len auto`, `YaRN = OFF`)**: Clamps logical context to native **`1,048,576` tokens** (`yarn_enabled = false`, `rope_scaling_factor = 1.0`) over 64-token paged `NVFP4`/`FP8`/`INT8`/`BF16` KV pools — no per-lane slicing, no silent RoPE distortion.
-3. **Solo Roofline + Multi-Batch Tensor-Core Throughput**: Pairs Blackwell `sm_120a` TMA Split-K `W4A16` window GEMMs (`T ∈ [2, 16]`) with native `W4A4` FP4×FP4 dispatch (`T >= 17`), `UniformPages` 64-key splits, deep-spine Tree `DFlash-2` + conservative `SuffixAutomaton` drafter skip, and incumbent `b=2` precapture — delivering **`293–312 tok/s`** daily chat, **`1,018.3 tok/s`** structured JSON (`1,058.2 tok/s` verbatim copy), **`482.3 tok/s`** cold first-run `B=2`, and **`1,232.3 tok/s`** warm `B=8` in the same live process.
-4. **3-Tier Prefix Cache & Session Fabric (`VRAM / DDR5 / NVMe`)**: Active kernels read L1 GPU VRAM only (64-token Radix tree, 2-hit promotion, SHA-256 chain keys). Named `session_id` states in VRAM are **never implicitly evicted**; orchestrators explicitly `park`/`thaw` across pinned DDR5 (`HostKvPool`) and `4 KiB`-aligned `O_DIRECT` NVMe (`FileKvStore`, `SGK2`, dual `xxHash64`) — or `DELETE` short sessions and recompute cold at **`15K–27K tok/s`**.
-5. **Physical-Isolation Bitter-Lesson Control Plane (`--control-port`)**: Serves **11 `/v1/control/*` routes + `/health`** on a dedicated HTTP socket + 16-thread pool (`p95 = 0.52 ms` under peak chaos load). The engine owns exact physical telemetry (27 fields) and deterministic mechanisms; external orchestrators own 100% of policy.
+1. **Zero-Preset Elastic CUDA VMM (`--max-num-seqs auto`, `floor_slots = 0`)**: Exposes **`128` virtual lanes** via CUDA Driver VMM (`cuMemMap`/`cuMemUnmap`) with zero idle per-slot VRAM lock-in (`mapped_slot_vram_bytes = 0` verified at boot idle and post-run idle on both flagship models). Scale seamlessly from solo `1M` reasoning to **`C=64`** heterogeneous bursts inside the same process — **zero restarts, zero preemptions**.
+2. **Native `1M` Pure-VRAM Context (`--max-model-len auto`, `YaRN = OFF`)**: Clamps logical context to native **`1,048,576` tokens** (`yarn_enabled = false`, `rope_scaling_factor = 1.0`) over 64-token paged `NVFP4`/`FP8`/`INT8`/`BF16` KV pools — no per-lane context slicing, no silent RoPE distortion.
+3. **Solo Bandwidth-Roofline Speed + `C=64` Tensor-Core Throughput**: Combines Blackwell `sm_120a` `W16` 1× KV scans, register-halved `nvfp4_window_gemm`, fused SM120 Cluster DSMEM `reduce_ks + directional_ablate`, `SoloCond`, and `C=64` smooth-taper concurrency — delivering up to **`316.8 / 522.2 tok/s`** solo chat, **`1,023.3 tok/s`** structured JSON (`1,119.9 tok/s` verbatim copy), **`1,352.6 tok/s`** Glimmer warm `B=8`, and **`2,159.7 E2E / 3,447.5 decWin` (`conv`)** to **`3,964.9 E2E / 5,954.4 decWin` (`struct`)** at `C=64` on a single 32 GiB GPU.
+4. **3-Tier Prefix Cache with Cross-Midnight Survival (`VRAM / 16 GiB DDR5 / 16 GiB O_DIRECT NVMe`)**: Active kernels read L1 VRAM only (64-token Radix tree, 2-hit promotion, SHA-256 chain keys). Named `session_id` states in VRAM are **never implicitly evicted**; orchestrators explicitly `park`/`thaw` across page-locked DDR5 (`HostKvPool`) and `4 KiB`-aligned `O_DIRECT` NVMe (`FileKvStore`, `SGK2`, dual `xxHash64`) — or `DELETE` short sessions and recompute cold at **`15K–27.7K tok/s`**. Implicit `strftime_now()` wall-clock date injection is **OFF by default (Option A)** so crossing midnight `00:00` never invalidates cached prompts.
+5. **Physical-Isolation Bitter-Lesson Control Plane (`--control-port 5095`)**: Serves **11 `/v1/control/*` routes + `/health`** on a dedicated HTTP socket + 16-thread pool (**`p95 = 0.55 ms`** under peak chaos load). The engine owns exact physical telemetry (27 fields) and deterministic mechanisms (`/priority`, `/requests` cancel, `/park`, `/thaw`, `/qos` VIP isolation); external orchestrators own 100% of policy.
 6. **Universal Multi-Family, Multi-Protocol Binary**: Single zero-Python engine (`lumenfold-engine` + `liblumenfold.so`, plus `lumenfold-cli` and `lumenfold-embed`) compiling **15 generative model families** + **2 embedding models**, serving **OpenAI** (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`), **Anthropic** (`/v1/messages`, `/v1/messages/count_tokens`), **Embeddings** (`/v1/embeddings`), **Vision** (`--offload-vision`, `--vision-fp8`, `VisionOutputCache`, singleflight), 7 tool-call parsers, thinking retention, and optional fused FP32 directional ablation.
 
 ![Lumenfold Universal Architecture](docs/assets/architecture.svg)
@@ -56,15 +56,16 @@ All **15** `serve_t_*` families compile into one `lumenfold-engine` binary (`csr
 
 ---
 
-## 3. Blackwell `sm_120a` Execution Stack
+## 3. Blackwell `sm_120a` Engineering Upgrades (`v5` RC `43f08f09`)
 
-Requires **CUDA `>= 13.0`** (185 W8/NVFP4 kernels declare 49–97 KiB static shared memory). Through commits `86e4f60 → bcd7a3c → 4c5f48f → 1450772 → 171d83a → 65873c5`, Lumenfold ships:
+Requires **CUDA `>= 13.0`** (185 W8/NVFP4 kernels declare 49–97 KiB static shared memory). This release ships six major Blackwell `sm_120a` and runtime upgrades:
 
-- **Incumbent `b=2` Precapture & `tuned_algos`-Before-Heuristic (`65873c5`)**: Precaptures default `b=2` short-context CUDA graphs (`0` idle `mapped_slot_vram_bytes`, `0` runtime lazy captures), checks `tuned_algos` before cuBLASLt heuristics, and prewarms `DFlash` `FusedProjEntry` + `bt=32` NVFP4/BF16 shapes — lifting cold first-run `B=2` **`104.2 → 482.3 tok/s`** (`0.827 s`, `14.43 ms/r`, **`+363%`**, beating `9096657` `405.6` even cold) and warm `B=8` to **`1,232.3 tok/s`** (`+16.4%` vs `171d83a`).
-- **Deep-Spine `high_conf_chain` Tree + Conservative `SuffixAutomaton` Drafter Skip (`65873c5`)**: Extends `DFlash-2` tree verification with deep-spine `high_conf_chain` (`expected_spine >= 6.5 || mean_p >= 0.86`, `edge_scale = 0.60`), pushing Structured JSON (`struct`) to **`1,018.3 tok/s`** (`14.83 tpr / 92.4%`, beating `Basalt int8` `999`), paired with conservative verbatim `SuffixAutomaton` drafter skip (`match >= 20`, per-lane reset) lifting Verbatim Long-Copy to **`1,058.2 tok/s`** (`+10.7%`, `13.05 ms/r`, **4/4 SHA-256 bit-exact**).
-- **Dense Global-KV `>= 48K` 5-Arm `SoloCond` & 1-Wave Batched GQA Clamp (`65873c5`)**: Routes dense global-KV solo rounds at `>= 48K` to 5-arm `SoloCond` (keeping unlimited `M=8` tree on QSA/GDN) while clamping `B > 1` batched GQA decode to 1 wave (`LUMENFOLD_ATTN_BATCH_WAVES=1`) — lifting `101K` to **`192.5`** (`+15.4%`), `138K` to **`178.4`** (`+8.8%`), and true `172K` (`172,328t`) to **`181.9 tok/s`** (`+31.7%` vs `171d83a` `138.1`) with bit-exact `<48K ↔ >=48K` switchback.
-- **`directional_ablate` Occupancy (`REG: 85→48`), Fused `out_mult + logit_softcap`, BF16 Local Ring & VRAM Codebooks (`65873c5`)**: `__launch_bounds__(512, 2)` trims `directional_ablate` registers **`85 → 48`** (`0` spills, `2 CTAs/SM`); fuses `out_mult + logit_softcap` directly inside `nvfp4_sliced_k`; keeps the `DFlash-2` cyclic local KV ring in `BF16`; moves `DFlash-2` selector codebooks into GPU VRAM with manifest-aware headroom.
-- **Core `sm_120a` Pipeline**: TMA Split-K `nvfp4_window_gemm` (`T ∈ [2, 16]`), native `W4A4` FP4×FP4 crossover (`T >= 17`, `lm_head >= 64`), `UniformPages` 64-key splits + fused sigmoid output gate, overlapped 5L `DFlash-2` KV commit (Vision M-RoPE & `commit_done` cancellation safe), Blackwell PDL, 4-warp `bf16_sliced_k`, and persistent `nvfp4_head_topk`.
+- **`W16` 1× KV Scan + Global NVFP4 Decoupling**: Scans paged NVFP4 global KV once per tile and decouples global decode from SWA rings — lifting Glimmer `8K/16K/32K/64K` to **`271.0 / 272.0 / 228.8 / 199.6 tok/s`** and true `172K` (`172,317t`) to an all-time record **`196.3 tok/s`** (`cli 206.1`).
+- **`nvfp4_window_gemm` Register Halving (`207 → 96–124 regs`, `0` spills) & `o_proj KS=4`**: Halves register pressure across small-`T` TMA Split-K projections with zero spills and adds `o_proj KS=4` parallelism — pushing Glimmer `conv_T0` to **`316.8 tok/s`** (`14.02 ms/r`) and `prose_T0.6` to **`218.3 tok/s`** (`+9.7%` over `Basalt int8` `199`).
+- **Fused `reduce_ks + directional_ablate` SM120 Cluster DSMEM & `argmax` PDL Zeroing (`-50 µs` stall)**: Fuses Split-K reduction with 104-vector FP32 directional ablation via Blackwell Cluster DSMEM and replaces blocking `argmax` zeroing with PDL Compute-Engine zeroing.
+- **`B >= 2` `dflash_head_topk TileTokens=32` (`cols <= 64`) + `fused_split / swiglu T=32` & Conservative `SuffixAutomaton`**: Accelerates batched drafting and MLP epilogues — delivering **`Warm B=8 = 1,352.6 tok/s`** (all-time record, `+211` over `9096657`), **`Cold B=2 = 430.6 tok/s`** (`0` stalls, `11.7–16.3 s` boot, `graphs 66/256 MiB`), and **`verbatim_copy_T0 = 1,119.9 tok/s`** (`12.67 ms/r`, `14.19 tpr`, SHA bit-exact).
+- **`Qwen4` `SoloCond` + `C=64` Zero-Cliff Stack**: Unifies `SoloCond` (`conv_T0` **`464.9 mean / 500.0 med / 522.2 peak`** at `5.72 ms/r`; `struct_T0` **`1,023.3`** at `6.89 ms/r`), `C=64` smooth taper, `LUMENFOLD_CHECKPOINT_MAX_CONCURRENCY=16` (`-862` to `-924 MiB` slot VRAM → `1.24 GiB` free at `C=64`), Sparse MoE `LUMENFOLD_SPARSE_MOE_TRTLLM_MIN_T=64`, QSA `FP8 MMA` & `cluster_topk <= 512`, Decode `W8A8`, and `B > 1` fused GDN conv — eliminating the `C=64` `-67%` throughput cliff and `7.90 s` TTFT stall (`Q4_struct C=64`: **`3,964.9 E2E / 5,954.4 decWin`**, **`1,381–1,384 ms` TTFT — `3 ms` flat spread!**).
+- **Option A Cross-Midnight Prefix-Cache Survival (`--template-date` / `chat_template_kwargs.current_date`)**: Keeps implicit `strftime_now()` wall-clock date injection **OFF by default** (`144t` default vs `155t (+11t)` with explicit `current_date` on both OpenAI & Anthropic APIs), so crossing `00:00` midnight never invalidates cached prompts across VRAM, DDR5, or NVMe.
 
 ![Single-Round Decode Anatomy and >=48K Scaling](docs/assets/round-anatomy.svg)
 
@@ -72,98 +73,93 @@ Requires **CUDA `>= 13.0`** (185 W8/NVFP4 kernels declare 49–97 KiB static sha
 
 ## 4. Benchmark Methodology & Anti-Faking Disclosure
 
-All Section 5 numbers come verbatim from our same-session dual-model audit on a single **RTX 5090 (32,607 MiB)** comparing commit **`65873c5`** (`liblumenfold.so` `1bf5c39d`) against untouched **`OLD 171d83a`**, **`9096657`**, and **`Basalt int8`**, with `/proc/$PID/maps` library verification across all 7 candidate launches, `0` prior GPU apps, `0` CUDA/OOM/segfault errors, `0` lazy graph captures, `preempted = recomputed = growth_refusals = 0`, and idle `mapped_slot_vram_bytes = 0` on both models:
+Every number in Section 5 is verbatim from our `v5` RC dual-model verification on a single **RTX 5090 (32,607 MiB)** (`liblumenfold.so` `43f08f09`, `lumenfold-engine` `5b5110af`, **`OVERALL: PASS`** — `0` script failures, `0` CUDA/OOM/segfault errors, **100% default flags** on both models):
 
-1. **Dual-Source Ground Truth**: Every result pairs independent client-side SSE timing with raw `lumenfold-engine` server logs (`decode`, `prefill`, `ttft`, `tpr`, `ms/round`, `cache`, `reuse`).
-2. **Zero Cache Cheating**: Every cold run invokes `POST /v1/control/prefix-cache/clear {"tier": "all"}`; every request in concurrency batches carries a unique Python excerpt and unique system prompt; **`cache=0` / `reuse=full_reset`** is asserted on 100% of cold requests.
-3. **Real Non-Repetitive Corpus**: The `1K–172K` context ladder and `>114K` needles concatenate unique Python 3.12 stdlib `.py` modules — zero synthetic filler.
-4. **Strict Workload Taxonomy & Spread**: Daily chat (`conv` `293.3`, `conv T=0.6` `275.9`, `prose T=0.6` `202.1`), **Structured JSON (200-object array)** (`struct` `1,018.3`), and **Verbatim Long-Copy** (`verbatim_copy` `1,058.2`) are strictly separated — never conflated — and reported as **mean / median (`min–max`)** across repeated runs with zero `k=0` headline inflation.
-5. **Honest Boundaries & Non-Blocking Caveats**:
-   - **`Qwen4-35B-A3B` 32 GiB `1M` Envelope**: `21.19 GiB` weights leave `6.94 GiB` free (`1,179,648` idle `auto` KV tokens at `390 KiB`/page); full `1M` prefill + workspace + `512 MiB` headroom exceeds 32 GiB. Use DDR5/NVMe tiering or cap `--max-model-len` (`Muse-Glimmer-1.5` at `16.15 GiB` holds `2,883,584` KV tokens, `10.82 GiB` free).
-   - **`FileKvStore` Non-Persistence**: L3 NVMe (`O_DIRECT`, `SGK2`, dual `xxHash64`) does **not** auto-hydrate the in-memory Radix tree across cold restarts.
-   - **Glimmer Startup Load Trade-Off**: One-time startup load is `27.45 s` (run 1) / `21.97 s` (run 2) vs `15.94 s` on `OLD 171d83a` (`+6–11 s`) to precapture `b=2` CUDA graphs (`mapped_slot_vram_bytes = 0` at idle, `0` runtime lazy captures). Qwen4 default DFlash startup sped up `33.40 s → 27.10 s` (`-18.9%`).
-   - **3-Tier Prefix Cache Bit-Exactness (`65873c5`, `PREFILL_GRAPH=1` default)**:
-     - **`Muse-Glimmer-1.5-30B`**: **6/6 BIT-EXACT PASS (`b037af019755fecd`)** across `cold_1 == cold_2 == sess_cold == sess_vram == sess_host == sess_disk` with `DFlash-2` + `SuffixAutomaton` ON, plus **4/4 SHA-256 bit-exact** `LUMENFOLD_SUFFIX_SPEC=1 vs 0` (`struct`, `conv`, `py1k`, `verbatim_copy`).
-     - **`Qwen4-35B-A3B` (`qwen4exp`)**: Core `--spec off` (`PREFILL_GRAPH=1`) passes **6/6 BIT-EXACT (`3419cfeff40a7580`)**, and **VRAM == DDR5 == NVMe** park/thaw serialization is **3/3 BIT-EXACT across ALL 4 Qwen4 modes** (`B1`, `B3-default`, `B3-fullhead`, `B4`) — zero state corruption. Pre-existing non-`--batch-invariant` DFlash caveat: without `--batch-invariant`, Qwen4 DFlash splits between cold prefill and `restore_turn_checkpoint` (`B3-fullhead`: cold 3/3 `23334f7a` [`3.34 tpr`] vs restore 3/3 `51702623` [`3.26 tpr`]; `ShortlistCtxRing`/`--spec-adaptive` also drifts run-to-run on `T=0`, identical to `OLD 171d83a`). Use `--batch-invariant` (disables `--spec`/cache) for strict cross-batch greedy determinism.
+1. **Binary & Library Provenance**: Strict `/proc/$PID/maps` (`liblumenfold.so`) + `/proc/$PID/exe` (`lumenfold-engine`) SHA-256 assertions passed on **3/3 launches** (`glimmer_main`, `qwen4_main`, `qwen4_b4_specoff`); GPU verified at `0` prior and `0` post compute processes.
+2. **Dual-Source Ground Truth & Zero Cache Cheating**: Every probe pairs client-side SSE timing with raw `lumenfold-engine` logs. Every cold test executes `POST /v1/control/prefix-cache/clear {"tier": "all"}` and asserts **`cache=0` / `reuse=full_reset`** on 100% of cold server lines.
+3. **Real Non-Repetitive Corpus & Strict Workload Separation**: The `1K–172K` ladder and `>114K` needles use real Python 3.12 stdlib `.py` modules (zero repeated filler). Daily chat (`conv`, `prose`, `zh`) and Python code are strictly separated from **Structured JSON (200-object array)** (`struct`) and **Verbatim Long-Copy** (`verbatim_copy`), with mean, median, and `min–max` reported and zero `k=0` headline inflation.
+4. **Transparent Trade-Offs & Hardware Boundaries**:
+   - **Glimmer `struct_T0_low` trajectory note**: `893.6 tok/s` (`12.48 tpr`, `13.97 ms/r`, `r1==r2` exact) runs faster per round than `v3` (`13.97` vs `14.56 ms/r`), while total tok/s sits below `v3` `1,018.3` / Basalt `999` due to `12.48` vs `14.83` greedy trajectory acceptance.
+   - **`Qwen4` `C=64` transient ingestion queue**: Simultaneous 64-way HTTP ingestion shows brief `queued = 15` (`conv`) / `24` (`struct`) while requests enter chunked prefill; all 64 then run in lockstep `active = 64` (`64/64 dflash`, `0` preemptions, `1.24 GiB` free VRAM) with flat TTFT (`p95 == max`).
+   - **`Qwen4` 32 GiB `1M` Envelope & `FileKvStore` Non-Persistence**: `Qwen4` (`21.19 GiB` weights, `1,179,648` idle `auto` KV tokens, `7.05 GiB` free) cannot fit full `1M` prefill + workspace + `512 MiB` headroom in 32 GiB (use DDR5/NVMe tiering or cap `--max-model-len`; Glimmer holds `2,834,432` KV tokens with `10.72 GiB` free). L3 NVMe (`FileKvStore`) serves explicit in-process `park`/`thaw` and LRU spill; it does **not** auto-hydrate the in-memory Radix tree across cold restarts.
+   - **3-Tier Cache Determinism**: `Muse-Glimmer-1.5` passes **6/6 bit-exact (`89c10ef8d0aeef68`)** with `DFlash-2` + `SuffixAutomaton` ON; `Qwen4` passes **6/6 bit-exact (`f63889409b4ab44d`)** under `B4 --spec off` (default `PREFILL_GRAPH=1`), and VRAM/DDR5/NVMe serialization is lossless across tiers; use `--batch-invariant` (disables `--spec`/cache) when strict cross-batch greedy determinism is required under speculative decoding.
 
 ---
 
-## 5. RTX 5090 Verified Benchmarks (Commit `65873c5`)
+## 5. RTX 5090 Verified Benchmarks (`v5` RC `43f08f09`, 100% Default Flags)
 
-Unified launch flags: `--vision --offload-vision --max-num-seqs auto --max-model-len auto --kv-capacity auto --elastic-kv --kv-admission ondemand --kv-cache-dtype nvfp4 --enable-prefix-caching --prefix-cache-host-gb 16 --prefix-cache-disk-gb 16 --spec dflash --spec-adaptive --control-port 5095` (`Glimmer`: `--draft-tokens 15`, 104 ablation ON; `Qwen4`: `--vision-fp8 --draft-tokens 7`, `LUMENFOLD_QWEN4_DFLASH_TAP=next`).
+Unified launch flags: `--vision --offload-vision --max-num-seqs auto --max-model-len auto --kv-capacity auto --elastic-kv --kv-admission ondemand --kv-cache-dtype nvfp4 --enable-prefix-caching --prefix-cache-host-gb 16 --prefix-cache-disk-gb 16 --spec dflash --spec-adaptive --control-port 5095` (`Glimmer`: `--draft-tokens 15`, 104 ablation ON; `Qwen4`: `--vision-fp8 --draft-tokens 7`).
 
 ![RTX 5090 Dual-Flagship Benchmark Comparison](docs/assets/dual-model-5090.svg)
 
-### 5.1 Single-Stream Basalt Fixtures & Verbatim Long-Copy (`cache=0` Before Every Run)
+### 5.1 Single-Stream Benchmarks (`B=1`, `cache=0` Before Every Run)
 
-| Model | Fixture & Regime *(Strict Label)* | `n` | In / Gen | `65873c5` Mean / Med (`Min–Max`) tok/s | Client Med | `tpr` | `ms/r` | vs Same-Session `OLD 171d83a` / `Basalt` |
+| Model | Fixture & Regime *(Strict Label)* | `n` | In / Gen | `v5` Server Mean / Med (`Min–Max`) tok/s | Client Med | `tpr` | `ms/r` | Notes / Comparison |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| **Glimmer-1.5** | `conv` (`T=0.0`, `low`) | 3 | `175` / `512` | **293.27** / **293.1** (`293.0–293.7`) | 283.4 | 4.22 | **14.39** | **`+4.8%`** vs `OLD` `279.85` (`-0.69 ms/r`) |
-| **Glimmer-1.5** | `conv` (`T=0.0`, `xhigh`) | 3 | `175` / `512` | **256.40** / **256.4** (`256.3–256.5`) | 248.1 | 3.72 | 14.51 | — |
-| **Glimmer-1.5** | `conv` (`T=0.6, p=0.95, k=20`, `low`) | 5 | `175` / `512` | **275.92** / **274.0** (`260.8–292.2`) | 265.1 | 4.00 | **14.50** | **`+4.1%`** vs `OLD` `264.93` (`Basalt 292`) |
-| **Glimmer-1.5** | `conv` (`T=1.0, p=0.95, k=64`, `xhigh`) | 5 | `175` / `512` | **252.36** / **253.1** (`232.8–264.5`) | 245.8 | 3.68 | 14.57 | — |
-| **Glimmer-1.5** | `prose` (`T=0.0`, `low`) | 3 | `159` / `512` | **269.03** / **268.8** (`268.7–269.6`) | 260.2 | 3.84 | **14.27** | — |
-| **Glimmer-1.5** | `prose` (`T=0.0`, `xhigh`) | 3 | `159` / `512` | **226.00** / **226.0** (`225.9–226.1`) | 218.3 | 3.29 | 14.56 | — |
-| **Glimmer-1.5** | `prose` (`T=0.6, p=0.95, k=20`, `low`) | 5 | `159` / `512` | **202.08** / **204.7** (`192.4–208.5`) | 197.6 | 2.93 | 14.50 | Beats `Basalt int8` (`199`) |
-| **Glimmer-1.5** | `prose` (`T=1.0, p=0.95, k=64`, `xhigh`) | 5 | `159` / `512` | **203.78** / **203.1** (`198.1–210.6`) | 196.1 | 2.95 | 14.50 | — |
-| **Glimmer-1.5** | **`struct` (Structured JSON, 200-obj)** (`T=0.0`, `low`) | 3 | `234` / `1024` | **1,018.30** / **1,019.7** (`1,012.9–1,022.3`) | 992.3 | **14.83** | **14.56** | **`+7.4%`** vs `OLD` `948.15`; beats `Basalt 999` |
-| **Glimmer-1.5** | **`verbatim_copy` (Verbatim Long-Copy)** (`T=0.0`) | 2 | `713` / `512` | **1,058.20** / **1,058.2** (`1,049.2–1,067.2`) | 1,042.2 | 13.81 | **13.05** | **`+10.7%`** vs `SUFFIX=0` (`956.0`, bit-exact) |
-| **Qwen4-35B** | `conv` (`T=0.0`) | 3 | `48` / `512` | **311.67** / **321.3** (`281.5–332.2`) | 299.3 | 3.52 | **11.33** | **`+15.2%`** mean / **`+18.7%`** med vs `OLD 270.65` |
-| **Qwen4-35B** | `conv` (`T=0.6, p=0.95, k=20`) | 3 | `48` / `512` | **309.17** / **308.8** (`307.0–311.7`) | 287.5 | 3.44 | **11.14** | — |
-| **Qwen4-35B** | `prose` (`T=0.0`) | 3 | `29` / `512` | **262.47** / **262.6** (`247.6–277.2`) | 244.4 | 2.85 | **10.87** | — |
-| **Qwen4-35B** | **`struct` (Structured JSON, 200-obj)** (`T=0.0`) | 3 | `108` / `1024` | **607.77** / **601.9** (`599.9–621.5`) | 561.3 | 7.06 | 11.61 | `SUFFIX=0`: `636.7` (`7.31 tpr`, `11.48 ms/r`) |
+| **Glimmer-1.5** | `conv` (`T=0.0`, `low`) | 2 | `164` / `512` | **316.80** / **316.8** (`313.7–319.9`) | 306.3 | 4.44 | **14.02** | **`+23.5`** vs `v3` (`293.3`), `r1==r2` exact |
+| **Glimmer-1.5** | `conv` (`T=0.6, p=0.95, k=20`, `low`) | 3 | `164` / `512` | **276.43** / **264.8** (`256.1–308.4`) | 255.7 | 3.87 | **14.02** | Peak **`308.4`**; beats `v3` (`275.9`) |
+| **Glimmer-1.5** | `prose` (`T=0.6, p=0.95, k=20`, `low`) | 2 | `148` / `512` | **218.30** / **218.3** (`207.8–228.8`) | 210.4 | 3.04 | **13.95** | **Beats Basalt `199` by `+9.7%`!** |
+| **Glimmer-1.5** | `zh` (`T=0.0`, `low`, Chinese) | 2 | `168` / `512` | **218.40** / **218.4** (`216.2–220.6`) | 210.3 | 3.04 | **13.92** | `r1==r2` exact |
+| **Glimmer-1.5** | **`struct` (Structured JSON, 200-obj)** (`T=0.0`, `low`) | 2 | `223` / `1024` | **893.60** / **893.6** (`892.8–894.4`) | 868.9 | 12.48 | **13.97** | `r1==r2` exact *(see Sec. 4 note)* |
+| **Glimmer-1.5** | **`verbatim_copy` (Verbatim Long-Copy)** (`T=0.0`) | 2 | `702` / `512` | **1,119.85** / **1,119.9** (`1,111.3–1,128.4`) | 1,102.9 | **14.19** | **12.67** | **NEW RECORD (`+61.7` vs `v3`), SHA exact** |
+| **Qwen4-35B** | `conv` (`T=0.0`, `SoloCond`) | 3 | `48` / `512` | **464.93** / **500.0** (`372.6–522.2`) | 485.4 | 2.64 | **5.72** | Peak **`522.2 tok/s`** |
+| **Qwen4-35B** | `conv` (`T=0.6, p=0.95, k=20`, `SoloCond`) | 3 | `48` / `512` | **469.00** / **494.6** (`404.3–508.1`) | 481.4 | 2.70 | **5.78** | Peak **`508.1 tok/s`** |
+| **Qwen4-35B** | `prose` (`T=0.0`, `SoloCond`) | 2 | `29` / `512` | **390.15** / **390.2** (`384.2–396.1`) | 377.4 | 1.98 | **5.09** | Sub-5.1 ms/round |
+| **Qwen4-35B** | **`struct` (Structured JSON, 200-obj)** (`T=0.0`) | 2 | `108` / `1024` | **1,023.25** / **1,023.3** (`1,016.2–1,030.3`) | 998.4 | 7.05 | **6.89** | **`1,000+ tok/s`** structured JSON |
 
-*Glimmer `struct` reached `92.4%` draft acceptance (`14.83 tpr`); `LUMENFOLD_SUFFIX_SPEC=0` gave `1,039.25 tok/s` (`14.27 ms/r`, SHA-256 `a1b1718e5f70` 100% bit-exact).*
-
-### 5.2 Real Python 3.12 Context Ladder (`1K–172K`), `<48K` Switchback & `>114K` Needles (`T=0.0`, `cache=0`, `YaRN=OFF`)
+### 5.2 Real Python 3.12 Long-Context Ladder (`1K–172K`, `W16` 1× KV Scan) & `>114K` Needles (`T=0`, `cache=0`, `YaRN=OFF`)
 
 ![Long-Context Cold Prefill and Decode Curve](docs/assets/prefill-curve.svg)
 
-| Point & Regime | Actual Tok | Client / Server TTFT | Server PP (tok/s) | Client / Server TG | `tpr` (`acc%`) | `ms/r` | vs `OLD 171d83a` / Ref |
+| Point & Regime | Actual Tok | Client / Server TTFT | Server PP (tok/s) | Client / Server TG | `tpr` (`acc%`) | `ms/r` | Highlights |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Glimmer `1K` (`PackedTree <48K`) | `1,057` | `183.6` / `162 ms` | `9,222.1` | `309.1` / **309.2** | 4.85 (27.2%) | 15.69 | — |
-| Glimmer `4K` (`PackedTree <48K`) | `3,412` | `333.1` / `309 ms` | `13,008.6` | `311.3` / **310.9** | 4.88 (26.9%) | 15.70 | `+45.9%` vs `171d83a` hist `213.1` |
-| Glimmer `8K` (`PackedTree <48K`) | `7,826` | `581.1` / `555 ms` | **15,470.0** | `239.9` / **241.0** | 3.97 (21.0%) | 16.47 | — |
-| Glimmer `16K` (`PackedTree <48K`) | `17,082` | `1,199.4` / `1,167 ms` | `15,407.4` | `261.9` / **258.2** | 4.38 (24.6%) | 16.96 | `+27.7%` vs `171d83a` hist `202.2` |
-| Glimmer `32K` (`PackedTree <48K`) | `31,608` | `2,289.7` / `2,257 ms` | `14,483.4` | `225.7` / **224.1** | 4.06 (21.7%) | 18.12 | `+18.8%` vs `171d83a` hist `188.7` |
-| Glimmer `48K` (`PackedTree <48K`) | `37,624` | `2,863.2` / `2,786 ms` | `13,939.5` | `166.0` / **158.9** | 2.47 (29.0%) | 15.54 | — |
-| Glimmer `64K` (`Boundary ~48K`) | `48,889` | `3,824.9` / `3,797 ms` | `13,191.1` | `194.8` / **197.6** | 2.95 (38.0%) | **14.93** | — |
-| Glimmer `128K` (`SoloCond >=48K`) | `100,957` | `10,078.5` / `10,001 ms` | `10,244.4` | `204.3` / **192.5** | 3.26 (49.2%) | **16.94** | **`+15.4%`** vs `OLD 166.8` (byte-exact prompt) |
-| Glimmer `172K` (`SoloCond >=48K`) | `137,585` | `15,853.8` / `15,775 ms` | `8,818.6` | `188.2` / **178.4** | 3.17 (46.3%) | **17.77** | **`+8.8%`** vs `OLD 163.9` (byte-exact prompt) |
-| Glimmer `216K` (**true `172K`**, `SoloCond`) | **`172,328`** | `22,394.7` / `22,348 ms` | `7,784.7` | `181.8` / **181.9** | 3.10 (47.5%) | **17.04** | **`+31.7%`** vs `171d83a` hist `138.1` |
-| **Glimmer `4K` Switchback** (`<48K`) | `3,412` | `309 ms` (srv) | `13,141.4` | `311.1` / **312.1** | 4.88 (26.9%) | **15.64** | **100% SHA-256 bit-exact** w/ initial `4K` |
-| **Glimmer `135K` Needle (`PASS`)** | **`134,947`** | `15,364.3` / `15,322 ms` | `8,906.1` | `316.0` / **305.9** | 6.35 (55.7%) | 20.76 | `GLIMMER-V2-1BF5C39D` recalled (`128t` cap) |
-| **Qwen4 `114K` Needle R1 / R2 (`PASS`)** | **`114,443`** | `4,298.8` / `4,283.6 ms` | **27,213–27,300** | `241.9`–`280.4` / **248.7–290.6** | `2.22`–`2.50` | **8.93 / 8.60** | **`+10.4%` R1 / `+29.0%` R2** vs `OLD 225.3` (`+7.1%` PP) |
+| Glimmer `1K` (`PackedTree`) | `1,046` | `186.1` / `166 ms` | `8,548.2` | `301.8` / **303.7** | 4.38 (24.7%) | **14.42** | `-1.27 ms/r` vs `v3` |
+| Glimmer `4K` (`PackedTree`) | `3,401` | `346.8` / `319 ms` | `12,324.3` | `254.7` / **254.6** | 4.06 (21.7%) | 15.95 | `4K_switchback`: **`269.3`** (SHA exact) |
+| Glimmer `8K` (`PackedTree`) | `7,815` | `574.2` / `549 ms` | **15,619.2** | `269.8` / **271.0** | 4.10 (21.3%) | **15.13** | `+30.0 tok/s` vs `v3` |
+| Glimmer `16K` (`PackedTree`) | `17,071` | `1,194.5` / `1,167 ms` | `15,376.7` | `272.7` / **272.0** | 4.23 (23.0%) | **15.55** | `+13.8 tok/s` vs `v3` |
+| Glimmer `32K` (`PackedTree`) | `31,597` | `2,284.9` / `2,256 ms` | `14,501.0` | `227.1` / **228.8** | 3.71 (19.9%) | **16.22** | `-1.90 ms/r` vs `v3` |
+| Glimmer `64K` (`Boundary`) | `48,878` | `3,829.3` / `3,767 ms` | `13,293.5` | `208.0` / **199.6** | 3.07 (28.2%) | **15.38** | Beats `v3` (`197.6`) |
+| Glimmer `127K` (`SoloCond >=48K`) | `126,593` | `13,573.7` / `13,538 ms` | `9,458.0` | `165.6` / **167.5** | 2.80 (27.6%) | **16.72** | `W16` 1× KV scan |
+| Glimmer **`172K`** (`SoloCond >=48K`) | **`172,317`** | `21,816.3` / `21,742 ms` | `7,999.9` | **206.1** / **196.3** | 3.41 (35.2%) | **17.37** | **NEW RECORD** (beats `v3 181.9`, `9096657 192.2`) |
+| **Glimmer `135K` Needle (`PASS`)** | **`134,934`** | `15,081.7` / `15,049 ms` | `9,066.1` | `346.2` / **339.8** | 5.89 (41.1%) | **17.33** | `in_content=True` (`+33.9 tok/s` vs `v3`) |
+| **Qwen4 `114K` Needle R1 / R2 (`2/2 PASS`)** | **`114,447`** | `4,216.9` / `4,226.7 ms` | **27,756 / 27,679** | `225.7` / **331.2** → **236.8 / 352.7** | `2.05` / `2.47` | **8.66 / 7.00** | `in_content=True` (`352.7 tok/s` warm) |
 
-### 5.3 Zero-Restart Elastic Concurrency (`--max-num-seqs auto`, `cache=0`, `preempted = 0`)
+### 5.3 Zero-Restart Elastic Concurrency (`Glimmer B=1..8` & `Qwen4 C=16 / 32 / 64` Zero-Cliff)
 
-Unique Python prompts per request (`100% cache=0`, `0` lazy graph captures, idle `mapped_slot_vram_bytes = 0`). Glimmer `B=1/2/4/8` (`~1.2K` unique Python, `T=0, TG=128`) reports `sum_srv_dec`, Decode-Window Agg TG, and Agg E2E TG; Qwen4 `C=16` (`~1K` unique Python, `T=1.0, TG=256`).
+Every request runs cold (`cache=0`) on the same live `--max-num-seqs auto` process (`0` restarts, `0` preemptions, `0` idle slot VRAM). `Qwen4` `C=16/32/64` (`TG=256`, **`64/64 dflash`**, `0 n/a`) completely eliminates the previous `C=64` `-67%` throughput cliff and `7.90 s` TTFT stall (`1.24 GiB` free VRAM remaining at `C=64`!):
 
 ![Zero-Restart Elastic Concurrency Scaling](docs/assets/concurrent-throughput.svg)
 
-| Model & Batch | `OLD 171d83a` (`sum` / `ms/r`) | `65873c5` Cold (`sum` / `decWin` / `E2E`) | `65873c5` Warm (`sum` / `decWin` / `E2E`) | `65873c5` `ms/r` | Delta vs Same-Session `OLD` / `9096657` |
-|---|---:|---:|---:|---:|---|
-| **Glimmer `B=1`** (`128t, T=0`) | `207.8` / `17.32` | **`238.9`** / `238.6` / `162.8` | `229.6` / `228.8` / `168.2` | `15.99` / `15.68` | **`+15.0%` cold** (`-1.33 ms/r`) |
-| **Glimmer `B=2`** *(first-run cold)* | `104.2` / `62.84` (`2.868s`) | **`482.3`** / **`476.1`** / `309.4` (`0.827s`) | **`428.3`** / `370.0` / `269.9` | **`14.43`** / `14.74` | **`+363%` cold! Beats `9096657` (`405.6`, `+18.9%`)!** |
-| **Glimmer `B=4`** (`128t, T=0`) | `699.7` / `15.80` | `600.4` / `560.0` / `363.4` | `666.8` / `637.2` / `377.5` | `20.89` / `20.98` | Warm `decWin` `+2.7%` (`pt_avg 1637` vs `1273`) |
-| **Glimmer `B=8`** (`128t, T=0`) | `1,058.4` / `21.73` | **`1,174.5`** / `984.0` / `559.4` | **`1,232.3`** / `922.5` / `521.1` | `21.26` / `20.93` | **`+11.0%` cold / `+16.4%` warm (beats `9096657` `1,141.7`!)** |
-| **Qwen4 `C=16`** (`256t, T=1.0`) | `E2E 1,099.0` (`3.727s`) | **`1,844.4`** / `1,408.2` / **`1,115.7`** (`3.671s`) | — | **`20.52`** | **`+1.5%` E2E (`-0.14 ms/r`), `preempted=0`** |
+| Model & Batch | `E2E tok/s` | `decWin tok/s` | `sum_srv` | `wall` | `TTFT p50 / p95 / max` | `slot / freeMin` | `tpr / ms/r` | Highlights |
+|---|---:|---:|---:|---:|---|---|---:|---|
+| **Glimmer Cold `B=2`** (`~1.2K, 128t`) | `264.4` | `399.8` | **430.6** | `0.968 s` | `327.8 / 327.9 / 327.9 ms` | — | `3.04 / 14.16` | **0 stalls** (`11.7–16.3 s` boot, `66/256 MiB` graphs) |
+| **Glimmer Warm `B=1 / 2 / 4`** (`128t`) | `163 / 282 / 355` | `221 / 435 / 578` | **`223.5 / 439.8 / 704.7`** | `0.79 / 0.91 / 1.44 s` | `207 / 318 / 555 ms` (p50) | — | `15.26 / 13.57 / 17.56 ms/r` | Smooth sub-18 ms/r scaling |
+| **Glimmer Warm `B=8`** (`128t`) | `580.9` | **1,103.4** | **1,352.6** | `1.763 s` | `834.6 / 835.4 / 835.4 ms` | — | `3.21 / 18.99` | **NEW RECORD** (`+120` vs `v3`, `+211` vs `9096657`) |
+| **Qwen4 `conv C=16`** (`T=1.0, 256t`) | **1,351.6** | **1,577.3** | `2,006.6` | `3.030 s` | `434 / 438 / 438 ms` | `2,344 / 4,299 MiB` | `2.46 / 19.57` | `16/16 dflash`, `pre=0` |
+| **Qwen4 `conv C=32`** (`T=1.0, 256t`) | **1,923.5** | **2,541.5** | `3,402.7` | `4.259 s` | `1,036 / 1,051 / 1,051 ms` | `3,322 / 3,273 MiB` | `2.37 / 22.29` | `32/32 dflash`, `pre=0` |
+| **Qwen4 `conv C=64`** (`T=1.0, 256t`) | **2,159.7** | **3,447.5** | **4,812.0** | **7.586 s** | **`2,834 / 2,972 / 2,986 ms`** | **`5,346 / 1,243 MiB`** | `2.27 / 30.30` | **`64/64 dflash`**, **`-924 MiB` VRAM**, **`3.3×` headroom** *(vs `7.90s` stall before!)* |
+| **Qwen4 `struct C=16`** (`T=0, 256t`) | **2,521.7** | **2,900.5** | `4,042.6` | `1.624 s` | `212 / 213 / 213 ms` | `2,346 / 4,281 MiB` | `5.13 / 20.28` | `16/16 dflash`, `pre=0` |
+| **Qwen4 `struct C=32`** (`T=0, 256t`) | **3,140.8** | **3,974.7** | `4,728.9` | `2.608 s` | `547 / 549 / 550 ms` | `3,388 / 3,239 MiB` | `3.05 / 20.65` | `32/32 dflash`, `pre=0` |
+| **Qwen4 `struct C=64`** (`T=0, 256t`) | **3,964.9** | **5,954.4** | **8,150.9** | **4.132 s** | **`1,381 / 1,384 / 1,384 ms`** | **`5,350 / 1,237 MiB`** | `3.57 / 28.00` | **`3 ms` flat TTFT spread across all 64 lanes! `+58.3%` decWin vs `v4`!** |
 
-*On the same zero-floor `--max-num-seqs auto` pool, `Glimmer-1.5` also scales seamlessly up to `C=32` (`2,869.96 tok/s` Decode-Win Agg / `1,281.96` E2E on `4c5f48f`, `preempted=0`).*
-
-### 5.4 Lossless Gates, Chaos Mix, Vision/Tools & 3-Tier Cache Audit (`65873c5`)
+### 5.4 Feature Gates, Chaos Mix, 3-Tier Cache & Verified Terminal Runs (`v5` RC `43f08f09`)
 
 ![Production Resilience Audit: Chaos Mix, 3-Tier Cache and Feature Gates](docs/assets/multi-tenant-dogfood.svg)
 
-- **Lossless Suffix & Feature Gates (`Glimmer-1.5`)**: `LUMENFOLD_SUFFIX_SPEC=1 vs 0` **4/4 SHA-256 bit-exact PASS** (`struct` `a1b1718e5f70`, `conv` `8444d22e3054`, `py1k`, `verbatim_copy` `58f6eb04b680`); Vision M-RoPE 2-turn **PASS** (Turn 1 `275.7` → Turn 2 `TTFT 55.5 ms`, **`484.5 tok/s`**, exact shape/color recall); Tool Calling **PASS** (`HTTP 200`, `228.7 ms`, valid `get_weather`); `logprobs=true` (`top_logprobs=5`) **PASS** (`39` finite logprobs, `228.5 ms`).
-- **Chaos Mix + `/v1/control/qos` + Live Cancel (`Glimmer-1.5`, wall `21.65 s`)**: **`10/10`** non-cancelled HTTP 200 (`1× 140,667t` needle **`PASS`** [`8,100.4` PP / `229.3` TG] + `6×` chats + `2×` Vision + `1×` VIP `priority=100`); **`3/3`** mid-flight cancellations (`DELETE 200` → `finish=cancelled` in `0.36–0.47 s`); **VIP TTFT `90.8 ms`** client (`76 ms` server); isolated `:5095` poll **`p95 = 0.52 ms`**; `0` errors / `0` preemptions.
+- **Option A & Feature Gates (`Glimmer-1.5`)**: Boot **`16.30 s`** (`res 9.79 s`, `graphs 66/256 MiB`, `10.72 GiB` free), idle `mapped_slot_vram_bytes = 0` (`11.17 GiB` boot / `10.92 GiB` post); Option A verified (`"Say OK."` = **`144t`** default vs **`155t (+11t)`** with explicit `current_date`); Vision 2-turn **PASS** (`331.9` → Turn 2 **`TTFT 37.5 ms / TG 499.5 tok/s`**); Tool Calling **PASS** (`get_weather`, `226 ms`); `logprobs=true` **PASS** (`40` finite tokens, `387.9 tok/s`).
+- **Chaos Mix + `/v1/control/qos` + Live Cancel (`wall 21.08 s`)**: **`10/10`** non-cancelled HTTP 200 (`1× 140,656t` needle **`PASS`** [`8,345.8` PP / `266.7` TG] + `6×` chats + `2×` Vision + `1×` VIP `priority=100`); **`3/3`** mid-flight cancellations (`DELETE 200` → `finish=cancelled` in `0.35–0.46 s`); **VIP TTFT `170.2 ms`** (`156 ms` server); isolated `:5095` poll **`p95 = 0.55 ms`**; `0` errors / `0` preemptions.
 - **3-Tier Prefix Cache (`T=0.0`, `TG=128`, default `PREFILL_GRAPH=1`)**:
 
 | Model & Mode | Prompt / `cache` | Park / Thaw (L2 · L3) | Client TTFT (Cold → L1 / L2 / L3) | Server Decode | Bit-Exactness Status |
 |---|---:|---:|---:|---:|---|
-| **Glimmer-1.5** (`DFlash + Suffix` ON) | `4,284` / `4,284` | `1.99`/`6.41` · `1.89`/`155.85 ms` | `389.0` → **`31.9` / `27.9` / `27.7 ms`** | `267–272` | **6/6 BIT-EXACT PASS** (`b037af019755fecd`, `host/disk_restores += 1`) |
-| **Qwen4-35B** (`B4 --spec off`, `PREFILL_GRAPH=1`) | `3,498` / `3,498` | `2.14`/`5.35` · `1.91`/`78.01 ms` | `175.8` → **`9.0` / `6.0` / `6.5 ms`** | `267–269` | **6/6 BIT-EXACT PASS** (`3419cfeff40a7580`) |
-| **Qwen4-35B** (`B1`/`B3-default`/`B3-fullhead` DFlash) | `3,498` / `3,498` | `3.96`/`6.95` · `35.72`/`72.58 ms` | `187.2` → **`9.0` / `7.1` / `7.2 ms`** | `310–311` | **VRAM == DDR5 == NVMe 3/3 BIT-EXACT** in all modes; see Sec. 4 for cold/restore DFlash note |
+| **Glimmer-1.5** (100% default flags) | `4,273` / `4,273` | `1.95`/`6.60` · `2.25`/`106.0 ms` | `385.6` → **`29.9` / `25.6` / `26.4 ms`** | `295–313` | **6/6 BIT-EXACT PASS** (`89c10ef8d0aeef68`, `host/disk_restores += 1`) |
+| **Qwen4-35B** (`B4 --spec off`, `PREFILL_GRAPH=1`) | `3,498` / `3,498` | `2.17`/`5.20` · `2.05`/`74.24 ms` | `179.0` → **`8.4` / `7.0` / `6.3 ms`** | `268–270` | **6/6 BIT-EXACT PASS** (`f63889409b4ab44d`, `boot/post idle VRAM = 0`) |
+
+#### Verified Terminal Captures (`v5` RC `43f08f09`)
+
+![Muse-Glimmer-1.5 Verified v5 Terminal Benchmark](docs/assets/terminal_bench_glimmer_v5.png)
+
+![Qwen4-35B-A3B Verified v5 Terminal Benchmark](docs/assets/terminal_bench_qwen4_v5.png)
 
 ---
 
@@ -226,7 +222,7 @@ PYTHONPATH=. python3 -m lumenfold.serve.convert.qwen4exp.checkpoint \
   --max-pending-requests 128 --enable-auto-tool-choice \
   --tool-call-parser muse_glimmer --thinking-retention all
 
-# OpenAI / Anthropic inference (:5094) + isolated control plane (:5095)
+# OpenAI / Anthropic inference (:5094) — optional per-request chat_template_kwargs.current_date
 curl -sS http://127.0.0.1:5094/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"model":"Muse-Glimmer-1.5-30B-Uncensored-NVFP4","priority":100,"session_id":"planner-42","max_tokens":512,"messages":[{"role":"user","content":"Compare B-trees and LSM trees."}]}'
 
@@ -245,14 +241,16 @@ curl -sS -X POST http://127.0.0.1:5095/v1/control/qos -H "Content-Type: applicat
 |---|---|---|
 | `--control-port N` | `0` (off) | Isolated `/v1/control/*` + `/health` socket (16 threads) |
 | `--max-num-seqs auto`, `--max-model-len auto`, `--kv-capacity auto` | elastic | `128` VMM lanes (`floor_slots=0`), native `1M` (`YaRN=OFF`), auto KV (`--kv-admission ondemand`) |
+| `--template-date` / `--no-template-date` / `LUMENFOLD_TEMPLATE_DATE` | `0` (off) | Option A cross-midnight prefix-cache survival (disables implicit `strftime_now()`; per-request opt-in via `chat_template_kwargs.current_date`) |
 | `--kv-cache-dtype`, `--spec`, `--draft-tokens`, `--spec-adaptive` | `auto` / off | `nvfp4`/`fp8`/`int8`/`bf16` KV; `dflash`/`mtp` + adaptive controller |
-| `--ablation-file`, `--ablation-scale`, `--no-ablation` | bundled `1.0` | FP32 directional ablation (1-pass fused, `48` regs / `2 CTAs/SM`, isolated in prefix keys) |
+| `--ablation-file`, `--ablation-scale`, `--no-ablation` | bundled `1.0` | FP32 directional ablation (SM120 Cluster DSMEM fused `reduce_ks + ablate`, isolated in prefix keys) |
 | `--vision`, `--offload-vision`, `--vision-fp8` | off | C++ vision tower, zero-idle ViT offload, `MXFP8` vision projections |
 | `--enable-prefix-caching`, `--prefix-cache-{host,disk}-gb` | off | L1 VRAM Radix + L2 pinned DDR5 + L3 `O_DIRECT` `xxHash64` NVMe |
-| `LUMENFOLD_NVFP4_WINDOW_GEMM` / `LUMENFOLD_NVFP4_A16_W4A4_MIN_T` | `1` / `17` | TMA Split-K (`T <= 16`) & native `W4A4` FP4×FP4 crossover |
-| `LUMENFOLD_NVFP4_FUSED_SOFTCAP` / `LUMENFOLD_ATTN_BATCH_WAVES` | `1` / `1` | Fused `out_mult + logit_softcap` in `nvfp4_sliced_k` & 1-wave batched GQA clamp (`B > 1`) |
-| `LUMENFOLD_NVFP4_UNIFORM_SPLITS` / `LUMENFOLD_NVFP4_FUSE_GATE` | `1` / `1` | 64-key `UniformPages` (+ FP8 SWA clamp) & fused sigmoid output gate |
-| `LUMENFOLD_SUFFIX_SPEC` / `LUMENFOLD_DFLASH_TREE_MAX_CTX` | `1` / `49152` *(dense)* | Conservative verbatim `SuffixAutomaton` drafter skip & dense `>= 48K` 5-arm `SoloCond` routing (`0` on QSA/GDN) |
+| `LUMENFOLD_CHECKPOINT_MAX_CONCURRENCY` | `16` | Caps eager turn-checkpoint VRAM allocation under high-concurrency bursts (`-862` to `-924 MiB` at `C=64`) |
+| `LUMENFOLD_SPARSE_MOE_TRTLLM_MIN_T` | `64` | Threshold routing large-batch Sparse MoE decode to SM120 TRT-LLM grouped CUTLASS kernels |
+| `LUMENFOLD_NVFP4_WINDOW_GEMM` / `LUMENFOLD_NVFP4_FUSED_SOFTCAP` | `1` / `1` | Register-halved TMA Split-K (`96–124 regs`, `0` spills) & fused `out_mult + logit_softcap` |
+| `LUMENFOLD_NVFP4_UNIFORM_SPLITS` / `LUMENFOLD_ATTN_BATCH_WAVES` | `1` / `1` | 64-key `UniformPages` (+ `W16` 1× KV scan) & 1-wave batched GQA clamp (`B > 1`) |
+| `LUMENFOLD_SUFFIX_SPEC` / `LUMENFOLD_DFLASH_TREE_MAX_CTX` | `1` / `49152` *(dense)* | Conservative verbatim `SuffixAutomaton` drafter skip & dense `>= 48K` `SoloCond` routing (`0` on QSA/GDN) |
 | `LUMENFOLD_DFLASH_LOCAL_KV_FP8` / `LUMENFOLD_DFLASH_HOST_CODEBOOKS` | `0` / `0` | `0` keeps `BF16` DFlash local ring & GPU VRAM selector codebooks (`1` opts into FP8 / host fallback) |
 
 - **Operational Notes**: `Muse-Glimmer-1.5` conversion expects ModelOpt `MIXED_PRECISION` safetensors (`NVFP4` MLPs + `W4A16_NVFP4` attn/head); under WSL2, oversized host/media budgets can hit Windows page-locked limits; `qwen4exp` carries ~50+ MiB BF16 GDN state per session (prefer `DELETE` + cold recompute for `< 2K` idle sessions).

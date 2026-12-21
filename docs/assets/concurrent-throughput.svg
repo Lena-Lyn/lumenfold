@@ -1,123 +1,131 @@
-<svg viewBox="0 0 980 568" width="980" height="568" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 980 614" width="980" height="614" xmlns="http://www.w3.org/2000/svg">
   <style>
     text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
     .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
   </style>
-  <rect x="0" y="0" width="980" height="568" rx="12" fill="#ffffff"/>
-  <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Continuous Batching &amp; Cold-Stall Elimination (commit 65873c5 vs OLD 171d83a)</text>
-  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Single RTX 5090 32 GiB · --max-num-seqs auto · cache=0 · 0 lazy graph captures · preempted=0 · mapped_slot_vram_bytes=0</text>
-  <rect x="140.0" y="66" width="12" height="12" rx="2.5" fill="#94a3b8"/>
-  <text x="157.0" y="76" font-size="9.4" font-weight="600" fill="#1e293b">OLD 171d83a (same-session)</text>
-  <rect x="314.0" y="66" width="12" height="12" rx="2.5" fill="#2563eb"/>
-  <text x="331.0" y="76" font-size="9.4" font-weight="600" fill="#1e293b">NEW 65873c5 Cold (Glimmer)</text>
-  <rect x="498.0" y="66" width="12" height="12" rx="2.5" fill="#60a5fa"/>
-  <text x="515.0" y="76" font-size="9.4" font-weight="600" fill="#1e293b">NEW 65873c5 Warm (Glimmer)</text>
-  <rect x="686.0" y="66" width="12" height="12" rx="2.5" fill="#d97706"/>
-  <text x="703.0" y="76" font-size="9.4" font-weight="600" fill="#1e293b">NEW 65873c5 (Qwen4 C=16)</text>
-  <rect x="24" y="96" width="572" height="394" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="40" y="118" font-size="11.4" font-weight="700" fill="#1e40af">Muse-Glimmer-1.5 Cold/Warm Batching (sum_srv_dec, T=0, 128t Python)</text>
-  <rect x="76.0" y="136.0" width="504.0" height="262.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="2"/>
-  <line x1="76.0" y1="398.0" x2="580.0" y2="398.0" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="69.0" y="401.2" font-size="8.4" fill="#64748b" text-anchor="end">0</text>
-  <line x1="76.0" y1="360.6" x2="580.0" y2="360.6" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="69.0" y="363.8" font-size="8.4" fill="#64748b" text-anchor="end">200</text>
-  <line x1="76.0" y1="323.1" x2="580.0" y2="323.1" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="69.0" y="326.3" font-size="8.4" fill="#64748b" text-anchor="end">400</text>
-  <line x1="76.0" y1="285.7" x2="580.0" y2="285.7" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="69.0" y="288.9" font-size="8.4" fill="#64748b" text-anchor="end">600</text>
-  <line x1="76.0" y1="248.3" x2="580.0" y2="248.3" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="69.0" y="251.5" font-size="8.4" fill="#64748b" text-anchor="end">800</text>
-  <line x1="76.0" y1="210.9" x2="580.0" y2="210.9" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="69.0" y="214.1" font-size="8.4" fill="#64748b" text-anchor="end">1,000</text>
-  <line x1="76.0" y1="173.4" x2="580.0" y2="173.4" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="69.0" y="176.6" font-size="8.4" fill="#64748b" text-anchor="end">1,200</text>
-  <line x1="76.0" y1="136.0" x2="580.0" y2="136.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="69.0" y="139.2" font-size="8.4" fill="#64748b" text-anchor="end">1,400</text>
-  <text x="38" y="267.0" font-size="9.4" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 38 267.0)">sum_srv_dec (tok/s)</text>
-  <rect x="96.0" y="359.1" width="26.0" height="38.9" rx="3" fill="#94a3b8"/>
-  <text x="109.0" y="354.1" font-size="8.0" font-weight="700" fill="#475569" text-anchor="middle">208</text>
-  <rect x="126.0" y="353.3" width="26.0" height="44.7" rx="3" fill="#2563eb"/>
-  <text x="139.0" y="348.3" font-size="8.0" font-weight="700" fill="#1e40af" text-anchor="middle">239</text>
-  <rect x="156.0" y="355.0" width="26.0" height="43.0" rx="3" fill="#60a5fa"/>
-  <text x="169.0" y="350.0" font-size="8.0" font-weight="700" fill="#1d4ed8" text-anchor="middle">230</text>
-  <line x1="93.0" y1="329.6" x2="185.0" y2="329.6" stroke="#16a34a" stroke-width="1.4" stroke-dasharray="4,2"/>
-  <text x="139.0" y="414.0" font-size="9.5" font-weight="700" fill="#0f172a" text-anchor="middle">B=1</text>
-  <text x="139.0" y="428.0" font-size="7.8" font-weight="600" fill="#166534" text-anchor="middle">dW 239 / 229</text>
-  <text x="139.0" y="440.0" font-size="7.7" fill="#64748b" text-anchor="middle">15.99 ms/r</text>
-  <rect x="222.0" y="378.5" width="26.0" height="19.5" rx="3" fill="#94a3b8"/>
-  <text x="235.0" y="373.5" font-size="8.0" font-weight="700" fill="#475569" text-anchor="middle">104</text>
-  <rect x="252.0" y="307.7" width="26.0" height="90.3" rx="3" fill="#2563eb"/>
-  <text x="265.0" y="302.7" font-size="8.0" font-weight="700" fill="#1e40af" text-anchor="middle">482</text>
-  <rect x="282.0" y="317.8" width="26.0" height="80.2" rx="3" fill="#60a5fa"/>
-  <text x="295.0" y="312.8" font-size="8.0" font-weight="700" fill="#1d4ed8" text-anchor="middle">428</text>
-  <line x1="219.0" y1="322.1" x2="311.0" y2="322.1" stroke="#16a34a" stroke-width="1.4" stroke-dasharray="4,2"/>
-  <text x="265.0" y="414.0" font-size="9.5" font-weight="700" fill="#0f172a" text-anchor="middle">B=2*</text>
-  <text x="265.0" y="428.0" font-size="7.8" font-weight="600" fill="#166534" text-anchor="middle">dW 476 / 370</text>
-  <text x="265.0" y="440.0" font-size="7.7" fill="#64748b" text-anchor="middle">14.43 ms/r</text>
-  <rect x="348.0" y="267.1" width="26.0" height="130.9" rx="3" fill="#94a3b8"/>
-  <text x="361.0" y="262.1" font-size="8.0" font-weight="700" fill="#475569" text-anchor="middle">700</text>
-  <rect x="378.0" y="285.6" width="26.0" height="112.4" rx="3" fill="#2563eb"/>
-  <text x="391.0" y="280.6" font-size="8.0" font-weight="700" fill="#1e40af" text-anchor="middle">600</text>
-  <rect x="408.0" y="273.2" width="26.0" height="124.8" rx="3" fill="#60a5fa"/>
-  <text x="421.0" y="268.2" font-size="8.0" font-weight="700" fill="#1d4ed8" text-anchor="middle">667</text>
-  <line x1="345.0" y1="248.1" x2="437.0" y2="248.1" stroke="#16a34a" stroke-width="1.4" stroke-dasharray="4,2"/>
-  <text x="391.0" y="414.0" font-size="9.5" font-weight="700" fill="#0f172a" text-anchor="middle">B=4</text>
-  <text x="391.0" y="428.0" font-size="7.8" font-weight="600" fill="#166534" text-anchor="middle">dW 560 / 637</text>
-  <text x="391.0" y="440.0" font-size="7.7" fill="#64748b" text-anchor="middle">20.89 ms/r</text>
-  <rect x="474.0" y="199.9" width="26.0" height="198.1" rx="3" fill="#94a3b8"/>
-  <text x="487.0" y="194.9" font-size="8.0" font-weight="700" fill="#475569" text-anchor="middle">1,058</text>
-  <rect x="504.0" y="178.2" width="26.0" height="219.8" rx="3" fill="#2563eb"/>
-  <text x="517.0" y="173.2" font-size="8.0" font-weight="700" fill="#1e40af" text-anchor="middle">1,175</text>
-  <rect x="534.0" y="167.4" width="26.0" height="230.6" rx="3" fill="#60a5fa"/>
-  <text x="547.0" y="162.4" font-size="8.0" font-weight="700" fill="#1d4ed8" text-anchor="middle">1,232</text>
-  <line x1="471.0" y1="184.3" x2="563.0" y2="184.3" stroke="#16a34a" stroke-width="1.4" stroke-dasharray="4,2"/>
-  <text x="517.0" y="414.0" font-size="9.5" font-weight="700" fill="#0f172a" text-anchor="middle">B=8</text>
-  <text x="517.0" y="428.0" font-size="7.8" font-weight="600" fill="#166534" text-anchor="middle">dW 984 / 923</text>
-  <text x="517.0" y="440.0" font-size="7.7" fill="#64748b" text-anchor="middle">21.26 ms/r</text>
-  <rect x="116.2" y="150.0" width="211.6" height="18.0" rx="9.0" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
-  <text x="222.0" y="161.8" font-size="8.0" font-weight="700" fill="#166534" text-anchor="middle">*Cold B=2: 104.2 → 482.3 (+363% · beats 9096657)</text>
-  <rect x="122.8" y="174.0" width="198.5" height="17.0" rx="8.5" fill="#f0fdf4" stroke="#16a34a" stroke-width="0.95"/>
-  <text x="222.0" y="185.2" font-size="7.7" font-weight="700" fill="#15803d" text-anchor="middle">Green dashed = 9096657 ref (B=2 406, B=8 1,142)</text>
-  <text x="310" y="474" font-size="8.1" fill="#475569" text-anchor="middle">Warm B=8 hits 1,232.3 (+16.4% vs OLD); B=4 warm decWin 637.2 (+2.7% vs OLD 620.5, pt_avg 1,637 vs 1,273).</text>
-  <rect x="620" y="96" width="336" height="394" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="636" y="118" font-size="11.4" font-weight="700" fill="#b45309">Qwen4-35B C=16 (T=1.0, 256t)</text>
-  <rect x="668.0" y="136.0" width="272.0" height="262.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="2"/>
-  <line x1="668.0" y1="398.0" x2="940.0" y2="398.0" stroke="#94a3b8" stroke-width="1.2"/>
-  <text x="661.0" y="401.2" font-size="8.4" fill="#64748b" text-anchor="end">0</text>
-  <line x1="668.0" y1="345.6" x2="940.0" y2="345.6" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="661.0" y="348.8" font-size="8.4" fill="#64748b" text-anchor="end">500</text>
-  <line x1="668.0" y1="293.2" x2="940.0" y2="293.2" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="661.0" y="296.4" font-size="8.4" fill="#64748b" text-anchor="end">1,000</text>
-  <line x1="668.0" y1="240.8" x2="940.0" y2="240.8" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="661.0" y="244.0" font-size="8.4" fill="#64748b" text-anchor="end">1,500</text>
-  <line x1="668.0" y1="188.4" x2="940.0" y2="188.4" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="661.0" y="191.6" font-size="8.4" fill="#64748b" text-anchor="end">2,000</text>
-  <line x1="668.0" y1="136.0" x2="940.0" y2="136.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="661.0" y="139.2" font-size="8.4" fill="#64748b" text-anchor="end">2,500</text>
-  <rect x="682.8" y="282.8" width="28.0" height="115.2" rx="3" fill="#94a3b8"/>
-  <text x="696.8" y="277.8" font-size="8.1" font-weight="700" fill="#475569" text-anchor="middle">1,099</text>
-  <rect x="715.8" y="281.1" width="28.0" height="116.9" rx="3" fill="#d97706"/>
-  <text x="729.8" y="276.1" font-size="8.1" font-weight="700" fill="#b45309" text-anchor="middle">1,116</text>
-  <text x="713.3" y="414.0" font-size="9.2" font-weight="700" fill="#0f172a" text-anchor="middle">Agg E2E</text>
-  <text x="713.3" y="428.0" font-size="7.9" font-weight="700" fill="#166534" text-anchor="middle">+1.5%</text>
-  <text x="713.3" y="440.0" font-size="7.7" fill="#64748b" text-anchor="middle">3.671s wall</text>
-  <rect x="773.5" y="249.4" width="28.0" height="148.6" rx="3" fill="#94a3b8"/>
-  <text x="787.5" y="244.4" font-size="8.1" font-weight="700" fill="#475569" text-anchor="middle">1,418</text>
-  <rect x="806.5" y="250.4" width="28.0" height="147.6" rx="3" fill="#d97706"/>
-  <text x="820.5" y="245.4" font-size="8.1" font-weight="700" fill="#b45309" text-anchor="middle">1,408</text>
-  <text x="804.0" y="414.0" font-size="9.2" font-weight="700" fill="#0f172a" text-anchor="middle">Dec-Win</text>
-  <text x="804.0" y="428.0" font-size="7.9" font-weight="700" fill="#64748b" text-anchor="middle">-0.7%</text>
-  <text x="804.0" y="440.0" font-size="7.7" fill="#64748b" text-anchor="middle">20.52 ms/r</text>
-  <rect x="864.2" y="199.5" width="28.0" height="198.5" rx="3" fill="#94a3b8"/>
-  <text x="878.2" y="194.5" font-size="8.1" font-weight="700" fill="#475569" text-anchor="middle">1,894</text>
-  <rect x="897.2" y="204.7" width="28.0" height="193.3" rx="3" fill="#d97706"/>
-  <text x="911.2" y="199.7" font-size="8.1" font-weight="700" fill="#b45309" text-anchor="middle">1,844</text>
-  <text x="894.7" y="414.0" font-size="9.2" font-weight="700" fill="#0f172a" text-anchor="middle">Sum Srv</text>
-  <text x="894.7" y="428.0" font-size="7.9" font-weight="700" fill="#64748b" text-anchor="middle">-2.6%</text>
-  <text x="894.7" y="440.0" font-size="7.7" fill="#64748b" text-anchor="middle">req 114.9</text>
-  <rect x="715.3" y="145.0" width="177.4" height="18.0" rx="9.0" fill="#fef3c7" stroke="#d97706" stroke-width="0.95"/>
-  <text x="804.0" y="156.7" font-size="7.8" font-weight="700" fill="#92400e" text-anchor="middle">E2E 1,115.7 · TTFT p50 762 ms · 0 preempt</text>
-  <text x="788" y="474" font-size="8.1" fill="#475569" text-anchor="middle">Faster wall (3.671s vs 3.727s) &amp; lower ms/r (20.52).</text>
-  <text x="490" y="518" font-size="8.9" fill="#64748b" text-anchor="middle">Left: Glimmer sum_srv_dec (dW = Agg Decode-Window Cold/Warm) across B=1/2/4/8 in same --max-num-seqs auto process (Cold B=2 stall 62.84 → 14.43 ms/r).</text>
-  <text x="490" y="534" font-size="8.9" fill="#64748b" text-anchor="middle">Right: Qwen4 C=16 heterogeneous Python prompts (256t, T=1.0, cache=0) comparing Same-Session OLD 171d83a vs NEW 65873c5 (0 CUDA/OOM/preemption errors).</text>
+  <rect x="0" y="0" width="980" height="614" rx="12" fill="#ffffff"/>
+  <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Zero-Cliff Concurrency Scaling: Glimmer 1x–8x &amp; Qwen4 C=16/32/64 (v5 RC · 43f08f09)</text>
+  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Single RTX 5090 32 GiB · 100% Default Flags · --max-num-seqs auto · cache=0 · 64/64 dflash · preempted=0 · idle mapped_slot=0</text>
+  <rect x="110.0" y="66" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="125.0" y="75" font-size="9.0" font-weight="600" fill="#1e293b">Glimmer sum_srv</text>
+  <rect x="234.0" y="66" width="11" height="11" rx="2.5" fill="#93c5fd"/>
+  <text x="249.0" y="75" font-size="9.0" font-weight="600" fill="#1e293b">Glimmer decWin</text>
+  <rect x="354.0" y="66" width="11" height="11" rx="2.5" fill="#d97706"/>
+  <text x="369.0" y="75" font-size="9.0" font-weight="600" fill="#1e293b">Qwen4 conv E2E</text>
+  <rect x="476.0" y="66" width="11" height="11" rx="2.5" fill="#fcd34d"/>
+  <text x="491.0" y="75" font-size="9.0" font-weight="600" fill="#1e293b">Qwen4 conv decWin</text>
+  <rect x="614.0" y="66" width="11" height="11" rx="2.5" fill="#16a34a"/>
+  <text x="629.0" y="75" font-size="9.0" font-weight="600" fill="#1e293b">Qwen4 struct E2E</text>
+  <rect x="742.0" y="66" width="11" height="11" rx="2.5" fill="#86efac"/>
+  <text x="757.0" y="75" font-size="9.0" font-weight="600" fill="#1e293b">Qwen4 struct decWin</text>
+  <rect x="24" y="96" width="392" height="438" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="40" y="118" font-size="11.2" font-weight="700" fill="#1e40af">Glimmer-1.5 Batching (T=0, 128t Python)</text>
+  <rect x="74.0" y="136.0" width="326.0" height="288.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="2"/>
+  <line x1="74.0" y1="424.0" x2="400.0" y2="424.0" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="68.0" y="427.2" font-size="8.3" fill="#64748b" text-anchor="end">0</text>
+  <line x1="74.0" y1="352.0" x2="400.0" y2="352.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="68.0" y="355.2" font-size="8.3" fill="#64748b" text-anchor="end">400</text>
+  <line x1="74.0" y1="280.0" x2="400.0" y2="280.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="68.0" y="283.2" font-size="8.3" fill="#64748b" text-anchor="end">800</text>
+  <line x1="74.0" y1="208.0" x2="400.0" y2="208.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="68.0" y="211.2" font-size="8.3" fill="#64748b" text-anchor="end">1,200</text>
+  <line x1="74.0" y1="136.0" x2="400.0" y2="136.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="68.0" y="139.2" font-size="8.3" fill="#64748b" text-anchor="end">1,600</text>
+  <text x="36" y="280.0" font-size="9.2" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 36 280.0)">Throughput (tok/s)</text>
+  <rect x="84.1" y="383.8" width="21.0" height="40.2" rx="2.5" fill="#2563eb"/>
+  <text x="94.6" y="379.3" font-size="7.6" font-weight="700" fill="#1e40af" text-anchor="middle">224</text>
+  <rect x="108.1" y="384.2" width="21.0" height="39.8" rx="2.5" fill="#93c5fd" stroke="#3b82f6" stroke-width="0.7"/>
+  <text x="118.6" y="379.7" font-size="7.4" font-weight="600" fill="#1d4ed8" text-anchor="middle">221</text>
+  <text x="106.6" y="440.0" font-size="8.6" font-weight="700" fill="#0f172a" text-anchor="middle">W B=1</text>
+  <text x="106.6" y="453.0" font-size="7.5" fill="#64748b" text-anchor="middle">15.26 ms</text>
+  <rect x="149.3" y="346.5" width="21.0" height="77.5" rx="2.5" fill="#2563eb"/>
+  <text x="159.8" y="342.0" font-size="7.6" font-weight="700" fill="#1e40af" text-anchor="middle">431</text>
+  <rect x="173.3" y="352.0" width="21.0" height="72.0" rx="2.5" fill="#93c5fd" stroke="#3b82f6" stroke-width="0.7"/>
+  <text x="183.8" y="347.5" font-size="7.4" font-weight="600" fill="#1d4ed8" text-anchor="middle">400</text>
+  <text x="171.8" y="440.0" font-size="8.6" font-weight="700" fill="#0f172a" text-anchor="middle">C B=2</text>
+  <text x="171.8" y="453.0" font-size="7.5" fill="#64748b" text-anchor="middle">14.16 ms</text>
+  <rect x="214.5" y="344.8" width="21.0" height="79.2" rx="2.5" fill="#2563eb"/>
+  <text x="225.0" y="340.3" font-size="7.6" font-weight="700" fill="#1e40af" text-anchor="middle">440</text>
+  <rect x="238.5" y="345.8" width="21.0" height="78.2" rx="2.5" fill="#93c5fd" stroke="#3b82f6" stroke-width="0.7"/>
+  <text x="249.0" y="341.3" font-size="7.4" font-weight="600" fill="#1d4ed8" text-anchor="middle">435</text>
+  <text x="237.0" y="440.0" font-size="8.6" font-weight="700" fill="#0f172a" text-anchor="middle">W B=2</text>
+  <text x="237.0" y="453.0" font-size="7.5" fill="#64748b" text-anchor="middle">13.57 ms</text>
+  <rect x="279.7" y="297.2" width="21.0" height="126.8" rx="2.5" fill="#2563eb"/>
+  <text x="290.2" y="292.7" font-size="7.6" font-weight="700" fill="#1e40af" text-anchor="middle">705</text>
+  <rect x="303.7" y="319.9" width="21.0" height="104.1" rx="2.5" fill="#93c5fd" stroke="#3b82f6" stroke-width="0.7"/>
+  <text x="314.2" y="315.4" font-size="7.4" font-weight="600" fill="#1d4ed8" text-anchor="middle">578</text>
+  <text x="302.2" y="440.0" font-size="8.6" font-weight="700" fill="#0f172a" text-anchor="middle">W B=4</text>
+  <text x="302.2" y="453.0" font-size="7.5" fill="#64748b" text-anchor="middle">17.56 ms</text>
+  <rect x="344.9" y="180.5" width="21.0" height="243.5" rx="2.5" fill="#2563eb"/>
+  <text x="355.4" y="176.0" font-size="7.6" font-weight="700" fill="#1e40af" text-anchor="middle">1,353</text>
+  <rect x="368.9" y="225.4" width="21.0" height="198.6" rx="2.5" fill="#93c5fd" stroke="#3b82f6" stroke-width="0.7"/>
+  <text x="379.4" y="220.9" font-size="7.4" font-weight="600" fill="#1d4ed8" text-anchor="middle">1,103</text>
+  <text x="367.4" y="440.0" font-size="8.6" font-weight="700" fill="#166534" text-anchor="middle">W B=8*</text>
+  <text x="367.4" y="453.0" font-size="7.5" fill="#64748b" text-anchor="middle">18.99 ms</text>
+  <line x1="342.4" y1="218.5" x2="367.9" y2="218.5" stroke="#16a34a" stroke-width="1.6" stroke-dasharray="3,2"/>
+  <rect x="90.7" y="150.0" width="206.7" height="18.0" rx="9.0" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
+  <text x="194.0" y="161.7" font-size="7.7" font-weight="700" fill="#166534" text-anchor="middle">*Warm B=8: 1,352.6 NEW RECORD (+211 vs 9096657)</text>
+  <rect x="84.6" y="174.0" width="170.8" height="17.0" rx="8.5" fill="#dbeafe" stroke="#3b82f6" stroke-width="0.95"/>
+  <text x="170.0" y="185.2" font-size="7.7" font-weight="700" fill="#1e40af" text-anchor="middle">Cold B=2: 430.6 · 0 stalls (TTFT 328 ms)</text>
+  <text x="220" y="486" font-size="8.0" fill="#475569" text-anchor="middle">Green dashed at B=8 = 9096657 ref (1,141.7).</text>
+  <text x="220" y="502" font-size="8.0" fill="#64748b" text-anchor="middle">C = Cold first-run; W = Warm steady-state.</text>
+  <text x="220" y="518" font-size="8.0" fill="#64748b" text-anchor="middle">0 lazy captures · 0 preemptions · idle slot=0.</text>
+  <rect x="440" y="96" width="516" height="438" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="456" y="118" font-size="11.2" font-weight="700" fill="#b45309">Qwen4-35B C=16 / C=32 / C=64 Zero-Cliff Ladder (TG=256)</text>
+  <rect x="492.0" y="136.0" width="448.0" height="288.0" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" rx="2"/>
+  <line x1="492.0" y1="424.0" x2="940.0" y2="424.0" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="486.0" y="427.2" font-size="8.3" fill="#64748b" text-anchor="end">0</text>
+  <line x1="492.0" y1="381.6" x2="940.0" y2="381.6" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="486.0" y="384.8" font-size="8.3" fill="#64748b" text-anchor="end">1,000</text>
+  <line x1="492.0" y1="339.3" x2="940.0" y2="339.3" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="486.0" y="342.5" font-size="8.3" fill="#64748b" text-anchor="end">2,000</text>
+  <line x1="492.0" y1="296.9" x2="940.0" y2="296.9" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="486.0" y="300.1" font-size="8.3" fill="#64748b" text-anchor="end">3,000</text>
+  <line x1="492.0" y1="254.6" x2="940.0" y2="254.6" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="486.0" y="257.8" font-size="8.3" fill="#64748b" text-anchor="end">4,000</text>
+  <line x1="492.0" y1="212.2" x2="940.0" y2="212.2" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="486.0" y="215.4" font-size="8.3" fill="#64748b" text-anchor="end">5,000</text>
+  <line x1="492.0" y1="169.9" x2="940.0" y2="169.9" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="486.0" y="173.1" font-size="8.3" fill="#64748b" text-anchor="end">6,000</text>
+  <rect x="510.7" y="366.8" width="25.0" height="57.2" rx="2.5" fill="#d97706" stroke="none" stroke-width="0.6"/>
+  <text x="523.2" y="362.3" font-size="7.6" font-weight="700" fill="#b45309" text-anchor="middle">1,352</text>
+  <rect x="539.7" y="357.2" width="25.0" height="66.8" rx="2.5" fill="#fcd34d" stroke="#92400e" stroke-width="0.6"/>
+  <text x="552.2" y="352.7" font-size="7.6" font-weight="700" fill="#92400e" text-anchor="middle">1,577</text>
+  <rect x="568.7" y="317.2" width="25.0" height="106.8" rx="2.5" fill="#16a34a" stroke="none" stroke-width="0.6"/>
+  <text x="581.2" y="312.7" font-size="7.6" font-weight="700" fill="#166534" text-anchor="middle">2,522</text>
+  <rect x="597.7" y="301.2" width="25.0" height="122.8" rx="2.5" fill="#86efac" stroke="#15803d" stroke-width="0.6"/>
+  <text x="610.2" y="296.7" font-size="7.6" font-weight="700" fill="#15803d" text-anchor="middle">2,901</text>
+  <text x="566.7" y="441.0" font-size="9.5" font-weight="700" fill="#0f172a" text-anchor="middle">C = 16</text>
+  <text x="566.7" y="455.0" font-size="7.5" font-weight="600" fill="#334155" text-anchor="middle">conv 434ms · str 212ms</text>
+  <text x="566.7" y="467.0" font-size="7.3" fill="#64748b" text-anchor="middle">sum 2.0K / 4.0K · 16/16 df</text>
+  <rect x="660.0" y="342.5" width="25.0" height="81.5" rx="2.5" fill="#d97706" stroke="none" stroke-width="0.6"/>
+  <text x="672.5" y="338.0" font-size="7.6" font-weight="700" fill="#b45309" text-anchor="middle">1,924</text>
+  <rect x="689.0" y="316.4" width="25.0" height="107.6" rx="2.5" fill="#fcd34d" stroke="#92400e" stroke-width="0.6"/>
+  <text x="701.5" y="311.9" font-size="7.6" font-weight="700" fill="#92400e" text-anchor="middle">2,542</text>
+  <rect x="718.0" y="291.0" width="25.0" height="133.0" rx="2.5" fill="#16a34a" stroke="none" stroke-width="0.6"/>
+  <text x="730.5" y="286.5" font-size="7.6" font-weight="700" fill="#166534" text-anchor="middle">3,141</text>
+  <rect x="747.0" y="255.7" width="25.0" height="168.3" rx="2.5" fill="#86efac" stroke="#15803d" stroke-width="0.6"/>
+  <text x="759.5" y="251.2" font-size="7.6" font-weight="700" fill="#15803d" text-anchor="middle">3,975</text>
+  <text x="716.0" y="441.0" font-size="9.5" font-weight="700" fill="#0f172a" text-anchor="middle">C = 32</text>
+  <text x="716.0" y="455.0" font-size="7.5" font-weight="600" fill="#334155" text-anchor="middle">conv 1.04s · str 547ms</text>
+  <text x="716.0" y="467.0" font-size="7.3" fill="#64748b" text-anchor="middle">sum 3.4K / 4.7K · 32/32 df</text>
+  <rect x="809.3" y="332.5" width="25.0" height="91.5" rx="2.5" fill="#d97706" stroke="none" stroke-width="0.6"/>
+  <text x="821.8" y="328.0" font-size="7.6" font-weight="700" fill="#b45309" text-anchor="middle">2,160</text>
+  <rect x="838.3" y="278.0" width="25.0" height="146.0" rx="2.5" fill="#fcd34d" stroke="#92400e" stroke-width="0.6"/>
+  <text x="850.8" y="273.5" font-size="7.6" font-weight="700" fill="#92400e" text-anchor="middle">3,448</text>
+  <rect x="867.3" y="256.1" width="25.0" height="167.9" rx="2.5" fill="#16a34a" stroke="none" stroke-width="0.6"/>
+  <text x="879.8" y="251.6" font-size="7.6" font-weight="700" fill="#166534" text-anchor="middle">3,965</text>
+  <rect x="896.3" y="171.8" width="25.0" height="252.2" rx="2.5" fill="#86efac" stroke="#15803d" stroke-width="0.6"/>
+  <text x="908.8" y="167.3" font-size="7.6" font-weight="700" fill="#15803d" text-anchor="middle">5,954</text>
+  <text x="865.3" y="441.0" font-size="9.5" font-weight="700" fill="#166534" text-anchor="middle">C = 64*</text>
+  <text x="865.3" y="455.0" font-size="7.5" font-weight="600" fill="#334155" text-anchor="middle">conv 2.99s · str 1.38s (3ms!)</text>
+  <text x="865.3" y="467.0" font-size="7.3" fill="#64748b" text-anchor="middle">sum 4.8K / 8.2K · 64/64 df</text>
+  <rect x="518.0" y="150.0" width="256.1" height="18.0" rx="9.0" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
+  <text x="646.0" y="161.8" font-size="7.9" font-weight="700" fill="#166534" text-anchor="middle">*C=64 ZERO CLIFF: 64/64 dflash · 3 ms struct TTFT spread!</text>
+  <rect x="522.1" y="174.0" width="247.8" height="17.0" rx="8.5" fill="#fef3c7" stroke="#d97706" stroke-width="0.95"/>
+  <text x="646.0" y="185.2" font-size="7.7" font-weight="700" fill="#92400e" text-anchor="middle">CHECKPOINT_MAX_CONC=16: -924 MiB slot · 1.24 GiB freeMin</text>
+  <text x="698" y="498" font-size="8.0" font-weight="600" fill="#166534" text-anchor="middle">vs prev 11088e6f C=64 conv (dflash n/a, 7.90s max TTFT): +30.5% E2E, +59.5% decWin, 2.6× faster max TTFT!</text>
+  <text x="698" y="516" font-size="7.9" fill="#64748b" text-anchor="middle">vs v4 C=64 struct (3,097 E2E / 3,761 dW): +28.0% E2E, +58.3% decWin, TTFT max 3,230 → 1,384 ms (-57%).</text>
+  <text x="490" y="564" font-size="8.8" fill="#64748b" text-anchor="middle">100% verbatim v5 RC (43f08f09) measurements on single RTX 5090 (32 GiB) · E2E = total_gen / wall; decWin = total_gen / (wall − ttft_p50); sum = sum of per-req server decode.</text>
+  <text x="490" y="580" font-size="8.8" fill="#64748b" text-anchor="middle">Transient queued=15 (conv) / 24 (struct) appears briefly during simultaneous 64-way HTTP ingestion; all 64 then run lockstep active=64 with 0 preemptions and 0 CUDA errors.</text>
 </svg>

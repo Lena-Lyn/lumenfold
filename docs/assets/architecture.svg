@@ -30,9 +30,8 @@
     </marker>
   </defs>
   <rect x="0" y="0" width="1020" height="688" rx="12" fill="#ffffff"/>
-  <text x="510" y="34" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Universal Architecture — Zero-Python C++20 / CUDA 20 Engine (commit 65873c5)</text>
+  <text x="510" y="34" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Lumenfold Universal Architecture — Zero-Python C++20 / CUDA 20 Engine (v5 RC · 43f08f09)</text>
   <text x="510" y="53" font-size="10.5" fill="#475569" text-anchor="middle">Elastic Local Compute for Cloud SOTA Orchestrators · 15 Compiled Model Families · Blackwell sm_120a · Zero-Floor 2 MiB CUDA VMM</text>
-  <!-- Layer 1: Dashed Grouping Containers -->
   <rect x="24" y="68" width="972" height="94" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
   <text x="36" y="83" font-size="11" font-weight="600" fill="#64748b">Multi-Protocol Ingress &amp; Physical-Isolation Control Plane</text>
   <rect x="24" y="204" width="256" height="284" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
@@ -41,7 +40,6 @@
   <text x="336" y="219" font-size="11" font-weight="600" fill="#64748b">15-Family Engine &amp; Blackwell sm_120a Execution Stack (liblumenfold.so)</text>
   <rect x="24" y="516" width="972" height="116" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
   <text x="36" y="531" font-size="11" font-weight="600" fill="#64748b">Zero-Floor Elastic CUDA VMM &amp; 3-Tier Memory Fabric (Active Kernels Read L1 VRAM Only)</text>
-  <!-- Layer 2: Connectors (5px start, 11px end, smooth C curves) -->
   <path d="M214,154 L 214,221" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
   <text x="224" y="186" font-size="9.5" font-weight="600" fill="#1e40af" text-anchor="start">SSE / JSON</text>
   <path d="M152,301 L 152,313" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
@@ -60,20 +58,19 @@
   <path d="M405,590 L 391,590" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
   <path d="M685,572 L 699,572" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
   <path d="M705,590 L 691,590" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
-  <!-- Layer 3: Boxes & Text -->
   <rect x="40" y="93" width="552" height="56" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
   <text x="316" y="115" font-size="12" font-weight="700" fill="#1e40af" text-anchor="middle">Inference API (:5094) — OpenAI · Anthropic · Embeddings · Vision</text>
   <text x="316" y="135" font-size="9.5" fill="#1e3a8a" text-anchor="middle">Chat / Responses / Messages · 7 Tool Parsers · Thinking Retention · priority &amp; session_id</text>
   <rect x="622" y="93" width="358" height="56" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
   <text x="801" y="115" font-size="11.5" font-weight="700" fill="#9d174d" text-anchor="middle">Control Plane (:5095) — Isolated 16-Thread Pool</text>
-  <text x="801" y="135" font-size="9.3" fill="#831843" text-anchor="middle">/v1/control/{telemetry,sessions,requests,qos} · p95=0.52 ms</text>
+  <text x="801" y="135" font-size="9.3" fill="#831843" text-anchor="middle">/v1/control/{telemetry,sessions,requests,qos} · p95=0.55 ms</text>
   <rect x="40" y="232" width="224" height="64" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
   <text x="152" y="253" font-size="11.5" font-weight="700" fill="#1e40af" text-anchor="middle">C++20 Tokenizer &amp; Grammar</text>
   <text x="152" y="270" font-size="9.2" fill="#1e3a8a" text-anchor="middle">Minja · SentencePiece · 7 tool parsers</text>
   <text x="152" y="285" font-size="9.0" fill="#1e3a8a" text-anchor="middle">llguidance &amp; xgrammar constrained</text>
   <rect x="40" y="324" width="224" height="64" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="152" y="345" font-size="11.5" font-weight="700" fill="#1e40af" text-anchor="middle">Radix Prefix &amp; Thinking Store</text>
-  <text x="152" y="362" font-size="9.2" fill="#1e3a8a" text-anchor="middle">64-tok pages · 2-hit · BPE anchor</text>
+  <text x="152" y="345" font-size="11.5" font-weight="700" fill="#1e40af" text-anchor="middle">Radix Prefix &amp; Option A Guard</text>
+  <text x="152" y="362" font-size="9.0" fill="#1e3a8a" text-anchor="middle">64-tok pages · cross-midnight cache guard</text>
   <text x="152" y="377" font-size="9.0" fill="#1e3a8a" text-anchor="middle">SHA-256 chain · 512 MiB thinking LRU</text>
   <rect x="40" y="416" width="224" height="56" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
   <text x="152" y="438" font-size="11.5" font-weight="700" fill="#b45309" text-anchor="middle">Priority Queue &amp; VIP QoS Gate</text>
@@ -85,37 +82,37 @@
   <text x="492" y="297" font-size="8.8" fill="#92400e" text-anchor="middle">Single-GPU &amp; Pipeline · +2 Embedding Models</text>
   <rect x="676" y="232" width="304" height="74" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
   <text x="828" y="251" font-size="11.2" font-weight="700" fill="#6b21a8" text-anchor="middle">Speculative Stack (DFlash-2 / DSpark / MTP)</text>
-  <text x="828" y="268" font-size="9.0" fill="#581c87" text-anchor="middle">AdaptiveDFlash + B=2 precapture (0 lazy cap)</text>
-  <text x="828" y="283" font-size="8.9" fill="#581c87" text-anchor="middle">Deep-Spine Tree M=16 → &gt;=48K SoloCond / M=8</text>
-  <text x="828" y="297" font-size="8.8" fill="#6b21a8" text-anchor="middle">SuffixAutomaton skip (-1.40ms) · 5L KV Overlap</text>
+  <text x="828" y="268" font-size="8.9" fill="#581c87" text-anchor="middle">Qwen4 SoloCond (500 med) + C=64 smooth taper</text>
+  <text x="828" y="283" font-size="8.9" fill="#581c87" text-anchor="middle">Deep-Spine M=16 → &gt;=48K SoloCond · Suffix skip</text>
+  <text x="828" y="297" font-size="8.7" fill="#6b21a8" text-anchor="middle">CHECKPOINT_MAX_CONC=16 · 5L KV Overlap</text>
   <rect x="340" y="332" width="304" height="82" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
   <text x="492" y="351" font-size="11.2" font-weight="700" fill="#b45309" text-anchor="middle">Blackwell sm_120a GEMM &amp; MoE Stack</text>
   <text x="492" y="369" font-size="9.0" fill="#78350f" text-anchor="middle">TMA Window GEMM (T=2..16, fused SwiGLU)</text>
   <text x="492" y="385" font-size="9.0" fill="#78350f" text-anchor="middle">Native W4A4 FP4×FP4 (T&gt;=17) · Fused Softcap</text>
-  <text x="492" y="401" font-size="9.0" fill="#78350f" text-anchor="middle">TRT-LLM FP4 MoE · bf16_sliced_k · head_topk</text>
+  <text x="492" y="401" font-size="8.9" fill="#78350f" text-anchor="middle">TRT-LLM FP4 MoE · argmax PDL CE-Zero · topk</text>
   <rect x="676" y="332" width="304" height="82" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="828" y="351" font-size="11.2" font-weight="700" fill="#b45309" text-anchor="middle">Attention, Fusion &amp; Blackwell PDL</text>
-  <text x="828" y="369" font-size="9.0" fill="#78350f" text-anchor="middle">Packed 4-Lane Tree GQA + Fused Sigmoid Gate</text>
-  <text x="828" y="385" font-size="9.0" fill="#78350f" text-anchor="middle">UniformPages (64-key + 1-wave B&gt;1 clamp)</text>
-  <text x="828" y="401" font-size="9.0" fill="#78350f" text-anchor="middle">ablate+RMSNorm (48 regs, 2 CTAs/SM) · PDL</text>
+  <text x="828" y="351" font-size="11.2" font-weight="700" fill="#b45309" text-anchor="middle">W16 Attention, DSMEM Fusion &amp; PDL</text>
+  <text x="828" y="369" font-size="9.0" fill="#78350f" text-anchor="middle">W16 1× KV Scan GQA + Fused Sigmoid Gate</text>
+  <text x="828" y="385" font-size="8.9" fill="#78350f" text-anchor="middle">Fused reduce_ks + ablate (SM120 Cluster DSMEM)</text>
+  <text x="828" y="401" font-size="9.0" fill="#78350f" text-anchor="middle">UniformPages (64-key + 1-wave B&gt;1) · PDL</text>
   <rect x="340" y="432" width="304" height="42" rx="7" fill="#e0e7ff" stroke="#6366f1" stroke-width="1.2"/>
   <text x="492" y="449" font-size="10.2" font-weight="700" fill="#3730a3" text-anchor="middle">Offloaded Vision (--vision --offload-vision)</text>
   <text x="492" y="464" font-size="8.8" fill="#312e81" text-anchor="middle">BF16 &amp; MXFP8 ViT · VisionOutputCache · 0 idle VRAM</text>
   <rect x="676" y="432" width="304" height="42" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
   <text x="828" y="449" font-size="10.2" font-weight="700" fill="#9d174d" text-anchor="middle">Directional Ablation (--ablation-file)</text>
-  <text x="828" y="464" font-size="8.8" fill="#831843" text-anchor="middle">104 FP32 Vectors · 1-Pass 48-Reg · Prefix-Isolated</text>
+  <text x="828" y="464" font-size="8.8" fill="#831843" text-anchor="middle">104 FP32 Vectors · Cluster DSMEM Fused · Prefix-Isolated</text>
   <rect x="40" y="544" width="340" height="72" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
   <text x="210" y="565" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">L1 GPU VRAM — Zero-Floor 2 MiB VMM</text>
-  <text x="210" y="584" font-size="9.4" fill="#14532d" text-anchor="middle">mapped_slot_vram=0 idle · --max-num-seqs auto</text>
+  <text x="210" y="584" font-size="9.2" fill="#14532d" text-anchor="middle">mapped_slot_vram=0 (boot &amp; post) · --max-num-seqs auto</text>
   <text x="210" y="601" font-size="9.0" fill="#15803d" text-anchor="middle">Native 1M YaRN=OFF · NVFP4 / FP8 / INT8 / BF16 KV</text>
   <rect x="410" y="544" width="270" height="72" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
   <text x="545" y="565" font-size="11.5" font-weight="700" fill="#1e40af" text-anchor="middle">L2 Pinned Host DDR5 (HostKvPool)</text>
   <text x="545" y="584" font-size="9.4" fill="#1e3a8a" text-anchor="middle">Page-locked H2D / D2H · explicit park / thaw</text>
-  <text x="545" y="601" font-size="9.0" fill="#1e40af" text-anchor="middle">5.4–6.4 ms thaw · prefix spill staging</text>
+  <text x="545" y="601" font-size="9.0" fill="#1e40af" text-anchor="middle">5.2–6.6 ms thaw · prefix spill staging</text>
   <rect x="710" y="544" width="270" height="72" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
   <text x="845" y="565" font-size="11.5" font-weight="700" fill="#b45309" text-anchor="middle">L3 Verified NVMe (FileKvStore)</text>
   <text x="845" y="584" font-size="9.4" fill="#78350f" text-anchor="middle">4 KiB O_DIRECT SGK2 · dual xxHash64</text>
-  <text x="845" y="601" font-size="9.0" fill="#92400e" text-anchor="middle">SHA-256 chain · LRU · 78.0–155.9 ms thaw</text>
+  <text x="845" y="601" font-size="9.0" fill="#92400e" text-anchor="middle">SHA-256 chain · LRU · 74.2–106.0 ms thaw</text>
   <rect x="128.0" y="652" width="12" height="12" rx="2.5" fill="#dbeafe" stroke="#3b82f6" stroke-width="1"/>
   <text x="145.0" y="661.5" font-size="10" fill="#1e293b">Ingress, Prefix &amp; L2 RAM</text>
   <rect x="294.0" y="652" width="12" height="12" rx="2.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="1"/>

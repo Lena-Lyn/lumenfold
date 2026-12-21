@@ -1,11 +1,11 @@
-<svg viewBox="0 0 980 610" width="980" height="610" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 980 612" width="980" height="612" xmlns="http://www.w3.org/2000/svg">
   <style>
     text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
     .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
   </style>
-  <rect x="0" y="0" width="980" height="610" rx="12" fill="#ffffff"/>
-  <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Long-Context Cold Prefill &amp; Decode Ladder (1K–172K Real Python Corpus, commit 65873c5)</text>
-  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Non-repetitive Python 3.12 stdlib · T=0.0, TG=128, cache=0 (full_reset) · PackedTree (&lt;48K) → 5-Arm SoloCond (&gt;=48K) · YaRN=OFF</text>
+  <rect x="0" y="0" width="980" height="612" rx="12" fill="#ffffff"/>
+  <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Long-Context Cold Prefill &amp; W16 Decode Ladder (1K–172K Python Corpus, v5 RC · 43f08f09)</text>
+  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Non-repetitive Python 3.12 stdlib · T=0.0, TG=128, cache=0 · W16 1× KV Scan (&lt;48K) → 5-Arm SoloCond (&gt;=48K) · YaRN=OFF</text>
   <line x1="64" y1="73" x2="88" y2="73" stroke="#2563eb" stroke-width="2.6"/>
   <circle cx="76" cy="73" r="3.8" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
   <text x="94" y="77" font-size="9.5" font-weight="600" fill="#1e293b">Glimmer srv_pp (--kv nvfp4, ablation ON)</text>
@@ -16,7 +16,7 @@
   <circle cx="510" cy="73" r="3.4" fill="#64748b" stroke="#ffffff" stroke-width="1.1"/>
   <text x="528" y="77" font-size="9.5" fill="#475569">Basalt ref (--kv int8, 400W)</text>
   <polygon points="706,68 710,76 702,76" fill="#16a34a" stroke="#ffffff" stroke-width="0.9"/>
-  <text x="716" y="77" font-size="9.5" font-weight="600" fill="#166534">134.9K Needle PASS (65873c5)</text>
+  <text x="716" y="77" font-size="9.5" font-weight="600" fill="#166534">134.9K Needle PASS (v5 RC)</text>
   <rect x="86.0" y="94.0" width="850.0" height="242.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" rx="2"/>
   <line x1="98.0" y1="94.0" x2="98.0" y2="336.0" stroke="#e2e8f0" stroke-width="0.9" />
   <line x1="98.0" y1="336.0" x2="98.0" y2="340.0" stroke="#94a3b8" stroke-width="1"/>
@@ -54,40 +54,36 @@
   <text x="78.0" y="97.2" font-size="9.0" fill="#64748b" text-anchor="end">18,000</text>
   <text x="26" y="215.0" font-size="10.2" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 26 215.0)">Cold Prefill (tok/s)</text>
   <polyline points="208.6,206.4 319.3,178.5 429.9,188.6 540.6,198.0 651.3,212.9 761.9,236.4 872.6,264.8" fill="none" stroke="#64748b" stroke-width="2.1"/>
-  <polyline points="103.0,258.6 290.1,198.3 422.7,154.9 547.3,144.5 645.5,150.4 673.3,159.3 715.1,164.2 830.9,201.3 880.3,219.3 916.3,232.5" fill="none" stroke="#60a5fa" stroke-width="1.7" stroke-dasharray="5,3"/>
-  <polyline points="103.0,212.0 290.1,161.1 422.7,128.0 547.3,128.9 645.5,141.3 673.3,148.6 715.1,158.7 830.9,198.3 880.3,217.4 916.3,231.3" fill="none" stroke="#2563eb" stroke-width="2.6"/>
-  <circle cx="103.0" cy="258.6" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="103.0" cy="212.0" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <text x="115.0" y="201.5" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">9,222</text>
-  <circle cx="290.1" cy="198.3" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="290.1" cy="161.1" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <text x="290.1" y="150.6" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">13,009</text>
-  <circle cx="422.7" cy="154.9" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="422.7" cy="128.0" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <text x="422.7" y="117.5" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">15,470</text>
-  <circle cx="547.3" cy="144.5" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="547.3" cy="128.9" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <text x="547.3" y="118.4" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">15,407</text>
-  <circle cx="645.5" cy="150.4" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="645.5" cy="141.3" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <text x="645.5" y="130.8" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">14,483</text>
-  <circle cx="673.3" cy="159.3" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="673.3" cy="148.6" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <circle cx="715.1" cy="164.2" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="715.1" cy="158.7" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <text x="721.1" y="148.2" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">13,191</text>
-  <circle cx="830.9" cy="201.3" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="830.9" cy="198.3" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <text x="830.9" y="187.8" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">10,244</text>
-  <circle cx="880.3" cy="219.3" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="880.3" cy="217.4" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <circle cx="916.3" cy="232.5" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
-  <circle cx="916.3" cy="231.3" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
-  <text x="912.3" y="220.8" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">7,785</text>
+  <polyline points="101.4,260.4 289.6,204.2 422.4,153.0 547.2,143.9 645.5,150.1 715.1,164.4 867.0,210.6 916.3,229.8" fill="none" stroke="#60a5fa" stroke-width="1.7" stroke-dasharray="5,3"/>
+  <polyline points="101.4,221.1 289.6,170.3 422.4,126.0 547.2,129.3 645.5,141.0 715.1,157.3 867.0,208.8 916.3,228.4" fill="none" stroke="#2563eb" stroke-width="2.6"/>
+  <circle cx="101.4" cy="260.4" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
+  <circle cx="101.4" cy="221.1" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="113.4" y="210.6" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">8,548</text>
+  <circle cx="289.6" cy="204.2" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
+  <circle cx="289.6" cy="170.3" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="289.6" y="159.8" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">12,324</text>
+  <circle cx="422.4" cy="153.0" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
+  <circle cx="422.4" cy="126.0" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="422.4" y="115.5" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">15,619</text>
+  <circle cx="547.2" cy="143.9" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
+  <circle cx="547.2" cy="129.3" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="547.2" y="118.8" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">15,377</text>
+  <circle cx="645.5" cy="150.1" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
+  <circle cx="645.5" cy="141.0" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="645.5" y="130.5" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">14,501</text>
+  <circle cx="715.1" cy="164.4" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
+  <circle cx="715.1" cy="157.3" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="721.1" y="146.8" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">13,294</text>
+  <circle cx="867.0" cy="210.6" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
+  <circle cx="867.0" cy="208.8" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="853.0" y="198.3" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">9,458</text>
+  <circle cx="916.3" cy="229.8" r="2.6" fill="#ffffff" stroke="#60a5fa" stroke-width="1.3"/>
+  <circle cx="916.3" cy="228.4" r="4.1" fill="#2563eb" stroke="#ffffff" stroke-width="1.4"/>
+  <text x="912.3" y="217.9" font-size="8.6" font-weight="700" fill="#1e40af" text-anchor="middle">8,000</text>
   <circle cx="208.6" cy="206.4" r="3.6" fill="#64748b" stroke="#ffffff" stroke-width="1.3"/>
   <text x="208.6" y="221.9" font-size="8.4" font-weight="600" fill="#475569" text-anchor="middle">9,637</text>
   <circle cx="319.3" cy="178.5" r="3.6" fill="#64748b" stroke="#ffffff" stroke-width="1.3"/>
-  <text x="327.3" y="193.5" font-size="8.4" font-weight="600" fill="#475569" text-anchor="start">11,715</text>
+  <text x="330.3" y="195.0" font-size="8.4" font-weight="600" fill="#475569" stroke="#f8fafc" stroke-width="3.2" paint-order="stroke" text-anchor="start">11,715</text>
   <circle cx="429.9" cy="188.6" r="3.6" fill="#64748b" stroke="#ffffff" stroke-width="1.3"/>
   <text x="429.9" y="204.1" font-size="8.4" font-weight="600" fill="#475569" text-anchor="middle">10,964</text>
   <circle cx="540.6" cy="198.0" r="3.6" fill="#64748b" stroke="#ffffff" stroke-width="1.3"/>
@@ -101,72 +97,68 @@
   <line x1="544.6" y1="138.4" x2="544.6" y2="190.8" stroke="#16a34a" stroke-width="1.2" stroke-dasharray="3,2"/>
   <rect x="528.8" y="156.1" width="31.7" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
   <text x="544.6" y="167.5" font-size="8.2" font-weight="700" fill="#166534" text-anchor="middle">1.50×</text>
-  <polygon points="877.2,209.8 883.0,220.8 871.4,220.8" fill="#16a34a" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="928.0" y="240.3" font-size="8.1" font-weight="700" fill="#166534" text-anchor="end">134.9K Needle: 8,906 PP / 305.9 TG</text>
+  <polygon points="877.2,207.6 883.0,218.6 871.4,218.6" fill="#16a34a" stroke="#ffffff" stroke-width="1.2"/>
+  <line x1="877.2" y1="205.1" x2="877.2" y2="158.1" stroke="#16a34a" stroke-width="1.1" stroke-dasharray="2.5,2"/>
+  <rect x="754.1" y="140.1" width="171.9" height="18.0" rx="9.0" fill="#ecfdf5" stroke="#16a34a" stroke-width="0.95"/>
+  <text x="840.1" y="151.9" font-size="7.9" font-weight="700" fill="#166534" text-anchor="middle">134.9K Needle PASS: 9,066 PP · 339.8 TG</text>
   <rect x="102" y="266" width="276" height="60" rx="7" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="114" y="283" font-size="9.0" font-weight="700" fill="#b45309">Qwen4-35B 114.4K Needle (65873c5, off-scale high)</text>
-  <text x="114" y="299" font-size="9.4" font-weight="700" fill="#92400e">PP: 27,213–27,300 tok/s (+7.1% vs OLD)</text>
-  <text x="114" y="315" font-size="8.4" font-weight="600" fill="#166534">TG: 248.7 (R1) / 290.6 (R2, +29%) · PASS</text>
-  <rect x="86.0" y="368.0" width="850.0" height="138.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" rx="2"/>
-  <rect x="716.0" y="369.0" width="219.0" height="136.0" fill="#ecfdf5" fill-opacity="0.8"/>
-  <line x1="716.0" y1="368.0" x2="716.0" y2="506.0" stroke="#16a34a" stroke-width="1.3" stroke-dasharray="4,3"/>
-  <text x="723.0" y="382.0" font-size="8.2" font-weight="700" fill="#166534">&gt;=48K 5-Arm SoloCond (172K: +31.7% vs 171d83a)</text>
-  <line x1="86.0" y1="496.5" x2="936.0" y2="496.5" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="78.0" y="499.7" font-size="8.6" fill="#64748b" text-anchor="end">14 ms</text>
-  <line x1="86.0" y1="458.7" x2="936.0" y2="458.7" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="78.0" y="461.9" font-size="8.6" fill="#64748b" text-anchor="end">16 ms</text>
-  <line x1="86.0" y1="420.9" x2="936.0" y2="420.9" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="78.0" y="424.1" font-size="8.6" fill="#64748b" text-anchor="end">18 ms</text>
-  <line x1="86.0" y1="383.1" x2="936.0" y2="383.1" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
-  <text x="78.0" y="386.3" font-size="8.6" fill="#64748b" text-anchor="end">20 ms</text>
-  <text x="26" y="437.0" font-size="9.6" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 26 437.0)">Decode ms/r</text>
-  <text x="92" y="361" font-size="9.3" font-weight="700" fill="#0f172a">Glimmer Long-Context Decode Latency (ms/round, PackedTree → SoloCond) &amp; Server TG (tok/s)</text>
-  <circle cx="830.9" cy="418.9" r="3.2" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
-  <text x="830.9" y="412.4" font-size="7.5" font-weight="700" fill="#9d174d" text-anchor="middle">OLD 18.11</text>
-  <circle cx="880.3" cy="397.9" r="3.2" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
-  <text x="880.3" y="391.4" font-size="7.5" font-weight="700" fill="#9d174d" text-anchor="middle">OLD 19.22</text>
-  <polyline points="103.0,464.6 290.1,464.4 422.7,449.9 547.3,440.6 645.5,418.7 673.3,467.4 715.1,479.0 830.9,441.0 880.3,425.3 916.3,439.1" fill="none" stroke="#7c3aed" stroke-width="2.2"/>
-  <circle cx="103.0" cy="464.6" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="105.0" y="479.6" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="start">15.69ms (309t/s)</text>
-  <circle cx="290.1" cy="464.4" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="290.1" y="455.4" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">15.70ms (311t/s)</text>
-  <circle cx="422.7" cy="449.9" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="422.7" y="464.9" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">16.47ms (241t/s)</text>
-  <circle cx="547.3" cy="440.6" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="547.3" y="431.6" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">16.96ms (258t/s)</text>
-  <circle cx="645.5" cy="418.7" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="641.5" y="409.7" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">18.12ms (224t/s)</text>
-  <circle cx="673.3" cy="467.4" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
-  <circle cx="715.1" cy="479.0" r="4.2" fill="#16a34a" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="722.0" y="494.0" font-size="8.0" font-weight="700" fill="#16a34a" text-anchor="start">14.93ms (198t/s)</text>
-  <circle cx="830.9" cy="441.0" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="824.9" y="467.0" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">16.94ms (192t/s)</text>
-  <circle cx="880.3" cy="425.3" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
-  <text x="880.3" y="447.3" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">17.77ms (178t/s)</text>
-  <circle cx="916.3" cy="439.1" r="4.2" fill="#16a34a" stroke="#ffffff" stroke-width="1.2"/>
-  <line x1="916.3" y1="444.1" x2="916.3" y2="476.1" stroke="#16a34a" stroke-width="1.0" stroke-dasharray="2,2" stroke-opacity="0.75"/>
-  <text x="932.0" y="486.1" font-size="8.0" font-weight="700" fill="#16a34a" text-anchor="end">17.04ms (182t/s)</text>
-  <line x1="98.0" y1="506.0" x2="98.0" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="98.0" y="523.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">1K</text>
-  <line x1="208.6" y1="506.0" x2="208.6" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="208.6" y="523.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">2K</text>
-  <line x1="319.3" y1="506.0" x2="319.3" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="319.3" y="523.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">4K</text>
-  <line x1="429.9" y1="506.0" x2="429.9" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="429.9" y="523.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">8K</text>
-  <line x1="540.6" y1="506.0" x2="540.6" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="540.6" y="523.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">16K</text>
-  <line x1="651.3" y1="506.0" x2="651.3" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="651.3" y="523.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">32K</text>
-  <line x1="716.0" y1="506.0" x2="716.0" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="716.0" y="523.0" font-size="9.0" font-weight="700" fill="#166534" text-anchor="middle">48K</text>
-  <line x1="761.9" y1="506.0" x2="761.9" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="761.9" y="523.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">64K</text>
-  <line x1="872.6" y1="506.0" x2="872.6" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="872.6" y="523.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">128K</text>
-  <line x1="916.3" y1="506.0" x2="916.3" y2="510.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="916.3" y="523.0" font-size="9.0" font-weight="700" fill="#166534" text-anchor="middle">172K</text>
-  <text x="511" y="542" font-size="10.0" font-weight="600" fill="#334155" text-anchor="middle">Exact Prompt Depth (log2 scale, tokens — real Python 3.12 stdlib modules)</text>
-  <text x="490" y="570" font-size="8.8" fill="#64748b" text-anchor="middle">Honest scope note: Lumenfold (commit 65873c5) uses --kv-cache-dtype nvfp4 + 104 FP32 ablation vectors on RTX 5090 (real .py files, TG=128, cache=0; 4K switchback = 312.1 t/s SHA-exact).</text>
-  <text x="490" y="586" font-size="8.8" fill="#64748b" text-anchor="middle">Basalt baseline (docs/models/museglimmer.md) uses cold basalt-bench --kv int8 @ 400 W (2K–128K). Pink dots = Same-Session OLD 171d83a on byte-exact 101K/138K prompts.</text>
+  <text x="114" y="283" font-size="9.0" font-weight="700" fill="#b45309">Qwen4-35B 114.4K Needle (v5 RC, off-scale high)</text>
+  <text x="114" y="299" font-size="9.4" font-weight="700" fill="#92400e">PP: 27,679–27,756 tok/s (TTFT 4.22 s)</text>
+  <text x="114" y="315" font-size="8.4" font-weight="600" fill="#166534">TG: 352.7 (R2 warm) / 236.8 (R1) · 2/2 PASS</text>
+  <rect x="86.0" y="368.0" width="850.0" height="140.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" rx="2"/>
+  <rect x="716.0" y="369.0" width="219.0" height="138.0" fill="#ecfdf5" fill-opacity="0.8"/>
+  <line x1="716.0" y1="368.0" x2="716.0" y2="508.0" stroke="#16a34a" stroke-width="1.3" stroke-dasharray="4,3"/>
+  <text x="723.0" y="382.0" font-size="8.2" font-weight="700" fill="#166534">&gt;=48K SoloCond (172K: 196.3 t/s, cli 206.1 RECORD!)</text>
+  <line x1="86.0" y1="487.4" x2="936.0" y2="487.4" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="78.0" y="490.6" font-size="8.6" fill="#64748b" text-anchor="end">14 ms</text>
+  <line x1="86.0" y1="446.2" x2="936.0" y2="446.2" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="78.0" y="449.4" font-size="8.6" fill="#64748b" text-anchor="end">16 ms</text>
+  <line x1="86.0" y1="405.1" x2="936.0" y2="405.1" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <text x="78.0" y="408.3" font-size="8.6" fill="#64748b" text-anchor="end">18 ms</text>
+  <text x="26" y="438.0" font-size="9.6" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 26 438.0)">Decode ms/r</text>
+  <text x="92" y="361" font-size="9.3" font-weight="700" fill="#0f172a">Glimmer Long-Context Decode Latency (ms/round, W16 1× KV → SoloCond) &amp; Server TG (tok/s)</text>
+  <circle cx="547.2" cy="426.5" r="3.2" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
+  <text x="547.2" y="420.0" font-size="7.5" font-weight="700" fill="#9d174d" text-anchor="middle">v3 16.96</text>
+  <circle cx="645.5" cy="402.6" r="3.2" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
+  <text x="645.5" y="396.1" font-size="7.5" font-weight="700" fill="#9d174d" text-anchor="middle">v3 18.12</text>
+  <polyline points="101.4,478.8 289.6,447.3 422.4,464.1 547.2,455.5 645.5,441.7 715.1,459.0 867.0,431.4 916.3,418.0" fill="none" stroke="#7c3aed" stroke-width="2.2"/>
+  <circle cx="101.4" cy="478.8" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="103.4" y="493.8" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="start">14.42ms (304t/s)</text>
+  <circle cx="289.6" cy="447.3" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="289.6" y="438.3" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">15.95ms (255t/s)</text>
+  <circle cx="422.4" cy="464.1" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="422.4" y="479.1" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">15.13ms (271t/s)</text>
+  <circle cx="547.2" cy="455.5" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="547.2" y="471.5" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">15.55ms (272t/s)</text>
+  <circle cx="645.5" cy="441.7" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="641.5" y="457.7" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">16.22ms (229t/s)</text>
+  <circle cx="715.1" cy="459.0" r="4.2" fill="#16a34a" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="722.0" y="475.0" font-size="8.0" font-weight="700" fill="#16a34a" text-anchor="start">15.38ms (200t/s)</text>
+  <circle cx="867.0" cy="431.4" r="3.4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="859.0" y="448.4" font-size="7.9" font-weight="700" fill="#7c3aed" text-anchor="middle">16.72ms (168t/s)</text>
+  <circle cx="916.3" cy="418.0" r="4.2" fill="#16a34a" stroke="#ffffff" stroke-width="1.2"/>
+  <text x="932.0" y="408.0" font-size="8.0" font-weight="700" fill="#16a34a" text-anchor="end">17.37ms (196t/s)</text>
+  <line x1="98.0" y1="508.0" x2="98.0" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="98.0" y="525.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">1K</text>
+  <line x1="208.6" y1="508.0" x2="208.6" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="208.6" y="525.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">2K</text>
+  <line x1="319.3" y1="508.0" x2="319.3" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="319.3" y="525.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">4K</text>
+  <line x1="429.9" y1="508.0" x2="429.9" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="429.9" y="525.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">8K</text>
+  <line x1="540.6" y1="508.0" x2="540.6" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="540.6" y="525.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">16K</text>
+  <line x1="651.3" y1="508.0" x2="651.3" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="651.3" y="525.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">32K</text>
+  <line x1="716.0" y1="508.0" x2="716.0" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="716.0" y="525.0" font-size="9.0" font-weight="700" fill="#166534" text-anchor="middle">48K</text>
+  <line x1="761.9" y1="508.0" x2="761.9" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="761.9" y="525.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">64K</text>
+  <line x1="872.6" y1="508.0" x2="872.6" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="872.6" y="525.0" font-size="9.0" font-weight="600" fill="#1e293b" text-anchor="middle">128K</text>
+  <line x1="916.3" y1="508.0" x2="916.3" y2="512.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="916.3" y="525.0" font-size="9.0" font-weight="700" fill="#166534" text-anchor="middle">172K</text>
+  <text x="511" y="544" font-size="10.0" font-weight="600" fill="#334155" text-anchor="middle">Exact Prompt Depth (log2 scale, tokens — real Python 3.12 stdlib modules)</text>
+  <text x="490" y="572" font-size="8.8" fill="#64748b" text-anchor="middle">Honest scope note: Lumenfold (v5 RC · 43f08f09) uses --kv-cache-dtype nvfp4 + 104 FP32 ablation vectors on RTX 5090 (real .py files, TG=128, cache=0; 4K switchback = 269.3 SHA-exact).</text>
+  <text x="490" y="588" font-size="8.8" fill="#64748b" text-anchor="middle">Basalt baseline (docs/models/museglimmer.md) uses cold basalt-bench --kv int8 @ 400 W (2K–128K). Pink dots = v3 pre-W16 round latency at 16K/32K (-1.41 to -1.90 ms/r win).</text>
 </svg>
