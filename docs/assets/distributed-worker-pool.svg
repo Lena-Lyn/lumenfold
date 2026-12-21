@@ -31,7 +31,7 @@
   </defs>
   <rect x="0" y="0" width="980" height="568" rx="12" fill="#ffffff"/>
   <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Cloud SOTA Orchestrator ↔ Elastic Local GPU Worker (The Bitter Lesson)</text>
-  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Engine owns SM120 physics, zero-floor VMM &amp; exact telemetry (commit 4c5f48f) · External orchestrators own 100% of policy</text>
+  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Engine owns SM120 physics, zero-floor VMM &amp; exact telemetry (commit 65873c5) · External orchestrators own 100% of policy</text>
   <rect x="24" y="66" width="932" height="88" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
   <text x="38" y="82" font-size="11" font-weight="600" fill="#475569">Policy Layer · Cloud SOTA Orchestrators, Agents &amp; Interactive Clients</text>
   <rect x="24" y="216" width="932" height="114" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.3" stroke-dasharray="6,4"/>
@@ -41,7 +41,7 @@
   <path d="M56,159 L 56,205" fill="none" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
   <text x="72" y="177" font-size="9.8" font-weight="600" fill="#1e40af" text-anchor="start">↓ Commands: OpenAI / Anthropic API (priority, session_id) + Isolated Control Port (--control-port 5095, loopback / proxy bound)</text>
   <path d="M924,211 L 924,165" fill="none" stroke="#a855f7" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
-  <text x="908" y="200" font-size="9.8" font-weight="600" fill="#6b21a8" text-anchor="end">↑ Ground Truth: /v1/control/{telemetry (27 fields), sessions, requests, qos} (p95=0.68 ms · YaRN=OFF · 0 implicit named evict)</text>
+  <text x="908" y="200" font-size="9.8" font-weight="600" fill="#6b21a8" text-anchor="end">↑ Ground Truth: /v1/control/{telemetry (27 fields), sessions, requests, qos} (p95=0.52 ms · YaRN=OFF · 0 implicit named evict)</text>
   <path d="M142.0,335 L 142.0,351" fill="none" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arrow-green)"/>
   <path d="M374.0,335 L 374.0,351" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
   <path d="M606.0,335 L 606.0,351" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
@@ -53,7 +53,7 @@
   <path d="M713,442 L 725,442" fill="none" stroke="#ec4899" stroke-width="1.4" marker-end="url(#arrow-pink)"/>
   <rect x="40" y="91" width="282" height="50" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
   <text x="181" y="112" font-size="11.8" font-weight="700" fill="#1e3a8a" text-anchor="middle">Interactive Clients / VIP</text>
-  <text x="181" y="130" font-size="9.4" fill="#1e40af" text-anchor="middle">VIP priority=100 · low TTFT (121 ms srv)</text>
+  <text x="181" y="130" font-size="9.4" fill="#1e40af" text-anchor="middle">VIP priority=100 · low TTFT (76 ms srv / 90.8 cli)</text>
   <rect x="349" y="91" width="282" height="50" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
   <text x="490" y="112" font-size="11.8" font-weight="700" fill="#581c87" text-anchor="middle">Cloud SOTA Orchestrator</text>
   <text x="490" y="130" font-size="9.4" fill="#6b21a8" text-anchor="middle">Reads telemetry → burst / preempt / park / thaw / cancel</text>
@@ -67,10 +67,10 @@
   <rect x="349" y="242" width="282" height="74" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
   <text x="490" y="263" font-size="11.8" font-weight="700" fill="#92400e" text-anchor="middle">15-Family SM120 Compute</text>
   <text x="490" y="282" font-size="9.2" fill="#b45309" text-anchor="middle">Dense · MoE · Hybrid · Vision · DFlash-2 / DSpark / MTP</text>
-  <text x="490" y="300" font-size="9.0" fill="#78350f" text-anchor="middle">15K–27K PP · W4A4 T&gt;=17 · UniformPages · 0 preempt</text>
+  <text x="490" y="300" font-size="9.0" fill="#78350f" text-anchor="middle">15K–27K PP · B=2 precapture · SoloCond · 0 preempt</text>
   <rect x="658" y="242" width="282" height="74" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
   <text x="799" y="263" font-size="11.8" font-weight="700" fill="#581c87" text-anchor="middle">Zero-Floor VMM &amp; Sessions</text>
-  <text x="799" y="282" font-size="9.2" fill="#6b21a8" text-anchor="middle">floor_slots=0 (128 virtual lanes) · 2 MiB CUDA VMM</text>
+  <text x="799" y="282" font-size="9.2" fill="#6b21a8" text-anchor="middle">mapped_slot_vram=0 idle (128 lanes) · 2 MiB VMM</text>
   <text x="799" y="300" font-size="9.0" fill="#475569" text-anchor="middle">Native 1M YaRN=OFF · Named sessions never evicted</text>
   <rect x="40" y="390" width="204" height="108" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
   <text x="142.0" y="413" font-size="11.5" font-weight="700" fill="#14532d" text-anchor="middle">L1 Elastic VRAM</text>
@@ -81,12 +81,12 @@
   <text x="374.0" y="413" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">L2 Pinned DDR5</text>
   <text x="374.0" y="433" font-size="9.8" font-weight="600" fill="#1e40af" text-anchor="middle">HostKvPool (Page-Locked)</text>
   <text x="374.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">Explicit /park → host, /thaw → vram</text>
-  <text x="374.0" y="476" font-size="9.0" fill="#1e40af" text-anchor="middle">5.9–6.4 ms thaw · 6–9 ms TTFT</text>
+  <text x="374.0" y="476" font-size="9.0" fill="#1e40af" text-anchor="middle">5.4–6.4 ms thaw · 5–9 ms TTFT</text>
   <rect x="504" y="390" width="204" height="108" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
   <text x="606.0" y="413" font-size="11.5" font-weight="700" fill="#92400e" text-anchor="middle">L3 Verified NVMe</text>
   <text x="606.0" y="433" font-size="9.8" font-weight="600" fill="#b45309" text-anchor="middle">FileKvStore (O_DIRECT)</text>
   <text x="606.0" y="456" font-size="9.1" fill="#1e293b" text-anchor="middle">4 KiB SGK2 + dual xxHash64</text>
-  <text x="606.0" y="476" font-size="9.0" fill="#b45309" text-anchor="middle">85.5–136.5 ms thaw · 6–7 ms TTFT</text>
+  <text x="606.0" y="476" font-size="9.0" fill="#b45309" text-anchor="middle">78.0–155.9 ms thaw · 6 ms TTFT</text>
   <rect x="736" y="390" width="204" height="108" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
   <text x="838.0" y="413" font-size="11.5" font-weight="700" fill="#831843" text-anchor="middle">L4 Evict + Recompute</text>
   <text x="838.0" y="433" font-size="9.8" font-weight="600" fill="#9d174d" text-anchor="middle">Instant VRAM Reclaim</text>

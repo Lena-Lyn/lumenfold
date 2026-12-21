@@ -2,7 +2,7 @@
 
 **零 Python 依赖的 C++20 / CUDA 20 通用弹性本地推理引擎 —— 将消费级与工作站 GPU（`sm_120a` Blackwell、`sm_90a` Hopper、`sm_89` Ada）打造成面向云端 SOTA 编排器的极限性能本地算力节点。**
 
-[English](README.md) | **简体中文** · **实测基准提交：** `4c5f48f` *（三级缓存全量修复复核至 `171d83a`）*
+[English](README.md) | **简体中文** · **实测基准提交：** `65873c5` *（双模型反造假审计 `PASS`，构建 `1bf5c39d`）*
 
 - **深度文档：** [Architecture (EN)](docs/architecture.md) · [架构设计 (ZH)](docs/architecture.zh-CN.md) · [Control Plane API (EN)](docs/control-plane.md) · [控制面 API 手册 (ZH)](docs/control-plane.zh-CN.md)
 
@@ -16,11 +16,11 @@
 
 Lumenfold 将 GPU 显存、锁页 DDR5 与 `O_DIRECT` NVMe 统一为**一套零保底弹性算力池**，并通过物理隔离的 HTTP 控制面将 100% 调度策略权交还给上层云端 SOTA 编排器或人类客户端：
 
-1. **零保底弹性 CUDA VMM（`--max-num-seqs auto`，`floor_slots = 0`）**：基于 CUDA 驱动层 VMM（`cuMemMap`/`cuMemUnmap`）暴露 **`128` 个虚拟槽位**，空闲时不预扣任何单槽显存。同一进程无缝从单路 `1M` 深思考伸缩至 `C=32` 异构突发 —— **零重启、零抢占**。
+1. **零保底弹性 CUDA VMM（`--max-num-seqs auto`，`floor_slots = 0`）**：基于 CUDA 驱动层 VMM（`cuMemMap`/`cuMemUnmap`）暴露 **`128` 个虚拟槽位**，空闲时不预扣任何单槽显存（双模型空闲实测 `mapped_slot_vram_bytes = 0`）。同一进程无缝从单路 `1M` 深思考伸缩至 `C=16/32` 异构突发 —— **零重启、零抢占**。
 2. **原生 `1M` 纯显存上下文（`--max-model-len auto`，`YaRN = OFF`）**：逻辑上下文严格锁定原生 **`1,048,576` tokens**（`yarn_enabled = false`、`rope_scaling_factor = 1.0`），底层由 64-token 分页 `NVFP4`/`FP8`/`INT8`/`BF16` KV 池承载，零静态切分、零静默 RoPE 拉伸。
-3. **单路屋顶线 + 多路 Tensor Core 吞吐兼得**：融合 Blackwell `sm_120a` TMA Split-K `W4A16` 小批窗口 GEMM（`T ∈ [2, 16]`）与原生 `W4A4` FP4×FP4 派发（`T >= 17`）、`UniformPages` 64-key 均衡切分、树状 `DFlash-2` 与 Blackwell PDL —— 同进程兼得单路 **`330–872 tok/s`** 与 `C=32` 解码窗口 **`2,870 tok/s`**。
+3. **单路屋顶线 + 多路 Tensor Core 吞吐兼得**：融合 Blackwell `sm_120a` TMA Split-K `W4A16` 窗口 GEMM（`T ∈ [2, 16]`）与原生 `W4A4` FP4×FP4 派发（`T >= 17`）、`UniformPages` 64-key 切分、深脊树状 `DFlash-2` + 保守 `SuffixAutomaton` 跳草稿与 `b=2` 预捕获 —— 同进程兼得日常对话 **`293–312 tok/s`**、结构化 JSON **`1,018.3 tok/s`**（原样长复制 **`1,058.2 tok/s`**）、首冷 `B=2` **`482.3 tok/s`** 与热批 `B=8` **`1,232.3 tok/s`**。
 4. **三级前缀缓存与显式会话体系（`VRAM / DDR5 / NVMe`）**：活跃算子仅直读 L1 显存（64-token Radix 树、2-hit 晋升、SHA-256 链式键）。具名 `session_id` 会话驻留显存后**绝不隐式驱逐**；编排器可显式 `park`/`thaw` 至锁页 DDR5（`HostKvPool`）或 `4 KiB` 对齐 `O_DIRECT` NVMe（`FileKvStore`、`SGK2`、双 `xxHash64`），也可 `DELETE` 短会话、靠 **`15K–27K tok/s`** 冷预填充瞬间重算。
-5. **物理隔离“苦涩的教训”控制面（`--control-port`）**：在独立端口与 16 线程池暴露 **11 个 `/v1/control/*` 原语与 `/health`**（混跑峰值轮询 **`p95 = 0.68 ms`**）。引擎只提供 27 项精确物理遥测与确定性原语，100% 调度策略归外部编排器。
+5. **物理隔离“苦涩的教训”控制面（`--control-port`）**：在独立端口与 16 线程池暴露 **11 个 `/v1/control/*` 原语与 `/health`**（混跑峰值轮询 **`p95 = 0.52 ms`**）。引擎只提供 27 项精确物理遥测与确定性原语，100% 调度策略归外部编排器。
 6. **通用多家族、多协议二进制**：单一零 Python 引擎（`lumenfold-engine` + `liblumenfold.so`，附 `lumenfold-cli`、`lumenfold-embed`）原生编译 **15 个生成家族** + **2 个嵌入模型**，支持 **OpenAI**（`/v1/chat/completions`、`/v1/responses`、`/v1/completions`、`/tokenize`）、**Anthropic**（`/v1/messages`、`/v1/messages/count_tokens`）、**Embeddings**（`/v1/embeddings`）与 **多模态视觉**（`--offload-vision`、`--vision-fp8`、`VisionOutputCache`、singleflight），内置 7 种工具解析器、思考保留与可选单趟融合 FP32 方向消融。
 
 ![Lumenfold 通用引擎架构](docs/assets/architecture.svg)
@@ -58,120 +58,112 @@ Lumenfold 将 GPU 显存、锁页 DDR5 与 `O_DIRECT` NVMe 统一为**一套零�
 
 ## 3. Blackwell `sm_120a` 核心算子栈
 
-强制要求 **CUDA `>= 13.0`**（185 个 W8/NVFP4 内核声明 49–97 KiB 静态共享内存）。提交 `86e4f60 → bcd7a3c → 4c5f48f → 1450772 → 171d83a` 落地以下关键优化：
+强制要求 **CUDA `>= 13.0`**（185 个 W8/NVFP4 内核声明 49–97 KiB 静态共享内存）。提交 `86e4f60 → bcd7a3c → 4c5f48f → 1450772 → 171d83a → 65873c5` 落地以下关键优化：
 
-- **TMA Split-K `nvfp4_window_gemm`（`T ∈ [2, 16]`）**：融合 gate+up+SwiGLU 的 `W4A16` 零动态工作区内核，消除小 `T` 解码中的 `cutlass3x`、激活量化与独立 `silu_and_mul`。
-- **原生 `W4A4` 派发（`T >= 17`）与 `B=2` 首冷修复**：批宽 `T >= 17` 自动切换 FP4×FP4 Tensor Core（`lm_head >= 64`），并将 `AdaptiveDFlash` `B=2` 初始草稿长度修正为 `min(7, max)`，消除约 3 s 首冷停顿（进程首次 `B=2` 客户端 TTFT p50 **`227.1 ms`**）。
-- **打包 Tree GQA + 融合 Sigmoid 门控 + `UniformPages`**：将 `B == 1` 树验证（`M=16`、`uint32_t` 掩码、边温度 `0.60`、无损 `SEQUOIA=0`）打包为单次多路启动，将 Sigmoid 门控融合进 GQA 归约，并将批处理波次钳制扩展至 `FP8_E4M3FN` + `NVFP4`（`C=16/32` 单路解码提升 **`+23%` 至 `+31%`**）。
-- **5 层 `DFlash-2` 跨流重叠提交 & `>= 48K M=8` 动态缩放**：侧流重叠 KV 提交配合显式 1D `dflash_rope_positions`（视觉 M-RoPE 安全）与退出前 `commit_done` 事件栅栏（中途取消零竞态）；`>= 48K` 自动缩树 `M=16 → M=8`（`48K` 单轮 **`15.38 ms/r`**，快于 `32K` 的 `15.72 ms/r`）。
-- **Blackwell PDL 与微内核融合**：核心解码算子全链路接入 `pdl::wait_for_dependencies()` / `trigger_dependents()`，配套单趟融合 `ablate+rmsnorm`（104 条 FP32 向量）、4-warp `bf16_sliced_k`、并行 `dflash_walk (split=1)` 与常驻 `nvfp4_head_topk`。
+- **默认 `b=2` 预捕获与 `tuned_algos` 优先派发（`65873c5`）**：启动期预捕获默认 `b=2` 短上下文 CUDA Graph（空闲 `mapped_slot_vram_bytes = 0`、运行期 `0` 懒捕获），在 cuBLASLt 启发式前优先命中 `tuned_algos` 并预热 `DFlash` `FusedProjEntry` 与 `bt=32` 形状 —— 首冷 `B=2` 从 `104.2` 跃升至 **`482.3 tok/s`**（`0.827 s`、`14.43 ms/r`、**`+363%`**，冷态即超越 `9096657` `405.6`），热批 `B=8` 达 **`1,232.3 tok/s`**（较 `171d83a` **`+16.4%`**）。
+- **深脊 `high_conf_chain` 树验证 + 保守 `SuffixAutomaton` 跳草稿（`65873c5`）**：在 `DFlash-2` 树验证中引入深脊高置信链（`expected_spine >= 6.5 || mean_p >= 0.86`，`edge_scale = 0.60`），将结构化 JSON（`struct`）推至 **`1,018.3 tok/s`**（`14.83 tpr / 92.4%`，在 `NVFP4` 上超越 `Basalt int8` `999`）；配套保守原样 `SuffixAutomaton` 跳过草稿器（`match >= 20`、按槽重置），将原样长复制（`verbatim_copy`）推升至 **`1,058.2 tok/s`**（`+10.7%`、`13.05 ms/r`、**4/4 SHA-256 逐比特一致**）。
+- **稠密全局 KV `>= 48K` 5 臂 `SoloCond` 与单波批 GQA 钳制（`65873c5`）**：稠密全局 KV 模型超过 `48K` 后单路切入 5 臂 `SoloCond`（QSA/GDN 模型继续保持无上限 `M=8` 树），并将 `B > 1` 批解码 GQA 钳制在单波次内（`LUMENFOLD_ATTN_BATCH_WAVES=1`）—— 将 `101K` 提至 **`192.5`**（`+15.4%`）、`138K` 提至 **`178.4`**（`+8.8%`）、真实 `172K`（`172,328t`）提至 **`181.9 tok/s`**（较 `171d83a` `138.1` **`+31.7%`**），`<48K ↔ >=48K` 切回逐比特无损。
+- **`directional_ablate` 占用率优化（`REG: 85→48`）、融合 `out_mult + logit_softcap`、BF16 局部环与显存码本（`65873c5`）**：`__launch_bounds__(512, 2)` 将方向消融寄存器从 **`85 → 48`**（`0` 溢出、`2 CTAs/SM`）；在 `nvfp4_sliced_k` 内直接融合 `out_mult + logit_softcap`；`DFlash-2` 局部循环 KV 保持 `BF16`；`DFlash-2` 选择码本按清单余量常驻 GPU 显存。
+- **底层 `sm_120a` 核心管线**：TMA Split-K `nvfp4_window_gemm`（`T ∈ [2, 16]`）、原生 `W4A4` FP4×FP4 切换（`T >= 17`，`lm_head >= 64`）、`UniformPages` 64-key 切分 + 融合 Sigmoid 门控、5 层 `DFlash-2` 跨流重叠 KV 提交（视觉 M-RoPE 与 `commit_done` 取消安全）、Blackwell PDL、4-warp `bf16_sliced_k` 与常驻 `nvfp4_head_topk`。
 
-![单轮解码解剖与 48K M=8 动态缩放](docs/assets/round-anatomy.svg)
+![单轮解码解剖与 48K 动态缩放](docs/assets/round-anatomy.svg)
 
 ---
 
 ## 4. 评测方法论与反造假公开声明
 
-第 5 节全部数据在单卡 **RTX 5090（32,607 MiB）** 上针对提交 **`4c5f48f`** 独立审计（并附 **`1450772 → 171d83a`** 三级缓存全量修复复核）；测试前后 GPU 进程为 `0`，全程 `0` CUDA/OOM 错误，`preempted = recomputed = growth_refusals = 0`：
+第 5 节全部数据逐字取自单卡 **RTX 5090（32,607 MiB）** 同场双模型对照审计：提交 **`65873c5`**（`liblumenfold.so` `1bf5c39d`）同场对比未改动的 **`OLD 171d83a`**、**`9096657`** 与 **`Basalt int8`**；全部 7 次启动均经 `/proc/$PID/maps` 强校验目标动态库，测试前 `0` 计算进程，全程 `0` CUDA/OOM/段错误、`0` 懒捕获、`preempted = recomputed = growth_refusals = 0`，双模型空闲 `mapped_slot_vram_bytes = 0`：
 
-1. **双源互验**：全部结果同时记录独立客户端 SSE 端到端耗时与 `lumenfold-engine` 服务端原始日志（`decode`、`prefill`、`ttft`、`tpr`、`ms/round`、`cache`、`reuse`）。
-2. **零缓存作弊**：每次冷测前显式调用 `POST /v1/control/prefix-cache/clear {"tier": "all"}`；并发批次每条请求携带独立 `~1K` Python 片段与独立系统提示词，100% 冷测均核验 **`cache=0` / `reuse=full_reset`**。
-3. **真实非重复长文本**：`1K–172K` 曲线与 `>113K` 捞针全部拼接真实 Python 3.12 标准库 `.py` 文件（1–41 个独立模块），零重复填充。
-4. **严格题型分账与分布**：明确区分 `conv`、`prose` 与 `struct`（**200 对象结构化 JSON 数组**，绝不冒充对话/编程），`n=3`/`n=5` 均完整披露 **均值 / 中位（`最小–最大`）**，绝无 `k=0` 标题注水。
-5. **硬件与确定性边界透明披露**：
-   - **`Qwen4-35B-A3B` 32 GiB `1M` 物理边界**：权重 `21.19 GiB`（启动后余 `6.94 GiB`，空闲 `auto` 报 `1,179,648` KV tokens，单页 `390 KiB`），端到端跑满 `1M` 预填充 + 工作区 + `512 MiB` 余量会超 32 GiB；请配合 DDR5/NVMe 换入换出或限制 `--max-model-len`（`Muse-Glimmer-1.5` 权重 `16.15 GiB`，持有 `2,883,584` KV tokens、余 `10.82 GiB`）。
+1. **双源互验**：全部结果同时采信独立客户端 SSE 端到端计时与 `lumenfold-engine` 服务端原始日志（`decode`、`prefill`、`ttft`、`tpr`、`ms/round`、`cache`、`reuse`）。
+2. **零缓存作弊**：每次冷测前显式调用 `POST /v1/control/prefix-cache/clear {"tier": "all"}`；并发批次每条请求携带独立 Python 片段与独立系统提示词，100% 冷测均核验 **`cache=0` / `reuse=full_reset`**。
+3. **真实非重复语料**：`1K–172K` 上下文阶梯与 `>114K` 捞针全部拼接真实 Python 3.12 标准库 `.py` 文件，零重复填充。
+4. **严格题型分账与分布**：日常对话（`conv` `293.3`、`conv T=0.6` `275.9`、`prose T=0.6` `202.1`）、**结构化 JSON（200 对象数组）**（`struct` `1,018.3`）与 **原样长复制**（`verbatim_copy` `1,058.2`）严格分列 —— 绝不混为一谈 —— 并完整披露重复运行的 **均值 / 中位（`最小–最大`）**，绝无 `k=0` 标题注水。
+5. **诚实边界与非阻塞注意事项透明披露**：
+   - **`Qwen4-35B-A3B` 32 GiB `1M` 物理边界**：权重 `21.19 GiB`（余 `6.94 GiB`，空闲 `auto` 报 `1,179,648` KV tokens，单页 `390 KiB`），端到端跑满 `1M` 预填充 + 工作区 + `512 MiB` 余量会超 32 GiB；请配合 DDR5/NVMe 换入换出或限制 `--max-model-len`（`Muse-Glimmer-1.5` 权重 `16.15 GiB`，持有 `2,883,584` KV tokens、余 `10.82 GiB`）。
    - **`FileKvStore` 重启非持久化**：L3 NVMe（`O_DIRECT`、`SGK2`、双 `xxHash64`）在冷重启后**不会**自动回填内存 Radix 树。
-   - **三级前缀缓存逐比特一致性（`4c5f48f → 1450772 → 171d83a`）**：
-     - **`Muse-Glimmer-1.5-30B`**：**PASS** —— `4c5f48f`（DFlash-2 ON）冷/显存/DDR5/NVMe **4/4 SHA-256 逐比特一致（`9d501ac1cdc0e3ff`）**，`1450772` **6/6 逐比特一致（`b3a76d7cac9a6bff`）**。
-     - **`Qwen4-35B-A3B`（`qwen4exp`）**：**PASS（全部状态 Bug 已于 `1450772 → 171d83a` 彻底修复）** —— `4c5f48f` 审计主动曝出 `T=0` 4/4 SHA-256 不一致并顺藤摸瓜定位 3 处 C++ 状态 Bug（单路 `advance_prefill` 漏拷 QSA `indexer_tail` 与保留槽泄漏 `deferred_fold_columns` 已于 **`1450772`** 修复；填充预填充图块向 `qsa_indexer_append` 传入有效列数已于 **`171d83a`** 修复）。在 `171d83a` **默认 `LUMENFOLD_PREFILL_GRAPH=1`** + 解码 CUDA Graph ON（`pt=3,253, T=0, TG=256`）下：`--spec off` 达成 `cold_1 == cold_2 == sess_cold == sess_vram == sess_host == sess_disk` **6/6 逐比特一致（`56330b02f5375ae3`）**；`--spec dflash --full-head-draft` 配合 `LUMENFOLD_DFLASH_SOLO_ADAPTIVE=0`（Tree Verify ON）同样达成 **6/6 逐比特一致（`334ea7a5a985eac4`）**；默认优化 shortlist 下（`LUMENFOLD_DFLASH_SOLO_ADAPTIVE=0`），`cold_1` 预热进程全局 shortlist 后其余 **5/5**（`cold_2..sess_disk`）全数一致为 **`25c637ef749ddb20`**。默认 `LUMENFOLD_DFLASH_SOLO_ADAPTIVE=1` 下 `SoloDraftPolicy` 会按实时 GPU 计时动态调节单路验证宽度 `k`，在非 `--batch-invariant` BF16 浮点近并列处引入轮间切换，但跨重启完全可复现 —— 证实**两款旗舰模型已无任何残留 KV / GDN / QSA / Prefill-Graph 状态 Bug**。如需严格跨批贪婪确定性，请启用 `--batch-invariant`（会关闭 `--spec` 与前缀缓存）。
+   - **Glimmer 启动耗时权衡**：为在启动期预捕获 `b=2` CUDA Graph（空闲 `mapped_slot_vram_bytes = 0`、运行期 `0` 懒捕获），Glimmer 一次性加载为 `27.45 s`（首轮）/ `21.97 s`（次轮），较 `OLD 171d83a`（`15.94 s`）增加约 `+6–11 s`；Qwen4 默认 DFlash 启动反从 `33.40 s` 提速至 `27.10 s`（`-18.9%`）。
+   - **三级前缀缓存逐比特一致性（`65873c5`，默认 `PREFILL_GRAPH=1`）**：
+     - **`Muse-Glimmer-1.5-30B`**：在 `DFlash-2` + `SuffixAutomaton` 全开下达成冷/显存/DDR5/NVMe **6/6 逐比特一致 PASS（`b037af019755fecd`）**，且 `LUMENFOLD_SUFFIX_SPEC=1 vs 0` **4/4 SHA-256 逐比特一致**（`struct`、`conv`、`py1k`、`verbatim_copy`）。
+     - **`Qwen4-35B-A3B`（`qwen4exp`）**：核心 `--spec off`（默认 `PREFILL_GRAPH=1`）达成 **6/6 逐比特一致 PASS（`3419cfeff40a7580`）**，且 **VRAM == DDR5 == NVMe** 跨层序列化在全部 4 种模式（`B1`、`B3-default`、`B3-fullhead`、`B4`）均 **3/3 逐比特一致**，无任何状态损坏。明确披露既有非 `--batch-invariant` DFlash 边界：未开 `--batch-invariant` 时，Qwen4 DFlash 在冷预填充与 `restore_turn_checkpoint` 间仍存在分叉（`B3-fullhead`：冷 3/3 `23334f7a` [`3.34 tpr`] vs 恢复 3/3 `51702623` [`3.26 tpr`]；`ShortlistCtxRing`/`--spec-adaptive` 在 `T=0` 下亦存在跨次 shortlist 漂移，与 `OLD 171d83a` 一致）。需严格跨批贪婪确定性请启用 `--batch-invariant`（将关闭 `--spec` 与前缀缓存）。
 
 ---
 
-## 5. RTX 5090 实测基准（Commit `4c5f48f`）
+## 5. RTX 5090 实测基准（Commit `65873c5`）
 
-统一启动参数：`--vision --offload-vision --max-num-seqs auto --max-model-len auto --kv-capacity auto --elastic-kv --kv-admission ondemand --kv-cache-dtype nvfp4 --enable-prefix-caching --prefix-cache-host-gb 16 --prefix-cache-disk-gb 16 --spec dflash --spec-adaptive --control-port 5095`（`Glimmer`：`--draft-tokens 15`、104 消融 ON；`Qwen4`：`--vision-fp8 --draft-tokens 7`）。
+统一启动参数：`--vision --offload-vision --max-num-seqs auto --max-model-len auto --kv-capacity auto --elastic-kv --kv-admission ondemand --kv-cache-dtype nvfp4 --enable-prefix-caching --prefix-cache-host-gb 16 --prefix-cache-disk-gb 16 --spec dflash --spec-adaptive --control-port 5095`（`Glimmer`：`--draft-tokens 15`、104 消融 ON；`Qwen4`：`--vision-fp8 --draft-tokens 7`、`LUMENFOLD_QWEN4_DFLASH_TAP=next`）。
 
 ![RTX 5090 双旗舰模型实测对比](docs/assets/dual-model-5090.svg)
 
-### 5.1 单路 Basalt 同题基准（每次运行前确认 `cache=0`）
+### 5.1 单路 Basalt 同题基准与原样长复制（每次运行前确认 `cache=0`）
 
-| 模型 | 题型与采样 | `n` | 输入/生成 | 服务端 均值 / 中位（`最小–最大`）tok/s | 客户端中位 | `tpr` | `ms/r` |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **Glimmer-1.5** | `conv`（`T=0.0`, `low`） | 3 | `175` / `512` | **301.80** / **302.8**（`297.8–304.8`） | 293.4 | 4.33 | 14.35 |
-| **Glimmer-1.5** | `conv`（`T=0.0`, `xhigh`） | 3 | `175` / `512` | **330.10** / **330.4**（`327.8–332.1`） | 318.7 | 4.65 | 14.09 |
-| **Glimmer-1.5** | `conv`（`T=0.6, p=0.95, k=20`, `low`） | 5 | `175` / `512` | **292.48** / **283.8**（`261.2–333.2`） | 273.8 | 4.17 | 14.25 |
-| **Glimmer-1.5** | `conv`（`T=1.0, p=0.95, k=64`, `xhigh`） | 5 | `175` / `512` | **258.60** / **259.3**（`226.2–283.1`） | 250.6 | 3.67 | 14.18 |
-| **Glimmer-1.5** | `prose`（`T=0.0`, `low`） | 3 | `159` / `512` | **212.87** / **212.9**（`212.0–213.7`） | 205.8 | 3.02 | 14.19 |
-| **Glimmer-1.5** | `prose`（`T=0.0`, `xhigh`） | 3 | `159` / `512` | **231.83** / **231.7**（`231.2–232.6`） | 223.4 | 3.31 | 14.28 |
-| **Glimmer-1.5** | `prose`（`T=0.6, p=0.95, k=20`, `low`） | 5 | `159` / `512` | **211.12** / **206.4**（`193.2–228.1`） | 199.5 | 3.00 | 14.21 |
-| **Glimmer-1.5** | `prose`（`T=1.0, p=0.95, k=64`, `xhigh`） | 5 | `159` / `512` | **203.70** / **197.5**（`195.0–222.9`） | 190.9 | 2.89 | 14.17 |
-| **Glimmer-1.5** | **`struct`（200 对象 JSON）**（`T=0.0`, `low`） | 3 | `234` / `1024` | **872.30** / **874.1**（`866.8–876.0`） | 851.2 | 12.48 | 14.31 |
-| **Qwen4-35B** | `conv`（`T=0.0`） | 3 | `48` / `512` | **324.73** / **327.0**（`313.5–333.7`） | 304.3 | 3.64 | 11.20 |
-| **Qwen4-35B** | `conv`（`T=0.6, p=0.95, k=20`） | 3 | `48` / `512` | **297.80** / **296.1**（`274.3–323.0`） | 274.7 | 3.30 | 11.08 |
-| **Qwen4-35B** | `prose`（`T=0.6, p=0.95, k=20`） | 3 | `29` / `512` | **266.77** / **269.6**（`258.9–271.8`） | 250.3 | 2.88 | 10.80 |
-| **Qwen4-35B** | **`struct`（200 对象 JSON）**（`T=0.0`） | 3 | `108` / `1024` | **658.93** / **659.4**（`657.9–659.5`） | 613.6 | 7.41 | 11.25 |
-| **Qwen4-35B** | 视觉 `256×256` PNG（`T=0.0`, `--vision-fp8`） | 2 | `116` / `256` | **362.35** / **362.35**（`344.6–380.1`） | 336.0 | 3.84 | 10.59 |
+| 模型 | 题型与采样 *（严格标注）* | `n` | 输入/生成 | `65873c5` 均值 / 中位（`最小–最大`）tok/s | 客户端中位 | `tpr` | `ms/r` | 对比同场 `OLD 171d83a` / `Basalt` |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Glimmer-1.5** | `conv`（`T=0.0`, `low`） | 3 | `175` / `512` | **293.27** / **293.1**（`293.0–293.7`） | 283.4 | 4.22 | **14.39** | 较 `OLD` `279.85` **`+4.8%`**（`-0.69 ms/r`） |
+| **Glimmer-1.5** | `conv`（`T=0.0`, `xhigh`） | 3 | `175` / `512` | **256.40** / **256.4**（`256.3–256.5`） | 248.1 | 3.72 | 14.51 | — |
+| **Glimmer-1.5** | `conv`（`T=0.6, p=0.95, k=20`, `low`） | 5 | `175` / `512` | **275.92** / **274.0**（`260.8–292.2`） | 265.1 | 4.00 | **14.50** | 较 `OLD` `264.93` **`+4.1%`**（`Basalt 292`） |
+| **Glimmer-1.5** | `conv`（`T=1.0, p=0.95, k=64`, `xhigh`） | 5 | `175` / `512` | **252.36** / **253.1**（`232.8–264.5`） | 245.8 | 3.68 | 14.57 | — |
+| **Glimmer-1.5** | `prose`（`T=0.0`, `low`） | 3 | `159` / `512` | **269.03** / **268.8**（`268.7–269.6`） | 260.2 | 3.84 | **14.27** | — |
+| **Glimmer-1.5** | `prose`（`T=0.0`, `xhigh`） | 3 | `159` / `512` | **226.00** / **226.0**（`225.9–226.1`） | 218.3 | 3.29 | 14.56 | — |
+| **Glimmer-1.5** | `prose`（`T=0.6, p=0.95, k=20`, `low`） | 5 | `159` / `512` | **202.08** / **204.7**（`192.4–208.5`） | 197.6 | 2.93 | 14.50 | 超越 `Basalt int8`（`199`） |
+| **Glimmer-1.5** | `prose`（`T=1.0, p=0.95, k=64`, `xhigh`） | 5 | `159` / `512` | **203.78** / **203.1**（`198.1–210.6`） | 196.1 | 2.95 | 14.50 | — |
+| **Glimmer-1.5** | **`struct`（结构化 JSON，200 对象数组）**（`T=0.0`, `low`） | 3 | `234` / `1024` | **1,018.30** / **1,019.7**（`1,012.9–1,022.3`） | 992.3 | **14.83** | **14.56** | 较 `OLD` `948.15` **`+7.4%`**；超越 `Basalt 999` |
+| **Glimmer-1.5** | **`verbatim_copy`（原样长复制）**（`T=0.0`） | 2 | `713` / `512` | **1,058.20** / **1,058.2**（`1,049.2–1,067.2`） | 1,042.2 | 13.81 | **13.05** | 较 `SUFFIX=0`（`956.0`）**`+10.7%`**（逐比特一致） |
+| **Qwen4-35B** | `conv`（`T=0.0`） | 3 | `48` / `512` | **311.67** / **321.3**（`281.5–332.2`） | 299.3 | 3.52 | **11.33** | 较 `OLD 270.65` 均 **`+15.2%`** / 中位 **`+18.7%`** |
+| **Qwen4-35B** | `conv`（`T=0.6, p=0.95, k=20`） | 3 | `48` / `512` | **309.17** / **308.8**（`307.0–311.7`） | 287.5 | 3.44 | **11.14** | — |
+| **Qwen4-35B** | `prose`（`T=0.0`） | 3 | `29` / `512` | **262.47** / **262.6**（`247.6–277.2`） | 244.4 | 2.85 | **10.87** | — |
+| **Qwen4-35B** | **`struct`（结构化 JSON，200 对象数组）**（`T=0.0`） | 3 | `108` / `1024` | **607.77** / **601.9**（`599.9–621.5`） | 561.3 | 7.06 | 11.61 | `SUFFIX=0`：`636.7`（`7.31 tpr`, `11.48 ms/r`） |
 
-*Qwen4 独立视觉测试客户端 TTFT 中位：**`68.4 ms`**（空闲 ViT 显存 `0`）。*
+*Glimmer `struct` 投机接受率达 `92.4%`（`14.83 tpr`）；`LUMENFOLD_SUFFIX_SPEC=0` 实测 `1,039.25 tok/s`（`14.27 ms/r`，SHA-256 `a1b1718e5f70` 逐比特一致）。*
 
-### 5.2 真实 Python 3.12 长上下文（`1K–172K`）与 `>113K` 捞针（`T=0.0`, `cache=0`, `YaRN=OFF`）
+### 5.2 真实 Python 3.12 上下文阶梯（`1K–172K`）、`<48K` 切回与 `>114K` 捞针（`T=0.0`, `cache=0`, `YaRN=OFF`）
 
 ![长上下文冷预填充与解码曲线](docs/assets/prefill-curve.svg)
 
-| 长度点 | 输入 Tok | `.py` 数 | 客户端 / 服务端 TTFT | 客户端 / 服务端 PP | 客户端 / 服务端 TG | `tpr` | `ms/r` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Glimmer `1K` | `1,057` | 1 | `187.4` / `171 ms` | `5,641.5` / `8,546.6` | `306.8` / **310.1** | 4.88 | 15.74 |
-| Glimmer `4K` | `3,971` | 3 | `376.6` / `352 ms` | `10,543.9` / `13,166.1` | `255.4` / **257.0** | 4.20 | 16.34 |
-| Glimmer `8K` | `7,502` | 2 | `572.6` / `551 ms` | `13,101.0` / `15,034.4` | `235.3` / **238.3** | 3.74 | 15.70 |
-| Glimmer `16K` | `17,641` | 1 | `1,187.6` / `1,165 ms` | `14,854.6` / **15,941.5** | `226.9` / **229.1** | 3.74 | 16.33 |
-| Glimmer `32K` | `40,901` | 6 | `2,978.7` / `2,956 ms` | `13,731.1` / `14,260.4` | `221.1` / **224.6** | 3.53 | 15.72 |
-| Glimmer `48K` *(`M=8`)* | `55,272` | 7 | `4,355.6` / `4,331 ms` | `12,689.9` / `13,059.0` | `240.4` / **243.2** | 3.74 | **15.38** |
-| Glimmer `64K` | `58,612` | 7 | `4,723.7` / `4,699 ms` | `12,408.2` / `12,757.8` | `199.0` / **202.3** | 3.23 | 15.97 |
-| Glimmer `128K` | `115,368` | 24 | `11,954.7` / `11,924 ms` | `9,650.4` / `9,799.9` | `172.5` / **175.6** | 3.02 | 17.20 |
-| Glimmer `172K` | `160,780` | 41 | `19,434.1` / `19,401 ms` | `8,273.1` / `8,377.0` | `182.5` / **185.8** | 3.41 | 18.35 |
-| **Glimmer `131K` 捞针** | **`138,659`** | 深度 `0.50` | `15,582.8` / `15,552 ms` | `8,898.2` / **9,018.3** | `336.9` / **334.8** | 5.79 | 17.29 |
-| **Qwen4 `113K` 捞针** | **`113,515`** | 深度 `0.50` | `4,297.4` / `4,290 ms` | `26,414.8` / **27,023.3** | `321.9` / **337.7** | 2.85 | 8.44 |
+| 长度点与路由模式 | 实际输入 Tok | 客户端 / 服务端 TTFT | 服务端 PP (tok/s) | 客户端 / 服务端 TG | `tpr` (`acc%`) | `ms/r` | 对比 `OLD 171d83a` / 参考 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Glimmer `1K`（`PackedTree <48K`） | `1,057` | `183.6` / `162 ms` | `9,222.1` | `309.1` / **309.2** | 4.85 (27.2%) | 15.69 | — |
+| Glimmer `4K`（`PackedTree <48K`） | `3,412` | `333.1` / `309 ms` | `13,008.6` | `311.3` / **310.9** | 4.88 (26.9%) | 15.70 | 较 `171d83a` 历史 `213.1` `+45.9%` |
+| Glimmer `8K`（`PackedTree <48K`） | `7,826` | `581.1` / `555 ms` | **15,470.0** | `239.9` / **241.0** | 3.97 (21.0%) | 16.47 | — |
+| Glimmer `16K`（`PackedTree <48K`） | `17,082` | `1,199.4` / `1,167 ms` | `15,407.4` | `261.9` / **258.2** | 4.38 (24.6%) | 16.96 | 较 `171d83a` 历史 `202.2` `+27.7%` |
+| Glimmer `32K`（`PackedTree <48K`） | `31,608` | `2,289.7` / `2,257 ms` | `14,483.4` | `225.7` / **224.1** | 4.06 (21.7%) | 18.12 | 较 `171d83a` 历史 `188.7` `+18.8%` |
+| Glimmer `48K`（`PackedTree <48K`） | `37,624` | `2,863.2` / `2,786 ms` | `13,939.5` | `166.0` / **158.9** | 2.47 (29.0%) | 15.54 | — |
+| Glimmer `64K`（`~48K 边界`） | `48,889` | `3,824.9` / `3,797 ms` | `13,191.1` | `194.8` / **197.6** | 2.95 (38.0%) | **14.93** | — |
+| Glimmer `128K`（`SoloCond >=48K`） | `100,957` | `10,078.5` / `10,001 ms` | `10,244.4` | `204.3` / **192.5** | 3.26 (49.2%) | **16.94** | 较同题 `OLD 166.8` **`+15.4%`** |
+| Glimmer `172K`（`SoloCond >=48K`） | `137,585` | `15,853.8` / `15,775 ms` | `8,818.6` | `188.2` / **178.4** | 3.17 (46.3%) | **17.77** | 较同题 `OLD 163.9` **`+8.8%`** |
+| Glimmer `216K`（**真实 `172K`**，`SoloCond`） | **`172,328`** | `22,394.7` / `22,348 ms` | `7,784.7` | `181.8` / **181.9** | 3.10 (47.5%) | **17.04** | 较 `171d83a` 历史 `138.1` **`+31.7%`** |
+| **Glimmer `4K` 切回**（`<48K`） | `3,412` | `309 ms`（服务端） | `13,141.4` | `311.1` / **312.1** | 4.88 (26.9%) | **15.64** | 与初始 `4K` **100% SHA-256 逐比特一致** |
+| **Glimmer `135K` 捞针（`PASS`）** | **`134,947`** | `15,364.3` / `15,322 ms` | `8,906.1` | `316.0` / **305.9** | 6.35 (55.7%) | 20.76 | `GLIMMER-V2-1BF5C39D` 召回（`128t` 上限内） |
+| **Qwen4 `114K` 捞针 R1 / R2（`PASS`）** | **`114,443`** | `4,298.8` / `4,283.6 ms` | **27,213–27,300** | `241.9`–`280.4` / **248.7–290.6** | `2.22`–`2.50` | **8.93 / 8.60** | 较 `OLD 225.3` **`+10.4%` R1 / `+29.0%` R2**（PP `+7.1%`） |
 
-*两项口令（`GLIMMER-4C5F48F-NEEDLE-847291`、`QWEN4-4C5F48F-NEEDLE-639154`）均在 `content` 中逐字召回（`cache=0`）。*
+### 5.3 零重启弹性并发（`--max-num-seqs auto`, `cache=0`, `preempted = 0`）
 
-### 5.3 零重启弹性并发（`--max-num-seqs auto`, `T=1.0`, `gen=256`, `cache=0`）
-
-每条请求使用互异 `~1K` Python 片段与独立系统提示词（`100% cache=0`、`preempted=0`）。同时披露 **Agg E2E TG**（`total_gen / wall`，含 `~16K/32K` 冷预填充）与 **Decode-Win Agg TG**（`total_gen / (wall - ttft_med)`）。
+每条请求携带互异 Python 片段与独立系统提示词（`100% cache=0`、`0` 懒捕获、空闲 `mapped_slot_vram_bytes = 0`）。Glimmer `B=1/2/4/8`（`~1.2K` 互异 Python，`T=0, TG=128`）披露 `sum_srv_dec`、Decode-Window Agg 与 Agg E2E；Qwen4 `C=16`（`~1K` 互异 Python，`T=1.0, TG=256`）。
 
 ![零重启弹性并发吞吐曲线](docs/assets/concurrent-throughput.svg)
 
-| 模型 | `C` | 总耗时 (s) | 总生成 | Agg E2E TG | Decode-Win Agg TG | 服务端单路中位 | 客户端 TTFT p50 / p95 (ms) | TPOT (ms) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Glimmer-1.5** (`xhigh`) | 1 | 1.022 | 256 | 250.51 | 301.84 | 307.80 | 173.9 / 173.9 | 3.32 |
-| **Glimmer-1.5** (`xhigh`) | **2** *(首冷)* | 1.782 | 512 | 287.27 | 329.28 | 243.35 | **227.1 / 237.1** | 4.60 |
-| **Glimmer-1.5** (`xhigh`) | 4 | 1.716 | 1,024 | 596.79 | 770.97 | 384.10 | 387.8 / 423.1 | 3.02 |
-| **Glimmer-1.5** (`xhigh`) | 8 | 2.207 | 2,048 | 927.79 | 1,377.99 | 205.10 | 720.8 / 742.6 | 5.00 |
-| **Glimmer-1.5** (`xhigh`) | 16 | 4.180 | 4,096 | 980.00 | 2,007.05 | **166.95** | 2,139.2 / 2,141.8 | 6.65 |
-| **Glimmer-1.5** (`xhigh`) | 32 | 6.390 | 8,192 | 1,281.96 | **2,869.96** | **160.90** | 3,535.6 / 3,586.6 | 7.74 |
-| **Qwen4-35B** | 1 | 0.995 | 256 | 257.39 | 280.39 | 299.80 | 81.6 / 81.6 | 3.57 |
-| **Qwen4-35B** | 4 | 1.394 | 1,024 | 734.78 | 863.94 | 256.80 | 208.3 / 246.3 | 4.01 |
-| **Qwen4-35B** | 8 | 2.182 | 2,048 | 938.60 | 1,133.05 | 162.10 | 374.5 / 400.0 | 6.37 |
-| **Qwen4-35B** | 16 | 3.206 | 4,096 | **1,277.59** | **1,776.80** | 137.40 | 900.8 / 953.4 | 7.76 |
-
-*`Glimmer-1.5` 贪婪异构 Python 批测（`T=0.0, low, gen=256, cache=0`, `B=1/2/4/8`）：Agg E2E `252.78 / 385.44 / 522.93 / 764.24`（Decode-Win `289.56 / 483.76 / 638.75 / 1,084.17`），零抢占。*
-
-### 5.4 大杂烩混跑、动态急转弯与三级前缀缓存审计
-
-![生产韧性实测审计：大杂烩混跑、三级缓存与动态急转弯](docs/assets/multi-tenant-dogfood.zh-CN.svg)
-
-- **大杂烩混跑（`Glimmer-1.5`，总耗时 `23.576 s`，`/v1/control/qos` 激活）**：**`10/10`** 非取消全 `HTTP 200`（`1× 145,250t` 捞针 **`PASS`** [`7,992.8` PP / `219.5` TG] + `6×` `T=1.0` 对话 + `2×` `256×256` PNG 视觉 + `1×` VIP `priority=100`）；**`3/3`** 飞行中精准取消（`DELETE /v1/control/requests/{id}?park=none` → `finish=cancelled`，`0.44–0.66 s`）；VIP TTFT 客户端 **`136.74 ms`**（服务端 **`121 ms`**），解码 **`271.4 tok/s`**；独立 `:5095` 轮询 **`p95 = 0.68 ms`**。
-- **动态急转弯（零重启）**：`struct` `875.5` → `prose T=1.0 xhigh` `207.7` → `C=16` 突发 `1,071.68` E2E（单路中位 `177.9`，`0` 抢占）→ `struct` **`882.1 tok/s`（`100.75%` 满血恢复）**。
-- **三级前缀缓存（`T=0.0`, `TG=128`）**：
-
-| 模型与层级 | Tok / `cache` | `park` / `thaw` | 客户端 / 服务端 TTFT | 服务端解码 | 逐比特一致性状态 |
+| 模型与批宽 | `OLD 171d83a`（`sum` / `ms/r`） | `65873c5` 冷态（`sum` / `decWin` / `E2E`） | `65873c5` 热态（`sum` / `decWin` / `E2E`） | `65873c5` `ms/r` | 对比同场 `OLD` / `9096657` |
 |---|---:|---:|---:|---:|---|
-| **Glimmer-1.5** (`4c5f48f`) 冷 → L1 显存 | `4,425` / `0→4,425` | — | `395.3/374` → **`30.0/9 ms`** | `277.6` / `277.6` | **4/4 逐比特一致 PASS**（`9d501ac1cdc0e3ff`） |
-| **Glimmer-1.5** (`4c5f48f`) L2 DDR5 / L3 NVMe | `4,425` / `4,425` | L2 `8.7`/`5.9` · L3 `2.2`/`136.5 ms` | **`28.4/7`** · **`27.8/7 ms`** | `283.6` / `281.9` | **4/4 逐比特一致 PASS**（`host/disk_restores += 1`） |
-| **Qwen4-35B** (`4c5f48f`, DFlash ON) 冷→L1/L2/L3 | `3,498` / `3,498` | L2 `3.9`/`6.4` · L3 `31.3`/`85.5 ms` | `184.8` → **`6.3/6 ms`** | `315–355` | `4c5f48f` 4/4 SHA-256 `FAIL`（`BUG-1/2/3` 已于 `1450772→171d83a` 修复） |
-| **Qwen4-35B** (`1450772`, `PREFILL_GRAPH=0`, `--spec off`) | `3,498` / `3,498` | L2 `2.21`/`5.91` · L3 `2.18`/`55.02 ms` | `170` → **`6.4 ms`** | `264–265` | **6/6 逐比特一致 PASS**（`28579c788f105763`） |
-| **Qwen4-35B** (`171d83a`, 默认 `PREFILL_GRAPH=1`, `TG=256`) | `3,253` / `3,253` | 冷 / 显存 / 内存 / 磁盘 | 默认图全开 | — | **6/6 PASS** `--spec off`（`56330b02f5375ae3`）与 DFlash `--full-head-draft` `SOLO_ADAPTIVE=0`（`334ea7a5a985eac4`）；默认 shortlist 预热后 **5/5 PASS**（`25c637ef749ddb20`） |
+| **Glimmer `B=1`**（`128t, T=0`） | `207.8` / `17.32` | **`238.9`** / `238.6` / `162.8` | `229.6` / `228.8` / `168.2` | `15.99` / `15.68` | 冷态 **`+15.0%`**（`-1.33 ms/r`） |
+| **Glimmer `B=2`** *（进程首冷）* | `104.2` / `62.84`（`2.868s`） | **`482.3`** / **`476.1`** / `309.4`（`0.827s`） | **`428.3`** / `370.0` / `269.9` | **`14.43`** / `14.74` | 冷态 **`+363%`！冷态超越 `9096657`（`405.6`, `+18.9%`）！** |
+| **Glimmer `B=4`**（`128t, T=0`） | `699.7` / `15.80` | `600.4` / `560.0` / `363.4` | `666.8` / `637.2` / `377.5` | `20.89` / `20.98` | 热态 `decWin` `+2.7%`（均输入 `1637` vs `1273`） |
+| **Glimmer `B=8`**（`128t, T=0`） | `1,058.4` / `21.73` | **`1,174.5`** / `984.0` / `559.4` | **`1,232.3`** / `922.5` / `521.1` | `21.26` / `20.93` | 冷 **`+11.0%`** / 热 **`+16.4%`（超越 `9096657` `1,141.7`！）** |
+| **Qwen4 `C=16`**（`256t, T=1.0`） | `E2E 1,099.0`（`3.727s`） | **`1,844.4`** / `1,408.2` / **`1,115.7`**（`3.671s`） | — | **`20.52`** | **`+1.5%` E2E（`-0.14 ms/r`），`preempted=0`** |
 
-*`1450772` `Glimmer-1.5` 非回归复核：`conv T=0 low` `298.6/306.1`、`xhigh` `328.7/327.6`、`struct` `861.9/871.0`，三级缓存（`3,629t`）**6/6 逐比特一致（`b3a76d7cac9a6bff`）**。*
+*同一套零保底 `--max-num-seqs auto` 显存池同样支持 `Glimmer-1.5` 无缝扩展至 `C=32`（`4c5f48f` 实测 `2,869.96 tok/s` 解码窗口总吞吐 / `1,281.96` E2E，`preempted=0`）。*
+
+### 5.4 无损门禁、大杂烩混跑、多模态/工具与三级前缀缓存审计（`65873c5`）
+
+![生产韧性实测审计：大杂烩混跑、三级缓存与功能门禁](docs/assets/multi-tenant-dogfood.zh-CN.svg)
+
+- **无损后缀与核心功能门禁（`Glimmer-1.5`）**：`LUMENFOLD_SUFFIX_SPEC=1 vs 0` **4/4 SHA-256 逐比特一致 PASS**（`struct` `a1b1718e5f70`、`conv` `8444d22e3054`、`py1k`、`verbatim_copy` `58f6eb04b680`）；视觉 M-RoPE 两轮 **PASS**（首轮 `275.7` → 次轮 `TTFT 55.5 ms`、**`484.5 tok/s`**，准确识别几何图形与颜色）；工具调用 **PASS**（`HTTP 200`、`228.7 ms`，正确输出 `get_weather`）；`logprobs=true`（`top_logprobs=5`）**PASS**（`39` 个有限非正对数概率，`228.5 ms`）。
+- **大杂烩混跑 + `/v1/control/qos` + 飞行中取消（`Glimmer-1.5`，总耗时 `21.65 s`）**：**`10/10`** 非取消全 `HTTP 200`（`1× 140,667t` 捞针 **`PASS`** [`8,100.4` PP / `229.3` TG] + `6×` 对话 + `2×` 视觉 + `1×` VIP `priority=100`）；**`3/3`** 飞行中精准取消（`DELETE 200` → `finish=cancelled`，`0.36–0.47 s`）；**VIP TTFT 客户端 `90.8 ms`**（服务端 `76 ms`）；独立 `:5095` 轮询 **`p95 = 0.52 ms`**；`0` 异常、`0` 抢占。
+- **三级前缀缓存（`T=0.0`, `TG=128`，默认 `PREFILL_GRAPH=1`）**：
+
+| 模型与模式 | 输入 / `cache` | `park` / `thaw`（L2 · L3） | 客户端 TTFT（冷 → L1 / L2 / L3） | 服务端解码 | 逐比特一致性状态 |
+|---|---:|---:|---:|---:|---|
+| **Glimmer-1.5**（`DFlash + Suffix` ON） | `4,284` / `4,284` | `1.99`/`6.41` · `1.89`/`155.85 ms` | `389.0` → **`31.9` / `27.9` / `27.7 ms`** | `267–272` | **6/6 逐比特一致 PASS**（`b037af019755fecd`，`host/disk_restores += 1`） |
+| **Qwen4-35B**（`B4 --spec off`, `PREFILL_GRAPH=1`） | `3,498` / `3,498` | `2.14`/`5.35` · `1.91`/`78.01 ms` | `175.8` → **`9.0` / `6.0` / `6.5 ms`** | `267–269` | **6/6 逐比特一致 PASS**（`3419cfeff40a7580`） |
+| **Qwen4-35B**（`B1`/`B3-default`/`B3-fullhead` DFlash） | `3,498` / `3,498` | `3.96`/`6.95` · `35.72`/`72.58 ms` | `187.2` → **`9.0` / `7.1` / `7.2 ms`** | `310–311` | 全模式 **VRAM == DDR5 == NVMe 3/3 逐比特一致**；冷/热 DFlash 说明见第 4 节 |
 
 ---
 
@@ -254,14 +246,14 @@ curl -sS -X POST http://127.0.0.1:5095/v1/control/qos -H "Content-Type: applicat
 | `--control-port N` | `0`（关） | 物理隔离 `/v1/control/*` + `/health` 端口（16 线程） |
 | `--max-num-seqs auto`, `--max-model-len auto`, `--kv-capacity auto` | 弹性 | `128` 虚槽 VMM（`floor_slots=0`）、原生 `1M`（`YaRN=OFF`）、自动 KV（`ondemand`） |
 | `--kv-cache-dtype`, `--spec`, `--draft-tokens`, `--spec-adaptive` | `auto` / 关 | `nvfp4`/`fp8`/`int8`/`bf16` KV；`dflash`/`mtp` 与自适应控制器 |
-| `--ablation-file`, `--ablation-scale`, `--no-ablation` | 内置 `1.0` | FP32 方向消融（单趟融合，按前缀缓存命名空间隔离） |
+| `--ablation-file`, `--ablation-scale`, `--no-ablation` | 内置 `1.0` | FP32 方向消融（单趟融合、`48` 寄存器 / `2 CTAs/SM`，按前缀缓存命名空间隔离） |
 | `--vision`, `--offload-vision`, `--vision-fp8` | 关 | C++ 视觉塔、零空闲 ViT 显存卸载、`MXFP8` 视觉投影 |
 | `--enable-prefix-caching`, `--prefix-cache-{host,disk}-gb` | 关 | L1 显存 Radix + L2 锁页 DDR5 + L3 `O_DIRECT` `xxHash64` NVMe |
 | `LUMENFOLD_NVFP4_WINDOW_GEMM` / `LUMENFOLD_NVFP4_A16_W4A4_MIN_T` | `1` / `17` | TMA Split-K（`T <= 16`）与原生 `W4A4` FP4×FP4 切换阈值 |
+| `LUMENFOLD_NVFP4_FUSED_SOFTCAP` / `LUMENFOLD_ATTN_BATCH_WAVES` | `1` / `1` | `nvfp4_sliced_k` 内融合 `out_mult + logit_softcap` 与 `B > 1` 单波次 GQA 钳制 |
 | `LUMENFOLD_NVFP4_UNIFORM_SPLITS` / `LUMENFOLD_NVFP4_FUSE_GATE` | `1` / `1` | 64-key `UniformPages`（含 FP8 SWA 钳制）与融合 Sigmoid 门控 |
-| `LUMENFOLD_TREE_PACKED_ATTN` / `LUMENFOLD_DFLASH_OVERLAP_NVFP4` | `1` / `1` | 打包多路 Tree GQA 与跨流重叠 5L `DFlash-2` KV 提交 |
-| `LUMENFOLD_DFLASH_TREE_LONG_CTX_THRESHOLD` / `*_MAX_NODES` | `49152` / `8` | 超长上下文 `>= 48K` 自动缩树（`M=16 → M=8`） |
-| `LUMENFOLD_DFLASH_TREE_SCALE` / `LUMENFOLD_DFLASH_TREE_SEQUOIA` | `0.60` / `0` | Best-First 树边温度与无损目标直采开关 |
+| `LUMENFOLD_SUFFIX_SPEC` / `LUMENFOLD_DFLASH_TREE_MAX_CTX` | `1` / `49152` *(稠密)* | 保守原样 `SuffixAutomaton` 跳草稿与稠密 `>= 48K` 5 臂 `SoloCond` 路由（QSA/GDN 为 `0`） |
+| `LUMENFOLD_DFLASH_LOCAL_KV_FP8` / `LUMENFOLD_DFLASH_HOST_CODEBOOKS` | `0` / `0` | `0` 保持 `BF16` DFlash 局部环与 GPU 显存码本（`1` 切回 FP8 / 主机内存回退） |
 
 - **运维提示**：`Muse-Glimmer-1.5` 转换要求 ModelOpt `MIXED_PRECISION` safetensors（`NVFP4` MLP + `W4A16_NVFP4` 注意力/词头）；WSL2 下过大的主机/媒体缓存配额可能触及锁页上限；`qwen4exp` 每会话固定占 ~50+ MiB BF16 GDN 状态（`< 2K` 短闲置会话建议 `DELETE` + 冷重算）。
 - **验证脚本**：[`bench/glimmer15_verify.py`](bench/glimmer15_verify.py) · [`bench/qa_full_matrix.py`](bench/qa_full_matrix.py) · [`bench/dogfood_suite.py`](bench/dogfood_suite.py) · [`bench/soak_suite.py`](bench/soak_suite.py)。

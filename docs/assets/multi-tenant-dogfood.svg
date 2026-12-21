@@ -1,116 +1,87 @@
-<svg viewBox="0 0 980 622" width="980" height="622" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 980 628" width="980" height="628" xmlns="http://www.w3.org/2000/svg">
   <style>
     text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif; }
     .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
   </style>
-  <defs>
-    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
-    </marker>
-    <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
-    </marker>
-    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#f59e0b"/>
-    </marker>
-    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#16a34a"/>
-    </marker>
-    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
-    </marker>
-    <marker id="arrow-pink" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ec4899"/>
-    </marker>
-    <marker id="arrow-red" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ef4444"/>
-    </marker>
-    <marker id="arrow-indigo" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#6366f1"/>
-    </marker>
-  </defs>
-  <rect x="0" y="0" width="980" height="622" rx="12" fill="#ffffff"/>
-  <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Production Resilience Audit: Chaos Mix, 3-Tier Cache &amp; Dynamic Regime Shift (commit 4c5f48f)</text>
-  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Single RTX 5090 32 GiB · --max-num-seqs auto · Isolated Control Port :5095 · 0 Crashes · 0 OOM · 0 CUDA Errors · preempted=0</text>
+  <rect x="0" y="0" width="980" height="628" rx="12" fill="#ffffff"/>
+  <text x="490" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">Production Resilience &amp; Lossless Verification Audit (commit 65873c5)</text>
+  <text x="490" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Single RTX 5090 32 GiB · --max-num-seqs auto · Isolated Control Port :5095 · 0 Crashes · 0 OOM · 0 Lazy Captures · preempted=0</text>
   <rect x="24" y="66" width="932" height="140" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
-  <text x="38" y="82" font-size="11" font-weight="700" fill="#475569">1. Chaos Mix &amp; Control-Plane Isolation (Wall 23.58 s · Active /v1/control/qos · Zero Errors)</text>
+  <text x="38" y="82" font-size="11" font-weight="700" fill="#475569">1. Chaos Mix &amp; Control-Plane Isolation (Wall 21.65 s · Active /v1/control/qos · Zero Errors)</text>
   <rect x="40" y="92" width="282" height="98" rx="8" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
   <text x="181" y="114" font-size="11.4" font-weight="700" fill="#1e3a8a" text-anchor="middle">Mixed Concurrent Storm</text>
   <text x="181" y="135" font-size="10.2" font-weight="700" fill="#1e40af" text-anchor="middle">10 / 10 Non-Cancelled HTTP 200</text>
-  <text x="181" y="156" font-size="9.0" fill="#1e293b" text-anchor="middle">1× 145,250t Needle PASS (7,993 PP / 219.5 TG)</text>
-  <text x="181" y="175" font-size="8.8" fill="#475569" text-anchor="middle">6× T=1.0 Chat + 2× 256×256 PNG Vision · 0 preempt</text>
+  <text x="181" y="156" font-size="9.0" fill="#1e293b" text-anchor="middle">1× 140,667t Needle PASS (8,100 PP / 229.3 TG)</text>
+  <text x="181" y="175" font-size="8.8" fill="#475569" text-anchor="middle">6× T=1.0 Chat + 2× Vision · 0 preempt</text>
   <rect x="349" y="92" width="282" height="98" rx="8" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
   <text x="490" y="114" font-size="11.4" font-weight="700" fill="#581c87" text-anchor="middle">VIP QoS Isolation (prio=100)</text>
-  <text x="490" y="135" font-size="10.2" font-weight="700" fill="#6b21a8" text-anchor="middle">121 ms srv TTFT (136.7 ms cli)</text>
-  <text x="490" y="156" font-size="9.0" fill="#1e293b" text-anchor="middle">Decode 271.4 tok/s (prefill 10,698 tok/s)</text>
+  <text x="490" y="135" font-size="10.2" font-weight="700" fill="#6b21a8" text-anchor="middle">76 ms srv TTFT (90.8 ms cli)</text>
+  <text x="490" y="156" font-size="9.0" fill="#1e293b" text-anchor="middle">Decode 235.4 tok/s (prefill 9,830 tok/s)</text>
   <text x="490" y="175" font-size="8.8" fill="#475569" text-anchor="middle">isolate_vip_batch + stride=4 + chunk_cap=256</text>
   <rect x="658" y="92" width="282" height="98" rx="8" fill="#fce7f3" stroke="#ec4899" stroke-width="1.3"/>
   <text x="799" y="114" font-size="11.4" font-weight="700" fill="#831843" text-anchor="middle">Mid-Flight Cancel &amp; Control</text>
   <text x="799" y="135" font-size="10.2" font-weight="700" fill="#9d174d" text-anchor="middle">3 / 3 Clean Cancel (HTTP 200)</text>
-  <text x="799" y="156" font-size="9.0" fill="#1e293b" text-anchor="middle">DELETE /requests/{id}?park=none (0.44–0.66 s)</text>
-  <text x="799" y="175" font-size="8.8" fill="#475569" text-anchor="middle">Isolated :5095 poll p95 = 0.68 ms at peak</text>
+  <text x="799" y="156" font-size="9.0" fill="#1e293b" text-anchor="middle">DELETE /requests/{id}?park=none (0.36–0.47 s)</text>
+  <text x="799" y="175" font-size="8.8" fill="#475569" text-anchor="middle">Isolated :5095 poll p95 = 0.52 ms at peak</text>
   <rect x="24" y="232" width="932" height="192" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.2" stroke-dasharray="6,4"/>
-  <text x="38" y="248" font-size="11" font-weight="700" fill="#1d4ed8">2. 3-Tier Prefix Cache Audit — L1 VRAM / L2 Pinned DDR5 / L3 NVMe O_DIRECT (T=0, TG=128)</text>
+  <text x="38" y="248" font-size="11" font-weight="700" fill="#1d4ed8">2. 6-Tier Prefix Cache Audit — Cold / L1 VRAM / L2 Pinned DDR5 / L3 NVMe O_DIRECT (T=0, TG=128)</text>
   <rect x="40" y="258" width="436" height="150" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
-  <text x="52" y="278" font-size="10.4" font-weight="700" fill="#1e40af">Muse-Glimmer-1.5 (4,425t) — 4/4 BIT-EXACT PASS</text>
-  <rect x="341.4" y="265.0" width="122.6" height="16.5" rx="8.2" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
-  <text x="402.7" y="275.9" font-size="7.5" font-weight="700" fill="#166534" text-anchor="middle">SHA-256 9d501ac1 · 4/4 Exact</text>
+  <text x="52" y="278" font-size="10.2" font-weight="700" fill="#1e40af">Muse-Glimmer-1.5 (4,284t) — 6/6 BIT-EXACT PASS</text>
+  <rect x="342.4" y="265.0" width="121.6" height="16.5" rx="8.2" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
+  <text x="403.2" y="275.8" font-size="7.4" font-weight="700" fill="#166534" text-anchor="middle">SHA-256 b037af01 · 6/6 Exact</text>
   <rect x="52" y="290" width="412" height="22" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.9"/>
-  <text x="60" y="304.5" font-size="8.6" font-weight="700" fill="#1e293b">Cold (cache=0)</text>
-  <text x="182" y="304.5" font-size="8.5" font-weight="600" fill="#1e40af">374 ms srv (395.3 cli)</text>
-  <text x="456" y="304.5" font-size="8.5" font-weight="700" fill="#166534" text-anchor="end">277.6 tok/s</text>
+  <text x="60" y="304.5" font-size="8.5" font-weight="700" fill="#1e293b">Cold (3×, cache=0)</text>
+  <text x="186" y="304.5" font-size="8.4" font-weight="600" fill="#1e40af">365–395 ms srv (389.0 cli)</text>
+  <text x="456" y="304.5" font-size="8.4" font-weight="700" fill="#166534" text-anchor="end">267–270 tok/s</text>
   <rect x="52" y="317" width="412" height="22" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.9"/>
-  <text x="60" y="331.5" font-size="8.6" font-weight="700" fill="#1e293b">L1 VRAM reuse</text>
-  <text x="182" y="331.5" font-size="8.5" font-weight="600" fill="#1e40af">9 ms srv (30.0 cli · 41.6×)</text>
-  <text x="456" y="331.5" font-size="8.5" font-weight="700" fill="#166534" text-anchor="end">277.6 tok/s</text>
+  <text x="60" y="331.5" font-size="8.5" font-weight="700" fill="#1e293b">L1 VRAM reuse</text>
+  <text x="186" y="331.5" font-size="8.4" font-weight="600" fill="#1e40af">9 ms srv (31.9 cli · 40.6×)</text>
+  <text x="456" y="331.5" font-size="8.4" font-weight="700" fill="#166534" text-anchor="end">269.8 tok/s</text>
   <rect x="52" y="344" width="412" height="22" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.9"/>
-  <text x="60" y="358.5" font-size="8.6" font-weight="700" fill="#1e293b">L2 Host park/thaw</text>
-  <text x="182" y="358.5" font-size="8.5" font-weight="600" fill="#1e40af">7 ms srv (thaw 5.9ms · 53.4×)</text>
-  <text x="456" y="358.5" font-size="8.5" font-weight="700" fill="#166534" text-anchor="end">283.6 tok/s</text>
+  <text x="60" y="358.5" font-size="8.5" font-weight="700" fill="#1e293b">L2 Host park/thaw</text>
+  <text x="186" y="358.5" font-size="8.4" font-weight="600" fill="#1e40af">6 ms srv (27.9 cli · thaw 6.4ms)</text>
+  <text x="456" y="358.5" font-size="8.4" font-weight="700" fill="#166534" text-anchor="end">271.6 tok/s</text>
   <rect x="52" y="371" width="412" height="22" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.9"/>
-  <text x="60" y="385.5" font-size="8.6" font-weight="700" fill="#1e293b">L3 Disk park/thaw</text>
-  <text x="182" y="385.5" font-size="8.5" font-weight="600" fill="#1e40af">7 ms srv (thaw 136.5ms · 53.4×)</text>
-  <text x="456" y="385.5" font-size="8.5" font-weight="700" fill="#166534" text-anchor="end">281.9 tok/s</text>
+  <text x="60" y="385.5" font-size="8.5" font-weight="700" fill="#1e293b">L3 Disk park/thaw</text>
+  <text x="186" y="385.5" font-size="8.4" font-weight="600" fill="#1e40af">6 ms srv (27.7 cli · thaw 155.9ms)</text>
+  <text x="456" y="385.5" font-size="8.4" font-weight="700" fill="#166534" text-anchor="end">271.5 tok/s</text>
   <rect x="504" y="258" width="436" height="150" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="516" y="278" font-size="10.4" font-weight="700" fill="#b45309">Qwen4-35B-A3B (3,498t) — 6/6 BIT-EXACT PASS*</text>
-  <rect x="826.4" y="265.0" width="101.6" height="16.5" rx="8.2" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
-  <text x="877.2" y="275.9" font-size="7.5" font-weight="700" fill="#166534" text-anchor="middle">171d83a · 6/6 SHA Exact</text>
+  <text x="516" y="278" font-size="10.2" font-weight="700" fill="#b45309">Qwen4-35B-A3B (3,498t, B4) — 6/6 BIT-EXACT PASS*</text>
+  <rect x="806.4" y="265.0" width="121.6" height="16.5" rx="8.2" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
+  <text x="867.2" y="275.8" font-size="7.4" font-weight="700" fill="#166534" text-anchor="middle">SHA-256 3419cfef · 6/6 Exact</text>
   <rect x="516" y="290" width="412" height="22" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.9"/>
-  <text x="524" y="304.5" font-size="8.6" font-weight="700" fill="#1e293b">Cold (cache=0)</text>
-  <text x="646" y="304.5" font-size="8.5" font-weight="600" fill="#b45309">184 ms srv (184.8 cli)</text>
-  <text x="920" y="304.5" font-size="8.5" font-weight="700" fill="#166534" text-anchor="end">336.8 tok/s</text>
+  <text x="524" y="304.5" font-size="8.5" font-weight="700" fill="#1e293b">Cold (3×, --spec off)</text>
+  <text x="650" y="304.5" font-size="8.4" font-weight="600" fill="#b45309">175–207 ms srv (175.8 cli)</text>
+  <text x="920" y="304.5" font-size="8.4" font-weight="700" fill="#166534" text-anchor="end">267.4 tok/s</text>
   <rect x="516" y="317" width="412" height="22" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.9"/>
-  <text x="524" y="331.5" font-size="8.6" font-weight="700" fill="#1e293b">L1 VRAM reuse</text>
-  <text x="646" y="331.5" font-size="8.5" font-weight="600" fill="#b45309">7 ms srv (8.4 cli · 26.3×)</text>
-  <text x="920" y="331.5" font-size="8.5" font-weight="700" fill="#166534" text-anchor="end">315.0 tok/s</text>
+  <text x="524" y="331.5" font-size="8.5" font-weight="700" fill="#1e293b">L1 VRAM reuse</text>
+  <text x="650" y="331.5" font-size="8.4" font-weight="600" fill="#b45309">8 ms srv (9.0 cli · 21.9×)</text>
+  <text x="920" y="331.5" font-size="8.4" font-weight="700" fill="#166534" text-anchor="end">268.5 tok/s</text>
   <rect x="516" y="344" width="412" height="22" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.9"/>
-  <text x="524" y="358.5" font-size="8.6" font-weight="700" fill="#1e293b">L2 Host park/thaw</text>
-  <text x="646" y="358.5" font-size="8.5" font-weight="600" fill="#b45309">6 ms srv (6.3 cli · thaw 6.4ms)</text>
-  <text x="920" y="358.5" font-size="8.5" font-weight="700" fill="#166534" text-anchor="end">330.1 tok/s</text>
+  <text x="524" y="358.5" font-size="8.5" font-weight="700" fill="#1e293b">L2 Host park/thaw</text>
+  <text x="650" y="358.5" font-size="8.4" font-weight="600" fill="#b45309">5 ms srv (6.0 cli · thaw 5.4ms)</text>
+  <text x="920" y="358.5" font-size="8.4" font-weight="700" fill="#166534" text-anchor="end">268.6 tok/s</text>
   <rect x="516" y="371" width="412" height="22" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.9"/>
-  <text x="524" y="385.5" font-size="8.6" font-weight="700" fill="#1e293b">L3 Disk park/thaw</text>
-  <text x="646" y="385.5" font-size="8.5" font-weight="600" fill="#b45309">6 ms srv (6.3 cli · thaw 85.5ms)</text>
-  <text x="920" y="385.5" font-size="8.5" font-weight="700" fill="#166534" text-anchor="end">354.9 tok/s</text>
+  <text x="524" y="385.5" font-size="8.5" font-weight="700" fill="#1e293b">L3 Disk park/thaw</text>
+  <text x="650" y="385.5" font-size="8.4" font-weight="600" fill="#b45309">6 ms srv (6.5 cli · thaw 78.0ms)</text>
+  <text x="920" y="385.5" font-size="8.4" font-weight="700" fill="#166534" text-anchor="end">268.1 tok/s</text>
   <rect x="24" y="450" width="932" height="128" rx="10" fill="#f8fafc" stroke="#16a34a" stroke-width="1.2" stroke-dasharray="6,4"/>
-  <text x="38" y="466" font-size="11" font-weight="700" fill="#15803d">3. Same-Process Dynamic Regime Shift (ZERO Restart · 100.75% Speed Recovery)</text>
-  <path d="M249,519 L 261,519" fill="none" stroke="#16a34a" stroke-width="1.6" marker-end="url(#arrow-green)"/>
-  <path d="M481,519 L 493,519" fill="none" stroke="#16a34a" stroke-width="1.6" marker-end="url(#arrow-green)"/>
-  <path d="M713,519 L 725,519" fill="none" stroke="#16a34a" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+  <text x="38" y="466" font-size="11" font-weight="700" fill="#15803d">3. Lossless Identity, Switchback &amp; Multimodal Feature Gates (commit 65873c5 — ALL PASS)</text>
   <rect x="40" y="478" width="204" height="82" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.3"/>
-  <text x="142" y="499" font-size="10.2" font-weight="700" fill="#1e3a8a" text-anchor="middle">Step 1 · struct JSON</text>
-  <text x="142" y="523" font-size="13.5" font-weight="700" fill="#1e40af" text-anchor="middle">875.5 tok/s</text>
-  <text x="142" y="544" font-size="8.8" fill="#334155" text-anchor="middle">T=0, low · 12.48 tpr</text>
+  <text x="142" y="499" font-size="10.0" font-weight="700" fill="#1e3a8a" text-anchor="middle">4K Switchback (post-172K)</text>
+  <text x="142" y="523" font-size="13.5" font-weight="700" fill="#1e40af" text-anchor="middle">312.1 tok/s</text>
+  <text x="142" y="544" font-size="8.7" fill="#334155" text-anchor="middle">100% SHA match w/ initial 4K</text>
   <rect x="272" y="478" width="204" height="82" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.3"/>
-  <text x="374" y="499" font-size="10.2" font-weight="700" fill="#92400e" text-anchor="middle">Step 2 · prose T=1.0</text>
-  <text x="374" y="523" font-size="13.5" font-weight="700" fill="#b45309" text-anchor="middle">207.7 tok/s</text>
-  <text x="374" y="544" font-size="8.8" fill="#334155" text-anchor="middle">xhigh · free-form shift</text>
+  <text x="374" y="499" font-size="10.0" font-weight="700" fill="#92400e" text-anchor="middle">SUFFIX=1 vs 0 (T=0)</text>
+  <text x="374" y="523" font-size="13.5" font-weight="700" fill="#b45309" text-anchor="middle">4 / 4 Exact</text>
+  <text x="374" y="544" font-size="8.7" fill="#334155" text-anchor="middle">copy 1,058.2 · struct 1,018.3</text>
   <rect x="504" y="478" width="204" height="82" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.3"/>
-  <text x="606" y="499" font-size="10.2" font-weight="700" fill="#581c87" text-anchor="middle">Step 3 · C=16 Burst</text>
-  <text x="606" y="523" font-size="13.5" font-weight="700" fill="#6b21a8" text-anchor="middle">1,071.7 E2E</text>
-  <text x="606" y="544" font-size="8.8" fill="#334155" text-anchor="middle">177.9 med · 0 preempt</text>
+  <text x="606" y="499" font-size="10.0" font-weight="700" fill="#581c87" text-anchor="middle">Vision M-RoPE 2-Turn</text>
+  <text x="606" y="523" font-size="13.5" font-weight="700" fill="#6b21a8" text-anchor="middle">484.5 tok/s</text>
+  <text x="606" y="544" font-size="8.7" fill="#334155" text-anchor="middle">T2 TTFT 55.5 ms · exact recall</text>
   <rect x="736" y="478" width="204" height="82" rx="7" fill="#d1fae5" stroke="#16a34a" stroke-width="1.3"/>
-  <text x="838" y="499" font-size="10.2" font-weight="700" fill="#14532d" text-anchor="middle">Step 4 · struct JSON</text>
-  <text x="838" y="523" font-size="13.5" font-weight="700" fill="#166534" text-anchor="middle">882.1 tok/s</text>
-  <text x="838" y="544" font-size="8.8" fill="#334155" text-anchor="middle">100.75% recovery PASS</text>
-  <text x="490" y="601" font-size="8.4" fill="#475569" text-anchor="middle">*Qwen4 TTFT @ 4c5f48f; 171d83a fixed prefill-graph valid_columns → 6/6 SHA-256 bit-exact (56330b02/334ea7a5, pt=3,253, TG=256, --spec off &amp; fixed-width DFlash).</text>
+  <text x="838" y="499" font-size="10.0" font-weight="700" fill="#14532d" text-anchor="middle">Tools + Logprobs + VMM</text>
+  <text x="838" y="523" font-size="13.5" font-weight="700" fill="#166534" text-anchor="middle">100% PASS</text>
+  <text x="838" y="544" font-size="8.7" fill="#334155" text-anchor="middle">mapped_slot=0 · 0 lazy cap</text>
+  <text x="490" y="604" font-size="8.3" fill="#475569" text-anchor="middle">*Qwen4 B4 (--spec off, PREFILL_GRAPH=1) is 6/6 SHA-256 bit-exact; VRAM==DDR5==NVMe is 3/3 bit-exact across ALL 4 Qwen4 modes (non-batch-invariant DFlash split disclosed).</text>
 </svg>
