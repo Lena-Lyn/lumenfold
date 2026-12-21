@@ -103,7 +103,7 @@ union alignas(16) Nvfp4HeadTopKShared {
     alignas(16) float partial[Schedule::kKWarps * Schedule::kRowTiles * Schedule::kTokenMmas * 32 * 4];
 };
 
-template <class Schedule>
+template <class Schedule, bool HasRowIds = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
                        const std::uint8_t* __restrict__ weight_codes,
@@ -131,6 +131,8 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
     __shared__ std::uint64_t cta_min_key[kBlockTokens];
     __shared__ int cta_min_idx[kBlockTokens];
     __shared__ std::uint64_t stage_keys[4][8];
+    __shared__ std::int32_t tile_parent[HasRowIds ? kBlockRows : 1];
+    static_assert(!HasRowIds || kBlockRows <= Schedule::kThreads);
 
     auto& code_shared  = shared.staging.codes;
     auto& scale_shared = shared.staging.scales;
@@ -142,7 +144,7 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
     const int gid          = lane >> 2;
     const int lid          = lane & 3;
     const int live_columns = cols < kBlockTokens ? cols : kBlockTokens;
-    const int num_tiles    = rows / kBlockRows;
+    const int num_tiles    = (domain + kBlockRows - 1) / kBlockRows;
     const std::uint64_t code_policy =
         Schedule::kEvictFirst ? nvfp4_evict_first_l2_policy() : 0ULL;
 
@@ -182,29 +184,73 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
     for (int tile_idx = static_cast<int>(blockIdx.x); tile_idx < num_tiles;
          tile_idx += static_cast<int>(gridDim.x)) {
         const int row0 = tile_idx * kBlockRows;
+        if constexpr (HasRowIds) {
+            bool thread_valid = false;
+            if (tid < kBlockRows) {
+                const int r = row0 + tid;
+                int p       = -1;
+                if (r < domain) {
+                    const int raw = __ldg(row_ids + r);
+                    if (raw >= 0 && raw < rows) { p = raw; }
+                }
+                tile_parent[tid] = p;
+                thread_valid     = (p >= 0);
+            }
+            if (__syncthreads_or(thread_valid) == 0) { continue; }
+        }
 
         const auto stage_codes = [&](int stage, int group_k0) {
             constexpr int kItems      = Schedule::kRowsPerLoaderWarp * kCodeChunks;
             constexpr int kScaleItems = Schedule::kRowsPerLoaderWarp * (kBlockK / 64);
             for (int item = lane; item < kItems; item += 32) {
-                const int ri     = item / kCodeChunks;
-                const int chunk  = item - ri * kCodeChunks;
-                const int row    = warp * Schedule::kRowsPerLoaderWarp + ri;
-                const int parent = row0 + row;
-                nvfp4_cp_async16_codes<Schedule::kEvictFirst>(
-                    &code_shared[stage][row][(chunk ^ (row & kCodeSwizzle)) * 16],
-                    weight_codes + static_cast<std::int64_t>(parent) * (kHidden / 2) +
-                        group_k0 / 2 + chunk * 16,
-                    code_policy);
+                const int ri    = item / kCodeChunks;
+                const int chunk = item - ri * kCodeChunks;
+                const int row   = warp * Schedule::kRowsPerLoaderWarp + ri;
+                auto* dst       = &code_shared[stage][row][(chunk ^ (row & kCodeSwizzle)) * 16];
+                if constexpr (HasRowIds) {
+                    const int parent = tile_parent[row];
+                    if (parent >= 0) {
+                        nvfp4_cp_async16_codes<Schedule::kEvictFirst>(
+                            dst,
+                            weight_codes + static_cast<std::int64_t>(parent) * (kHidden / 2) +
+                                group_k0 / 2 + chunk * 16,
+                            code_policy);
+                    } else {
+                        cp_async_zfill<16, Cache::cg>(dst, weight_codes, 0);
+                    }
+                } else {
+                    const int parent      = row0 + row;
+                    const int safe_parent = parent < rows ? parent : 0;
+                    nvfp4_cp_async16_codes<Schedule::kEvictFirst>(
+                        dst,
+                        weight_codes + static_cast<std::int64_t>(safe_parent) * (kHidden / 2) +
+                            group_k0 / 2 + chunk * 16,
+                        code_policy);
+                }
             }
             for (int item = lane; item < kScaleItems; item += 32) {
-                const int ri     = item / (kBlockK / 64);
-                const int tile   = item - ri * (kBlockK / 64);
-                const int row    = warp * Schedule::kRowsPerLoaderWarp + ri;
-                const int parent = row0 + row;
-                cp_async<4>(&scale_shared[stage][row][tile * 4],
-                            weight_scales + nvfp4_tiled_scale_offset(
-                                                parent, group_k0 / 16 + tile * 4, kScaleTilesK));
+                const int ri   = item / (kBlockK / 64);
+                const int tile = item - ri * (kBlockK / 64);
+                const int row  = warp * Schedule::kRowsPerLoaderWarp + ri;
+                auto* dst      = &scale_shared[stage][row][tile * 4];
+                if constexpr (HasRowIds) {
+                    const int parent = tile_parent[row];
+                    if (parent >= 0) {
+                        cp_async<4>(dst,
+                                    weight_scales + nvfp4_tiled_scale_offset(
+                                                        parent, group_k0 / 16 + tile * 4,
+                                                        kScaleTilesK));
+                    } else {
+                        cp_async_zfill<4, Cache::ca>(dst, weight_scales, 0);
+                    }
+                } else {
+                    const int parent      = row0 + row;
+                    const int safe_parent = parent < rows ? parent : 0;
+                    cp_async<4>(dst,
+                                weight_scales + nvfp4_tiled_scale_offset(
+                                                    safe_parent, group_k0 / 16 + tile * 4,
+                                                    kScaleTilesK));
+                }
             }
         };
 
@@ -335,12 +381,15 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
             std::int32_t row_gid_b[kRowTiles];
 #pragma unroll
             for (int rt = 0; rt < kRowTiles; ++rt) {
-                const int ra = row0 + rt * 16 + gid;
-                const int rb = ra + 8;
-                row_gid_a[rt] =
-                    (ra < domain) ? (row_ids != nullptr ? __ldg(row_ids + ra) : ra) : -1;
-                row_gid_b[rt] =
-                    (rb < domain) ? (row_ids != nullptr ? __ldg(row_ids + rb) : rb) : -1;
+                if constexpr (HasRowIds) {
+                    row_gid_a[rt] = tile_parent[rt * 16 + gid];
+                    row_gid_b[rt] = tile_parent[rt * 16 + gid + 8];
+                } else {
+                    const int ra  = row0 + rt * 16 + gid;
+                    const int rb  = ra + 8;
+                    row_gid_a[rt] = (ra < domain) ? ra : -1;
+                    row_gid_b[rt] = (rb < domain) ? rb : -1;
+                }
             }
 #pragma unroll
             for (int rt = 0; rt < kRowTiles; ++rt) {

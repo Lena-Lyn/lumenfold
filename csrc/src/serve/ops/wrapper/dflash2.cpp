@@ -47,6 +47,28 @@ constexpr bool is_nvfp4_head_qtype(QType qtype) noexcept {
     return qtype == QType::NVFP4 || qtype == QType::NVFP4_A16;
 }
 
+// Controls NVFP4 DFlash-2 dynamic shortlist (default OFF unless explicitly enabled > 0):
+//   unset / "0" ->  0 (OFF: full-vocab lossless scan for NVFP4 heads)
+//   "1"         ->  1 (ON: uses base_token_ids or BPE prefix [0..base_rows) + special band + ctx ring)
+//   >=1024      ->  N (ON with N base BPE prefix rows when base_token_ids==nullptr)
+std::int32_t nvfp4_dflash_shortlist_mode() noexcept {
+    static const std::int32_t mode = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_DFLASH_SHORTLIST");
+        if (raw == nullptr || *raw == '\0') { return std::int32_t{0}; }
+        char* end        = nullptr;
+        const long value = std::strtol(raw, &end, 10);
+        if (end == raw || *end != '\0' || value <= 0) { return std::int32_t{0}; }
+        if (value == 1) { return std::int32_t{1}; }
+        return static_cast<std::int32_t>(std::max<long>(1024L, value));
+    }();
+    return mode;
+}
+
+bool use_shortlist_for_head(const Weight& head, const Tensor* base_token_ids) noexcept {
+    if (!is_nvfp4_head_qtype(head.qtype)) { return base_token_ids != nullptr; }
+    return nvfp4_dflash_shortlist_mode() > 0;
+}
+
 bool valid_fused_nvfp4_head_weight(const Weight& head) noexcept {
     return nvfp4_fused_head_enabled() && is_nvfp4_head_qtype(head.qtype) &&
            head.layout == QuantLayout::BlockScaleK16M128x4 &&
@@ -519,9 +541,9 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
         (void)cudaGetLastError();
         return false;
     }
-    const void* base_key =
-        (base_token_ids != nullptr && !is_nvfp4_head_qtype(output_head.qtype)) ? base_token_ids->data
-                                                                         : nullptr;
+    const bool use_shortlist = use_shortlist_for_head(output_head, base_token_ids);
+    const void* base_key = (base_token_ids != nullptr && use_shortlist) ? base_token_ids->data
+                                                                        : nullptr;
     const std::int32_t norm_k   = selector_top_k <= 16 ? 16 : 32;
     const std::int32_t cols_cap = std::max(max_columns, 1);
 
@@ -569,36 +591,63 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
         built->token_domain   = token_domain;
         built->k_head         = output_head.k;
         built->padded_k_head  = output_head.padded_shape[1];
-        if (base_token_ids != nullptr && !is_nvfp4_head_qtype(output_head.qtype)) {
-            const std::int32_t raw_count = base_token_ids->ne[0];
-            std::vector<std::int32_t> raw_ids(static_cast<std::size_t>(raw_count));
-            CUDA_CHECK(cudaMemcpy(raw_ids.data(), base_token_ids->data,
-                                  static_cast<std::size_t>(raw_count) * sizeof(std::int32_t),
-                                  cudaMemcpyDeviceToHost));
-            std::vector<std::uint8_t> seen(static_cast<std::size_t>(token_domain), 0U);
-            std::vector<std::int32_t> unique_base;
-            unique_base.reserve(static_cast<std::size_t>(raw_count));
-            bool prefix_identity = true;
-            for (std::int32_t idx = 0; idx < raw_count; ++idx) {
-                const std::int32_t id = raw_ids[static_cast<std::size_t>(idx)];
-                if (id >= 0 && id < token_domain && seen[static_cast<std::size_t>(id)] == 0U) {
-                    if (static_cast<std::int32_t>(unique_base.size()) != idx) {
-                        prefix_identity = false;
-                    }
-                    seen[static_cast<std::size_t>(id)] = 1U;
-                    unique_base.push_back(id);
-                }
-            }
-            if (unique_base.empty()) { return false; }
+        if (use_shortlist) {
             static const std::int32_t max_base_rows = [] {
                 const char* raw = std::getenv("LUMENFOLD_DFLASH_BASE_ROWS");
                 if (raw == nullptr || *raw == '\0') { return 32768; }
                 return std::atoi(raw);
             }();
-            if (max_base_rows > 0 &&
-                unique_base.size() > static_cast<std::size_t>(max_base_rows)) {
-                unique_base.resize(static_cast<std::size_t>(max_base_rows));
+            std::vector<std::int32_t> unique_base;
+            bool prefix_identity = true;
+            if (base_token_ids != nullptr) {
+                const std::int32_t raw_count = base_token_ids->ne[0];
+                std::vector<std::int32_t> raw_ids(static_cast<std::size_t>(raw_count));
+                CUDA_CHECK(cudaMemcpy(raw_ids.data(), base_token_ids->data,
+                                      static_cast<std::size_t>(raw_count) * sizeof(std::int32_t),
+                                      cudaMemcpyDeviceToHost));
+                std::vector<std::uint8_t> seen(static_cast<std::size_t>(token_domain), 0U);
+                unique_base.reserve(static_cast<std::size_t>(raw_count));
+                for (std::int32_t idx = 0; idx < raw_count; ++idx) {
+                    const std::int32_t id = raw_ids[static_cast<std::size_t>(idx)];
+                    if (id >= 0 && id < token_domain && seen[static_cast<std::size_t>(id)] == 0U) {
+                        if (static_cast<std::int32_t>(unique_base.size()) != idx) {
+                            prefix_identity = false;
+                        }
+                        seen[static_cast<std::size_t>(id)] = 1U;
+                        unique_base.push_back(id);
+                    }
+                }
+                if (unique_base.empty()) { return false; }
+                if (max_base_rows > 0 &&
+                    unique_base.size() > static_cast<std::size_t>(max_base_rows)) {
+                    unique_base.resize(static_cast<std::size_t>(max_base_rows));
+                }
+            } else {
+                const std::int32_t mode = nvfp4_dflash_shortlist_mode();
+                std::int32_t prefix_n =
+                    (mode >= 1024) ? mode : (max_base_rows > 0 ? max_base_rows : 32768);
+                prefix_n = std::min(prefix_n, token_domain);
+                prefix_n = (prefix_n / 128) * 128;
+                const std::int32_t tail_begin =
+                    (token_domain > 200000 && prefix_n < 200000) ? 200000 : token_domain;
+                const std::int32_t tail_end =
+                    (tail_begin < token_domain) ? std::min(token_domain, 200256) : token_domain;
+                const std::int64_t planned_base =
+                    static_cast<std::int64_t>(prefix_n) + (tail_end - tail_begin);
+                const std::int64_t planned_rows =
+                    ((planned_base + ShortlistCtxRing::kRows + 127) / 128) * 128;
+                if (prefix_n > 0 && planned_rows < token_domain) {
+                    unique_base.reserve(static_cast<std::size_t>(planned_base));
+                    for (std::int32_t id = 0; id < prefix_n; ++id) { unique_base.push_back(id); }
+                    for (std::int32_t id = tail_begin; id < tail_end; ++id) {
+                        unique_base.push_back(id);
+                    }
+                    prefix_identity = (tail_begin == tail_end);
+                }
             }
+            if (unique_base.empty()) {
+                built->n_rows = token_domain;
+            } else {
             built->prefix_identity = prefix_identity;
             const std::int64_t n_base = static_cast<std::int64_t>(unique_base.size());
             const std::int64_t n_rows =
@@ -640,6 +689,7 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
             }
             built->ctx.reset(token_domain, unique_base.data(), n_base);
             attach_shortlist_q4(*built, output_head);
+            }
         } else {
             built->n_rows = token_domain;
         }
@@ -744,6 +794,10 @@ void dflash_shortlist_sync_and_upload(const Weight& output_head, const std::int3
     if (output_head.qdata == nullptr) { return; }
     if ((anchors == nullptr || anchor_count <= 0) &&
         g_shortlist_pending_uploads.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return;
     }
     int dev_id = 0;
@@ -885,6 +939,7 @@ void dflash_shortlist_record_decode(const Weight& output_head, const Tensor* bas
     if (output_head.qdata == nullptr || tokens.data == nullptr) { return; }
     int dev_id = 0;
     if (cudaGetDevice(&dev_id) != cudaSuccess) { return; }
+    if (!use_shortlist_for_head(output_head, base_token_ids)) { return; }
     const void* base_key   = base_token_ids != nullptr ? base_token_ids->data : nullptr;
     ShortlistEntry* target = nullptr;
     {
@@ -929,10 +984,11 @@ bool dflash_shortlist_views(const Weight& output_head, const Tensor* base_token_
     out_scratch = nullptr;
     out_domain  = 0;
     if (output_head.qdata == nullptr) { return false; }
-    if (is_nvfp4_head_qtype(output_head.qtype)) { base_token_ids = nullptr; }
+    const bool use_shortlist = use_shortlist_for_head(output_head, base_token_ids);
     int dev_id = 0;
     if (cudaGetDevice(&dev_id) != cudaSuccess) { return false; }
-    const void* base_key = base_token_ids != nullptr ? base_token_ids->data : nullptr;
+    const void* base_key = (base_token_ids != nullptr && use_shortlist) ? base_token_ids->data
+                                                                        : nullptr;
     auto& reg            = shortlist_registry();
     std::lock_guard<std::mutex> lock(reg.mu);
     for (const auto& entry : reg.entries) {

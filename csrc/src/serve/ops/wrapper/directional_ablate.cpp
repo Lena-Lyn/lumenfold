@@ -15,7 +15,7 @@ void directional_ablate_rmsnorm_add_launch(const Tensor& x, const Tensor& w, con
                                            Tensor& res, cudaStream_t stream);
 void directional_ablate_rmsnorm_add_and_norm_launch(const Tensor& x, const Tensor& w,
                                                     const Tensor* dir, float strength, float eps,
-                                                    bool unit_offset, Tensor& res,
+                                                    float next_eps, bool unit_offset, Tensor& res,
                                                     const Tensor& next_w, Tensor& norm_out,
                                                     cudaStream_t stream);
 } // namespace detail
@@ -111,9 +111,14 @@ void directional_ablate_rmsnorm_add_and_norm(const Tensor& x, const Tensor& norm
                                              const Tensor* unit_vec_fp32, float strength,
                                              float eps, bool unit_offset, Tensor& residual,
                                              const Tensor& next_norm_weight, Tensor& norm_out,
-                                             cudaStream_t stream) {
+                                             cudaStream_t stream, float next_rms_epsilon) {
     if (!std::isfinite(strength)) {
         throw std::invalid_argument("directional_ablate_rmsnorm_add_and_norm: strength must be finite");
+    }
+    const float next_eps = (next_rms_epsilon < 0.0F) ? eps : next_rms_epsilon;
+    if (!(next_eps > 0.0F) || !std::isfinite(next_eps)) {
+        throw std::invalid_argument(
+            "directional_ablate_rmsnorm_add_and_norm: next_rms_epsilon must be positive and finite");
     }
     const bool has_dir =
         unit_vec_fp32 != nullptr && unit_vec_fp32->data != nullptr && strength != 0.0F;
@@ -132,13 +137,13 @@ void directional_ablate_rmsnorm_add_and_norm(const Tensor& x, const Tensor& norm
         norm_out.is_contiguous() && norm_weight.is_contiguous() &&
         next_norm_weight.is_contiguous()) {
         detail::directional_ablate_rmsnorm_add_and_norm_launch(
-            x, norm_weight, has_dir ? unit_vec_fp32 : nullptr, strength, eps, unit_offset, residual,
-            next_norm_weight, norm_out, stream);
+            x, norm_weight, has_dir ? unit_vec_fp32 : nullptr, strength, eps, next_eps, unit_offset,
+            residual, next_norm_weight, norm_out, stream);
         return;
     }
     directional_ablate_rmsnorm_add(x, norm_weight, unit_vec_fp32, strength, eps, unit_offset,
                                    residual, stream);
-    rmsnorm(residual, next_norm_weight, eps, unit_offset, norm_out, stream);
+    rmsnorm(residual, next_norm_weight, next_eps, unit_offset, norm_out, stream);
 }
 
 } // namespace sinfer::ops

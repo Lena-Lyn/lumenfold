@@ -325,7 +325,8 @@ DensePostMixerPayload load_mlp(const MlpPlan& plan,
     }
     out.down = materialized_weight(materialized, plan.down, g.hidden, g.intermediate);
     adopt_if_nvfp4_a16(out.down);
-    out.rms_epsilon = g.post_norm_epsilon > 0 ? g.post_norm_epsilon : g.rms_epsilon;
+    out.rms_epsilon      = g.post_norm_epsilon > 0 ? g.post_norm_epsilon : g.rms_epsilon;
+    out.next_rms_epsilon = g.rms_epsilon;
     out.post_feedforward_norm =
         materialized_norm(materialized, plan.post_feedforward_norm, g.hidden);
     if (use_bundled_ablation && plan.ablation_vector.has_value()) {
@@ -454,8 +455,37 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
                 binder.reader().dflash_geometry(), binder.reader().dflash_target_layers(),
                 g.hidden, g.layers, g.output_rows);
         }
-        // Keep the 197 MiB DFlash-2 selector codebooks in pinned mapped host RAM on Muse Glimmer.
-        out.dflash = family::bind_dflash(binder, out.geometry, features, /*host_codebooks=*/true);
+        // Place the 197 MiB DFlash-2 selector codebooks in GPU VRAM whenever post-weight free VRAM
+        // still leaves > 2 GiB headroom (bind_artifact runs before MaterializedArtifact allocates
+        // target weights, so sum non-offloaded artifact tensors from the manifest first).
+        // LUMENFOLD_DFLASH_HOST_CODEBOOKS=1 forces pinned host fallback.
+        bool host_codebooks = true;
+        if (const char* raw = std::getenv("LUMENFOLD_DFLASH_HOST_CODEBOOKS");
+            raw != nullptr && raw[0] != '\0') {
+            host_codebooks = (std::strcmp(raw, "1") == 0);
+        } else {
+            std::uint64_t expected_device_bytes = 0;
+            for (const auto& obj : binder.reader().objects()) {
+                if (!std::holds_alternative<artifact::TensorDescriptor>(obj)) { continue; }
+                const std::string_view name = artifact::object_name(obj);
+                if (binder.offloads(name)) { continue; }
+                if (!features.vision && name.starts_with("vision/")) { continue; }
+                if (!features.dflash() && name.starts_with("dflash/")) { continue; }
+                expected_device_bytes += artifact::object_bytes(obj);
+            }
+            constexpr std::uint64_t kCodebookHeadroomBytes = std::uint64_t{2} << 30;
+            std::size_t free_vram  = 0;
+            std::size_t total_vram = 0;
+            if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+                host_codebooks =
+                    !(static_cast<std::uint64_t>(free_vram) >
+                      expected_device_bytes + kCodebookHeadroomBytes);
+            } else {
+                (void)cudaGetLastError();
+                host_codebooks = true;
+            }
+        }
+        out.dflash = family::bind_dflash(binder, out.geometry, features, host_codebooks);
     } else {
         family::bind_gemma_vision(binder, out, g, features.vision);
     }
@@ -522,7 +552,8 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
             .value = materialized_weight(backing, source.attention.value, g.kv_size(), g.hidden),
             .post_attention_norm = materialized_norm(
                 backing, source.attention.post_attention_norm, g.hidden),
-            .rms_epsilon = g.post_norm_epsilon > 0 ? g.post_norm_epsilon : g.rms_epsilon,
+            .rms_epsilon      = g.post_norm_epsilon > 0 ? g.post_norm_epsilon : g.rms_epsilon,
+            .next_rms_epsilon = g.rms_epsilon,
         };
         adopt_if_nvfp4_a16(target.projection.query);
         adopt_if_nvfp4_a16(target.projection.key);

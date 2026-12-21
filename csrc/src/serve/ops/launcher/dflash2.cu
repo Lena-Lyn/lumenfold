@@ -458,7 +458,7 @@ int launch_nvfp4_head_topk_sched(const Tensor& hidden, const Weight& head, const
     constexpr int FanIn    = head_topk::kMergeFanIn<MaxK>;
     const std::int32_t cols = ids.ne[1];
     const std::int32_t req_k = ids.ne[0];
-    const int num_tiles     = head.n / Schedule::kBlockRows;
+    const int num_tiles     = (domain + Schedule::kBlockRows - 1) / Schedule::kBlockRows;
     const int max_allowed   = (MaxK <= 16) ? 1024 : 256;
     const int target        = std::min(nvfp4_head_topk_target_ctas(), max_allowed);
     const int producers     = std::max(1, std::min(num_tiles, target));
@@ -469,13 +469,23 @@ int launch_nvfp4_head_topk_sched(const Tensor& hidden, const Weight& head, const
     const std::int32_t* rids =
         row_ids != nullptr ? static_cast<const std::int32_t*>(row_ids->data) : nullptr;
     const float alpha = 1.0F / head.weight_scale_divisor;
-    CUDA_CHECK(pdl::launch_dependent(
-        {dim3(static_cast<unsigned>(producers)), dim3(Schedule::kThreads), 0, stream},
-        nvfp4_head_topk_kernel<Schedule>,
-        static_cast<const __nv_bfloat16*>(hidden.data),
-        static_cast<const std::uint8_t*>(head.qdata),
-        static_cast<const std::uint8_t*>(head.scales), rids, head.n, domain, cols, req_k, alpha,
-        partial));
+    if (rids != nullptr) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(producers)), dim3(Schedule::kThreads), 0, stream},
+            nvfp4_head_topk_kernel<Schedule, true>,
+            static_cast<const __nv_bfloat16*>(hidden.data),
+            static_cast<const std::uint8_t*>(head.qdata),
+            static_cast<const std::uint8_t*>(head.scales), rids, head.n, domain, cols, req_k,
+            alpha, partial));
+    } else {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(producers)), dim3(Schedule::kThreads), 0, stream},
+            nvfp4_head_topk_kernel<Schedule, false>,
+            static_cast<const __nv_bfloat16*>(hidden.data),
+            static_cast<const std::uint8_t*>(head.qdata),
+            static_cast<const std::uint8_t*>(head.scales), rids, head.n, domain, cols, req_k,
+            alpha, partial));
+    }
 
     const std::uint64_t* final_in = partial;
     int final_groups              = producers;

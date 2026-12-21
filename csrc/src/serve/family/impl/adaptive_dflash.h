@@ -340,25 +340,60 @@ class AdaptiveDFlash {
         const std::size_t inc_idx0 = window_index(h.incumbent);
         const std::size_t cap_idx  = n_timed > 0U ? std::max(max_timed_idx, inc_idx0) : inc_idx0;
 
+        const double h_f = last_obs_h_;
+        const auto crosses_a16_w4a4 = [&](std::uint32_t cur_w, std::uint32_t next_w) noexcept {
+            return (batch * (cur_w + 1U) <= 16U) && (batch * (next_w + 1U) >= 17U);
+        };
+        // In the peak-bandwidth A16 regime (B >= 2, B*(w+1) <= 16, e.g. B=2, w=7 -> T=16),
+        // hold steady without exploratory downward probes (w=5,3,1) during the first 16 rounds
+        // unless empirical acceptance is genuinely low (h_f < 0.55).
+        const bool hold_peak_a16_down = (batch >= 2U) && (batch * (h.incumbent + 1U) <= 16U) &&
+                                        (h.rounds < 16ULL) && (h_f >= 0.55);
+
         std::uint32_t best = h.incumbent;
         double u_best      = utility(batch, context, best, waiting, prefilling, false);
         for (std::size_t i = 0; i < windows_.size(); ++i) {
             const std::uint32_t w = windows_[i];
+            if (hold_peak_a16_down && w < h.incumbent) { continue; }
             if (i > cap_idx + 1U && h.arms[w].ms_samples == 0ULL) { continue; }
+            if (h.arms[w].ms_samples == 0ULL && crosses_a16_w4a4(h.incumbent, w) &&
+                (h.arms[h.incumbent].ms_samples < 8ULL || h_f < 0.85)) {
+                continue;
+            }
             const double uw = utility(batch, context, w, waiting, prefilling, false);
             if (uw > u_best) {
                 u_best = uw;
                 best   = w;
             }
         }
+        // Require the incumbent arm to stabilize (>= 4 measured rounds) before switching
+        // incumbent or spending cold graph captures on neighbor probes, respect up/lo cooldowns,
+        // and gate A16->W4A4 upward jumps on high empirical continuation probability (h_f >= 0.82).
+        const bool inc_stable = h.arms[h.incumbent].ms_samples >= 4ULL;
+
         double u_inc       = utility(batch, context, h.incumbent, waiting, prefilling, false);
         bool just_promoted = false;
         bool just_demoted  = false;
-        if (best != h.incumbent && u_best > u_inc * 1.01) {
-            just_promoted = (best > h.incumbent);
-            just_demoted  = (best < h.incumbent);
-            h.incumbent   = best;
-            u_inc         = u_best;
+        if (inc_stable && best != h.incumbent && u_best > u_inc * 1.01) {
+            if (h.arms[best].ms_samples == 0ULL) {
+                auto& cand = h.arms[best];
+                if (best < h.incumbent) {
+                    if (total_rounds_ >= cand.lo_cooldown) {
+                        cand.lo_cooldown = total_rounds_ + 16ULL;
+                        return best;
+                    }
+                } else {
+                    if (total_rounds_ >= cand.up_cooldown) {
+                        cand.up_cooldown = total_rounds_ + 16ULL;
+                        return best;
+                    }
+                }
+            } else {
+                just_promoted = (best > h.incumbent);
+                just_demoted  = (best < h.incumbent);
+                h.incumbent   = best;
+                u_inc         = u_best;
+            }
         }
         const std::size_t inc_idx = window_index(h.incumbent);
         if ((just_promoted && h.arms[h.incumbent].ms_samples == 0ULL) || just_demoted) {
@@ -376,32 +411,42 @@ class AdaptiveDFlash {
         // Cold slope discovery: on a brand-new global model (< 2 distinct k values timed) or a
         // fresh context band (< 2 samples), take one round on an adjacent window to pin the slope.
         const bool need_global_slope =
-            (n_timed < 2U) && (popcount_u32(distinct_k_mask_) < 2 || ctx_band_obs_[band] < 2ULL);
+            inc_stable && (n_timed < 2U) &&
+            (popcount_u32(distinct_k_mask_) < 2 || ctx_band_obs_[band] < 2ULL);
         if (need_global_slope && !just_promoted) {
             if (inc_idx + 1U < windows_.size()) {
                 const std::uint32_t w_up = windows_[inc_idx + 1U];
-                if (h.arms[w_up].ms_samples == 0ULL &&
-                    utility(batch, context, w_up, waiting, prefilling, true) >= u_inc * 0.78) {
-                    h.arms[w_up].up_cooldown = total_rounds_ + 24ULL;
+                auto& up_arm             = h.arms[w_up];
+                const bool jump_w4a4     = crosses_a16_w4a4(h.incumbent, w_up);
+                const bool up_allowed    = !jump_w4a4 || (h.arms[h.incumbent].ms_samples >= 8ULL && h_f >= 0.88);
+                const double up_ratio    = jump_w4a4 ? 0.82 : 0.78;
+                if (up_arm.ms_samples == 0ULL && total_rounds_ >= up_arm.up_cooldown &&
+                    up_allowed &&
+                    utility(batch, context, w_up, waiting, prefilling, true) >= u_inc * up_ratio) {
+                    up_arm.up_cooldown = total_rounds_ + 24ULL;
                     return w_up;
                 }
             }
-            if (inc_idx > 0U) {
+            if (!hold_peak_a16_down && inc_idx > 0U) {
                 const std::uint32_t w_lo = windows_[inc_idx - 1U];
-                if (h.arms[w_lo].ms_samples == 0ULL) {
-                    h.arms[w_lo].lo_cooldown = total_rounds_ + 24ULL;
+                auto& lo_arm             = h.arms[w_lo];
+                if (lo_arm.ms_samples == 0ULL && total_rounds_ >= lo_arm.lo_cooldown &&
+                    utility(batch, context, w_lo, waiting, prefilling, false) >= u_inc * 0.90) {
+                    lo_arm.lo_cooldown = total_rounds_ + 24ULL;
                     return w_lo;
                 }
             }
         }
 
         // Bounded upward probe when optimistic utility is competitive or tail observations aged out.
-        if (!just_promoted && inc_idx + 1U < windows_.size()) {
+        if (inc_stable && !just_promoted && inc_idx + 1U < windows_.size()) {
             const std::uint32_t w_up = windows_[inc_idx + 1U];
             auto& up_arm             = h.arms[w_up];
+            const bool jump_w4a4     = crosses_a16_w4a4(h.incumbent, w_up);
+            const bool up_allowed    = !jump_w4a4 || (h.arms[h.incumbent].ms_samples >= 8ULL && h_f >= 0.88);
             const double u_up_opt    = utility(batch, context, w_up, waiting, prefilling, true);
             const bool unmeasured    = up_arm.ms_samples == 0ULL;
-            if (total_rounds_ >= up_arm.up_cooldown &&
+            if (up_allowed && total_rounds_ >= up_arm.up_cooldown &&
                 ((unmeasured && u_up_opt >= u_inc * 0.94) || (u_up_opt >= u_inc * 1.05) ||
                  (pos_age_[w_up] > 48ULL && u_up_opt >= u_inc * 0.97))) {
                 up_arm.up_cooldown = total_rounds_ + (unmeasured ? 20ULL : 32ULL);
@@ -410,7 +455,7 @@ class AdaptiveDFlash {
         }
 
         // Bounded downward calibration only when unmeasured and close to incumbent.
-        if (inc_idx > 0U) {
+        if (!hold_peak_a16_down && inc_stable && inc_idx > 0U) {
             const std::uint32_t w_lo = windows_[inc_idx - 1U];
             auto& lo_arm             = h.arms[w_lo];
             if (lo_arm.ms_samples == 0ULL && total_rounds_ >= lo_arm.lo_cooldown &&
@@ -544,16 +589,28 @@ class AdaptiveDFlash {
             pos_age_[j] = 0ULL;
         }
 
-        std::uint32_t front_j = max_j;
+        // For small batches (e.g. B=2), round_risk[j] <= 2 < 3 so falling back to max_j would
+        // always sample the failing tail position (pass=0, risk=1) and collapse last_obs_h_ to 0.
+        // Use the highest position with >= 3 risk in the round, or pool across 1..max_j otherwise.
+        std::uint32_t front_j = 0U;
         for (std::uint32_t j = max_j; j >= 1U; --j) {
             if (round_risk[j] >= 3.0) {
                 front_j = j;
                 break;
             }
         }
-        const double h_f =
-            std::clamp((fast_pass_[front_j] + 1.0 * last_obs_h_) / (fast_risk_[front_j] + 1.0),
-                       0.0, 0.985);
+        double h_num = 1.0 * last_obs_h_;
+        double h_den = 1.0;
+        if (front_j > 0U) {
+            h_num += fast_pass_[front_j];
+            h_den += fast_risk_[front_j];
+        } else {
+            for (std::uint32_t j = 1U; j <= max_j; ++j) {
+                h_num += fast_pass_[j];
+                h_den += fast_risk_[j];
+            }
+        }
+        const double h_f = std::clamp(h_num / h_den, 0.0, 0.985);
         if (prev_h_front_ >= 0.0 && h_f - prev_h_front_ >= 0.09) { clear_up_cooldowns(); }
         last_obs_h_   = h_f;
         prev_h_front_ = h_f;
@@ -606,6 +663,27 @@ public:
 
     [[nodiscard]] std::uint64_t counterfactual_rounds() const noexcept { return total_rounds_; }
     [[nodiscard]] double mixed_extra_ms() const noexcept { return mixed_extra_ms_; }
+
+    [[nodiscard]] std::uint32_t initial_incumbent_for_batch(std::uint32_t batch) const noexcept {
+        if (batch <= 1U) { return maximum_; }
+        const std::size_t bucket = batch_bucket(batch);
+        if (dspark_) { return snap_window(bucket < 7 ? maximum_ : std::min(3U, maximum_)); }
+        const std::uint32_t guess = bucket <= 3 ? std::min(7U, maximum_) : std::min(3U, maximum_);
+        return snap_window(guess);
+    }
+
+    [[nodiscard]] bool is_incumbent(std::uint32_t batch, std::uint32_t context,
+                                    std::uint32_t w) const noexcept {
+        if (batch == 0U || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) {
+            return false;
+        }
+        if (batch == 1U && !dspark_) { return w == maximum_; }
+        const std::size_t bucket = batch_bucket(batch);
+        const std::size_t band   = context_band(context);
+        const auto& h            = histories_[bucket][band];
+        if (!h.initialized) { return w == initial_incumbent_for_batch(batch); }
+        return w == h.incumbent;
+    }
 
     std::uint32_t choose(std::uint32_t batch, std::uint32_t context,
                          std::uint32_t waiting_requests = 0U,
@@ -664,8 +742,11 @@ public:
             if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
         }
 
+        const bool hold_peak_a16_down = (batch >= 2U) && (batch * (h.incumbent + 1U) <= 16U) &&
+                                        (h.rounds < 16ULL) && (last_obs_h_ >= 0.55);
         for (std::size_t i = 0; i < n_neighbors; ++i) {
             const std::uint32_t w = neighbors[i];
+            if (hold_peak_a16_down && w < h.incumbent) { continue; }
             if (h.arms[w].samples < kMinSamples) {
                 h.arms[w].next_reprobe = h.decisions + kBaseReprobe;
                 return w;
@@ -748,6 +829,7 @@ public:
         const std::size_t bucket = batch_bucket(batch);
         const std::size_t band   = context_band(context);
         ensure_initialized(histories_[bucket][band], bucket, band);
+        ++histories_[bucket][band].rounds;
         ++total_rounds_;
         update_latency_model(bucket, band, batch, context, drafts, seconds * 1000.0, is_mixed);
         update_survival(drafts, accepted_drafts, drafted_extents, eos_truncated);

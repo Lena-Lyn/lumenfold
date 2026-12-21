@@ -13,7 +13,7 @@ namespace sinfer::family::detail {
 inline bool dflash_suffix_spec_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_SUFFIX_SPEC");
-        return raw != nullptr && std::strcmp(raw, "1") == 0;
+        return !(raw != nullptr && std::strcmp(raw, "0") == 0);
     }();
     return enabled;
 }
@@ -21,7 +21,7 @@ inline bool dflash_suffix_spec_enabled() noexcept {
 inline std::int32_t dflash_suffix_min_match() noexcept {
     static const std::int32_t min_match = [] {
         const char* raw = std::getenv("LUMENFOLD_SUFFIX_MIN_MATCH");
-        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{6}; }
+        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{4}; }
         const long parsed = std::strtol(raw, nullptr, 10);
         if (parsed < 2) { return std::int32_t{2}; }
         if (parsed > 16) { return std::int32_t{16}; }
@@ -29,6 +29,44 @@ inline std::int32_t dflash_suffix_min_match() noexcept {
     }();
     return min_match;
 }
+
+inline bool dflash_suffix_override_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_SUFFIX_OVERRIDE");
+        return raw != nullptr && std::strcmp(raw, "1") == 0;
+    }();
+    return enabled;
+}
+
+inline std::int32_t dflash_suffix_skip_min_match() noexcept {
+    static const std::int32_t min_match = [] {
+        const char* raw = std::getenv("LUMENFOLD_SUFFIX_SKIP_MIN_MATCH");
+        if (raw == nullptr || raw[0] == '\0') {
+            raw = std::getenv("LUMENFOLD_SUFFIX_SKIP_MATCH");
+        }
+        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{20}; }
+        const long parsed = std::strtol(raw, nullptr, 10);
+        if (parsed < 8) { return std::int32_t{8}; }
+        if (parsed > 64) { return std::int32_t{64}; }
+        return static_cast<std::int32_t>(parsed);
+    }();
+    return min_match;
+}
+
+inline bool dflash_suffix_skip_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_SUFFIX_SKIP");
+        return !(raw != nullptr && std::strcmp(raw, "0") == 0);
+    }();
+    return enabled;
+}
+
+struct SuffixRowResult {
+    std::int32_t match_len      = 0;
+    std::int32_t proposed_count = 0;
+    float empirical_accept_rate = 0.0F;
+    float empirical_obs         = 0.0F;
+};
 
 /// Bounded-window Suffix Automaton over a sequence's verified token history.
 ///
@@ -348,6 +386,22 @@ public:
             LaneState& ls = ensure_lane(lane);
             const std::int32_t* src =
                 licensed_tokens + static_cast<std::size_t>(r) * pending_.width;
+            if (ls.last_match_len >= 2 && !ls.last_proposed.empty()) {
+                const std::int32_t n_prop = static_cast<std::int32_t>(ls.last_proposed.size());
+                const std::int32_t lim    = std::min<std::int32_t>(count, n_prop);
+                std::int32_t matched      = 0;
+                while (matched < lim &&
+                       src[matched] == ls.last_proposed[static_cast<std::size_t>(matched)]) {
+                    ++matched;
+                }
+                const int b = LaneState::lookup_bucket(ls.last_match_len);
+                ls.lookup_ok[b] =
+                    ls.lookup_ok[b] * LaneState::kLookupDecay + static_cast<double>(matched);
+                ls.lookup_bad[b] = ls.lookup_bad[b] * LaneState::kLookupDecay +
+                                   static_cast<double>(matched < n_prop ? 1 : 0);
+                ls.last_match_len = 0;
+                ls.last_proposed.clear();
+            }
             ls.pending_tokens.assign(src, src + count);
             ls.expected_next_frontier    = pending_.frontiers[r] + count;
             ls.expected_context_frontier = pending_.frontiers[r];
@@ -356,14 +410,33 @@ public:
         }
     }
 
-    void invalidate_lane(std::int32_t lane) noexcept {
+    void reset_lane(std::int32_t lane) noexcept {
+        if (pending_.active) {
+            bool any_left = false;
+            for (std::int32_t r = 0; r < pending_.batch_size; ++r) {
+                if (pending_.lanes[r] == lane) {
+                    pending_.lanes[r]     = -1;
+                    pending_.frontiers[r] = 0;
+                } else if (pending_.lanes[r] >= 0) {
+                    any_left = true;
+                }
+            }
+            if (!any_left) { pending_.active = false; }
+        }
         if (lane < 0 || static_cast<std::size_t>(lane) >= lanes_.size()) { return; }
-        LaneState& ls           = lanes_[static_cast<std::size_t>(lane)];
-        ls.has_pending          = false;
-        ls.has_context_frontier = false;
+        LaneState& ls                = lanes_[static_cast<std::size_t>(lane)];
+        ls.has_pending               = false;
+        ls.has_context_frontier      = false;
+        ls.expected_next_frontier    = 0;
+        ls.expected_context_frontier = 0;
+        ls.expected_anchor           = 0;
+        ls.prev_context_frontier     = 0;
         ls.pending_tokens.clear();
+        ls.reset_lookup_stats();
         ls.sam.reset(0);
     }
+
+    void invalidate_lane(std::int32_t lane) noexcept { reset_lane(lane); }
 
     void seed_lane_if_needed(std::int32_t lane, std::int32_t frontier, std::int32_t anchor,
                              const std::int32_t* ledger_tokens, std::size_t ledger_size) {
@@ -384,6 +457,7 @@ public:
         ls.has_pending          = false;
         ls.has_context_frontier = false;
         ls.pending_tokens.clear();
+        ls.reset_lookup_stats();
         ls.sam.seed_prefix(ledger_tokens, frontier, frontier);
     }
 
@@ -393,68 +467,121 @@ public:
                        const std::int32_t* row_context_frontiers, const std::int32_t* row_anchors,
                        const std::int32_t* row_extents, std::int32_t min_match,
                        SuppressedFn&& is_suppressed, std::int32_t* out_override_tokens,
-                       std::uint8_t* out_override_valid) {
+                       std::uint8_t* out_override_valid,
+                       SuffixRowResult* out_row_results = nullptr,
+                       std::int32_t active_rows         = -1) {
         if (batch_size <= 0 || batch_size > MaxBatch || k < 0 || k > MaxDrafts) {
             pending_.active = false;
             return false;
         }
+        const std::int32_t real_rows =
+            (active_rows >= 0 && active_rows < batch_size) ? active_rows : batch_size;
         bool any_override = false;
-        if (k > 0) {
+        if (k > 0 && out_override_valid != nullptr) {
             std::memset(out_override_valid, 0,
                         static_cast<std::size_t>(k) * static_cast<std::size_t>(batch_size));
         }
 
         for (std::int32_t r = 0; r < batch_size; ++r) {
-            const std::int32_t lane     = row_lanes[r];
+            if (out_row_results != nullptr) { out_row_results[r] = SuffixRowResult{}; }
+            const std::int32_t lane = row_lanes[r];
+            bool duplicate_lane     = false;
+            if (r >= real_rows || lane < 0) {
+                duplicate_lane = true;
+            } else {
+                for (std::int32_t prev = 0; prev < r; ++prev) {
+                    if (pending_.lanes[prev] == lane) {
+                        duplicate_lane = true;
+                        break;
+                    }
+                }
+            }
+            if (duplicate_lane) {
+                pending_.lanes[r]     = -1;
+                pending_.frontiers[r] = 0;
+                continue;
+            }
+
             const std::int32_t frontier = row_frontiers[r];
             const std::int32_t ctx_frontier =
                 (row_context_frontiers != nullptr) ? row_context_frontiers[r] : frontier;
-            const std::int32_t anchor   = row_anchors[r];
+            const std::int32_t anchor = row_anchors[r];
             const std::int32_t extent =
                 k > 0 ? std::max<std::int32_t>(0, std::min<std::int32_t>(row_extents[r], k)) : 0;
 
-            if (lane >= 0) {
-                LaneState& ls = ensure_lane(lane);
-                const bool ctx_monotonic =
-                    !ls.has_context_frontier || ctx_frontier >= ls.prev_context_frontier;
-                if (ls.has_pending) {
-                    ls.has_pending = false;
-                    const std::int32_t count = static_cast<std::int32_t>(ls.pending_tokens.size());
-                    const bool ctx_ok =
-                        (row_context_frontiers == nullptr) ||
-                        (ctx_frontier <= frontier && ctx_monotonic &&
-                         (ctx_frontier == ls.expected_context_frontier ||
-                          ctx_frontier == frontier));
-                    if (count > 0 && ctx_ok && frontier == ls.expected_next_frontier &&
-                        anchor == ls.expected_anchor &&
-                        ls.sam.synced_to(frontier - (count - 1))) {
-                        for (std::int32_t i = 0; i < count - 1; ++i) {
-                            ls.sam.push_token(ls.pending_tokens[static_cast<std::size_t>(i)]);
-                        }
-                    } else {
-                        ls.sam.reset(frontier);
+            LaneState& ls = ensure_lane(lane);
+            const bool ctx_monotonic =
+                !ls.has_context_frontier || ctx_frontier >= ls.prev_context_frontier;
+            if (ls.has_pending) {
+                ls.has_pending = false;
+                const std::int32_t count = static_cast<std::int32_t>(ls.pending_tokens.size());
+                const bool ctx_ok =
+                    (row_context_frontiers == nullptr) ||
+                    (ctx_frontier <= frontier && ctx_monotonic &&
+                     (ctx_frontier == ls.expected_context_frontier ||
+                      ctx_frontier == frontier));
+                if (count > 0 && ctx_ok && frontier == ls.expected_next_frontier &&
+                    anchor == ls.expected_anchor &&
+                    ls.sam.synced_to(frontier - (count - 1))) {
+                    for (std::int32_t i = 0; i < count - 1; ++i) {
+                        ls.sam.push_token(ls.pending_tokens[static_cast<std::size_t>(i)]);
                     }
                 } else {
-                    const bool ctx_cont =
-                        (row_context_frontiers == nullptr) ||
-                        (ctx_frontier <= frontier && ctx_monotonic);
-                    if (!ctx_cont || !ls.sam.synced_to(frontier)) { ls.sam.reset(frontier); }
+                    ls.reset_lookup_stats();
+                    ls.sam.reset(frontier);
                 }
-
-                if (extent > 0) {
-                    std::int32_t* dst_tok  = out_override_tokens + static_cast<std::size_t>(r) * k;
-                    std::uint8_t* dst_mask = out_override_valid + static_cast<std::size_t>(r) * k;
-                    const std::int32_t avail = ls.sam.propose(anchor, extent, min_match, dst_tok);
-                    for (std::int32_t c = 0; c < avail; ++c) {
-                        if (is_suppressed(r, c, dst_tok[c])) { break; }
-                        dst_mask[c]  = 1;
-                        any_override = true;
-                    }
+            } else {
+                const bool ctx_cont =
+                    (row_context_frontiers == nullptr) ||
+                    (ctx_frontier <= frontier && ctx_monotonic);
+                if (!ctx_cont || !ls.sam.synced_to(frontier)) {
+                    ls.reset_lookup_stats();
+                    ls.sam.reset(frontier);
                 }
-                ls.sam.push_token(anchor);
-                ls.prev_context_frontier = ctx_frontier;
-                ls.has_context_frontier  = (row_context_frontiers != nullptr);
             }
+
+            std::int32_t match_len = 0;
+            std::int32_t emitted   = 0;
+            if (extent > 0) {
+                std::int32_t scratch_tok[MaxDrafts]{};
+                std::int32_t* dst_tok =
+                    (out_override_tokens != nullptr)
+                        ? (out_override_tokens + static_cast<std::size_t>(r) * k)
+                        : scratch_tok;
+                std::uint8_t* dst_mask =
+                    (out_override_valid != nullptr)
+                        ? (out_override_valid + static_cast<std::size_t>(r) * k)
+                        : nullptr;
+                const std::int32_t avail =
+                    ls.sam.propose(anchor, extent, min_match, dst_tok, &match_len);
+                for (std::int32_t c = 0; c < avail; ++c) {
+                    if (is_suppressed(r, c, dst_tok[c])) { break; }
+                    if (dst_mask != nullptr) { dst_mask[c] = 1; }
+                    any_override = true;
+                    ++emitted;
+                }
+                if (emitted > 0) {
+                    ls.last_match_len = match_len;
+                    ls.last_proposed.assign(dst_tok, dst_tok + emitted);
+                } else {
+                    ls.last_match_len = 0;
+                    ls.last_proposed.clear();
+                }
+            } else {
+                ls.last_match_len = 0;
+                ls.last_proposed.clear();
+            }
+            if (out_row_results != nullptr && emitted > 0) {
+                out_row_results[r] = SuffixRowResult{
+                    .match_len             = match_len,
+                    .proposed_count        = emitted,
+                    .empirical_accept_rate = static_cast<float>(ls.lookup_rate(match_len)),
+                    .empirical_obs         = static_cast<float>(ls.lookup_obs(match_len)),
+                };
+            }
+            ls.sam.push_token(anchor);
+            ls.prev_context_frontier = ctx_frontier;
+            ls.has_context_frontier  = (row_context_frontiers != nullptr);
 
             pending_.lanes[r]     = lane;
             pending_.frontiers[r] = frontier;
@@ -469,6 +596,37 @@ public:
 
 private:
     struct LaneState {
+        static constexpr int kLookupBuckets                   = 4;
+        static constexpr double kLookupDecay                  = 0.97;
+        static constexpr double kLookupPriorN                 = 4.0;
+        static constexpr double kLookupPriorQ[kLookupBuckets] = {0.50, 0.65, 0.78, 0.85};
+
+        static int lookup_bucket(std::int32_t match) noexcept {
+            return match < 6 ? 0 : (match < 12 ? 1 : (match < 24 ? 2 : 3));
+        }
+
+        [[nodiscard]] double lookup_rate(std::int32_t match) const noexcept {
+            if (match < 2) { return 0.0; }
+            const int b = lookup_bucket(match);
+            return (lookup_ok[b] + kLookupPriorN * kLookupPriorQ[b]) /
+                   (lookup_ok[b] + lookup_bad[b] + kLookupPriorN);
+        }
+
+        [[nodiscard]] double lookup_obs(std::int32_t match) const noexcept {
+            if (match < 2) { return 0.0; }
+            const int b = lookup_bucket(match);
+            return lookup_ok[b] + lookup_bad[b];
+        }
+
+        void reset_lookup_stats() noexcept {
+            for (int b = 0; b < kLookupBuckets; ++b) {
+                lookup_ok[b]  = 0.0;
+                lookup_bad[b] = 0.0;
+            }
+            last_match_len = 0;
+            last_proposed.clear();
+        }
+
         SuffixAutomaton sam;
         bool has_pending                       = false;
         bool has_context_frontier              = false;
@@ -476,7 +634,11 @@ private:
         std::int32_t expected_context_frontier = 0;
         std::int32_t expected_anchor           = 0;
         std::int32_t prev_context_frontier     = 0;
+        std::int32_t last_match_len            = 0;
+        double lookup_ok[kLookupBuckets]{};
+        double lookup_bad[kLookupBuckets]{};
         std::vector<std::int32_t> pending_tokens;
+        std::vector<std::int32_t> last_proposed;
     };
 
     struct PendingLaunch {

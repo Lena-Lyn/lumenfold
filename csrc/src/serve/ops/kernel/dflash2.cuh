@@ -2893,100 +2893,173 @@ __global__ void __launch_bounds__(512) dflash_walk_parallel_kernel(
         }
         __syncwarp();
 
+        // In-kernel uncooled (scale=1.0) greedy spine evaluation across all positions:
+        // populates true uncooled draft_conf[0..positions-1] with zero host lag and informs
+        // high-confidence linear chain preservation + smooth confidence-adaptive edge scaling.
+        __shared__ float raw_p[dflash2::kWalkMaxPos];
+        __shared__ std::int32_t chain_tok[dflash2::kWalkMaxPos];
+        __shared__ std::int8_t chain_slot[dflash2::kWalkMaxPos];
+        int spine_prev_s = 0;
+        for (int p = 0; p < positions; ++p) {
+            const int column         = lane_index * positions + p;
+            const long long wcol_off = static_cast<long long>(column) * k;
+            const int cid            = (lane < k) ? ids[wcol_off + lane] : -1;
+            const float raw_sv =
+                (lane < k)
+                    ? smem_ws[(p * dflash2::kWalkMaxK + spine_prev_s) * dflash2::kWalkMaxK + lane]
+                    : -CUDART_INF_F;
+            const bool valid = (lane < k) && (cid >= 0) && isfinite(raw_sv);
+            float max_raw    = valid ? raw_sv : -CUDART_INF_F;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                max_raw = fmaxf(max_raw, __shfl_xor_sync(0xffffffffu, max_raw, off));
+            }
+            const float e_raw = (valid && isfinite(max_raw))
+                                    ? ((raw_sv == max_raw) ? 1.0F : __expf(raw_sv - max_raw))
+                                    : 0.0F;
+            float z_raw = e_raw;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                z_raw += __shfl_xor_sync(0xffffffffu, z_raw, off);
+            }
+            const unsigned best_mask =
+                __ballot_sync(0xffffffffu, valid && isfinite(max_raw) && raw_sv == max_raw);
+            const int best_slot = best_mask ? (__ffs(best_mask) - 1) : 0;
+            const int shfl_tok  = __shfl_sync(0xffffffffu, cid, best_slot);
+            if (lane == 0) {
+                const float step_p =
+                    (isfinite(max_raw) && z_raw > 0.0F) ? (1.0F / z_raw) : 0.0F;
+                raw_p[p]      = step_p;
+                chain_tok[p]  = best_mask ? shfl_tok : ids[wcol_off];
+                chain_slot[p] = static_cast<std::int8_t>(best_slot);
+                if (draft_conf != nullptr) { draft_conf[column] = step_p; }
+            }
+            spine_prev_s = best_slot;
+        }
+        __syncwarp();
+
         if (!use_stochastic) {
-            // Greedy / top_k==1: Exact Basalt best-first cumulative log-prob candidate tree.
-            auto expand_greedy = [&](int u) {
-                const int p = static_cast<int>(t_dep[u]);
-                if (p >= positions) { return; }
-                const int prev_s         = static_cast<int>(t_slot[u]);
-                const int column         = lane_index * positions + p;
-                const long long wcol_off = static_cast<long long>(column) * k;
-                const int cid            = (lane < k) ? ids[wcol_off + lane] : -1;
-                const float raw_sv =
-                    (lane < k)
-                        ? smem_ws[(p * dflash2::kWalkMaxK + prev_s) * dflash2::kWalkMaxK + lane]
-                        : -CUDART_INF_F;
-                const float sv =
-                    (lane < k && isfinite(raw_sv)) ? (raw_sv * tree.edge_scale) : raw_sv;
-                scores[lane] = sv;
+            float chain_cum      = 1.0F;
+            float expected_spine = 0.0F;
+            float sum_p          = 0.0F;
+            for (int p = 0; p < positions; ++p) {
+                chain_cum *= raw_p[p];
+                expected_spine += chain_cum;
+                sum_p += raw_p[p];
+            }
+            const float mean_p =
+                (positions > 0) ? (sum_p / static_cast<float>(positions)) : 0.0F;
+            const bool high_conf_chain =
+                !tree.force_tree && (positions >= 8) &&
+                ((expected_spine >= 6.5F) || (mean_p >= 0.86F && raw_p[0] >= 0.85F));
+
+            if (high_conf_chain) {
+                // High-confidence pure linear chain: preserves full depth min(cap_m, positions+1)
+                // without stealing spine nodes 13-15 on struct/code bursts (sets tree.active = 0).
+                const int chain_n = min(cap_m, positions + 1);
+                if (lane > 0 && lane < chain_n) {
+                    t_tok[lane]  = chain_tok[lane - 1];
+                    t_par[lane]  = static_cast<std::int8_t>(lane - 1);
+                    t_dep[lane]  = static_cast<std::int8_t>(lane);
+                    t_slot[lane] = chain_slot[lane - 1];
+                    t_msk[lane]  = (lane >= 31) ? 0xffffffffu : ((1U << (lane + 1)) - 1U);
+                }
+                tree_n = chain_n;
                 __syncwarp();
-                const bool valid = (lane < k) && (cid >= 0) && isfinite(sv);
-                float max_s      = valid ? sv : -CUDART_INF_F;
+            } else {
+                const float eff_edge_scale = tree.edge_scale;
+
+                // Greedy / top_k==1: Best-first cumulative log-prob candidate tree.
+                auto expand_greedy = [&](int u) {
+                    const int p = static_cast<int>(t_dep[u]);
+                    if (p >= positions) { return; }
+                    const int prev_s         = static_cast<int>(t_slot[u]);
+                    const int column         = lane_index * positions + p;
+                    const long long wcol_off = static_cast<long long>(column) * k;
+                    const int cid            = (lane < k) ? ids[wcol_off + lane] : -1;
+                    const float raw_sv =
+                        (lane < k)
+                            ? smem_ws[(p * dflash2::kWalkMaxK + prev_s) * dflash2::kWalkMaxK + lane]
+                            : -CUDART_INF_F;
+                    const float sv =
+                        (lane < k && isfinite(raw_sv)) ? (raw_sv * eff_edge_scale) : raw_sv;
+                    scores[lane] = sv;
+                    __syncwarp();
+                    const bool valid = (lane < k) && (cid >= 0) && isfinite(sv);
+                    float max_s      = valid ? sv : -CUDART_INF_F;
 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    max_s = fmaxf(max_s, __shfl_xor_sync(0xffffffffu, max_s, off));
-                }
-                const float e_v = (valid && isfinite(max_s))
-                                      ? ((sv == max_s) ? 1.0F : __expf(sv - max_s))
-                                      : 0.0F;
-                float z_v = e_v;
+                    for (int off = 16; off > 0; off >>= 1) {
+                        max_s = fmaxf(max_s, __shfl_xor_sync(0xffffffffu, max_s, off));
+                    }
+                    const float e_v = (valid && isfinite(max_s))
+                                          ? ((sv == max_s) ? 1.0F : __expf(sv - max_s))
+                                          : 0.0F;
+                    float z_v = e_v;
 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    z_v += __shfl_xor_sync(0xffffffffu, z_v, off);
-                }
-                const float lse = (isfinite(max_s) && z_v > 0.0F) ? (max_s + logf(z_v)) : 0.0F;
-                if (lane < k) {
-                    const int pidx = u * MaxK + lane;
-                    if (valid && isfinite(max_s) && z_v > 0.0F) {
-                        bool dup = false;
-                        for (int q = 0; q < lane; ++q) {
-                            if (ids[wcol_off + q] == cid && isfinite(scores[q])) {
-                                dup = true;
-                                break;
+                    for (int off = 16; off > 0; off >>= 1) {
+                        z_v += __shfl_xor_sync(0xffffffffu, z_v, off);
+                    }
+                    const float lse = (isfinite(max_s) && z_v > 0.0F) ? (max_s + logf(z_v)) : 0.0F;
+                    if (lane < k) {
+                        const int pidx = u * MaxK + lane;
+                        if (valid && isfinite(max_s) && z_v > 0.0F) {
+                            bool dup = false;
+                            for (int q = 0; q < lane; ++q) {
+                                if (ids[wcol_off + q] == cid && isfinite(scores[q])) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                p_score[pidx] = t_score[u] + (sv - lse);
+                                p_tok[pidx]   = cid;
+                                p_slot[pidx]  = static_cast<std::int8_t>(lane);
+                                p_act[pidx]   = 1;
                             }
                         }
-                        if (!dup) {
-                            p_score[pidx] = t_score[u] + (sv - lse);
-                            p_tok[pidx]   = cid;
-                            p_slot[pidx]  = static_cast<std::int8_t>(lane);
-                            p_act[pidx]   = 1;
-                        }
                     }
-                }
-                if (u == 0 && lane == 0 && draft_conf != nullptr) {
-                    draft_conf[lane_index * positions] = (z_v > 0.0F) ? (1.0F / z_v) : 0.0F;
-                }
-                __syncwarp();
-            };
+                    __syncwarp();
+                };
 
-            if (positions > 0 && cap_m > 1) { expand_greedy(0); }
-            for (int node = 1; node < cap_m; ++node) {
-                float best_s  = -CUDART_INF_F;
-                int best_idx  = -1;
-                const int lim = node * MaxK;
-                for (int idx = lane; idx < lim; idx += 32) {
-                    if (p_act[idx] != 0) {
-                        const float sc = p_score[idx];
-                        if (sc > best_s || (sc == best_s && (best_idx < 0 || idx < best_idx))) {
-                            best_s   = sc;
-                            best_idx = idx;
+                if (positions > 0 && cap_m > 1) { expand_greedy(0); }
+                for (int node = 1; node < cap_m; ++node) {
+                    float best_s  = -CUDART_INF_F;
+                    int best_idx  = -1;
+                    const int lim = node * MaxK;
+                    for (int idx = lane; idx < lim; idx += 32) {
+                        if (p_act[idx] != 0) {
+                            const float sc = p_score[idx];
+                            if (sc > best_s || (sc == best_s && (best_idx < 0 || idx < best_idx))) {
+                                best_s   = sc;
+                                best_idx = idx;
+                            }
                         }
                     }
-                }
 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    const float os = __shfl_xor_sync(0xffffffffu, best_s, off);
-                    const int oi   = __shfl_xor_sync(0xffffffffu, best_idx, off);
-                    if (oi >= 0 && (os > best_s || (os == best_s && (best_idx < 0 || oi < best_idx)))) {
-                        best_s   = os;
-                        best_idx = oi;
+                    for (int off = 16; off > 0; off >>= 1) {
+                        const float os = __shfl_xor_sync(0xffffffffu, best_s, off);
+                        const int oi   = __shfl_xor_sync(0xffffffffu, best_idx, off);
+                        if (oi >= 0 && (os > best_s || (os == best_s && (best_idx < 0 || oi < best_idx)))) {
+                            best_s   = os;
+                            best_idx = oi;
+                        }
                     }
-                }
-                if (best_idx < 0) { break; }
-                if (lane == 0) {
-                    p_act[best_idx] = 0;
-                    const int par   = best_idx / MaxK;
-                    t_tok[node]     = p_tok[best_idx];
-                    t_par[node]     = static_cast<std::int8_t>(par);
-                    t_dep[node]     = static_cast<std::int8_t>(t_dep[par] + 1);
-                    t_slot[node]    = p_slot[best_idx];
-                    t_score[node]   = best_s;
-                    t_msk[node]     = static_cast<std::uint32_t>(t_msk[par] | (1U << node));
-                }
-                __syncwarp();
-                tree_n = node + 1;
-                if (node + 1 < cap_m && static_cast<int>(t_dep[node]) < positions) {
-                    expand_greedy(node);
+                    if (best_idx < 0) { break; }
+                    if (lane == 0) {
+                        p_act[best_idx] = 0;
+                        const int par   = best_idx / MaxK;
+                        t_tok[node]     = p_tok[best_idx];
+                        t_par[node]     = static_cast<std::int8_t>(par);
+                        t_dep[node]     = static_cast<std::int8_t>(t_dep[par] + 1);
+                        t_slot[node]    = p_slot[best_idx];
+                        t_score[node]   = best_s;
+                        t_msk[node]     = static_cast<std::uint32_t>(t_msk[par] | (1U << node));
+                    }
+                    __syncwarp();
+                    tree_n = node + 1;
+                    if (node + 1 < cap_m && static_cast<int>(t_dep[node]) < positions) {
+                        expand_greedy(node);
+                    }
                 }
             }
         } else {

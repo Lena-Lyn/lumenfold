@@ -46,6 +46,7 @@ void directional_ablate_rmsnorm_add_and_norm(const Tensor& x, const Tensor& norm
                                              const Tensor* unit_vec_fp32, float strength,
                                              float eps, bool unit_offset, Tensor& residual,
                                              const Tensor& next_norm_weight, Tensor& norm_out,
-                                             cudaStream_t stream);
+                                             cudaStream_t stream,
+                                             float next_rms_epsilon = -1.0F);
 
 } // namespace sinfer::ops

@@ -173,6 +173,7 @@ struct DensePostMixerPayload {
     Tensor ablation_vector;
     float ablation_strength = 0.0F;
     float rms_epsilon = 0.0F;
+    float next_rms_epsilon = 0.0F;
 };
 
 struct AttentionProjectionPayload {
@@ -187,6 +188,7 @@ struct AttentionProjectionPayload {
     Tensor ablation_vector;
     float ablation_strength = 0.0F;
     float rms_epsilon = 0.0F;
+    float next_rms_epsilon = 0.0F;
 };
 
 /// The linear-mixer payload the shared ModelView still names. This target has no

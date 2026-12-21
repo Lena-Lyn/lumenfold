@@ -63,6 +63,11 @@
 #include <utility>
 #include <vector>
 
+namespace sinfer::ops::detail {
+bool try_nvfp4_fused_head_logits(const Tensor& x, const Weight& weight, Tensor& out,
+                                 float logit_scale, float logit_softcap, cudaStream_t stream);
+} // namespace sinfer::ops::detail
+
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS::schedule {
 namespace {
 
@@ -1105,6 +1110,17 @@ void apply_logit_softcap(const ModelConfig& cfg, Tensor& logits, cudaStream_t st
     if (cfg.logit_softcap > 0.0F) { ops::logit_softcap(logits, cfg.logit_softcap, stream); }
 }
 
+void linear_with_logit_softcap(const Tensor& hidden, const Weight& lm_head, const ModelConfig& cfg,
+                               Tensor& logits, cudaStream_t stream) {
+    if (!ops::lora_active() && (cfg.logit_scale != 1.0F || cfg.logit_softcap > 0.0F) &&
+        ops::detail::try_nvfp4_fused_head_logits(hidden, lm_head, logits, cfg.logit_scale,
+                                                 cfg.logit_softcap, stream)) {
+        return;
+    }
+    ops::linear(hidden, lm_head, logits, stream);
+    apply_logit_softcap(cfg, logits, stream);
+}
+
 /// The target LM head into `logits`: the family's linear + softcap, or an FP32-logits target's own head
 /// (family/impl/runtime/visit_round.h). `logits` then has that target's logits dtype.
 template <class V, class Model>
@@ -1115,8 +1131,7 @@ void head_logits(const Model& weights, const Tensor& hidden, const Weight& lm_he
         (void)cfg;
         family::lm_head_if<V>(weights, hidden, logits, stream);
     } else {
-        ops::linear(hidden, lm_head, logits, stream);
-        apply_logit_softcap(cfg, logits, stream);
+        linear_with_logit_softcap(hidden, lm_head, cfg, logits, stream);
     }
 }
 
@@ -1145,8 +1160,7 @@ void TextContext::proposal_argmax(const Tensor& wide, Tensor& logits, Tensor& pr
     } else {
         Tensor output_logits = matrix_window(logits, T);
         // A draft head's proposal logits are BF16 for every target: the family head, not head_logits.
-        ops::linear(hidden, *lm_head_, output_logits, ctx_.stream);
-        apply_logit_softcap(cfg_, output_logits, ctx_.stream);
+        linear_with_logit_softcap(hidden, *lm_head_, cfg_, output_logits, ctx_.stream);
         ops::argmax(output_logits, proposal_tokens, cfg_.token_domain, ctx_.stream);
     }
 }
@@ -1370,8 +1384,7 @@ void finish_round_hidden_with_tap_hook(const Model& weights, const Tensor& x, fl
             Hooks::finish(weights, x, eps, collapsed, work, stream);
             flush_pending_dflash_tap(cfg.n_layers - 1, collapsed, stream);
             after_mix(stream);
-            ops::linear(collapsed, lm_head, logits, stream);
-            apply_logit_softcap(cfg, logits, stream);
+            linear_with_logit_softcap(collapsed, lm_head, cfg, logits, stream);
             CUDA_CHECK(cudaMemcpyAsync(hidden.data, x.data, hidden.bytes(),
                                        cudaMemcpyDeviceToDevice, stream));
             return;

@@ -120,9 +120,11 @@ void Variant::attention_output_projection_fused(const Tensor& attention, const T
     family::apply_lora(weight, 3, attention, projected, stream);
     const Tensor* vec = weights.ablation_vector.data != nullptr ? &weights.ablation_vector : nullptr;
     if (next_norm != nullptr && next_hidden != nullptr) {
+        const float next_eps =
+            weights.next_rms_epsilon > 0.0F ? weights.next_rms_epsilon : weights.rms_epsilon;
         ops::directional_ablate_rmsnorm_add_and_norm(
             projected, weights.post_attention_norm, vec, weights.ablation_strength,
-            weights.rms_epsilon, false, residual, *next_norm, *next_hidden, stream);
+            weights.rms_epsilon, false, residual, *next_norm, *next_hidden, stream, next_eps);
     } else {
         ops::directional_ablate_rmsnorm_add(projected, weights.post_attention_norm, vec,
                                             weights.ablation_strength, weights.rms_epsilon, false,
@@ -175,9 +177,11 @@ void Variant::post_mixer_and_norm(const Tensor& hidden, const PostMixerWeights& 
     }
     const Tensor* vec = weights.ablation_vector.data != nullptr ? &weights.ablation_vector : nullptr;
     if (next_norm != nullptr && next_hidden != nullptr) {
+        const float next_eps =
+            weights.next_rms_epsilon > 0.0F ? weights.next_rms_epsilon : weights.rms_epsilon;
         ops::directional_ablate_rmsnorm_add_and_norm(
             projected, weights.post_feedforward_norm, vec, weights.ablation_strength,
-            weights.rms_epsilon, false, residual, *next_norm, *next_hidden, stream);
+            weights.rms_epsilon, false, residual, *next_norm, *next_hidden, stream, next_eps);
     } else {
         ops::directional_ablate_rmsnorm_add(projected, weights.post_feedforward_norm, vec,
                                             weights.ablation_strength, weights.rms_epsilon, false,

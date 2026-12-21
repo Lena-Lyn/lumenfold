@@ -168,12 +168,13 @@ __launch_bounds__(Block) __global__
 }
 
 // Single-pass 16-byte vectorized fused ablation + post RMSNorm + residual add + next RMSNorm
-// for BF16 x/residual/norm_out (D % 8 == 0, D <= 8192). Keeps updated residual in registers.
+// for BF16 x/residual/norm_out (D % 8 == 0, D <= 8192). Keeps <= 64 regs/thread for full
+// 2-CTA/SM occupancy and triggers PDL dependents before waiting (prologue overlap).
 template <bool UnitOffset, bool HasDir, int Block, int MaxVec8>
-__launch_bounds__(Block) __global__
+__launch_bounds__(Block, 2) __global__
     void directional_ablate_rmsnorm_add_and_norm_1pass_vec8_kernel(
         const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
-        const float* __restrict__ direction, float strength, float eps,
+        const float* __restrict__ direction, float strength, float eps, float next_eps,
         __nv_bfloat16* __restrict__ residual, const __nv_bfloat16* __restrict__ next_norm_weight,
         __nv_bfloat16* __restrict__ norm_out, std::int32_t d, std::int64_t rows) {
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
@@ -182,32 +183,27 @@ __launch_bounds__(Block) __global__
     const auto* nw8             = reinterpret_cast<const uint4*>(next_norm_weight);
     const auto* v4              = HasDir ? reinterpret_cast<const float4*>(direction) : nullptr;
 
-    // Preload immutable norm weights & ablation direction while preceding GEMM tail drains.
+    // Preload post_norm weight and warm direction into L1 while preceding GEMM tail drains,
+    // without hoarding nw_reg/va_reg/vb_reg across PDL wait (drops 85 -> <=64 regs = 2 CTAs/SM).
     uint4 w_reg[MaxVec8];
-    uint4 nw_reg[MaxVec8];
-    float4 va_reg[HasDir ? MaxVec8 : 1];
-    float4 vb_reg[HasDir ? MaxVec8 : 1];
     float v_sq = 0.0F;
     if (row < rows) {
 #pragma unroll
         for (int k = 0; k < MaxVec8; ++k) {
             const int vi = static_cast<int>(threadIdx.x) + k * Block;
             if (vi < vecs) {
-                w_reg[k]  = w8[vi];
-                nw_reg[k] = nw8[vi];
+                w_reg[k] = __ldg(w8 + vi);
                 if constexpr (HasDir) {
-                    const float4 va = v4[vi * 2];
-                    const float4 vb = v4[vi * 2 + 1];
-                    va_reg[k]       = va;
-                    vb_reg[k]       = vb;
+                    const float4 va = __ldg(v4 + vi * 2);
+                    const float4 vb = __ldg(v4 + vi * 2 + 1);
                     v_sq += va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w +
                             vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
                 }
             }
         }
     }
-    sinfer::pdl::wait_for_dependencies();
     sinfer::pdl::trigger_dependents();
+    sinfer::pdl::wait_for_dependencies();
     if (row >= rows) { return; }
 
     const std::int64_t row_base = row * static_cast<std::int64_t>(d);
@@ -232,8 +228,8 @@ __launch_bounds__(Block) __global__
             y_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
                     f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
             if constexpr (HasDir) {
-                const float4 va = va_reg[k];
-                const float4 vb = vb_reg[k];
+                const float4 va = __ldg(v4 + vi * 2);
+                const float4 vb = __ldg(v4 + vi * 2 + 1);
                 dot += va.x * f0.x + va.y * f0.y + va.z * f1.x + va.w * f1.y +
                        vb.x * f2.x + vb.y * f2.y + vb.z * f3.x + vb.w * f3.y;
             }
@@ -287,8 +283,8 @@ __launch_bounds__(Block) __global__
                 const int vi = static_cast<int>(threadIdx.x) + k * Block;
                 if (vi < vecs) {
                     const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
-                    const float4 va = v4[vi * 2];
-                    const float4 vb = v4[vi * 2 + 1];
+                    const float4 va = __ldg(v4 + vi * 2);
+                    const float4 vb = __ldg(v4 + vi * 2 + 1);
                     float2 f0 = __bfloat1622float2(yp[0]), f1 = __bfloat1622float2(yp[1]);
                     float2 f2 = __bfloat1622float2(yp[2]), f3 = __bfloat1622float2(yp[3]);
                     f0.x = __fmaf_rn(-c, va.x, f0.x); f0.y = __fmaf_rn(-c, va.y, f0.y);
@@ -303,19 +299,19 @@ __launch_bounds__(Block) __global__
         }
     }
     const float inv = rsqrtf(sq_new / static_cast<float>(d) + eps);
-    uint4 r_new_reg[MaxVec8];
-    float r_sq = 0.0F;
+    float r_sq      = 0.0F;
 #pragma unroll
     for (int k = 0; k < MaxVec8; ++k) {
         const int vi = static_cast<int>(threadIdx.x) + k * Block;
         if (vi < vecs) {
-            const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
+            const uint4 yv  = y_raw[k];
+            const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&yv);
             const uint4 wv  = w_reg[k];
             const auto* wp  = reinterpret_cast<const __nv_bfloat162*>(&wv);
             const uint4 rv  = r8[vi];
             const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
-            const float4 va = HasDir ? va_reg[k] : make_float4(0, 0, 0, 0);
-            const float4 vb = HasDir ? vb_reg[k] : make_float4(0, 0, 0, 0);
+            const float4 va = HasDir ? __ldg(v4 + vi * 2) : make_float4(0, 0, 0, 0);
+            const float4 vb = HasDir ? __ldg(v4 + vi * 2 + 1) : make_float4(0, 0, 0, 0);
             const float vx[4] = {va.x, va.z, vb.x, vb.z};
             const float vy[4] = {va.y, va.w, vb.y, vb.w};
             uint4 ov;
@@ -337,19 +333,19 @@ __launch_bounds__(Block) __global__
                 const float2 r2 = __bfloat1622float2(op[j]);
                 r_sq += r2.x * r2.x + r2.y * r2.y;
             }
-            r8[vi]       = ov;
-            r_new_reg[k] = ov;
+            r8[vi]   = ov;
+            y_raw[k] = ov; // reuse y_raw register slots to hold updated residual
         }
     }
     const float total_r_sq = da_block_sum<Block>(r_sq, s_buf[1], &s_tot[1]);
-    const float inv2       = rsqrtf(total_r_sq / static_cast<float>(d) + eps);
+    const float inv2       = rsqrtf(total_r_sq / static_cast<float>(d) + next_eps);
 #pragma unroll
     for (int k = 0; k < MaxVec8; ++k) {
         const int vi = static_cast<int>(threadIdx.x) + k * Block;
         if (vi < vecs) {
-            const uint4 nwv = nw_reg[k];
+            const uint4 nwv = __ldg(nw8 + vi);
             const auto* nwp = reinterpret_cast<const __nv_bfloat162*>(&nwv);
-            const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&r_new_reg[k]);
+            const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
             uint4 ov;
             auto* op = reinterpret_cast<__nv_bfloat162*>(&ov);
 #pragma unroll
@@ -369,7 +365,7 @@ __launch_bounds__(Block) __global__
 // (D % 8 == 0, D <= 8192). Computes (y_sq, dot, v_sq) in ONE block reduction with exact
 // cancellation fallback (RTX 5090 rows=1 D=6656: 6.73 us vs 16.10 us = 2.39x faster).
 template <typename ResT, bool UnitOffset, bool HasDir, int Block, int MaxVec8>
-__launch_bounds__(Block) __global__
+__launch_bounds__(Block, 2) __global__
     void directional_ablate_rmsnorm_add_1pass_vec8_kernel(
         const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
         const float* __restrict__ direction, float strength, float eps, ResT* __restrict__ residual,
@@ -380,28 +376,24 @@ __launch_bounds__(Block) __global__
     const auto* v4              = HasDir ? reinterpret_cast<const float4*>(direction) : nullptr;
 
     uint4 w_reg[MaxVec8];
-    float4 va_reg[HasDir ? MaxVec8 : 1];
-    float4 vb_reg[HasDir ? MaxVec8 : 1];
     float v_sq = 0.0F;
     if (row < rows) {
 #pragma unroll
         for (int k = 0; k < MaxVec8; ++k) {
             const int vi = static_cast<int>(threadIdx.x) + k * Block;
             if (vi < vecs) {
-                w_reg[k] = w8[vi];
+                w_reg[k] = __ldg(w8 + vi);
                 if constexpr (HasDir) {
-                    const float4 va = v4[vi * 2];
-                    const float4 vb = v4[vi * 2 + 1];
-                    va_reg[k]       = va;
-                    vb_reg[k]       = vb;
+                    const float4 va = __ldg(v4 + vi * 2);
+                    const float4 vb = __ldg(v4 + vi * 2 + 1);
                     v_sq += va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w +
                             vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
                 }
             }
         }
     }
-    sinfer::pdl::wait_for_dependencies();
     sinfer::pdl::trigger_dependents();
+    sinfer::pdl::wait_for_dependencies();
     if (row >= rows) { return; }
 
     const std::int64_t row_base = row * static_cast<std::int64_t>(d);
@@ -424,8 +416,8 @@ __launch_bounds__(Block) __global__
             y_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
                     f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
             if constexpr (HasDir) {
-                const float4 va = va_reg[k];
-                const float4 vb = vb_reg[k];
+                const float4 va = __ldg(v4 + vi * 2);
+                const float4 vb = __ldg(v4 + vi * 2 + 1);
                 dot += va.x * f0.x + va.y * f0.y + va.z * f1.x + va.w * f1.y +
                        vb.x * f2.x + vb.y * f2.y + vb.z * f3.x + vb.w * f3.y;
             }
@@ -479,8 +471,8 @@ __launch_bounds__(Block) __global__
                 const int vi = static_cast<int>(threadIdx.x) + k * Block;
                 if (vi < vecs) {
                     const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
-                    const float4 va = v4[vi * 2];
-                    const float4 vb = v4[vi * 2 + 1];
+                    const float4 va = __ldg(v4 + vi * 2);
+                    const float4 vb = __ldg(v4 + vi * 2 + 1);
                     float2 f0 = __bfloat1622float2(yp[0]), f1 = __bfloat1622float2(yp[1]);
                     float2 f2 = __bfloat1622float2(yp[2]), f3 = __bfloat1622float2(yp[3]);
                     f0.x = __fmaf_rn(-c, va.x, f0.x); f0.y = __fmaf_rn(-c, va.y, f0.y);
@@ -502,8 +494,8 @@ __launch_bounds__(Block) __global__
             const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
             const uint4 wv  = w_reg[k];
             const auto* wp  = reinterpret_cast<const __nv_bfloat162*>(&wv);
-            const float4 va = HasDir ? va_reg[k] : make_float4(0, 0, 0, 0);
-            const float4 vb = HasDir ? vb_reg[k] : make_float4(0, 0, 0, 0);
+            const float4 va = HasDir ? __ldg(v4 + vi * 2) : make_float4(0, 0, 0, 0);
+            const float4 vb = HasDir ? __ldg(v4 + vi * 2 + 1) : make_float4(0, 0, 0, 0);
             if constexpr (sizeof(ResT) == 2) {
                 auto* r8       = reinterpret_cast<uint4*>(residual + row_base);
                 const uint4 rv = r8[vi];

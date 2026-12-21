@@ -25,7 +25,9 @@
 #include "api/ops/prepare_ragged_prefix.h"
 #include "ops/linear/fp8/fp8_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_cublaslt.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "api/ops/scatter.h"
+#include "api/ops/dflash2.h"
 #include "api/ops/speculative_round.h"
 #include "api/ops/inkling_mix.h"
 #include "family/impl/runtime/visit_round.h"
@@ -299,7 +301,7 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         DecodeGraphTopology& topology = family.topologies.back();
         topology.topology_class       = profile.topology_class;
         topology.batch_size           = profile.batch_size;
-        if (profile.batch_size <= eager_batch_limit) {
+        if (profile.batch_size <= eager_batch_limit || profile.definition.ready()) {
             topology.executable.instantiate(profile.definition);
             topology.installed_profile = i;
         }
@@ -317,11 +319,14 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
 
     bool instantiated_any = false;
     for (DecodeGraphTopology& topology : family.topologies) {
-        if (topology.batch_size > eager_batch_limit) { continue; }
+        if (topology.batch_size > eager_batch_limit && !topology.installed_profile.has_value()) {
+            continue;
+        }
         instantiated_any = true;
         std::optional<std::size_t> first_profile;
         for (std::size_t i = 0; i < family.profiles.size(); ++i) {
-            if (family.profiles[i].topology_class == topology.topology_class) {
+            if (family.profiles[i].topology_class == topology.topology_class &&
+                family.profiles[i].definition.ready()) {
                 if (!first_profile) {
                     first_profile = i;
                     install_and_upload(topology, i);
@@ -558,12 +563,30 @@ bool ProgramImplCore::reclaim_wide_graphs_and_excess_pools(std::uint32_t max_kee
     reclaimed |= evict_wide_decode_graphs_flavors(mtp_graphs, graph_keep_batch, device, synced);
     reclaimed |= evict_wide_decode_graphs_flavors(mtp_narrow_graphs, graph_keep_batch, device,
                                                   synced);
-    for (DecodeGraphFlavors& df : dflash_graphs) {
-        reclaimed |= evict_wide_decode_graphs_flavors(df, graph_keep_batch, device, synced);
+    const std::uint32_t b2_keep_window =
+        (speculative_backend == SpeculativeBackend::DFlash && !family::dspark_drafter<Variant>(cfg) &&
+         !pipeline_stage() && batch_capacity >= 2U && max_keep_batch > 0U)
+            ? (adaptive_dflash ? adaptive_dflash->initial_incumbent_for_batch(2U) : draft_window)
+            : 0U;
+    for (std::size_t wi = 0; wi < dflash_graphs.size(); ++wi) {
+        const std::uint32_t keep_w =
+            (b2_keep_window > 0U && wi == static_cast<std::size_t>(b2_keep_window))
+                ? std::max<std::uint32_t>(graph_keep_batch, 2U)
+                : graph_keep_batch;
+        reclaimed |= evict_wide_decode_graphs_flavors(dflash_graphs[wi], keep_w, device, synced);
     }
     lazy_warmed_batches_.erase(
         std::remove_if(lazy_warmed_batches_.begin(), lazy_warmed_batches_.end(),
                        [&](const LazyGraphWarmKey& k) {
+                           if (b2_keep_window > 0U &&
+                               static_cast<std::size_t>(b2_keep_window) < dflash_graphs.size() &&
+                               k.batch_size <= 2U) {
+                               const auto& keep_df = dflash_graphs[b2_keep_window];
+                               if (k.family == &keep_df.rounds ||
+                                   k.family == &keep_df.base_rounds) {
+                                   return false;
+                               }
+                           }
                            return k.batch_size > graph_keep_batch;
                        }),
         lazy_warmed_batches_.end());
@@ -823,7 +846,9 @@ ProgramImplCore::prepare_decode_graph_for_round(DecodeGraphFamily& family,
         return nullptr;
     }
     if (std::getenv("LUMENFOLD_GRAPH_LOG") != nullptr) {
-        std::fprintf(stderr, "decode-graph: lazy captured %s b=%u\n", label, profile.batch_size);
+        std::fprintf(stderr, "decode-graph: lazy captured %s b=%u [%u..%u]\n", label,
+                     profile.batch_size, profile.min_execution_frontier,
+                     profile.max_execution_frontier);
     }
     return exec;
 }
@@ -2269,6 +2294,21 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
          !family::detail::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
                                           request_plan.reuse_base, request_plan.lora_slot, lora_generation))) {
         throw std::logic_error("planned resident prefix is no longer reusable");
+    }
+    // Re-seed DFlash ShortlistCtxRing on prefix-cache hits (VRAM / shared / Host / Disk) so
+    // cached prompt prefixes populate the shortlist identically to cold prompt prefill.
+    if (io.dflash_decode) {
+        schedule::dflash_reset_suffix_lane(*io.dflash_decode, static_cast<std::int32_t>(sequence.lane));
+    }
+    if (request_plan.reuse != ReusePath::FullReset && request_plan.reuse_base > 0U &&
+        speculative_backend == SpeculativeBackend::DFlash &&
+        proposal_head == ProposalHead::Optimized && model.optimized_proposal.has_value()) {
+        const std::size_t n_base = std::min<std::size_t>(
+            static_cast<std::size_t>(request_plan.reuse_base), sequence.ledger.size());
+        if (n_base > 0U) {
+            ops::detail::dflash_shortlist_note_tokens(
+                model.output_head, sequence.ledger.data(), n_base, /*is_prompt=*/true);
+        }
     }
     if (is_rewrite_checkpoint_restore(request_plan.reuse) &&
         (!sequence.rewrite_checkpoint.valid ||
@@ -3859,20 +3899,38 @@ void ProgramImplCore::prepare_graphs() {
         return lazy ? 1U : batch_capacity;
     }();
     eager_decode_graph_batch_limit_ = eager_batch_limit;
+    std::uint32_t dflash_b2_precapture_window = [&]() -> std::uint32_t {
+        if (speculative_backend != SpeculativeBackend::DFlash || !io.dflash_decode || !dflash ||
+            family::dspark_drafter<Variant>(cfg) || pipeline_stage() || batch_capacity < 2U ||
+            eager_batch_limit >= 2U) {
+            return 0U;
+        }
+        const std::uint32_t spec_limit =
+            speculative_max_lanes != kSpeculateAtAnyWidth
+                ? std::min(batch_capacity, speculative_max_lanes)
+                : batch_capacity;
+        if (spec_limit < 2U) { return 0U; }
+        const std::uint32_t w =
+            adaptive_dflash ? adaptive_dflash->initial_incumbent_for_batch(2U) : draft_window;
+        return (w > 0U && w <= draft_window) ? w : 0U;
+    }();
+    const std::uint32_t capture_row_limit =
+        std::max(eager_batch_limit, dflash_b2_precapture_window > 0U ? 2U : eager_batch_limit);
 
     std::vector<PagedKVAllocation> text_capture_allocations;
     std::vector<PagedKVAllocation> mtp_capture_allocations;
     std::vector<PagedKVAllocation> dflash_capture_allocations;
     const auto reserve_capture_rows = [&](family::PagedKVCache& cache,
                                           std::vector<PagedKVAllocation>& allocations,
-                                          const char* label) {
+                                          const char* label,
+                                          std::uint32_t rows_to_reserve) {
         PagedKVPool& pool = cache.pool();
         if (pool.capacity_pages() < batch_capacity) {
             throw std::invalid_argument(std::string(label) +
                                         " cannot provide one Paged KV page per decode batch row");
         }
-        allocations.reserve(eager_batch_limit);
-        for (std::uint32_t row = 0; row < eager_batch_limit; ++row) {
+        allocations.reserve(rows_to_reserve);
+        for (std::uint32_t row = 0; row < rows_to_reserve; ++row) {
             // One page, and one window page where the pool has a window class (window_capture_fill).
             allocations.push_back(pool.reserve(1, pool.has_window_class() ? 1U : 0U));
             PagedKVAllocation& allocation = allocations.back();
@@ -3891,11 +3949,16 @@ void ProgramImplCore::prepare_graphs() {
             if (pool.has_window_class()) { allocation.window_capture_fill(device.stream); }
         }
     };
-    reserve_capture_rows(decoder->text_kv, text_capture_allocations, "target KV cache");
+    reserve_capture_rows(decoder->text_kv, text_capture_allocations, "target KV cache",
+                         capture_row_limit);
     if (speculative_backend == SpeculativeBackend::Mtp) {
-        reserve_capture_rows(*decoder->mtp_cache(), mtp_capture_allocations, "MTP KV cache");
+        reserve_capture_rows(*decoder->mtp_cache(), mtp_capture_allocations, "MTP KV cache",
+                             eager_batch_limit);
     } else if (speculative_backend == SpeculativeBackend::DFlash) {
-        if (dflash->full) reserve_capture_rows(*dflash->full, dflash_capture_allocations, "DFlash Full KV cache");
+        if (dflash->full) {
+            reserve_capture_rows(*dflash->full, dflash_capture_allocations, "DFlash Full KV cache",
+                                 capture_row_limit);
+        }
     }
     device.synchronize();
 
@@ -4126,11 +4189,12 @@ void ProgramImplCore::prepare_graphs() {
     };
 
     if (has_any_elastic_slot_pool()) {
-        const std::uint32_t startup_slots = std::min(batch_capacity, eager_batch_limit);
+        const std::uint32_t startup_slots = std::min(batch_capacity, capture_row_limit);
         for (std::uint32_t row = 0; row < startup_slots; ++row) {
             const std::uint32_t slot = LinearStateSlots::current_state_slot(row, max_concurrency);
-            if (!try_acquire_slot_resources(slot) && row == 0) {
-                throw std::bad_alloc();
+            if (!try_acquire_slot_resources(slot)) {
+                if (row == 0U) { throw std::bad_alloc(); }
+                if (row == 1U && eager_batch_limit < 2U) { dflash_b2_precapture_window = 0U; }
             }
         }
     }
@@ -4416,15 +4480,24 @@ void ProgramImplCore::prepare_graphs() {
                 if (any_eager_batch) { warm(); }
                 DecodeGraphFamily& graphs = dflash_graphs[window].of(base_round);
                 graphs.profiles.reserve(batch_one_profiles.size() * window_max_batch);
+                const bool precapture_b2_flavor =
+                    (dflash_b2_precapture_window > 0U) &&
+                    (window == dflash_b2_precapture_window) && (flavor == round_flavors - 1U);
                 for (std::uint32_t batch_size = 1; batch_size <= window_max_batch; ++batch_size) {
                     if (!dflash_pair_reachable(window, batch_size)) { continue; }
-                    const bool capture_now = batch_size <= eager_batch_limit;
-                    if (capture_now) { ensure_capture_batch(batch_size, window + 1U); }
+                    const bool capture_all_now   = batch_size <= eager_batch_limit;
+                    const bool capture_b2_front  = !capture_all_now && precapture_b2_flavor &&
+                                                   batch_size == 2U;
+                    if (capture_all_now || capture_b2_front) {
+                        ensure_capture_batch(batch_size, window + 1U);
+                    }
                     const auto planned_profiles =
                         batch_size == 1 ? batch_one_profiles
                                         : dflash_graph_profiles(capacity, window, batch_size);
                     validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
-                    for (const GraphExecutionProfile planned : planned_profiles) {
+                    bool warmed_b2_for_window = false;
+                    for (std::size_t p_idx = 0; p_idx < planned_profiles.size(); ++p_idx) {
+                        const GraphExecutionProfile planned = planned_profiles[p_idx];
                         graphs.profiles.emplace_back();
                         DecodeGraphProfile& profile    = graphs.profiles.back();
                         profile.batch_size             = batch_size;
@@ -4432,17 +4505,42 @@ void ProgramImplCore::prepare_graphs() {
                         profile.max_execution_frontier = planned.max;
                         profile.topology_class =
                             planned.topology_class * batch_capacity + (batch_size - 1U);
-                        if (capture_now) {
+                        // For b=2 default incumbent, pre-capture short-context front profiles
+                        // (0..96 and merged 97..2043) so cold B=2 prompts >= 97 tokens hit a
+                        // ready CUDA graph on round 1 with zero lazy captures.
+                        const bool capture_b2_this =
+                            capture_b2_front &&
+                            (p_idx == 0U || (p_idx == 1U && planned.max <= 2048U));
+                        const bool capture_profile = capture_all_now || capture_b2_this;
+                        if (capture_profile) {
                             const ops::GqaExecutionEnvelope target_envelope{
                                 1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
                                        capacity, static_cast<std::uint64_t>(planned.max) + window +
                                                      1ULL))};
-
+                            if (capture_b2_this) {
+                                if (!warmed_b2_for_window) {
+                                    prepare_representative(planned.min, 2U);
+                                    device.synchronize();
+                                    schedule::dflash_decode_batch(
+                                        dflash_state, 2, window,
+                                        dflash_envelopes(planned.min, planned.max, window),
+                                        target_envelope, nullptr);
+                                    device.synchronize();
+                                    warmed_b2_for_window = true;
+                                }
+                                prepare_representative(planned.min, 2U);
+                                device.synchronize();
+                            }
                             schedule::capture_dflash_decode_batch(
                                 dflash_state, static_cast<std::int32_t>(batch_size), window,
                                 dflash_envelopes(planned.min, planned.max, window), target_envelope,
                                 profile.definition);
+                            if (capture_b2_this) { mark_lazy_batch_warmed(graphs, 2U); }
                         }
+                    }
+                    if (warmed_b2_for_window) {
+                        prepare_representative(code_warm.min, 1U);
+                        device.synchronize();
                     }
                 }
             }
@@ -4502,7 +4600,7 @@ void ProgramImplCore::prepare_graphs() {
                 if (!fam.profiles.empty()) {
                     any_captured = true;
                     for (const DecodeGraphProfile& profile : fam.profiles) {
-                        if (profile.batch_size <= eager_batch_limit) {
+                        if (profile.batch_size <= eager_batch_limit || profile.definition.ready()) {
                             any_eager = true;
                             break;
                         }
@@ -4734,6 +4832,233 @@ void ProgramImplCore::prepare_graphs() {
             device.synchronize();
         };
         warm_prefill();
+        {
+            // Fast (<0.5s) startup pre-tune for nvfp4_cublaslt at bt=32 ONLY (covers T=16..32
+            // batched decode without slow full-model prefill_chunk loops) plus FusedProjEntry
+            // materialization across ALL DFlash layers so live B=2/4/8 batches never stall.
+            static const bool prewarm_nvfp4_buckets = [] {
+                const char* raw = std::getenv("LUMENFOLD_NVFP4_PREWARM_BUCKETS");
+                return !(raw != nullptr && std::strcmp(raw, "0") == 0);
+            }();
+            const auto is_nvfp4_w = [](const Weight& w) noexcept {
+                return w.qdata != nullptr && w.scales != nullptr &&
+                       (w.qtype == QType::NVFP4 ||
+                        (w.qtype == QType::NVFP4_A16 &&
+                         w.layout == QuantLayout::BlockScaleK16M128x4));
+            };
+            const auto is_tunable_w = [&](const Weight& w) noexcept {
+                return is_nvfp4_w(w) || (w.qdata != nullptr && w.qtype == QType::BF16_CTRL && w.layout == QuantLayout::Contiguous);
+            };
+            const auto proj_policy = [](const Weight& w) noexcept {
+                return w.qtype == QType::NVFP4 ? ops::LinearPolicy::AllowA4
+                                               : ops::LinearPolicy::A16Only;
+            };
+            bool has_nvfp4_model = is_nvfp4_w(model.output_head);
+            if (!has_nvfp4_model && !model.full_layers.empty()) {
+                has_nvfp4_model = is_nvfp4_w(model.full_layers[0].output);
+            }
+            if (!has_nvfp4_model && !model.gdn_layers.empty()) {
+                has_nvfp4_model = is_nvfp4_w(model.gdn_layers[0].output);
+            }
+            if constexpr (Variant::supports_dflash) {
+                if (!has_nvfp4_model && model.dflash.has_value()) {
+                    has_nvfp4_model = is_nvfp4_w(model.dflash->feature_projection);
+                }
+            }
+            if (prewarm_nvfp4_buckets && has_nvfp4_model) {
+                constexpr std::int32_t kPrewarmT = 32;
+                struct PrewarmShapeKey {
+                    int qtype;
+                    std::int32_t n;
+                    std::int32_t k;
+                    bool operator==(const PrewarmShapeKey& o) const noexcept {
+                        return qtype == o.qtype && n == o.n && k == o.k;
+                    }
+                };
+                std::vector<PrewarmShapeKey> seen_shapes;
+                const auto tune_single_nvfp4 = [&](const Weight& w) {
+                    if (!is_tunable_w(w) || w.n <= 0 || w.k <= 0) { return; }
+                    const PrewarmShapeKey shape{static_cast<int>(w.qtype), w.n, w.k};
+                    if (std::find(seen_shapes.begin(), seen_shapes.end(), shape) !=
+                        seen_shapes.end()) {
+                        return;
+                    }
+                    const std::size_t avail =
+                        work.capacity() > work.used() ? (work.capacity() - work.used()) : 0U;
+                    const std::size_t io_bytes =
+                        (static_cast<std::size_t>(w.k) + static_cast<std::size_t>(w.n)) *
+                        static_cast<std::size_t>(kPrewarmT) * sizeof(std::uint16_t);
+                    const std::size_t extra_bytes =
+                        (w.qtype == QType::NVFP4)
+                            ? (static_cast<std::size_t>(w.k) * static_cast<std::size_t>(kPrewarmT) +
+                               (std::size_t{2} << 20))
+                            : (std::size_t{1} << 20);
+                    if (avail < io_bytes + extra_bytes) { return; }
+                    seen_shapes.push_back(shape);
+                    auto ws_scope = work.scope();
+                    Tensor x      = work.alloc(DType::BF16, {w.k, kPrewarmT});
+                    Tensor y      = work.alloc(DType::BF16, {w.n, kPrewarmT});
+                    CUDA_CHECK(cudaMemsetAsync(x.data, 0, x.bytes(), device.stream));
+                    ops::linear(x, w, y, proj_policy(w), work, device.stream);
+                };
+                const auto tune_projs_nvfp4 = [&](std::span<const Weight> ws) {
+                    if (ws.empty()) { return; }
+                    std::int32_t total_n = 0;
+                    const std::int32_t k_dim = ws[0].k;
+                    const QType first_qt     = ws[0].qtype;
+                    bool all_nvfp4           = true;
+                    for (const auto& w : ws) {
+                        if (!is_tunable_w(w) || w.n <= 0 || w.k != k_dim || w.qtype != first_qt) {
+                            return;
+                        }
+                        if (!is_nvfp4_w(w)) { all_nvfp4 = false; }
+                        total_n += w.n;
+                    }
+                    const PrewarmShapeKey shape{static_cast<int>(first_qt) + 256, total_n, k_dim};
+                    if (std::find(seen_shapes.begin(), seen_shapes.end(), shape) !=
+                        seen_shapes.end()) {
+                        return;
+                    }
+                    const std::size_t avail =
+                        work.capacity() > work.used() ? (work.capacity() - work.used()) : 0U;
+                    const std::size_t need =
+                        static_cast<std::size_t>(k_dim + total_n) *
+                            static_cast<std::size_t>(kPrewarmT) * sizeof(std::uint16_t) +
+                        (std::size_t{2} << 20);
+                    if (avail < need) { return; }
+                    seen_shapes.push_back(shape);
+                    if (all_nvfp4) {
+                        ops::detail::nvfp4_prewarm_fused_projections(ws, device.stream);
+                    }
+                    auto ws_scope = work.scope();
+                    Tensor x      = work.alloc(DType::BF16, {k_dim, kPrewarmT});
+                    CUDA_CHECK(cudaMemsetAsync(x.data, 0, x.bytes(), device.stream));
+                    std::vector<Tensor> outs;
+                    outs.reserve(ws.size());
+                    std::vector<ops::LinearProjection> projs;
+                    projs.reserve(ws.size());
+                    for (const auto& w : ws) { outs.push_back(work.alloc(DType::BF16, {w.n, kPrewarmT})); }
+                    for (std::size_t i = 0; i < ws.size(); ++i) {
+                        projs.push_back(ops::LinearProjection{ws[i], outs[i], proj_policy(ws[i])});
+                    }
+                    ops::linear_projections(x, std::span<const ops::LinearProjection>(projs), &work,
+                                            device.stream);
+                };
+
+                // All unique (qtype, N, K) shapes across target layers, output_head, and proposal head at bt=32.
+                tune_single_nvfp4(model.output_head);
+                if (model.optimized_proposal.has_value()) {
+                    tune_single_nvfp4(model.optimized_proposal->head);
+                }
+                for (const auto& l0 : model.full_layers) {
+                    [&]<class ProjT, class MixT>(const ProjT& p, const MixT& m) {
+                        if constexpr (requires(const ProjT& q) {
+                                          is_tunable_w(q.query);
+                                          is_tunable_w(q.output_gate);
+                                          is_tunable_w(q.key);
+                                          is_tunable_w(q.value);
+                                      }) {
+                            if (is_tunable_w(p.query) && is_tunable_w(p.output_gate) &&
+                                is_tunable_w(p.key) && is_tunable_w(p.value)) {
+                                const Weight ws[4] = {p.query, p.output_gate, p.key, p.value};
+                                tune_projs_nvfp4(ws);
+                            } else if (is_tunable_w(p.query) && is_tunable_w(p.key) &&
+                                       is_tunable_w(p.value)) {
+                                const Weight ws[3] = {p.query, p.key, p.value};
+                                tune_projs_nvfp4(ws);
+                            }
+                        } else if constexpr (requires(const ProjT& q) {
+                                                 is_tunable_w(q.query);
+                                                 is_tunable_w(q.key);
+                                                 is_tunable_w(q.value);
+                                             }) {
+                            if (is_tunable_w(p.query) && is_tunable_w(p.key) && is_tunable_w(p.value)) {
+                                const Weight ws[3] = {p.query, p.key, p.value};
+                                tune_projs_nvfp4(ws);
+                            }
+                        }
+                        if constexpr (requires(const ProjT& q) { is_tunable_w(q.query_key_value); }) {
+                            tune_single_nvfp4(p.query_key_value);
+                        }
+                        tune_single_nvfp4(l0.output);
+                        bool tuned_mlp_gu = false;
+                        if constexpr (requires(const MixT& x) { is_tunable_w(x.fused_gate_up); }) {
+                            if (is_tunable_w(m.fused_gate_up)) {
+                                tune_single_nvfp4(m.fused_gate_up);
+                                tuned_mlp_gu = true;
+                            }
+                        }
+                        if constexpr (requires(const MixT& x) { is_tunable_w(x.gate_up); }) {
+                            if (!tuned_mlp_gu && is_tunable_w(m.gate_up)) {
+                                tune_single_nvfp4(m.gate_up);
+                                tuned_mlp_gu = true;
+                            }
+                        }
+                        if constexpr (requires(const MixT& x) {
+                                          is_tunable_w(x.gate);
+                                          is_tunable_w(x.up);
+                                      }) {
+                            if (!tuned_mlp_gu && is_tunable_w(m.gate) && is_tunable_w(m.up)) {
+                                const Weight ws[2] = {m.gate, m.up};
+                                tune_projs_nvfp4(ws);
+                            }
+                        }
+                        if constexpr (requires(const MixT& x) { is_tunable_w(x.down); }) {
+                            tune_single_nvfp4(m.down);
+                        }
+                    }(l0.projection, l0.post_mixer);
+                }
+                for (const auto& gl : model.gdn_layers) { tune_single_nvfp4(gl.output); }
+
+                // ALL DFlash layers: materialize FusedProjEntry per layer + tune unique shapes at bt=32.
+                if constexpr (Variant::supports_dflash) {
+                    if (model.dflash.has_value()) {
+                        const auto& df = *model.dflash;
+                        tune_single_nvfp4(df.feature_projection);
+                        tune_single_nvfp4(df.selector_projection);
+                        for (const auto& dl : df.layers) {
+                            if (is_nvfp4_w(dl.query) && is_nvfp4_w(dl.key) && is_nvfp4_w(dl.value)) {
+                                const Weight ws[3] = {dl.query, dl.key, dl.value};
+                                ops::detail::nvfp4_prewarm_fused_projections(ws, device.stream);
+                            }
+                            if (is_nvfp4_w(dl.context_key) && is_nvfp4_w(dl.context_value)) {
+                                const Weight ws[2] = {dl.context_key, dl.context_value};
+                                ops::detail::nvfp4_prewarm_fused_projections(ws, device.stream);
+                            }
+                            if (is_nvfp4_w(dl.gate) && is_nvfp4_w(dl.up)) {
+                                const Weight ws[2] = {dl.gate, dl.up};
+                                ops::detail::nvfp4_prewarm_fused_projections(ws, device.stream);
+                            }
+                        }
+                        if (!df.layers.empty()) {
+                            const auto& l0 = df.layers[0];
+                            if (is_nvfp4_w(l0.query) && is_nvfp4_w(l0.key) && is_nvfp4_w(l0.value)) {
+                                const Weight ws[3] = {l0.query, l0.key, l0.value};
+                                tune_projs_nvfp4(ws);
+                            } else {
+                                tune_single_nvfp4(l0.query_key_value);
+                            }
+                            if (is_nvfp4_w(l0.context_key) && is_nvfp4_w(l0.context_value)) {
+                                const Weight ws[2] = {l0.context_key, l0.context_value};
+                                tune_projs_nvfp4(ws);
+                            }
+                            tune_single_nvfp4(l0.attention_output);
+                            if (is_nvfp4_w(l0.gate) && is_nvfp4_w(l0.up)) {
+                                const Weight ws[2] = {l0.gate, l0.up};
+                                tune_projs_nvfp4(ws);
+                            } else {
+                                tune_single_nvfp4(l0.gate_up);
+                            }
+                            tune_single_nvfp4(l0.down);
+                            tune_single_nvfp4(l0.attention_conv_projection);
+                            tune_single_nvfp4(l0.mlp_conv_projection);
+                        }
+                    }
+                }
+                device.synchronize();
+                work.reset();
+            }
+        }
         trace_memory_phase("prefill warmed");
         // The base flavor's prefill routes read planes of their own (the wide sparse-MoE
         // family, the fused projections). Derive them now as well: its buckets are captured
@@ -7595,8 +7920,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         const bool can_pad_batch =
             use_cuda_graph && prefill_lanes.empty() && model.gdn_layers.empty() &&
             !any_constrained && !pipeline_stage() && !family::dspark_drafter<Variant>(cfg) &&
-            !sinfer::family::detail::dflash_suffix_spec_enabled() && !kExactDFlashBatch &&
-            real_rows_u32 >= 3U;
+            !kExactDFlashBatch && real_rows_u32 >= 3U;
         if (can_pad_batch) {
             constexpr std::array<std::uint32_t, 14> kBuckets{
                 1U, 2U, 4U, 8U, 12U, 16U, 20U, 24U, 28U, 32U, 48U, 64U, 96U, 128U};
@@ -7670,17 +7994,28 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
                 *dflash_host_ingress, static_cast<std::int32_t>(padded_rows_u32)) == 1 &&
             !schedule::any_dflash_want_logprobs(
                 *dflash_host_ingress, static_cast<std::int32_t>(padded_rows_u32));
-        bool dflash_graph_was_ready = true;
+        bool dflash_graph_was_ready   = true;
+        bool dflash_eager_probe_warm  = false;
+        bool dflash_did_lazy_capture  = false;
         if (dflash_family != nullptr && dflash_profile != nullptr) {
             if (is_base_tier1) {
                 dflash_graph_was_ready = dflash_profile->definition.ready();
+                const bool was_warmed =
+                    dflash_graph_was_ready || lazy_batch_warmed(*dflash_family, padded_rows_u32);
+                const bool is_settled_incumbent =
+                    (padded_rows_u32 <= 1U) || !adaptive_dflash ||
+                    adaptive_dflash->is_incumbent(static_cast<std::uint32_t>(lanes.size()),
+                                                  maximum_frontier, active_dflash_window);
+                const bool can_lazy_capture = !any_constrained && is_settled_incumbent;
                 executable = prepare_decode_graph_for_round(
-                    *dflash_family, *dflash_profile, "DFlash batch", !any_constrained, [&] {
+                    *dflash_family, *dflash_profile, "DFlash batch", can_lazy_capture, [&] {
                         schedule::capture_dflash_decode_batch(
                             schedule_state, static_cast<std::int32_t>(padded_rows_u32),
                             active_dflash_window, envelopes, target_envelope,
                             dflash_profile->definition, /*runtime_lazy=*/true);
                     });
+                dflash_did_lazy_capture = !dflash_graph_was_ready && dflash_profile->definition.ready();
+                dflash_eager_probe_warm = !can_lazy_capture && was_warmed && executable == nullptr;
             } else {
                 // Skip capturing an unused tier=1 (greedy) graph on sampled/logprob rounds;
                 // run_dflash_variant_graph captures the live variant directly under this anchor.
@@ -7724,8 +8059,10 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
             }
         }
         if (schedule::consume_dflash_round_cold() ||
-            (use_cuda_graph && ((is_base_tier1 && !dflash_graph_was_ready) || executable == nullptr))) {
-            dflash_measurement_cold  = true;
+            (use_cuda_graph && !dflash_eager_probe_warm &&
+             ((is_base_tier1 && (!dflash_graph_was_ready || dflash_did_lazy_capture)) ||
+              executable == nullptr))) {
+            dflash_measurement_cold = true;
         }
         const bool used_mapped_egress = dflash_last_mapped_egress_used_;
         if (used_mapped_egress) { ++dflash_egress_epoch_expected_; }

@@ -21,6 +21,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace sinfer::ops::detail {
@@ -85,13 +86,14 @@ struct Nvfp4SlicedKMmaSchedule {
     static_assert(kRowsPerLoaderWarp >= 1 && kRowsPerLoaderWarp * KWarps == kBlockRows);
 };
 
-template <class Schedule>
+template <class Schedule, bool HasSoftcap = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 nvfp4_sliced_k_mma_kernel(const __nv_bfloat16* __restrict__ x,
                           const std::uint8_t* __restrict__ weight_codes,
                           const std::uint8_t* __restrict__ weight_scales,
                           std::int32_t rows, std::int32_t tokens, float alpha,
-                          __nv_bfloat16* __restrict__ out) {
+                          __nv_bfloat16* __restrict__ out,
+                          float softcap = 0.0F, float inv_softcap = 0.0F) {
     constexpr int kHidden       = Schedule::kStaticK;
     constexpr int kGroups       = kHidden / Schedule::kBlockK;
     constexpr int kTileK        = Schedule::kTileKPerWarp;
@@ -316,15 +318,22 @@ nvfp4_sliced_k_mma_kernel(const __nv_bfloat16* __restrict__ x,
                     sum.z += val.z;
                     sum.w += val.w;
                 }
+                const auto apply_epilogue = [&](float raw) -> float {
+                    const float scaled = raw * alpha;
+                    if constexpr (HasSoftcap) {
+                        return tanhf(scaled * inv_softcap) * softcap;
+                    }
+                    return scaled;
+                };
                 const int local_tok = token_mma * 8 + 2 * lid;
                 const int tok0      = token_begin + local_tok;
                 if (local_tok < live_columns) {
-                    dst.store(row_a, tok0, sum.x * alpha);
-                    dst.store(row_b, tok0, sum.z * alpha);
+                    dst.store(row_a, tok0, apply_epilogue(sum.x));
+                    dst.store(row_b, tok0, apply_epilogue(sum.z));
                 }
                 if (local_tok + 1 < live_columns) {
-                    dst.store(row_a, tok0 + 1, sum.y * alpha);
-                    dst.store(row_b, tok0 + 1, sum.w * alpha);
+                    dst.store(row_a, tok0 + 1, apply_epilogue(sum.y));
+                    dst.store(row_b, tok0 + 1, apply_epilogue(sum.w));
                 }
             }
         }

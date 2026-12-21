@@ -187,6 +187,21 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key,
     check(cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_16BF, key.k, key.rows, key.k), "a");
     check(cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_16BF, key.k, key.tokens, key.k), "b");
     check(cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_16BF, key.rows, key.tokens, key.ldc), "c");
+    // Check coarse bucket cache via cublasLtMatmulAlgoCheck before invoking
+    // cublasLtMatmulAlgoGetHeuristic so cold widths in an already-tuned bucket (e.g. T=16/24/30)
+    // avoid synchronous heuristic searches during live decode or CUDA graph capture.
+    const TuneKey tkey{key.rows, key.k, bf16_tune_bucket(key.tokens), key.ldc == key.rows,
+                       key.epilogue};
+    if (const auto tf = state.tuned_algos.find(tkey); tf != state.tuned_algos.end()) {
+        cublasLtMatmulHeuristicResult_t chk{};
+        if (cublasLtMatmulAlgoCheck(state.handle, plan.op, plan.a, plan.b, plan.c, plan.c,
+                                    &tf->second, &chk) == CUBLAS_STATUS_SUCCESS &&
+            chk.workspaceSize <= kWorkspaceBytes) {
+            plan.algo  = tf->second;
+            plan.valid = true;
+            return state.plans.emplace(key, plan).first->second;
+        }
+    }
     cublasLtMatmulPreference_t preference = nullptr;
     check(cublasLtMatmulPreferenceCreate(&preference), "preference");
     const std::size_t workspace_bytes = kWorkspaceBytes;
@@ -211,16 +226,9 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key,
                                  " tokens=" + std::to_string(key.tokens));
     }
     plan.algo = results[0].algo;
-    const TuneKey tkey{key.rows, key.k, bf16_tune_bucket(key.tokens), key.ldc == key.rows,
-                       key.epilogue};
-    if (const auto tf = state.tuned_algos.find(tkey); tf != state.tuned_algos.end()) {
-        cublasLtMatmulHeuristicResult_t chk{};
-        if (cublasLtMatmulAlgoCheck(state.handle, plan.op, plan.a, plan.b, plan.c, plan.c,
-                                    &tf->second, &chk) == CUBLAS_STATUS_SUCCESS &&
-            chk.workspaceSize <= kWorkspaceBytes) {
-            plan.algo = tf->second;
-            return state.plans.emplace(key, plan).first->second;
-        }
+    if (found_count == 1) {
+        state.tuned_algos[tkey] = plan.algo;
+        return state.plans.emplace(key, plan).first->second;
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (found_count > 1 && key.epilogue == 0 && beta == 0.0F && a_ptr != nullptr &&

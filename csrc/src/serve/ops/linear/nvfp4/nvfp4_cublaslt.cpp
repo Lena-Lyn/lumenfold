@@ -189,6 +189,21 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key, const void* a_scale
     check(cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_4F_E2M1, key.k, key.tokens, key.k), "b");
     check(cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_16BF, key.rows, key.tokens, key.out_ld),
           "c");
+    // One-time heuristic selection per coarse (rows, k, token_bucket, packed) bucket so batch
+    // drain and cold decode widths (e.g. T=16/24/30 sharing the T<=32 bucket) reuse the cached
+    // algorithm via cublasLtMatmulAlgoCheck without re-running cublasLtMatmulAlgoGetHeuristic or
+    // GPU timing probes. Skipped during CUDA graph capture and for beta!=0 to avoid mutating
+    // caller residual output.
+    const TuneKey tkey{key.rows, key.k, tune_token_bucket(key.tokens), key.out_ld == key.rows};
+    if (const auto tfound = state.tuned_algos.find(tkey); tfound != state.tuned_algos.end()) {
+        cublasLtMatmulHeuristicResult_t check_res{};
+        if (cublasLtMatmulAlgoCheck(state.handle, plan.op, plan.a, plan.b, plan.c, plan.c,
+                                    &tfound->second, &check_res) == CUBLAS_STATUS_SUCCESS &&
+            check_res.workspaceSize <= kWorkspaceBytes) {
+            plan.algo = tfound->second;
+            return state.plans.emplace(key, plan).first->second;
+        }
+    }
     cublasLtMatmulPreference_t preference = nullptr;
     check(cublasLtMatmulPreferenceCreate(&preference), "preference");
     const std::size_t workspace_bytes = kWorkspaceBytes;
@@ -208,18 +223,9 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key, const void* a_scale
                                  " tokens=" + std::to_string(key.tokens));
     }
     plan.algo = results[0].algo;
-    // One-time heuristic selection per coarse (rows, k, token_bucket, packed) bucket so batch
-    // drain across integer B=31..1 never runs redundant GPU timing probes. Skipped during CUDA
-    // graph capture and for beta!=0 to avoid mutating caller residual output.
-    const TuneKey tkey{key.rows, key.k, tune_token_bucket(key.tokens), key.out_ld == key.rows};
-    if (const auto tfound = state.tuned_algos.find(tkey); tfound != state.tuned_algos.end()) {
-        cublasLtMatmulHeuristicResult_t check_res{};
-        if (cublasLtMatmulAlgoCheck(state.handle, plan.op, plan.a, plan.b, plan.c, plan.c,
-                                    &tfound->second, &check_res) == CUBLAS_STATUS_SUCCESS &&
-            check_res.workspaceSize <= kWorkspaceBytes) {
-            plan.algo = tfound->second;
-            return state.plans.emplace(key, plan).first->second;
-        }
+    if (found_count == 1) {
+        state.tuned_algos[tkey] = plan.algo;
+        return state.plans.emplace(key, plan).first->second;
     }
     cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
     if (found_count > 1 && beta == 0.0F && out != nullptr && weight_codes != nullptr &&

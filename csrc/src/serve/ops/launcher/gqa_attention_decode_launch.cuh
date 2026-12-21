@@ -100,6 +100,16 @@ inline std::int32_t gqa_attn_target_waves() {
     return kWaves;
 }
 
+inline std::int32_t gqa_attn_batch_waves() {
+    // Single-wave target for true batched UniformPages decode (170 CTAs on RTX 5090).
+    static const std::int32_t kWaves = [] {
+        const char* raw = std::getenv("LUMENFOLD_ATTN_BATCH_WAVES");
+        const int waves = raw != nullptr ? std::atoi(raw) : 1;
+        return static_cast<std::int32_t>(waves > 0 ? waves : 1);
+    }();
+    return kWaves;
+}
+
 inline bool gqa_nvfp4_uniform_splits_enabled() {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_NVFP4_UNIFORM_SPLITS");
@@ -548,10 +558,17 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
         const std::int32_t needed = occupancy_split > page_floor ? occupancy_split : page_floor;
         splits                    = splits < needed ? splits : needed;
     } else if ((cache.dtype == DType::NVFP4 || cache.dtype == DType::FP8_E4M3FN) && invocation.batch_size > 1) {
-        // Batched NVFP4 already fans across blockIdx.z; the BF16/NVFP4 partial kernel loops over
-        // strided partitions per CTA, so no 64-page floor is required and splits can clamp cleanly
-        // to target waves without dropping keys.
-        const std::int32_t target_ctas = gqa_attn_target_waves() * current_device_sm_count(170);
+        // Batched NVFP4/FP8 already fans across blockIdx.z; the BF16/FP8/NVFP4 partial kernel loops
+        // over strided partitions or uniform page chunks per CTA, so no 64-page floor is required
+        // and splits can clamp cleanly without dropping keys.
+        // For true batched decode under UniformPages (not packed B=1 tree-verify lanes), clamp to
+        // 1 SM wave (170 CTAs on 5090) so B=4/8/16/32 stay single-wave and halve reducer traffic;
+        // keep gqa_attn_target_waves() (2 waves) for packed tree-masked tiles so short-ctx B=1
+        // tree verify retains full 32 SWA splits.
+        const std::int32_t target_waves =
+            (uniform_pages && !invocation.selection.has_tree_mask()) ? gqa_attn_batch_waves()
+                                                                     : gqa_attn_target_waves();
+        const std::int32_t target_ctas = target_waves * current_device_sm_count(170);
         const std::int32_t per_split   = Geometry::KVHeads * invocation.batch_size;
         const std::int32_t wanted      = per_split > 0 ? div_up(target_ctas, per_split) : splits;
         const std::int32_t clamped     = wanted < 1 ? 1 : wanted;

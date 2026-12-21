@@ -10,6 +10,7 @@
 #include "ops/linear/nvfp4/nvfp4_window_gemm.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -233,6 +234,9 @@ void launch_nvfp4_split_rows_bf16(const __nv_bfloat16* src, std::int32_t total_r
                                   std::int32_t tokens, __nv_bfloat16* const* ptrs,
                                   const std::int32_t* offsets, const std::int32_t* rows,
                                   std::int32_t count, cudaStream_t stream);
+
+void launch_nvfp4_generic_small_t_epilogue(const Tensor& x, const Weight& weight, Tensor& out,
+                                           float out_mult, float softcap, cudaStream_t stream);
 
 namespace {
 bool nvfp4_fuse_projs_enabled() {
@@ -735,6 +739,56 @@ bool nvfp4_head_uses_stateless_a16(const Weight& head, std::int32_t tokens) noex
     return tokens > 0 && head.qtype == QType::NVFP4_A16 &&
            head.layout == QuantLayout::BlockScaleK16M128x4 &&
            is_nvfp4_generic_problem(head.n, head.k) && !direct_uses_w4a4(head.n, head.k, tokens);
+}
+
+bool try_nvfp4_fused_head_logits(const Tensor& x, const Weight& weight, Tensor& out,
+                                 float logit_scale, float logit_softcap, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_FUSED_SOFTCAP");
+        return raw == nullptr || raw[0] == '\0' || raw[0] != '0';
+    }();
+    if (!enabled) { return false; }
+    if (weight.qtype != QType::NVFP4_A16 && weight.qtype != QType::NVFP4) { return false; }
+    if (weight.layout != QuantLayout::BlockScaleK16M128x4) { return false; }
+    if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || x.data == nullptr ||
+        out.data == nullptr || !x.is_contiguous() || !out.is_contiguous()) {
+        return false;
+    }
+    if (((reinterpret_cast<std::uintptr_t>(x.data) | reinterpret_cast<std::uintptr_t>(out.data)) &
+         15U) != 0U) {
+        return false;
+    }
+    if (x.ne[2] != 1 || x.ne[3] != 1 || out.ne[2] != 1 || out.ne[3] != 1 ||
+        x.ne[0] != weight.k || out.ne[0] != weight.n || out.ne[1] != x.ne[1]) {
+        return false;
+    }
+    if (!std::isfinite(logit_scale) || !std::isfinite(logit_softcap) || logit_softcap < 0.0F) {
+        return false;
+    }
+    const std::int32_t tokens = x.ne[1];
+    if (tokens < 2) { return false; }
+    const Weight view = weight.qtype == QType::NVFP4_A16 ? as_nvfp4_view(weight) : weight;
+    if (view.n <= 0 || (view.n % 128) != 0 || view.k <= 0 ||
+        !is_nvfp4_generic_problem(view.n, view.k) || !nvfp4_generic_sliced_k(view.k)) {
+        return false;
+    }
+    if (direct_uses_w4a4(view.n, view.k, tokens)) { return false; }
+    if (nvfp4_window_gemm_admits(view, std::min<std::int32_t>(tokens, 16))) { return false; }
+    validate_nvfp4_weight(view, "nvfp4 fused head");
+
+    constexpr std::int32_t kStep = 16;
+    for (std::int32_t token_begin = 0; token_begin < tokens; token_begin += kStep) {
+        const std::int32_t active = std::min(kStep, tokens - token_begin);
+        auto* input = static_cast<std::uint8_t*>(x.data) +
+                      static_cast<std::int64_t>(token_begin) * view.k * sizeof(std::uint16_t);
+        auto* output = static_cast<std::uint8_t*>(out.data) +
+                       static_cast<std::int64_t>(token_begin) * view.n * sizeof(std::uint16_t);
+        Tensor input_chunk(input, DType::BF16, {view.k, active});
+        Tensor output_chunk(output, DType::BF16, {view.n, active});
+        launch_nvfp4_generic_small_t_epilogue(input_chunk, view, output_chunk, logit_scale,
+                                              logit_softcap, stream);
+    }
+    return true;
 }
 
 bool nvfp4_swiglu_down_admits(const Weight& down, std::int32_t tokens) {

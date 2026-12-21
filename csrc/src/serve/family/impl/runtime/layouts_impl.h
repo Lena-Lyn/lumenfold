@@ -606,8 +606,19 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         if (plan.features.dflash()) {
             DFlashPersistentLayout& dflash = out.dflash.emplace();
             dflash.geometry = plan.geometry.dflash;
+            // Keep local-only DFlash-2 cyclic KV rings (5-layer SWA on Muse-Glimmer / Qwen4) in
+            // BF16 even when target KV is NVFP4/FP8 (+20 MiB/lane max, avoids unscaled FP8 error
+            // and dequant overhead). Legacy DFlash with a full paged KV pool stays FP8 to preserve
+            // pool capacity and satisfy full->dtype == local.dtype.
+            static const bool force_dflash_local_fp8 = [] {
+                const char* raw = std::getenv("LUMENFOLD_DFLASH_LOCAL_KV_FP8");
+                return raw != nullptr && std::strcmp(raw, "1") == 0;
+            }();
+            const bool local_only_dflash =
+                plan.geometry.dflash.local_layers == plan.geometry.dflash.layers;
             const DType draft_kv_dtype =
-                (plan.kv_dtype == DType::FP8_E4M3FN || plan.kv_dtype == DType::NVFP4)
+                ((!local_only_dflash || force_dflash_local_fp8) &&
+                 (plan.kv_dtype == DType::FP8_E4M3FN || plan.kv_dtype == DType::NVFP4))
                     ? DType::FP8_E4M3FN
                     : DType::BF16;
             if (elastic_prefix_buffers) {
