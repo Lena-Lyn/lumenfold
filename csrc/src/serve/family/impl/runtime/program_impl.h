@@ -278,6 +278,29 @@ bool update_graph_in_place_enabled() noexcept {
     return enabled;
 }
 
+inline bool lazy_long_ctx_graphs_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_LAZY_LONG_CTX_GRAPHS");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
+
+inline std::uint32_t checkpoint_max_concurrency() noexcept {
+    static const std::uint32_t limit = []() -> std::uint32_t {
+        const char* raw = std::getenv("LUMENFOLD_CHECKPOINT_MAX_CONCURRENCY");
+        if (raw != nullptr && *raw != '\0') {
+            char* end        = nullptr;
+            const long value = std::strtol(raw, &end, 10);
+            if (end != raw && *end == '\0' && value >= 0 && value <= 4096) {
+                return static_cast<std::uint32_t>(value);
+            }
+        }
+        return 16U;
+    }();
+    return limit;
+}
+
 template <class Prepare>
 void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
                               Prepare&& prepare, std::uint32_t eager_batch_limit) {
@@ -285,9 +308,13 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         throw std::logic_error(std::string(label) + " CUDA Graph family has no profiles");
     }
 
+    const bool lazy_long_ctx = lazy_long_ctx_graphs_enabled();
     for (std::size_t i = 0; i < family.profiles.size(); ++i) {
         DecodeGraphProfile& profile = family.profiles[i];
-        if (profile.batch_size <= eager_batch_limit && !profile.definition.ready()) {
+        const bool must_be_ready =
+            profile.batch_size <= eager_batch_limit &&
+            (!lazy_long_ctx || profile.min_execution_frontier < 32768U);
+        if (must_be_ready && !profile.definition.ready()) {
             throw std::logic_error(std::string(label) + " CUDA Graph definition is empty");
         }
         const auto existing =
@@ -295,13 +322,19 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
                          [&](const DecodeGraphTopology& topology) {
                              return topology.topology_class == profile.topology_class;
                          });
-        if (existing != family.topologies.end()) { continue; }
+        if (existing != family.topologies.end()) {
+            if (!existing->installed_profile.has_value() && profile.definition.ready()) {
+                existing->executable.instantiate(profile.definition);
+                existing->installed_profile = i;
+            }
+            continue;
+        }
 
         family.topologies.emplace_back();
         DecodeGraphTopology& topology = family.topologies.back();
         topology.topology_class       = profile.topology_class;
         topology.batch_size           = profile.batch_size;
-        if (profile.batch_size <= eager_batch_limit || profile.definition.ready()) {
+        if (profile.definition.ready()) {
             topology.executable.instantiate(profile.definition);
             topology.installed_profile = i;
         }
@@ -319,7 +352,7 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
 
     bool instantiated_any = false;
     for (DecodeGraphTopology& topology : family.topologies) {
-        if (topology.batch_size > eager_batch_limit && !topology.installed_profile.has_value()) {
+        if (!topology.installed_profile.has_value()) {
             continue;
         }
         instantiated_any = true;
@@ -709,6 +742,67 @@ void ProgramImplCore::reclaim_light_headroom_for_admission() noexcept {
         std::min<std::uint32_t>(count_held_slot_lanes() + 1U, batch_capacity);
     const std::size_t target_headroom =
         required_admission_headroom_bytes(target_rows, /*include_round_buffers=*/true);
+    // Under high-concurrency admission pressure (e.g. Qwen4 C=64), reclaim optional 42 MiB/slot
+    // rewrite checkpoints before starving active decode lanes: first retained idle checkpoints,
+    // then pure-decode Active lanes whose checkpoint capture already completed.
+    if (device_raw_free_bytes() < target_headroom) {
+        bool released_any_ckpt = false;
+        while (device_raw_free_bytes() < target_headroom) {
+            SequenceState* victim = nullptr;
+            for (auto& candidate : sequences) {
+                if (!candidate.retained || !decoder->has_checkpoint(candidate.lane)) { continue; }
+                if (!victim || checkpoint_last_use[candidate.lane] < checkpoint_last_use[victim->lane]) {
+                    victim = &candidate;
+                }
+            }
+            if (!victim) { break; }
+            if (host_tier_state && host_tier_state->pool) {
+                try {
+                    poll_host_copies();
+                    drain_host_losses();
+                    bool has_ckpt_snapshot = false;
+                    if (lane_has_current_snapshot(victim->lane)) {
+                        const auto image  = host_tier_state->lane_snapshot[victim->lane].lock();
+                        has_ckpt_snapshot = image && image->tier && image->tier->has_checkpoint;
+                    }
+                    if (!has_ckpt_snapshot) {
+                        (void)snapshot_lane(victim->lane, HostTier::kCopySpill);
+                    }
+                    fence_lane_copies(victim->lane);
+                } catch (...) {}
+            }
+            decoder->release_checkpoint(victim->lane);
+            victim->rewrite_checkpoint = {};
+            ++checkpoint_revisions[victim->lane];
+            released_any_ckpt = true;
+            try { decoder->flush_checkpoint_releases(); } catch (...) {}
+        }
+        while (device_raw_free_bytes() < target_headroom) {
+            SequenceState* victim = nullptr;
+            for (auto& candidate : sequences) {
+                if (requests[candidate.lane].lifecycle != Lifecycle::Active ||
+                    !candidate.rewrite_checkpoint.valid ||
+                    !decoder->has_checkpoint(candidate.lane)) {
+                    continue;
+                }
+                if (!victim || checkpoint_last_use[candidate.lane] < checkpoint_last_use[victim->lane]) {
+                    victim = &candidate;
+                }
+            }
+            if (!victim) { break; }
+            if (host_tier_state && host_tier_state->pool) {
+                try { fence_lane_copies(victim->lane); } catch (...) {}
+            }
+            decoder->release_checkpoint(victim->lane);
+            victim->rewrite_checkpoint = {};
+            ++checkpoint_revisions[victim->lane];
+            released_any_ckpt = true;
+            try { decoder->flush_checkpoint_releases(); } catch (...) {}
+        }
+        if (released_any_ckpt) {
+            try { flush_lane_slot_releases(); } catch (...) {}
+        }
+    }
     if (device_raw_free_bytes() < target_headroom) {
         // Evict only truly stale wide graphs (>= 32 rounds idle) without thrashing active decode graphs.
         evict_cold_decode_graphs(nullptr, target_headroom, /*min_idle_rounds=*/32ULL);
@@ -2302,7 +2396,10 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     }
     if (request_plan.reuse != ReusePath::FullReset && request_plan.reuse_base > 0U &&
         speculative_backend == SpeculativeBackend::DFlash &&
-        proposal_head == ProposalHead::Optimized && model.optimized_proposal.has_value()) {
+        ((proposal_head == ProposalHead::Optimized && model.optimized_proposal.has_value()) ||
+         (model.output_head.qdata != nullptr &&
+          (model.output_head.qtype == QType::NVFP4 ||
+           model.output_head.qtype == QType::NVFP4_A16)))) {
         const std::size_t n_base = std::min<std::size_t>(
             static_cast<std::size_t>(request_plan.reuse_base), sequence.ledger.size());
         if (n_base > 0U) {
@@ -2534,8 +2631,24 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                                         !request_plan.vision && !request_plan.prepare_mtp && !prompt.has_media() &&
                                         base < prompt_tokens;
 
+        bool checkpoint_allowed_by_concurrency = true;
+        if (request_plan.rewrite_checkpoint_action == RewriteCheckpointAction::CaptureNew) {
+            const std::uint32_t max_ckpt_conc = checkpoint_max_concurrency();
+            if (max_ckpt_conc > 0U) {
+                std::uint32_t running_lanes = 0U;
+                for (std::uint32_t i = 0; i < max_concurrency; ++i) {
+                    if (i == sequence.lane) { continue; }
+                    const Lifecycle st = requests[i].lifecycle;
+                    if (st == Lifecycle::Prefilling || st == Lifecycle::Active ||
+                        st == Lifecycle::Pending) {
+                        ++running_lanes;
+                    }
+                }
+                checkpoint_allowed_by_concurrency = running_lanes < max_ckpt_conc;
+            }
+        }
         if (request_plan.rewrite_checkpoint_action == RewriteCheckpointAction::CaptureNew &&
-            !acquire_rewrite_checkpoint(sequence)) {
+            (!checkpoint_allowed_by_concurrency || !acquire_rewrite_checkpoint(sequence))) {
             request_plan.rewrite_checkpoint_capture.reset();
             request_plan.rewrite_checkpoint_action = RewriteCheckpointAction::DeferCapture;
         }
@@ -4428,20 +4541,45 @@ void ProgramImplCore::prepare_graphs() {
             (!dspark && speculative_max_lanes != kSpeculateAtAnyWidth)
                 ? std::min(batch_capacity, speculative_max_lanes)
                 : batch_capacity;
+        const std::uint32_t dflash_max_tokens =
+            dspark ? 0U : family::dflash_max_spec_tokens();
+        const bool dflash_taper_active =
+            !dspark && dflash_max_tokens > 0U && spec_batch_limit > 1U &&
+            static_cast<std::uint64_t>(spec_batch_limit) * (draft_window + 1ULL) >
+                dflash_max_tokens;
         const bool dflash_include_zero =
-            adaptive_dflash.has_value() || (!dspark && spec_batch_limit < batch_capacity);
+            adaptive_dflash.has_value() || dflash_taper_active ||
+            (!dspark && spec_batch_limit < batch_capacity);
         const auto dflash_pair_reachable = [&](std::uint32_t window, std::uint32_t batch_size) {
             if (dspark || pipeline_stage()) { return true; }
             if (window == 0U) {
-                return batch_size > spec_batch_limit || (adaptive_dflash && batch_size >= 2U);
+                return batch_size > spec_batch_limit ||
+                       (dflash_max_tokens > 0U && batch_size > 1U &&
+                        family::dflash_tapered_window_cap(batch_size, draft_window,
+                                                          dflash_max_tokens) == 0U) ||
+                       (adaptive_dflash && batch_size >= 2U);
             }
             if (batch_size > spec_batch_limit) { return false; }
-            if (!adaptive_dflash) { return window == draft_window; }
+            if (dflash_max_tokens > 0U && batch_size > 1U &&
+                static_cast<std::uint64_t>(batch_size) * (window + 1ULL) > dflash_max_tokens) {
+                return false;
+            }
+            if (!adaptive_dflash) {
+                const std::uint32_t snapped = family::dflash_snap_tapered_window(
+                    draft_window, batch_size, draft_window, dflash_include_zero, dspark,
+                    dflash_max_tokens);
+                return window == snapped;
+            }
             if (batch_size == 1U) { return window == draft_window; }
             return true;
         };
         for (auto window : dflash_draft_windows(draft_window, dflash_include_zero, dspark)) {
-            const std::uint32_t window_max_batch = window == 0 ? batch_capacity : spec_batch_limit;
+            std::uint32_t window_max_batch = window == 0 ? batch_capacity : spec_batch_limit;
+            if (window > 0U && dflash_max_tokens > 0U) {
+                const std::uint32_t token_cap_batch =
+                    std::max<std::uint32_t>(1U, dflash_max_tokens / (window + 1U));
+                window_max_batch = std::min(window_max_batch, token_cap_batch);
+            }
             bool any_batch_reachable = false;
             bool any_eager_batch     = false;
             for (std::uint32_t b = 1; b <= window_max_batch; ++b) {
@@ -4511,7 +4649,10 @@ void ProgramImplCore::prepare_graphs() {
                         const bool capture_b2_this =
                             capture_b2_front &&
                             (p_idx == 0U || (p_idx == 1U && planned.max <= 2048U));
-                        const bool capture_profile = capture_all_now || capture_b2_this;
+                        const bool eager_profile_allowed =
+                            !lazy_long_ctx_graphs_enabled() || planned.min < 32768U;
+                        const bool capture_profile =
+                            (capture_all_now && eager_profile_allowed) || capture_b2_this;
                         if (capture_profile) {
                             const ops::GqaExecutionEnvelope target_envelope{
                                 1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -4590,8 +4731,15 @@ void ProgramImplCore::prepare_graphs() {
             (!dspark && speculative_max_lanes != kSpeculateAtAnyWidth)
                 ? std::min(batch_capacity, speculative_max_lanes)
                 : batch_capacity;
+        const std::uint32_t dflash_max_tokens =
+            dspark ? 0U : family::dflash_max_spec_tokens();
+        const bool dflash_taper_active =
+            !dspark && dflash_max_tokens > 0U && spec_batch_limit > 1U &&
+            static_cast<std::uint64_t>(spec_batch_limit) * (draft_window + 1ULL) >
+                dflash_max_tokens;
         const bool dflash_include_zero =
-            adaptive_dflash.has_value() || (!dspark && spec_batch_limit < batch_capacity);
+            adaptive_dflash.has_value() || dflash_taper_active ||
+            (!dspark && spec_batch_limit < batch_capacity);
         for (auto window : dflash_draft_windows(draft_window, dflash_include_zero, dspark)) {
             bool any_captured = false;
             bool any_eager    = false;
@@ -7737,12 +7885,31 @@ void ProgramImplCore::bind_dflash_window(std::uint32_t drafts) {
 
 std::uint32_t ProgramImplCore::select_dflash_draft_window(std::span<const std::uint32_t> lanes) {
     if (lanes.empty()) { return draft_window; }
-    if (!family::dspark_drafter<Variant>(cfg) &&
+    const bool dspark = family::dspark_drafter<Variant>(cfg);
+    if (!dspark &&
         speculative_max_lanes != kSpeculateAtAnyWidth &&
         lanes.size() > speculative_max_lanes) {
         return 0;
     }
-    if (!adaptive_dflash) { return draft_window; }
+    const std::uint32_t batch_u32       = static_cast<std::uint32_t>(lanes.size());
+    const std::uint32_t max_spec_tokens = dspark ? 0U : family::dflash_max_spec_tokens();
+    const std::uint32_t taper_cap =
+        dspark ? draft_window
+               : family::dflash_tapered_window_cap(batch_u32, draft_window, max_spec_tokens);
+    if (!adaptive_dflash) {
+        if (taper_cap >= draft_window) { return draft_window; }
+        const std::uint32_t spec_batch_limit =
+            (!dspark && speculative_max_lanes != kSpeculateAtAnyWidth)
+                ? std::min(max_concurrency, speculative_max_lanes)
+                : max_concurrency;
+        const bool include_zero =
+            (!dspark && max_spec_tokens > 0U && spec_batch_limit > 1U &&
+             static_cast<std::uint64_t>(spec_batch_limit) * (draft_window + 1ULL) >
+                 max_spec_tokens) ||
+            (!dspark && spec_batch_limit < max_concurrency);
+        return family::dflash_snap_tapered_window(draft_window, batch_u32, draft_window,
+                                                  include_zero, dspark, max_spec_tokens);
+    }
     if (dspark_kind_policy(cfg)) {
         // DSpark (static per content kind): the smallest captured window that holds every lane's cap.
         std::uint32_t cap = 0;
@@ -7756,8 +7923,8 @@ std::uint32_t ProgramImplCore::select_dflash_draft_window(std::span<const std::u
     for (auto lane : lanes) {
         frontier = std::max(frontier, sequences.at(lane).execution_frontier);
     }
-    return adaptive_dflash->choose(static_cast<std::uint32_t>(lanes.size()), frontier,
-                                   dflash_waiting_hint_, dflash_prefilling_hint_);
+    return adaptive_dflash->choose(batch_u32, frontier, dflash_waiting_hint_,
+                                   dflash_prefilling_hint_, taper_cap);
 }
 
 void ProgramImplCore::check_dflash_row(std::span<const std::uint32_t> lanes, std::size_t row,
@@ -7922,12 +8089,24 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
             !any_constrained && !pipeline_stage() && !family::dspark_drafter<Variant>(cfg) &&
             !kExactDFlashBatch && real_rows_u32 >= 3U;
         if (can_pad_batch) {
+            const std::uint32_t spec_batch_limit =
+                speculative_max_lanes != kSpeculateAtAnyWidth
+                    ? std::min(batch_capacity, speculative_max_lanes)
+                    : batch_capacity;
+            const std::uint32_t dflash_max_tokens = family::dflash_max_spec_tokens();
+            std::uint32_t window_batch_cap =
+                active_dflash_window == 0U ? batch_capacity : spec_batch_limit;
+            if (active_dflash_window > 0U && dflash_max_tokens > 0U) {
+                window_batch_cap = std::min(
+                    window_batch_cap,
+                    std::max<std::uint32_t>(1U, dflash_max_tokens / (active_dflash_window + 1U)));
+            }
             constexpr std::array<std::uint32_t, 14> kBuckets{
                 1U, 2U, 4U, 8U, 12U, 16U, 20U, 24U, 28U, 32U, 48U, 64U, 96U, 128U};
-            std::uint32_t bucket = batch_capacity;
+            std::uint32_t bucket = window_batch_cap;
             for (const std::uint32_t b : kBuckets) {
                 if (b >= real_rows_u32) {
-                    bucket = std::min(b, batch_capacity);
+                    bucket = std::min(b, window_batch_cap);
                     break;
                 }
             }
@@ -8002,10 +8181,16 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
                 dflash_graph_was_ready = dflash_profile->definition.ready();
                 const bool was_warmed =
                     dflash_graph_was_ready || lazy_batch_warmed(*dflash_family, padded_rows_u32);
+                const std::uint32_t live_batch_u32 = static_cast<std::uint32_t>(lanes.size());
+                const std::uint32_t live_taper_cap =
+                    family::dspark_drafter<Variant>(cfg)
+                        ? draft_window
+                        : family::dflash_tapered_window_cap(live_batch_u32, draft_window,
+                                                            family::dflash_max_spec_tokens());
                 const bool is_settled_incumbent =
                     (padded_rows_u32 <= 1U) || !adaptive_dflash ||
-                    adaptive_dflash->is_incumbent(static_cast<std::uint32_t>(lanes.size()),
-                                                  maximum_frontier, active_dflash_window);
+                    adaptive_dflash->is_incumbent(live_batch_u32, maximum_frontier,
+                                                  active_dflash_window, live_taper_cap);
                 const bool can_lazy_capture = !any_constrained && is_settled_incumbent;
                 executable = prepare_decode_graph_for_round(
                     *dflash_family, *dflash_profile, "DFlash batch", can_lazy_capture, [&] {

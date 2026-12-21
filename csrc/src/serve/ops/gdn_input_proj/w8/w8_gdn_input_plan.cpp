@@ -4,6 +4,8 @@
 #include "ops/gdn_input_proj/w8/w8_gdn_input_kernels.h"
 
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -93,6 +95,14 @@ const char* w8_gdn_input_conv_schedule_name(W8GdnInputConvScheduleId schedule) n
     return "gdn_input_proj_conv_snapshot.w8.unknown";
 }
 
+bool w8_gdn_fused_multibatch_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_GDN_FUSED_MULTIBATCH");
+        return raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
 bool w8_gdn_input_admits(const W8GdnInputProblem& problem) noexcept {
     return supported_shape(problem) && problem.cols > 0;
 }
@@ -121,7 +131,13 @@ W8GdnInputConvPlan w8_gdn_input_conv_resolve_plan(const W8GdnInputProblem& probl
         throw std::invalid_argument(
             "W8 GDN input conv: exact problem or column count is not admitted");
     }
-    if (batch_size > 1) { return {W8GdnInputConvScheduleId::Materialized}; }
+    if (batch_size > 1) {
+        const std::int64_t total_cols = static_cast<std::int64_t>(problem.cols) * batch_size;
+        if (w8_gdn_fused_multibatch_enabled() && total_cols >= 2 && total_cols <= 16) {
+            return {W8GdnInputConvScheduleId::SplitKMmaFused};
+        }
+        return {W8GdnInputConvScheduleId::Materialized};
+    }
     if (problem.cols == 1) { return {W8GdnInputConvScheduleId::DecodeFused}; }
     if (problem.cols <= 16) { return {W8GdnInputConvScheduleId::SplitKMmaFused}; }
     return {W8GdnInputConvScheduleId::Materialized};

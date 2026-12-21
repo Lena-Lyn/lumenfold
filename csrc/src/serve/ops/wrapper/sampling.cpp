@@ -5,6 +5,7 @@
 #include "ops/launcher/sampling.h" // detail::sample_batch_launch
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace sinfer::ops {
@@ -23,7 +24,19 @@ void sampling_update_greedy_targets(const Tensor& logits, Tensor& targets,
     detail::sampling_update_greedy_targets_launch(logits, targets, token_domain, configs, stream);
 }
 
-inline constexpr std::int32_t kSamplerWideBatchChunk = 32;
+inline constexpr std::int32_t kSamplerWideBatchChunk = 128;
+
+std::int32_t sampler_wide_batch_chunk() noexcept {
+    static const std::int32_t chunk = [] {
+        const char* raw = std::getenv("LUMENFOLD_SAMPLER_WIDE_CHUNK");
+        if (raw != nullptr && *raw != '\0') {
+            const long v = std::strtol(raw, nullptr, 10);
+            if (v >= 1 && v <= kSamplerMaxColumns) { return static_cast<std::int32_t>(v); }
+        }
+        return std::min(kSamplerWideBatchChunk, kSamplerMaxColumns);
+    }();
+    return chunk;
+}
 
 std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain, std::int32_t min_lanes,
                                               std::int32_t max_lanes) {
@@ -35,7 +48,7 @@ std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain, std::in
         if (min_lanes > kSamplerMaxColumns) { return 0; }
         return detail::sampling_workspace_exact_bytes(token_domain, std::min(max_lanes, kSamplerMaxColumns));
     }
-    const std::int32_t capped_max = std::min(max_lanes, kSamplerWideBatchChunk);
+    const std::int32_t capped_max = std::min(max_lanes, sampler_wide_batch_chunk());
     const std::int32_t capped_min = std::min(min_lanes, capped_max);
     auto bytes = detail::sampling_workspace_exact_bytes(token_domain, capped_max);
     if (capped_min <= kSamplerMaxColumns && capped_max > kSamplerMaxColumns) {
@@ -80,12 +93,13 @@ void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
 
     auto scratch_scope = workspace.scope();
     const std::int32_t total_batch = logits.ne[1];
-    if (token_domain > kSamplerSortTile && total_batch > kSamplerWideBatchChunk) {
-        const std::size_t bytes = sampling_workspace_capacity_bytes(
-            token_domain, kSamplerWideBatchChunk, kSamplerWideBatchChunk);
+    const std::int32_t wide_chunk = sampler_wide_batch_chunk();
+    if (token_domain > kSamplerSortTile && total_batch > wide_chunk) {
+        const std::size_t bytes =
+            sampling_workspace_capacity_bytes(token_domain, wide_chunk, wide_chunk);
         const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
-        for (std::int32_t offset = 0; offset < total_batch; offset += kSamplerWideBatchChunk) {
-            const std::int32_t chunk = std::min(kSamplerWideBatchChunk, total_batch - offset);
+        for (std::int32_t offset = 0; offset < total_batch; offset += wide_chunk) {
+            const std::int32_t chunk = std::min(wide_chunk, total_batch - offset);
             Tensor logits_chunk      = logits.slice(1, offset, chunk);
             Tensor out_chunk         = out.slice(0, offset, chunk);
             Tensor pos_chunk         = logical_positions.slice(0, offset, chunk);

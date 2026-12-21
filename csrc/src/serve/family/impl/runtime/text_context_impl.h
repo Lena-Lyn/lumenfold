@@ -4705,22 +4705,29 @@ void TextContext::precapture_prefill_graphs(std::int32_t effective_chunk) {
             if (bucket == max_bucket) { break; }
         }
     }
-    std::uint32_t last_band = family.context_band_for(static_cast<std::uint32_t>(max_bucket));
-    for (const std::uint32_t band : PrefillGraphFamily::precapture_context_bands(family.kv_capacity())) {
-        if (band > last_band) {
-            if (!capture_pair(max_bucket, band)) { break; }
-            last_band = band;
+    static const bool lazy_long_ctx = [] {
+        const char* raw = std::getenv("LUMENFOLD_LAZY_LONG_CTX_GRAPHS");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    if (!lazy_long_ctx) {
+        std::uint32_t last_band = family.context_band_for(static_cast<std::uint32_t>(max_bucket));
+        for (const std::uint32_t band :
+             PrefillGraphFamily::precapture_context_bands(family.kv_capacity())) {
+            if (band > last_band) {
+                if (!capture_pair(max_bucket, band)) { break; }
+                last_band = band;
+            }
         }
-    }
-    if (family.kv_capacity() >= 32768U) {
-        for (const std::int32_t tail : {128, 256, 512, 1024}) {
-            if (tail <= max_bucket && !capture_pair(tail, 32768U)) { break; }
+        if (family.kv_capacity() >= 32768U) {
+            for (const std::int32_t tail : {128, 256, 512, 1024}) {
+                if (tail <= max_bucket && !capture_pair(tail, 32768U)) { break; }
+            }
         }
-    }
-    for (const std::uint32_t long_band : {65536U, 131072U, 524288U}) {
-        if (family.kv_capacity() >= long_band) {
-            for (const std::int32_t tail : {128, 256, 512}) {
-                if (tail <= max_bucket && !capture_pair(tail, long_band)) { break; }
+        for (const std::uint32_t long_band : {65536U, 131072U, 524288U}) {
+            if (family.kv_capacity() >= long_band) {
+                for (const std::int32_t tail : {128, 256, 512}) {
+                    if (tail <= max_bucket && !capture_pair(tail, long_band)) { break; }
+                }
             }
         }
     }

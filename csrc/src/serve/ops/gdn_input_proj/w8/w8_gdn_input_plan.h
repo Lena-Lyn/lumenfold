@@ -40,6 +40,7 @@ struct W8GdnInputConvPlan {
 
 const char* w8_gdn_input_schedule_name(W8GdnInputScheduleId schedule) noexcept;
 const char* w8_gdn_input_conv_schedule_name(W8GdnInputConvScheduleId schedule) noexcept;
+bool w8_gdn_fused_multibatch_enabled() noexcept;
 bool w8_gdn_input_admits(const W8GdnInputProblem& problem) noexcept;
 W8GdnInputPlan w8_gdn_input_resolve_plan(const W8GdnInputProblem& problem);
 W8GdnInputConvPlan w8_gdn_input_conv_resolve_plan(const W8GdnInputProblem& problem,

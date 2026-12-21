@@ -49,4 +49,26 @@ void directional_ablate_rmsnorm_add_and_norm(const Tensor& x, const Tensor& norm
                                              cudaStream_t stream,
                                              float next_rms_epsilon = -1.0F);
 
+/**
+ * Fused NVFP4 Split-K partial reduction + directional ablation + post RMSNorm + residual add:
+ * reduces `partials[ks, rows, D]` with scale `alpha` identically to `nvfp4_window_reduce_ks_kernel`
+ * (rounding each reduced element to BF16 before ablation for bit-for-bit parity) and skips
+ * writing/re-reading an intermediate BF16 matrix.
+ */
+void directional_ablate_reduce_ks_rmsnorm_add(const float* partials, std::int32_t ks, float alpha,
+                                              const Tensor& norm_weight,
+                                              const Tensor* unit_vec_fp32, float strength,
+                                              float eps, bool unit_offset, Tensor& residual,
+                                              cudaStream_t stream);
+
+/**
+ * Fused NVFP4 Split-K partial reduction + directional ablation + post RMSNorm + residual add +
+ * next RMSNorm in one launch (eliminates 104 `nvfp4_window_reduce_ks` launches & BF16 round-trips).
+ */
+void directional_ablate_reduce_ks_rmsnorm_add_and_norm(
+    const float* partials, std::int32_t ks, float alpha, const Tensor& norm_weight,
+    const Tensor* unit_vec_fp32, float strength, float eps, bool unit_offset, Tensor& residual,
+    const Tensor& next_norm_weight, Tensor& norm_out, cudaStream_t stream,
+    float next_rms_epsilon = -1.0F);
+
 } // namespace sinfer::ops

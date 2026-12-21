@@ -6,6 +6,8 @@
 // Algorithm assumptions: one CTA reduces each blockDim.x-row tile and an atomic
 // winner selects the exact value/lower-id maximum per column.
 
+#include "core/pdl.cuh"
+
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <climits>
@@ -103,10 +105,23 @@ __launch_bounds__(kArgmaxBlock) __global__
     if (threadIdx.x == 0) { out[t] = indices[0]; }
 }
 
+// Compute-engine zeroing kernel replacing cudaMemsetAsync(64B) inside decode CUDA Graphs
+// to avoid the ~50 us Compute -> Copy-Engine L2 flush -> Compute stall after output_head.
+__launch_bounds__(256) __global__
+    void argmax_zero_out_kernel(std::int32_t* __restrict__ out, std::int32_t count) {
+    sinfer::pdl::wait_for_dependencies();
+    const std::int32_t idx =
+        static_cast<std::int32_t>(blockIdx.x) * static_cast<std::int32_t>(blockDim.x) +
+        static_cast<std::int32_t>(threadIdx.x);
+    if (idx < count) { out[idx] = 0; }
+    sinfer::pdl::trigger_dependents();
+}
+
 template <typename LogitT>
 __launch_bounds__(kArgmaxBlock) __global__
     void argmax_tiled_atomic_kernel(const LogitT* logits, std::int32_t* out,
                                     std::int32_t valid_rows, std::int32_t physical_rows) {
+    sinfer::pdl::wait_for_dependencies();
     const std::int32_t t    = static_cast<std::int32_t>(blockIdx.y);
     const std::int64_t base = static_cast<std::int64_t>(t) * physical_rows;
     const std::int32_t tile_start =

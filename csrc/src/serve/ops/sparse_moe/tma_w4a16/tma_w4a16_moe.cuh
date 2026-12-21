@@ -195,7 +195,8 @@ inline bool current_device_fp4_supported() noexcept {
 enum class Nvfp4MmaGate : std::uint8_t { Off = 0, Auto = 1, ForceOn = 2 };
 
 /// Reads `LUMENFOLD_SM120_MOE_NVFP4_MMA`: `"0"` disables, `"1"` forces ON for `tokens >= 2`,
-/// unset/`"auto"` enables automatically only when `tokens * top_k >= experts * 16`.
+/// unset/`"auto"` enables automatically once slice density reaches >= 2.0 tokens/expert
+/// (`T >= 64` for `E=256, top_k=8`, or `LUMENFOLD_SM120_MOE_NVFP4_MMA_MIN_T` when set).
 inline Nvfp4MmaGate sm120_moe_nvfp4_mma_gate() noexcept {
     static const Nvfp4MmaGate gate = [] {
         const char* raw = std::getenv("LUMENFOLD_SM120_MOE_NVFP4_MMA");
@@ -208,23 +209,35 @@ inline Nvfp4MmaGate sm120_moe_nvfp4_mma_gate() noexcept {
     return gate;
 }
 
+inline std::int32_t sm120_moe_nvfp4_mma_min_tokens() noexcept {
+    static const std::int32_t min_t = [] {
+        const char* raw = std::getenv("LUMENFOLD_SM120_MOE_NVFP4_MMA_MIN_T");
+        if (raw == nullptr || *raw == '\0') { return 0; }
+        const long parsed = std::strtol(raw, nullptr, 10);
+        return parsed > 0 ? static_cast<std::int32_t>(parsed) : 0;
+    }();
+    return min_t;
+}
+
 /// Runtime gate for SM120 block-scaled `mxf4nvf4` persistent decode MMA
 /// (`LUMENFOLD_SM120_MOE_NVFP4_MMA=0` falls back to legacy W4A16 `mma_f16`).
 inline bool sm120_moe_nvfp4_mma_enabled() noexcept {
     return sm120_moe_nvfp4_mma_gate() != Nvfp4MmaGate::Off;
 }
 
-/// Per-slice crossover: keeps weight-BW-bound / sparse small-T & C=8/32 decode on exact
-/// FP16-activation `mma_f16` (zero activation quantization loss and lower per-token latency),
-/// enabling tightened 3-term `mxf4nvf4` MMA once compute density reaches >= 16 tokens/expert.
+/// Per-slice crossover: keeps weight-BW-bound / sparse small-T (`T <= 32`) on exact
+/// FP16-activation `mma_f16`, enabling `mxf4nvf4` MMA once compute density reaches
+/// `>= 2` tokens/expert (`T >= 64` for `E=256, K=8`, reachable inside `kSparseMoeTmaW4A16SliceMax`).
 inline bool sm120_moe_nvfp4_mma_enabled_for(std::int32_t tokens, std::int32_t experts,
                                               std::int32_t top_k) noexcept {
     const Nvfp4MmaGate gate = sm120_moe_nvfp4_mma_gate();
     if (gate == Nvfp4MmaGate::Off) { return false; }
     if (gate == Nvfp4MmaGate::ForceOn) { return tokens >= 2; }
-    return tokens >= 17 &&
+    const std::int32_t explicit_min = sm120_moe_nvfp4_mma_min_tokens();
+    if (explicit_min > 0) { return tokens >= explicit_min; }
+    return tokens >= 32 &&
            (static_cast<std::int64_t>(tokens) * top_k) >=
-               (static_cast<std::int64_t>(experts) * 16);
+               (static_cast<std::int64_t>(experts) * 2);
 }
 
 /// Runtime gate for fusing T<=8 combine directly into the persistent Down epilogue

@@ -61,7 +61,7 @@ std::int32_t gqa_attention_split_capacity(std::int32_t head_dim, std::int32_t q_
                                           std::int32_t kv_heads, std::int32_t tokens,
                                           DType cache_dtype, GqaExecutionEnvelope envelope) {
     if (tokens < 1 || (tokens > 6 && (cache_dtype == DType::I8 ||
-        (tokens != 7 && tokens != 8 && tokens != 16 && tokens != 32))) ||
+        (tokens > 16 && tokens != 32))) ||
         (cache_dtype != DType::BF16 && cache_dtype != DType::I8 &&
          cache_dtype != DType::FP8_E4M3FN && cache_dtype != DType::NVFP4) ||
         envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys) {
@@ -97,6 +97,22 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
         selection.words == nullptr && try_gqa_wph_d128_g16_launch(
             q, &k, &v, pos, table_rows, scale, cache, envelope, partial_acc, partial_m,
             partial_l, out, stream)) {
+        return;
+    }
+    if (width >= 9 && width <= 16 && q.ne[0] == 128 && q.ne[1] == 32 && cache.num_kv_heads == 2 &&
+        selection.words == nullptr &&
+        try_gqa_d128_g16_w16_launch(
+            q, &k, &v, pos, valid_columns.data == nullptr ? nullptr : &valid_columns, &table_rows,
+            nullptr, scale, cache, envelope, q.ne[2], column_begin, width, q.ne[3], partial_acc,
+            partial_m, partial_l, out, stream, selection, gate, gate_fused)) {
+        return;
+    }
+    if (width >= 5 && width <= 8 && q.ne[0] == 128 && q.ne[1] == 32 && cache.num_kv_heads == 2 &&
+        selection.words == nullptr &&
+        try_gqa_d128_g16_w8_launch(
+            q, &k, &v, pos, valid_columns.data == nullptr ? nullptr : &valid_columns, &table_rows,
+            nullptr, scale, cache, envelope, q.ne[2], column_begin, width, q.ne[3], partial_acc,
+            partial_m, partial_l, out, stream, selection, gate, gate_fused)) {
         return;
     }
     const GqaAppendInput input{static_cast<const __nv_bfloat16*>(k.data),
@@ -141,6 +157,22 @@ void gqa_attention_cached_batch_small_t_launch(const Tensor& q, const Tensor& po
             partial_l, out, stream)) {
         return;
     }
+    if (width >= 9 && width <= 16 && q.ne[0] == 128 && q.ne[1] == 32 && cache.num_kv_heads == 2 &&
+        selection.words == nullptr &&
+        try_gqa_d128_g16_w16_launch(
+            q, nullptr, nullptr, pos, valid_columns.data == nullptr ? nullptr : &valid_columns,
+            &table_rows, nullptr, scale, cache, envelope, q.ne[2], column_begin, width, q.ne[3],
+            partial_acc, partial_m, partial_l, out, stream, selection, gate, gate_fused)) {
+        return;
+    }
+    if (width >= 5 && width <= 8 && q.ne[0] == 128 && q.ne[1] == 32 && cache.num_kv_heads == 2 &&
+        selection.words == nullptr &&
+        try_gqa_d128_g16_w8_launch(
+            q, nullptr, nullptr, pos, valid_columns.data == nullptr ? nullptr : &valid_columns,
+            &table_rows, nullptr, scale, cache, envelope, q.ne[2], column_begin, width, q.ne[3],
+            partial_acc, partial_m, partial_l, out, stream, selection, gate, gate_fused)) {
+        return;
+    }
     const GqaCachedInput input{};
     const GqaSmallTInvocation invocation{
         .valid_columns = valid_columns.data == nullptr ? nullptr : &valid_columns,
@@ -173,6 +205,20 @@ void gqa_attention_cached_lanes_small_t_launch(const Tensor& q, const Tensor& po
                                                Tensor& partial_acc, Tensor& partial_m,
                                                Tensor& partial_l, Tensor& out,
                                                cudaStream_t stream) {
+    if (width >= 9 && width <= 16 && q.ne[0] == 128 && q.ne[1] == 32 && cache.num_kv_heads == 2 &&
+        try_gqa_d128_g16_w16_launch(
+            q, nullptr, nullptr, pos, &valid_columns, &table_rows, &lane_columns, scale, cache,
+            envelope, width, 0, width, lane_columns.ne[0], partial_acc, partial_m, partial_l, out,
+            stream, {}, nullptr, nullptr)) {
+        return;
+    }
+    if (width >= 5 && width <= 8 && q.ne[0] == 128 && q.ne[1] == 32 && cache.num_kv_heads == 2 &&
+        try_gqa_d128_g16_w8_launch(
+            q, nullptr, nullptr, pos, &valid_columns, &table_rows, &lane_columns, scale, cache,
+            envelope, width, 0, width, lane_columns.ne[0], partial_acc, partial_m, partial_l, out,
+            stream, {}, nullptr, nullptr)) {
+        return;
+    }
     const GqaCachedInput input{};
     const GqaSmallTInvocation invocation{
         .valid_columns  = &valid_columns,
@@ -211,6 +257,22 @@ void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, flo
         .gate          = gate,
     };
     const PagedKVBatchLayerView batch_cache = single_row_batch_view(cache);
+    if (q.ne[2] >= 9 && q.ne[2] <= 16 && q.ne[0] == 128 && q.ne[1] == 32 &&
+        batch_cache.num_kv_heads == 2 && selection.words == nullptr &&
+        try_gqa_d128_g16_w16_launch(
+            q, nullptr, nullptr, pos, nullptr, nullptr, nullptr, scale, batch_cache, envelope,
+            q.ne[2], 0, q.ne[2], 1, partial_acc, partial_m, partial_l, out, stream, selection, gate,
+            gate_fused)) {
+        return;
+    }
+    if (q.ne[2] >= 5 && q.ne[2] <= 8 && q.ne[0] == 128 && q.ne[1] == 32 &&
+        batch_cache.num_kv_heads == 2 && selection.words == nullptr &&
+        try_gqa_d128_g16_w8_launch(
+            q, nullptr, nullptr, pos, nullptr, nullptr, nullptr, scale, batch_cache, envelope,
+            q.ne[2], 0, q.ne[2], 1, partial_acc, partial_m, partial_l, out, stream, selection, gate,
+            gate_fused)) {
+        return;
+    }
     gqa_dispatch_geometry(q.ne[0], q.ne[1], batch_cache.num_kv_heads, [&]<typename Geometry>() {
         gqa_attention_small_t_launch_for<Geometry>(q, input, pos, scale, batch_cache, invocation,
                                                    envelope, partial_acc, partial_m, partial_l,

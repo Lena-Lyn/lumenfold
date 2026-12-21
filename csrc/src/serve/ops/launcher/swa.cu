@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace sinfer::ops::detail {
@@ -99,8 +100,26 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
             static_cast<std::size_t>(SmemRows) * kBidirectionalGqaHeadDim * sizeof(__nv_bfloat16);
         const std::int64_t context_lane_stride =
             context.k.nb[3] / static_cast<std::int64_t>(sizeof(CacheT));
-        if (direct) {
-            const dim3 direct_grid(KVHeads, 1, q.ne[3]);
+        const std::int32_t batch = q.ne[3];
+        std::int32_t eff_splits  = plan.split_capacity;
+        if (!direct && batch > 1) {
+            static const std::int32_t kBatchWaves = []() noexcept -> std::int32_t {
+                const char* raw = std::getenv("LUMENFOLD_SWA_BATCH_WAVES");
+                if (raw == nullptr || *raw == '\0') { return 2; }
+                char* end    = nullptr;
+                const long v = std::strtol(raw, &end, 10);
+                return (end != raw && v >= 0) ? static_cast<std::int32_t>(v) : 2;
+            }();
+            if (kBatchWaves > 0) {
+                const std::int32_t target_ctas = 170 * kBatchWaves;
+                const std::int32_t denom       = KVHeads * batch;
+                const std::int32_t max_splits =
+                    std::max<std::int32_t>(1, (target_ctas + denom - 1) / denom);
+                eff_splits = std::min(eff_splits, max_splits);
+            }
+        }
+        if (direct || eff_splits <= 1) {
+            const dim3 direct_grid(KVHeads, 1, batch);
             swa_split_partial_kernel<Tokens, Warps, KeyBlock, true, CacheT, Window, QHeads, KVHeads>
                 <<<direct_grid, Warps * 32, SmemBytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
@@ -119,7 +138,7 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
             return;
         }
 
-        const dim3 partial_grid(KVHeads, plan.split_capacity, q.ne[3]);
+        const dim3 partial_grid(KVHeads, eff_splits, batch);
         swa_split_partial_kernel<Tokens, Warps, KeyBlock, false, CacheT, Window, QHeads, KVHeads>
             <<<partial_grid, Warps * 32, SmemBytes, stream>>>(
                 static_cast<const __nv_bfloat16*>(q.data),
@@ -130,7 +149,7 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
                 static_cast<const std::int32_t*>(lanes.data),
                 static_cast<const CacheT*>(context.k.data),
                 static_cast<const CacheT*>(context.v.data),
-                static_cast<int>(context.padded_capacity), plan.max_context, plan.split_capacity,
+                static_cast<int>(context.padded_capacity), plan.max_context, eff_splits,
                 scale, static_cast<__nv_bfloat16*>(partial_acc.data),
                 static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                 static_cast<__nv_bfloat16*>(out.data), causal_block, context_lane_stride);
@@ -138,7 +157,7 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
 
         constexpr int ReduceWarps = 1;
         constexpr int ReduceRows  = QHeads * Tokens;
-        const dim3 reduce_grid((ReduceRows + ReduceWarps - 1) / ReduceWarps, 1, q.ne[3]);
+        const dim3 reduce_grid((ReduceRows + ReduceWarps - 1) / ReduceWarps, 1, batch);
         swa_reduce_kernel<Tokens, KeyBlock, ReduceWarps, Window, QHeads>
             <<<reduce_grid, ReduceWarps * 32, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(partial_acc.data),
@@ -146,7 +165,7 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
                 static_cast<const float*>(partial_l.data),
                 static_cast<const std::int32_t*>(positions.data),
                 static_cast<const std::int32_t*>(valid_columns.data), plan.max_context,
-                plan.split_capacity, static_cast<__nv_bfloat16*>(out.data));
+                eff_splits, static_cast<__nv_bfloat16*>(out.data));
         CUDA_CHECK(cudaGetLastError());
     });
 }

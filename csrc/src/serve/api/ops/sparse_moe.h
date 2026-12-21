@@ -223,12 +223,14 @@ struct SparseMoeWeights {
 /// The geometry implied by the weights (router rows, hidden, shared-down width, top-k).
 [[nodiscard]] SparseMoeGeometry sparse_moe_geometry(const SparseMoeWeights& weights);
 
-/// The narrowest round the routed-NVFP4 profile serves through the vendored TRT-LLM runner;
-/// below it the round stays on our W4A16 small-T kernels. Measured on RTX 5090 (sm_120a,
-/// Qwen4-35B-A3B-NVFP4): at T=16 (B=4), small_t beat TRT-LLM (13.41 ms vs 14.03 ms); at T=32
-/// (B=8), TRT-LLM won (18.11 ms vs 22.07 ms), placing the SM120 crossover at T=17.
-/// `LUMENFOLD_MOE_TRTLLM_MIN` overrides it, so the crossover can be re-measured.
-inline constexpr std::int32_t kSparseMoeTrtllmMinTokens = 256;
+/// The narrowest round the routed-NVFP4 profile serves through the wide W4A4 prefill kernel
+/// (`nvfp4_tma_prefill_moe` on SM120, or the vendored TRT-LLM runner); below it the round stays
+/// on our W4A16 decode / small-T kernels. On SM120 `Qwen4-35B-A3B` (`E=256, top_k=8`), `T=64`
+/// (`C=8, k=7`: 512 assignments, 2.0 avg tokens/expert, ~222 active experts) and `T=128` (`C=16`:
+/// 1024 assignments, 4.0 avg tokens/expert) saturate `nvfp4_tma_prefill_moe` (`columns=32` tile)
+/// with 2x FP4 Tensor Core throughput while keeping `C=1..4` (`T<=32`) on exact W4A16.
+/// `LUMENFOLD_SPARSE_MOE_TRTLLM_MIN_T` (or legacy `LUMENFOLD_MOE_TRTLLM_MIN`) overrides it.
+inline constexpr std::int32_t kSparseMoeTrtllmMinTokens = 64;
 
 /// Which kernels the routed NVFP4 experts take (`lumenfold serve --moe-route`). Process-wide, set
 /// once before the first model loads; reading it is a relaxed atomic load.

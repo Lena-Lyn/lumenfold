@@ -78,9 +78,24 @@ namespace {
     return enabled;
 }
 
-[[nodiscard]] ops::LinearPolicy w8_policy(family::TextPhase phase) noexcept {
+[[nodiscard]] bool decode_w8a8_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_QWEN4_DECODE_W8A8");
+        return raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+[[nodiscard]] ops::LinearPolicy w8_policy(family::TextPhase phase,
+                                          std::int32_t tokens = -1) noexcept {
     if (phase == family::TextPhase::Prefill) {
         return prefill_a16_forced() ? ops::LinearPolicy::A16Only : ops::LinearPolicy::AllowA8;
+    }
+    if (tokens >= 32) {
+        return decode_w8a8_enabled() ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only;
+    }
+    if (tokens < 0 && decode_w8a8_enabled()) {
+        return ops::LinearPolicy::AllowA8;
     }
     if (decode_a8_enabled() ||
         ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4) {
@@ -89,16 +104,19 @@ namespace {
     return ops::LinearPolicy::A16Only;
 }
 
-[[nodiscard]] ops::LinearPolicy linear_policy(QType format, family::TextPhase phase) noexcept {
+[[nodiscard]] ops::LinearPolicy linear_policy(QType format, family::TextPhase phase,
+                                              std::int32_t tokens = -1) noexcept {
     switch (format) {
     case QType::W8G32_F16S:
-        return w8_policy(phase);
+        return w8_policy(phase, tokens);
     case QType::FP8_E4M3FN_ROW_BF16S:
         return prefill_a16_forced() ? ops::LinearPolicy::A16Only : ops::LinearPolicy::AllowA8;
     case QType::FP8_E4M3FN_BLK128_F32S:
     case QType::FP8_E4M3FN_ROW_F32S:
-        return phase == family::TextPhase::Prefill ? ops::LinearPolicy::AllowA8
-                                                   : ops::LinearPolicy::A16Only;
+        if (phase == family::TextPhase::Prefill) { return ops::LinearPolicy::AllowA8; }
+        return (decode_w8a8_enabled() && (tokens < 0 || tokens >= 32))
+                   ? ops::LinearPolicy::AllowA8
+                   : ops::LinearPolicy::A16Only;
     case QType::NVFP4:
         return ops::LinearPolicy::AllowA4;
     default:
@@ -846,8 +864,8 @@ void Variant::attention_projection(const Tensor& hidden,
                                    family::TextPhase phase, WorkspaceArena& workspace,
                                    cudaStream_t stream) {
     ops::attn_input_proj(hidden, weights.query_key_gate_value, query, gate, key, value,
-                         linear_policy(weights.query_key_gate_value.qtype, phase), workspace,
-                         stream);
+                         linear_policy(weights.query_key_gate_value.qtype, phase, hidden.ne[1]),
+                         workspace, stream);
     family::apply_lora_qkv(weights.query_key_gate_value, hidden, query, key, value, stream);
     family::apply_lora(weights.query_key_gate_value, family::kAttentionGatePort, hidden, gate, stream);
 }
@@ -858,7 +876,8 @@ void Variant::attention_output_projection(const Tensor& attention, const Weight&
     auto scope     = workspace.scope();
     bool deferred  = false;
     Tensor output  = alloc_combine_output(t_inject_geometry, weight.n, attention.ne[1], workspace, deferred);
-    ops::linear(attention, weight, output, linear_policy(weight.qtype, phase), workspace, stream);
+    ops::linear(attention, weight, output, linear_policy(weight.qtype, phase, attention.ne[1]),
+                workspace, stream);
     // Before the hyper-connection combine: the delta belongs to o_proj's output,
     // and the combine is what distributes it across the residual streams.
     family::apply_lora(weight, 3, attention, output, stream);
@@ -901,10 +920,12 @@ void Variant::mtp_fold(const ModelView& model, const Tensor& embedding, const Te
     Tensor packed = workspace.alloc(DType::BF16, {2 * g.hidden, g.hc_streams * tokens});
     ops::mtp_pack_fc_input_streams(e, h, g.hc_streams, packed, stream);
     Tensor folded = residual.view({g.hidden, g.hc_streams * tokens});
+    const std::int32_t fold_cols = g.hc_streams * tokens;
     const auto fold_phase =
-        tokens >= 32 ? family::TextPhase::Prefill : family::TextPhase::Verify;
+        fold_cols >= 32 ? family::TextPhase::Prefill : family::TextPhase::Verify;
     ops::linear(packed, head.input_projection, folded,
-                linear_policy(head.input_projection.qtype, fold_phase), workspace, stream);
+                linear_policy(head.input_projection.qtype, fold_phase, fold_cols), workspace,
+                stream);
 }
 
 void Variant::mtp_collapse(const ModelView& model, const Tensor& residual, Tensor& hidden,
@@ -964,7 +985,7 @@ void Variant::gdn_input_projection(const Tensor& hidden, const GdnProjectionWeig
     Tensor flat_hidden        = hidden.view({g.hidden, tokens});
     Tensor qkv_flat           = qkv.view({g.convolution_dim(), tokens});
     Tensor gate_flat          = output_gate.view({g.value_dim(), tokens});
-    const ops::LinearPolicy policy = linear_policy(weights.query_key_value_z.qtype, phase);
+    const ops::LinearPolicy policy = linear_policy(weights.query_key_value_z.qtype, phase, tokens);
     if (residual_dump().dir.empty()) {
         ops::gdn_input_proj(flat_hidden, weights.query_key_value_z, qkv_flat, gate_flat, policy,
                             workspace, stream);
@@ -996,7 +1017,8 @@ void Variant::gdn_input_projection_snapshot(
     const std::int32_t batch = hidden.ne[2];
     if (!family::gdn_lora_input_bound(weights) && residual_dump().dir.empty() && batch > 0 &&
         batch <= kMaximumBatchColumns && (batch == 1 || width <= 16)) {
-        const ops::LinearPolicy policy = linear_policy(weights.query_key_value_z.qtype, phase);
+        const ops::LinearPolicy policy =
+            linear_policy(weights.query_key_value_z.qtype, phase, width * batch);
         auto leaf_scope = workspace.scope();
         const std::size_t leaf_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
             weights.query_key_value_z.qtype, weights.query_key_value_z.n,
@@ -1039,7 +1061,8 @@ void Variant::gdn_input_projection_record(const Tensor& hidden,
     const std::int32_t batch = hidden.ne[2];
     if (!family::gdn_lora_input_bound(weights) && residual_dump().dir.empty() && batch > 0 &&
         batch <= kMaximumBatchColumns && width >= 2 && width <= 16) {
-        const ops::LinearPolicy policy = linear_policy(weights.query_key_value_z.qtype, phase);
+        const ops::LinearPolicy policy =
+            linear_policy(weights.query_key_value_z.qtype, phase, width * batch);
         auto leaf_scope = workspace.scope();
         const std::size_t leaf_bytes = ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
             weights.query_key_value_z.qtype, weights.query_key_value_z.n,
@@ -1080,7 +1103,8 @@ void Variant::gdn_output_projection(const Tensor& hidden, const Weight& weight, 
     bool deferred = false;
     Tensor output = alloc_combine_output(t_inject_geometry, weight.n, hidden.ne[1], workspace, deferred);
     maybe_dump_block("gdn_final", hidden, stream);
-    ops::linear(hidden, weight, output, linear_policy(weight.qtype, phase), workspace, stream);
+    ops::linear(hidden, weight, output, linear_policy(weight.qtype, phase, hidden.ne[1]),
+                workspace, stream);
     maybe_dump_block("gdn_out", output, stream);
     family::apply_lora(weight, family::kGdnOutputPort, hidden, output, stream);
     combine_into(output, residual, stream, deferred);

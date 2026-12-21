@@ -82,14 +82,20 @@ void dflash_fused_head_top_k_prepare_attrs() noexcept;
 void dflash_fused_head_top_k_launch(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                                     std::int32_t domain, Tensor& ids, Tensor& values,
                                     const Tensor& scratch, cudaStream_t stream,
-                                    const void* q4_base_codes       = nullptr,
-                                    const void* q4_base_scales      = nullptr,
-                                    std::int32_t q4_base_rows       = 0,
-                                    std::int32_t q4_base_padded_k   = 0);
+                                    const void* q4_base_codes              = nullptr,
+                                    const void* q4_base_scales             = nullptr,
+                                    std::int32_t q4_base_rows              = 0,
+                                    std::int32_t q4_base_padded_k          = 0,
+                                    const Weight* packed_nvfp4_head        = nullptr,
+                                    const std::int32_t* packed_nvfp4_remap = nullptr);
 
 void dflash_quantize_shortlist_q4_launch(const Weight& w8_head, const std::int32_t* row_ids,
                                          std::int32_t n_rows, void* q4_codes, void* q4_scales,
                                          std::int32_t padded_k, cudaStream_t stream);
+
+void dflash_pack_nvfp4_shortlist_launch(const Weight& src_head, const std::int32_t* row_ids,
+                                        std::int32_t packed_rows, void* dst_codes,
+                                        void* dst_scales, cudaStream_t stream);
 
 void dflash_shortlist_register_q4_head(const Weight& output_head, const Tensor* base_token_ids,
                                        const Weight& q4_head) noexcept;

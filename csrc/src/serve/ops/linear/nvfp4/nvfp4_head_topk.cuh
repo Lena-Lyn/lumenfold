@@ -63,7 +63,7 @@ template <int StaticK, int TileTokens, int KWarps, int Stages, int RowTiles, int
           int MaxK, bool EvictFirst>
 struct Nvfp4HeadTopKSchedule {
     static_assert(StaticK > 0);
-    static_assert(TileTokens == 16);
+    static_assert(TileTokens == 16 || TileTokens == 32);
     static_assert(KWarps == 2 || KWarps == 4 || KWarps == 8);
     static_assert((KWarps & 1) == 0);
     static_assert(Stages == 1 || Stages == 2 || Stages == 3);
@@ -162,7 +162,7 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
     const int b_k_offset = ((lane >> 3) & 1) << 3;
     const int warp_k0    = warp * kTileK;
 
-    std::uint64_t my_min_key[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    std::uint64_t my_min_key[kTokenMmas * 2] = {};
     (void)req_k;
 
     const auto stage_activation = [&](int stage, int group_k0) {
@@ -437,7 +437,7 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
             }
             if (__any_sync(0xffffffffU, any_hit)) {
 #pragma unroll
-                for (int s = 0; s < 4; ++s) {
+                for (int s = 0; s < kTokenMmas * 2; ++s) {
                     const int token_mma = s >> 1;
                     const int tok_off   = s & 1;
                     const int col       = token_mma * 8 + 2 * lid + tok_off;

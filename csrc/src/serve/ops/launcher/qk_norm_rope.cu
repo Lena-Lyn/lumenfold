@@ -8,6 +8,8 @@
 #include "ops/kernel/qk_norm_rope.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace sinfer::ops::detail {
 namespace {
@@ -16,8 +18,16 @@ bool aligned4(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 3) 
 
 // Specialized HeadDim=256 fused QK RMSNorm + RoPE + query-only 256-pt FWHT in registers.
 // Eliminates redundant Q FWHT recomputation across split-KV CTAs in NVFP4 decode (`W=1`).
-template <RmsEpilogue Epilogue, QkRopeAngles Angles>
-static __global__ __launch_bounds__(kQkNormRopeWarps * 32) void qk_norm_rope_fwht256_q_kernel(
+bool qk_norm_rope_wide_grid_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_QK_NORM_ROPE_WIDE_GRID");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
+
+template <RmsEpilogue Epilogue, QkRopeAngles Angles, int Warps = kQkNormRopeWarps>
+static __global__ __launch_bounds__(Warps * 32) void qk_norm_rope_fwht256_q_kernel(
     const __nv_bfloat162* q, const __nv_bfloat162* k, const __nv_bfloat162* q_weight,
     const __nv_bfloat162* k_weight, __nv_bfloat162* q_out, __nv_bfloat162* k_out,
     const std::int32_t* positions, std::int32_t axes, std::int32_t head_dim,
@@ -28,7 +38,7 @@ static __global__ __launch_bounds__(kQkNormRopeWarps * 32) void qk_norm_rope_fwh
     const int token      = static_cast<int>(blockIdx.x);
     if (token >= tokens) { return; }
     const int lane          = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
-    const int combined_head = static_cast<int>(blockIdx.y) * kQkNormRopeWarps +
+    const int combined_head = static_cast<int>(blockIdx.y) * Warps +
                               (static_cast<int>(threadIdx.x) >> 5);
     const bool active       = combined_head < q_heads + k_heads;
     const bool is_q         = combined_head < q_heads;
@@ -186,18 +196,40 @@ void launch_fwht256(const QkNormRope& a, int k_heads, cudaStream_t stream) {
     const Tensor& q   = *a.q;
     const int tokens  = q.ne[2];
     const int heads   = q.ne[1] + k_heads;
-    const dim3 grid(static_cast<unsigned>(tokens),
-                    static_cast<unsigned>((heads + kQkNormRopeWarps - 1) / kQkNormRopeWarps));
     const auto bf2  = [](const Tensor* t) { return t == nullptr ? nullptr : static_cast<const __nv_bfloat162*>(t->data); };
     const auto out2 = [](Tensor* t) { return t == nullptr ? nullptr : static_cast<__nv_bfloat162*>(t->data); };
     const bool interleaved = a.sections[0] != 0;
-    qk_norm_rope_fwht256_q_kernel<Epilogue, Angles><<<grid, kQkNormRopeWarps * 32, 0, stream>>>(
-        bf2(a.q), bf2(a.k), bf2(a.q_norm), bf2(a.k_norm), out2(a.q_out), out2(a.k_out),
-        static_cast<const std::int32_t*>(a.positions->data), a.positions->ne[1], q.ne[0],
-        a.rotary_dim, a.active_pairs, a.theta, interleaved ? a.sections[1] : -1,
-        interleaved ? a.sections[2] : -1, q.ne[1], k_heads, tokens, a.eps,
-        a.table == nullptr ? nullptr : static_cast<const float2*>(a.table->data),
-        a.yarn == nullptr ? RopeYarn{} : *a.yarn);
+    const int base_ctas = tokens * ((heads + kQkNormRopeWarps - 1) / kQkNormRopeWarps);
+    if (qk_norm_rope_wide_grid_enabled() && base_ctas < 136) {
+        const auto run_w = [&]<int W>() {
+            const dim3 grid(static_cast<unsigned>(tokens),
+                            static_cast<unsigned>((heads + W - 1) / W));
+            qk_norm_rope_fwht256_q_kernel<Epilogue, Angles, W>
+                <<<grid, W * 32, 0, stream>>>(
+                    bf2(a.q), bf2(a.k), bf2(a.q_norm), bf2(a.k_norm), out2(a.q_out), out2(a.k_out),
+                    static_cast<const std::int32_t*>(a.positions->data), a.positions->ne[1], q.ne[0],
+                    a.rotary_dim, a.active_pairs, a.theta, interleaved ? a.sections[1] : -1,
+                    interleaved ? a.sections[2] : -1, q.ne[1], k_heads, tokens, a.eps,
+                    a.table == nullptr ? nullptr : static_cast<const float2*>(a.table->data),
+                    a.yarn == nullptr ? RopeYarn{} : *a.yarn);
+        };
+        if (tokens * ((heads + 3) / 4) >= 85) {
+            run_w.template operator()<4>();
+        } else {
+            run_w.template operator()<2>();
+        }
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>(tokens),
+                    static_cast<unsigned>((heads + kQkNormRopeWarps - 1) / kQkNormRopeWarps));
+    qk_norm_rope_fwht256_q_kernel<Epilogue, Angles, kQkNormRopeWarps>
+        <<<grid, kQkNormRopeWarps * 32, 0, stream>>>(
+            bf2(a.q), bf2(a.k), bf2(a.q_norm), bf2(a.k_norm), out2(a.q_out), out2(a.k_out),
+            static_cast<const std::int32_t*>(a.positions->data), a.positions->ne[1], q.ne[0],
+            a.rotary_dim, a.active_pairs, a.theta, interleaved ? a.sections[1] : -1,
+            interleaved ? a.sections[2] : -1, q.ne[1], k_heads, tokens, a.eps,
+            a.table == nullptr ? nullptr : static_cast<const float2*>(a.table->data),
+            a.yarn == nullptr ? RopeYarn{} : *a.yarn);
 }
 
 template <RmsEpilogue Epilogue>
@@ -218,14 +250,38 @@ void launch(const QkNormRope& a, int k_heads, cudaStream_t stream) {
     const Tensor& q   = *a.q;
     const int tokens  = q.ne[2];
     const int heads   = q.ne[1] + k_heads;
-    const dim3 grid(static_cast<unsigned>(tokens),
-                    static_cast<unsigned>((heads + kQkNormRopeWarps - 1) / kQkNormRopeWarps));
     const auto bf2  = [](const Tensor* t) { return t == nullptr ? nullptr : static_cast<const __nv_bfloat162*>(t->data); };
     const auto out2 = [](Tensor* t) { return t == nullptr ? nullptr : static_cast<__nv_bfloat162*>(t->data); };
     const bool interleaved = a.sections[0] != 0;
+    const int base_ctas = tokens * ((heads + kQkNormRopeWarps - 1) / kQkNormRopeWarps);
+    if (qk_norm_rope_wide_grid_enabled() && base_ctas < 136) {
+        // Widen decode grid: Warps=4 (128 threads = 1-iter sincos for head_dim=256) hits 144 CTAs
+        // (1 full wave on 170 SMs) at T=16, heads=34; Warps=2 widens tiny batches (T<=8).
+        const auto run_w = [&]<int W>() {
+            const dim3 grid(static_cast<unsigned>(tokens),
+                            static_cast<unsigned>((heads + W - 1) / W));
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(W * 32), 0, stream},
+                qk_norm_rope_kernel<Epilogue, Form, Angles, W>,
+                bf2(a.q), bf2(a.k), bf2(a.q_norm), bf2(a.k_norm), out2(a.q_out), out2(a.k_out),
+                static_cast<const std::int32_t*>(a.positions->data), a.positions->ne[1], q.ne[0],
+                a.rotary_dim, a.active_pairs, a.theta, interleaved ? a.sections[1] : -1,
+                interleaved ? a.sections[2] : -1, q.ne[1], k_heads, tokens, a.eps,
+                a.table == nullptr ? nullptr : static_cast<const float2*>(a.table->data),
+                a.yarn == nullptr ? RopeYarn{} : *a.yarn));
+        };
+        if (tokens * ((heads + 3) / 4) >= 85) {
+            run_w.template operator()<4>();
+        } else {
+            run_w.template operator()<2>();
+        }
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>(tokens),
+                    static_cast<unsigned>((heads + kQkNormRopeWarps - 1) / kQkNormRopeWarps));
     CUDA_CHECK(sinfer::pdl::launch_dependent(
         {grid, dim3(kQkNormRopeWarps * 32), 0, stream},
-        qk_norm_rope_kernel<Epilogue, Form, Angles>,
+        qk_norm_rope_kernel<Epilogue, Form, Angles, kQkNormRopeWarps>,
         bf2(a.q), bf2(a.k), bf2(a.q_norm), bf2(a.k_norm), out2(a.q_out), out2(a.k_out),
         static_cast<const std::int32_t*>(a.positions->data), a.positions->ne[1], q.ne[0],
         a.rotary_dim, a.active_pairs, a.theta, interleaved ? a.sections[1] : -1,

@@ -658,4 +658,516 @@ __launch_bounds__(Block) __global__
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Fused NVFP4 Split-K reduction (KS in {3, 4, 6}) + SM90+/SM120 Cluster DSMEM
+// widening (`ClusterN = 8, Block = 128` or `ClusterN = 4, Block = 256`, MaxVec8 = 1)
+// ---------------------------------------------------------------------------
+
+template <int KS>
+__device__ __forceinline__ uint4 da_reduce_ks_vec8_bf16(const float* __restrict__ partials,
+                                                        float alpha, std::int64_t total,
+                                                        std::int64_t base_idx) {
+    float4 a = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    float4 b = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+#pragma unroll
+    for (int k = 0; k < KS; ++k) {
+        const float* p  = partials + static_cast<std::int64_t>(k) * total + base_idx;
+        const float4 va = *reinterpret_cast<const float4*>(p);
+        const float4 vb = *reinterpret_cast<const float4*>(p + 4);
+        a.x += va.x; a.y += va.y; a.z += va.z; a.w += va.w;
+        b.x += vb.x; b.y += vb.y; b.z += vb.z; b.w += vb.w;
+    }
+    uint4 yv;
+    auto* yp = reinterpret_cast<__nv_bfloat162*>(&yv);
+    yp[0]    = __floats2bfloat162_rn(a.x * alpha, a.y * alpha);
+    yp[1]    = __floats2bfloat162_rn(a.z * alpha, a.w * alpha);
+    yp[2]    = __floats2bfloat162_rn(b.x * alpha, b.y * alpha);
+    yp[3]    = __floats2bfloat162_rn(b.z * alpha, b.w * alpha);
+    return yv;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void da_cluster_arrive() {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ void da_cluster_wait() {
+    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ unsigned da_cluster_rank() {
+    unsigned r;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r));
+    return r;
+}
+__device__ __forceinline__ float da_cluster_load_f32(const float* smem_ptr, unsigned rank) {
+    const std::uint32_t local = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    std::uint32_t mapped;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(mapped) : "r"(local), "r"(rank));
+    float val;
+    asm volatile("ld.shared::cluster.f32 %0, [%1];\n" : "=f"(val) : "r"(mapped));
+    return val;
+}
+#else
+__device__ __forceinline__ void da_cluster_arrive() {}
+__device__ __forceinline__ void da_cluster_wait() {}
+__device__ __forceinline__ unsigned da_cluster_rank() { return 0U; }
+__device__ __forceinline__ float da_cluster_load_f32(const float* smem_ptr, unsigned) {
+    return *smem_ptr;
+}
+#endif
+
+// Reduces 1 or 3 floats across a ClusterN-CTA cluster into `s_tot` (identical on all ranks).
+// Callers supply dedicated `s_cta` per reduction site to avoid inter-cluster WAR hazards.
+template <int Block, int ClusterN, bool HasDir>
+__device__ __forceinline__ void da_cluster_sum3(float v0, float v1, float v2,
+                                                float s_buf[3][Block / kWarpSize],
+                                                float s_cta[3], float s_tot[3]) {
+    constexpr int kWarps = Block / kWarpSize;
+    const int lane       = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+    const int warp       = static_cast<int>(threadIdx.x) / kWarpSize;
+    v0                   = warp_reduce_sum(v0);
+    if constexpr (HasDir) {
+        v1 = warp_reduce_sum(v1);
+        v2 = warp_reduce_sum(v2);
+    }
+    if (lane == 0) {
+        s_buf[0][warp] = v0;
+        if constexpr (HasDir) {
+            s_buf[1][warp] = v1;
+            s_buf[2][warp] = v2;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float t0 = lane < kWarps ? s_buf[0][lane] : 0.0F;
+        float t1 = (HasDir && lane < kWarps) ? s_buf[1][lane] : 0.0F;
+        float t2 = (HasDir && lane < kWarps) ? s_buf[2][lane] : 0.0F;
+        t0       = warp_reduce_sum<kWarps>(t0);
+        if constexpr (HasDir) {
+            t1 = warp_reduce_sum<kWarps>(t1);
+            t2 = warp_reduce_sum<kWarps>(t2);
+        }
+        if (lane == 0) {
+            s_cta[0] = t0;
+            if constexpr (HasDir) {
+                s_cta[1] = t1;
+                s_cta[2] = t2;
+            }
+        }
+    }
+    __syncthreads();
+    da_cluster_arrive();
+    da_cluster_wait();
+    if (warp == 0) {
+        float c0 = lane < ClusterN ? da_cluster_load_f32(&s_cta[0], static_cast<unsigned>(lane)) : 0.0F;
+        float c1 = (HasDir && lane < ClusterN)
+                       ? da_cluster_load_f32(&s_cta[1], static_cast<unsigned>(lane))
+                       : 0.0F;
+        float c2 = (HasDir && lane < ClusterN)
+                       ? da_cluster_load_f32(&s_cta[2], static_cast<unsigned>(lane))
+                       : 0.0F;
+        c0       = warp_reduce_sum<ClusterN>(c0);
+        if constexpr (HasDir) {
+            c1 = warp_reduce_sum<ClusterN>(c1);
+            c2 = warp_reduce_sum<ClusterN>(c2);
+        }
+        if (lane == 0) {
+            s_tot[0] = c0;
+            if constexpr (HasDir) {
+                s_tot[1] = c1;
+                s_tot[2] = c2;
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template <int Block, int ClusterN>
+__device__ __forceinline__ float da_cluster_sum1(float v0, float s_buf[Block / kWarpSize],
+                                                 float* s_cta, float* s_tot) {
+    constexpr int kWarps = Block / kWarpSize;
+    const int lane       = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+    const int warp       = static_cast<int>(threadIdx.x) / kWarpSize;
+    v0                   = warp_reduce_sum(v0);
+    if (lane == 0) { s_buf[warp] = v0; }
+    __syncthreads();
+    if (warp == 0) {
+        float t0 = lane < kWarps ? s_buf[lane] : 0.0F;
+        t0       = warp_reduce_sum<kWarps>(t0);
+        if (lane == 0) { *s_cta = t0; }
+    }
+    __syncthreads();
+    da_cluster_arrive();
+    da_cluster_wait();
+    if (warp == 0) {
+        float c0 = lane < ClusterN ? da_cluster_load_f32(s_cta, static_cast<unsigned>(lane)) : 0.0F;
+        c0       = warp_reduce_sum<ClusterN>(c0);
+        if (lane == 0) { *s_tot = c0; }
+    }
+    __syncthreads();
+    return *s_tot;
+}
+
+// Single-CTA fused KS partial reduction + ablation + post RMSNorm + residual add (+ optional next RMSNorm)
+// for BF16 residual/norm_out (D % 8 == 0, D <= 8192). KS == 0 reads BF16 `x`; KS in {3,4,6} reduces `partials`.
+template <int KS, bool WithNextNorm, bool UnitOffset, bool HasDir, int Block, int MaxVec8>
+__launch_bounds__(Block, 2) __global__
+    void directional_ablate_reduce_ks_1pass_vec8_kernel(
+        const __nv_bfloat16* __restrict__ x, const float* __restrict__ partials, float alpha,
+        const __nv_bfloat16* __restrict__ norm_weight, const float* __restrict__ direction,
+        float strength, float eps, float next_eps, __nv_bfloat16* __restrict__ residual,
+        const __nv_bfloat16* __restrict__ next_norm_weight, __nv_bfloat16* __restrict__ norm_out,
+        std::int32_t d, std::int64_t rows) {
+    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
+    const int vecs         = d >> 3;
+    const auto* w8         = reinterpret_cast<const uint4*>(norm_weight);
+    const auto* nw8        = WithNextNorm ? reinterpret_cast<const uint4*>(next_norm_weight) : nullptr;
+    const auto* v4         = HasDir ? reinterpret_cast<const float4*>(direction) : nullptr;
+
+    uint4 w_reg[MaxVec8];
+    float v_sq = 0.0F;
+    if (row < rows) {
+#pragma unroll
+        for (int k = 0; k < MaxVec8; ++k) {
+            const int vi = static_cast<int>(threadIdx.x) + k * Block;
+            if (vi < vecs) {
+                w_reg[k] = __ldg(w8 + vi);
+                if constexpr (HasDir) {
+                    const float4 va = __ldg(v4 + vi * 2);
+                    const float4 vb = __ldg(v4 + vi * 2 + 1);
+                    v_sq += va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w +
+                            vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
+                }
+            }
+        }
+    }
+    sinfer::pdl::trigger_dependents();
+    sinfer::pdl::wait_for_dependencies();
+    if (row >= rows) { return; }
+
+    const std::int64_t row_base = row * static_cast<std::int64_t>(d);
+    const std::int64_t total    = rows * static_cast<std::int64_t>(d);
+    const auto* x8              = (KS == 0) ? reinterpret_cast<const uint4*>(x + row_base) : nullptr;
+    auto* r8                    = reinterpret_cast<uint4*>(residual + row_base);
+    auto* o8                    = WithNextNorm ? reinterpret_cast<uint4*>(norm_out + row_base) : nullptr;
+
+    uint4 y_raw[MaxVec8];
+    float dot  = 0.0F;
+    float y_sq = 0.0F;
+#pragma unroll
+    for (int k = 0; k < MaxVec8; ++k) {
+        const int vi = static_cast<int>(threadIdx.x) + k * Block;
+        if (vi < vecs) {
+            const uint4 yv = (KS == 0)
+                                 ? x8[vi]
+                                 : da_reduce_ks_vec8_bf16<KS>(partials, alpha, total,
+                                                              row_base + static_cast<std::int64_t>(vi) * 8);
+            y_raw[k]        = yv;
+            const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&yv);
+            const float2 f0 = __bfloat1622float2(yp[0]);
+            const float2 f1 = __bfloat1622float2(yp[1]);
+            const float2 f2 = __bfloat1622float2(yp[2]);
+            const float2 f3 = __bfloat1622float2(yp[3]);
+            y_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
+                    f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
+            if constexpr (HasDir) {
+                const float4 va = __ldg(v4 + vi * 2);
+                const float4 vb = __ldg(v4 + vi * 2 + 1);
+                dot += va.x * f0.x + va.y * f0.y + va.z * f1.x + va.w * f1.y +
+                       vb.x * f2.x + vb.y * f2.y + vb.z * f3.x + vb.w * f3.y;
+            }
+        }
+    }
+
+    constexpr int kWarps = Block / kWarpSize;
+    const int lane       = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+    const int warp       = static_cast<int>(threadIdx.x) / kWarpSize;
+    y_sq                 = warp_reduce_sum(y_sq);
+    if constexpr (HasDir) {
+        dot  = warp_reduce_sum(dot);
+        v_sq = warp_reduce_sum(v_sq);
+    }
+    __shared__ float s_buf[3][kWarps];
+    __shared__ float s_tot[3];
+    if (lane == 0) {
+        s_buf[0][warp] = y_sq;
+        if constexpr (HasDir) {
+            s_buf[1][warp] = dot;
+            s_buf[2][warp] = v_sq;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float t0 = lane < kWarps ? s_buf[0][lane] : 0.0F;
+        float t1 = (HasDir && lane < kWarps) ? s_buf[1][lane] : 0.0F;
+        float t2 = (HasDir && lane < kWarps) ? s_buf[2][lane] : 0.0F;
+        t0       = warp_reduce_sum<kWarps>(t0);
+        if constexpr (HasDir) {
+            t1 = warp_reduce_sum<kWarps>(t1);
+            t2 = warp_reduce_sum<kWarps>(t2);
+        }
+        if (lane == 0) {
+            s_tot[0] = t0;
+            if constexpr (HasDir) {
+                s_tot[1] = t1;
+                s_tot[2] = t2;
+            }
+        }
+    }
+    __syncthreads();
+
+    const float c = HasDir ? (strength * s_tot[1]) : 0.0F;
+    float sq_new  = HasDir ? (s_tot[0] - 2.0F * c * s_tot[1] + c * c * s_tot[2]) : s_tot[0];
+    if constexpr (HasDir) {
+        if (!(sq_new > 0.5F * s_tot[0])) {
+            float sq_fb = 0.0F;
+#pragma unroll
+            for (int k = 0; k < MaxVec8; ++k) {
+                const int vi = static_cast<int>(threadIdx.x) + k * Block;
+                if (vi < vecs) {
+                    const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
+                    const float4 va = __ldg(v4 + vi * 2);
+                    const float4 vb = __ldg(v4 + vi * 2 + 1);
+                    float2 f0 = __bfloat1622float2(yp[0]), f1 = __bfloat1622float2(yp[1]);
+                    float2 f2 = __bfloat1622float2(yp[2]), f3 = __bfloat1622float2(yp[3]);
+                    f0.x = __fmaf_rn(-c, va.x, f0.x); f0.y = __fmaf_rn(-c, va.y, f0.y);
+                    f1.x = __fmaf_rn(-c, va.z, f1.x); f1.y = __fmaf_rn(-c, va.w, f1.y);
+                    f2.x = __fmaf_rn(-c, vb.x, f2.x); f2.y = __fmaf_rn(-c, vb.y, f2.y);
+                    f3.x = __fmaf_rn(-c, vb.z, f3.x); f3.y = __fmaf_rn(-c, vb.w, f3.y);
+                    sq_fb += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
+                             f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
+                }
+            }
+            sq_new = da_block_sum<Block>(sq_fb, s_buf[0], &s_tot[0]);
+        }
+    }
+    const float inv = rsqrtf(sq_new / static_cast<float>(d) + eps);
+    float r_sq      = 0.0F;
+#pragma unroll
+    for (int k = 0; k < MaxVec8; ++k) {
+        const int vi = static_cast<int>(threadIdx.x) + k * Block;
+        if (vi < vecs) {
+            const uint4 yv  = y_raw[k];
+            const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&yv);
+            const uint4 wv  = w_reg[k];
+            const auto* wp  = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            const uint4 rv  = r8[vi];
+            const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
+            const float4 va = HasDir ? __ldg(v4 + vi * 2) : make_float4(0, 0, 0, 0);
+            const float4 vb = HasDir ? __ldg(v4 + vi * 2 + 1) : make_float4(0, 0, 0, 0);
+            const float vx[4] = {va.x, va.z, vb.x, vb.z};
+            const float vy[4] = {va.y, va.w, vb.y, vb.w};
+            uint4 ov;
+            auto* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(yp[j]);
+                if constexpr (HasDir) {
+                    f.x = __fmaf_rn(-c, vx[j], f.x);
+                    f.y = __fmaf_rn(-c, vy[j], f.y);
+                }
+                const float2 wf = __bfloat1622float2(wp[j]);
+                const float2 rf = __bfloat1622float2(rp[j]);
+                const float gx  = UnitOffset ? (wf.x + 1.0F) : wf.x;
+                const float gy  = UnitOffset ? (wf.y + 1.0F) : wf.y;
+                const float nx  = __bfloat162float(__float2bfloat16_rn(f.x * inv * gx)) + rf.x;
+                const float ny  = __bfloat162float(__float2bfloat16_rn(f.y * inv * gy)) + rf.y;
+                op[j]           = __floats2bfloat162_rn(nx, ny);
+                if constexpr (WithNextNorm) {
+                    const float2 r2 = __bfloat1622float2(op[j]);
+                    r_sq += r2.x * r2.x + r2.y * r2.y;
+                }
+            }
+            r8[vi] = ov;
+            if constexpr (WithNextNorm) { y_raw[k] = ov; }
+        }
+    }
+    if constexpr (WithNextNorm) {
+        const float total_r_sq = da_block_sum<Block>(r_sq, s_buf[1], &s_tot[1]);
+        const float inv2       = rsqrtf(total_r_sq / static_cast<float>(d) + next_eps);
+#pragma unroll
+        for (int k = 0; k < MaxVec8; ++k) {
+            const int vi = static_cast<int>(threadIdx.x) + k * Block;
+            if (vi < vecs) {
+                const uint4 nwv = __ldg(nw8 + vi);
+                const auto* nwp = reinterpret_cast<const __nv_bfloat162*>(&nwv);
+                const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw[k]);
+                uint4 ov;
+                auto* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 rf = __bfloat1622float2(rp[j]);
+                    const float2 wf = __bfloat1622float2(nwp[j]);
+                    const float gx  = UnitOffset ? (wf.x + 1.0F) : wf.x;
+                    const float gy  = UnitOffset ? (wf.y + 1.0F) : wf.y;
+                    op[j]           = __floats2bfloat162_rn(rf.x * inv2 * gx, rf.y * inv2 * gy);
+                }
+                o8[vi] = ov;
+            }
+        }
+    }
+}
+
+// SM90+/SM120 Cluster DSMEM widened kernel (ClusterN CTAs/row, Block threads/CTA, MaxVec8 = 1 for D <= 8192).
+// Launches rows * ClusterN CTAs across SMs (e.g. 16 * 8 = 128 CTAs on 170 SMs instead of 16), saturating
+// HBM read bandwidth on fused KS=3/4/6 partials and standalone BF16 ablation with <=48 regs/thread.
+template <int KS, bool WithNextNorm, bool UnitOffset, bool HasDir, int ClusterN, int Block>
+__launch_bounds__(Block, 2) __global__
+    void directional_ablate_cluster_vec8_kernel(
+        const __nv_bfloat16* __restrict__ x, const float* __restrict__ partials, float alpha,
+        const __nv_bfloat16* __restrict__ norm_weight, const float* __restrict__ direction,
+        float strength, float eps, float next_eps, __nv_bfloat16* __restrict__ residual,
+        const __nv_bfloat16* __restrict__ next_norm_weight, __nv_bfloat16* __restrict__ norm_out,
+        std::int32_t d, std::int64_t rows) {
+    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) / ClusterN;
+    const int rank         = static_cast<int>(da_cluster_rank());
+    const int vecs         = d >> 3;
+    const int per_cta      = (vecs + ClusterN - 1) / ClusterN;
+    const int vi           = rank * per_cta + static_cast<int>(threadIdx.x);
+    const bool valid       = (row < rows) && (static_cast<int>(threadIdx.x) < per_cta) && (vi < vecs);
+
+    const auto* w8  = reinterpret_cast<const uint4*>(norm_weight);
+    const auto* nw8 = WithNextNorm ? reinterpret_cast<const uint4*>(next_norm_weight) : nullptr;
+    const auto* v4  = HasDir ? reinterpret_cast<const float4*>(direction) : nullptr;
+
+    uint4 w_reg = make_uint4(0, 0, 0, 0);
+    float v_sq  = 0.0F;
+    if (valid) {
+        w_reg = __ldg(w8 + vi);
+        if constexpr (HasDir) {
+            const float4 va = __ldg(v4 + vi * 2);
+            const float4 vb = __ldg(v4 + vi * 2 + 1);
+            v_sq            = va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w +
+                              vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
+        }
+    }
+    sinfer::pdl::trigger_dependents();
+    sinfer::pdl::wait_for_dependencies();
+
+    const std::int64_t row_base = row * static_cast<std::int64_t>(d);
+    const std::int64_t total    = rows * static_cast<std::int64_t>(d);
+    const auto* x8              = (KS == 0) ? reinterpret_cast<const uint4*>(x + row_base) : nullptr;
+    auto* r8                    = reinterpret_cast<uint4*>(residual + row_base);
+    auto* o8                    = WithNextNorm ? reinterpret_cast<uint4*>(norm_out + row_base) : nullptr;
+
+    uint4 y_raw = make_uint4(0, 0, 0, 0);
+    float dot   = 0.0F;
+    float y_sq  = 0.0F;
+    if (valid) {
+        const uint4 yv = (KS == 0)
+                             ? x8[vi]
+                             : da_reduce_ks_vec8_bf16<KS>(partials, alpha, total,
+                                                          row_base + static_cast<std::int64_t>(vi) * 8);
+        y_raw           = yv;
+        const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&yv);
+        const float2 f0 = __bfloat1622float2(yp[0]);
+        const float2 f1 = __bfloat1622float2(yp[1]);
+        const float2 f2 = __bfloat1622float2(yp[2]);
+        const float2 f3 = __bfloat1622float2(yp[3]);
+        y_sq            = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
+                          f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
+        if constexpr (HasDir) {
+            const float4 va = __ldg(v4 + vi * 2);
+            const float4 vb = __ldg(v4 + vi * 2 + 1);
+            dot             = va.x * f0.x + va.y * f0.y + va.z * f1.x + va.w * f1.y +
+                              vb.x * f2.x + vb.y * f2.y + vb.z * f3.x + vb.w * f3.y;
+        }
+    }
+
+    constexpr int kWarps = Block / kWarpSize;
+    __shared__ float s_buf[3][kWarps];
+    __shared__ float s_cta_a[3];
+    __shared__ float s_tot_a[3];
+    __shared__ float s_cta_fb;
+    __shared__ float s_tot_fb;
+    __shared__ float s_cta_b;
+    __shared__ float s_tot_b;
+
+    da_cluster_sum3<Block, ClusterN, HasDir>(y_sq, dot, v_sq, s_buf, s_cta_a, s_tot_a);
+
+    const float c = HasDir ? (strength * s_tot_a[1]) : 0.0F;
+    float sq_new  = HasDir ? (s_tot_a[0] - 2.0F * c * s_tot_a[1] + c * c * s_tot_a[2]) : s_tot_a[0];
+    if constexpr (HasDir) {
+        if (!(sq_new > 0.5F * s_tot_a[0])) {
+            float sq_fb = 0.0F;
+            if (valid) {
+                const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw);
+                const float4 va = __ldg(v4 + vi * 2);
+                const float4 vb = __ldg(v4 + vi * 2 + 1);
+                float2 f0 = __bfloat1622float2(yp[0]), f1 = __bfloat1622float2(yp[1]);
+                float2 f2 = __bfloat1622float2(yp[2]), f3 = __bfloat1622float2(yp[3]);
+                f0.x = __fmaf_rn(-c, va.x, f0.x); f0.y = __fmaf_rn(-c, va.y, f0.y);
+                f1.x = __fmaf_rn(-c, va.z, f1.x); f1.y = __fmaf_rn(-c, va.w, f1.y);
+                f2.x = __fmaf_rn(-c, vb.x, f2.x); f2.y = __fmaf_rn(-c, vb.y, f2.y);
+                f3.x = __fmaf_rn(-c, vb.z, f3.x); f3.y = __fmaf_rn(-c, vb.w, f3.y);
+                sq_fb = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
+                        f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
+            }
+            sq_new = da_cluster_sum1<Block, ClusterN>(sq_fb, s_buf[0], &s_cta_fb, &s_tot_fb);
+        }
+    }
+    if constexpr (!WithNextNorm) {
+        // Overlap cluster exit barrier with global residual RMW so peer DSMEM stays alive until done.
+        da_cluster_arrive();
+    }
+    const float inv = rsqrtf(sq_new / static_cast<float>(d) + eps);
+    float r_sq      = 0.0F;
+    if (valid) {
+        const auto* yp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw);
+        const auto* wp  = reinterpret_cast<const __nv_bfloat162*>(&w_reg);
+        const uint4 rv  = r8[vi];
+        const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const float4 va = HasDir ? __ldg(v4 + vi * 2) : make_float4(0, 0, 0, 0);
+        const float4 vb = HasDir ? __ldg(v4 + vi * 2 + 1) : make_float4(0, 0, 0, 0);
+        const float vx[4] = {va.x, va.z, vb.x, vb.z};
+        const float vy[4] = {va.y, va.w, vb.y, vb.w};
+        uint4 ov;
+        auto* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(yp[j]);
+            if constexpr (HasDir) {
+                f.x = __fmaf_rn(-c, vx[j], f.x);
+                f.y = __fmaf_rn(-c, vy[j], f.y);
+            }
+            const float2 wf = __bfloat1622float2(wp[j]);
+            const float2 rf = __bfloat1622float2(rp[j]);
+            const float gx  = UnitOffset ? (wf.x + 1.0F) : wf.x;
+            const float gy  = UnitOffset ? (wf.y + 1.0F) : wf.y;
+            const float nx  = __bfloat162float(__float2bfloat16_rn(f.x * inv * gx)) + rf.x;
+            const float ny  = __bfloat162float(__float2bfloat16_rn(f.y * inv * gy)) + rf.y;
+            op[j]           = __floats2bfloat162_rn(nx, ny);
+            if constexpr (WithNextNorm) {
+                const float2 r2 = __bfloat1622float2(op[j]);
+                r_sq += r2.x * r2.x + r2.y * r2.y;
+            }
+        }
+        r8[vi] = ov;
+        if constexpr (WithNextNorm) { y_raw = ov; }
+    }
+    if constexpr (WithNextNorm) {
+        const float total_r_sq =
+            da_cluster_sum1<Block, ClusterN>(r_sq, s_buf[1], &s_cta_b, &s_tot_b);
+        da_cluster_arrive();
+        const float inv2 = rsqrtf(total_r_sq / static_cast<float>(d) + next_eps);
+        if (valid) {
+            const uint4 nwv = __ldg(nw8 + vi);
+            const auto* nwp = reinterpret_cast<const __nv_bfloat162*>(&nwv);
+            const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&y_raw);
+            uint4 ov;
+            auto* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 rf = __bfloat1622float2(rp[j]);
+                const float2 wf = __bfloat1622float2(nwp[j]);
+                const float gx  = UnitOffset ? (wf.x + 1.0F) : wf.x;
+                const float gy  = UnitOffset ? (wf.y + 1.0F) : wf.y;
+                op[j]           = __floats2bfloat162_rn(rf.x * inv2 * gx, rf.y * inv2 * gy);
+            }
+            o8[vi] = ov;
+        }
+    }
+    da_cluster_wait();
+}
+
 } // namespace sinfer::ops::detail

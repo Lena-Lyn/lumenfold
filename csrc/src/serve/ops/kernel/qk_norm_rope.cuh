@@ -34,8 +34,9 @@ enum class QkRopeAngles { Generic, Text1D, TextMrope, Table, Text1DYarn, TextMro
 
 inline constexpr int kQkNormRopeWarps = 8;
 
-template <RmsEpilogue Epilogue, QkNormForm Form, QkRopeAngles Angles>
-static __global__ __launch_bounds__(kQkNormRopeWarps * 32) void qk_norm_rope_kernel(
+template <RmsEpilogue Epilogue, QkNormForm Form, QkRopeAngles Angles,
+          int Warps = kQkNormRopeWarps>
+static __global__ __launch_bounds__(Warps * 32) void qk_norm_rope_kernel(
         const __nv_bfloat162* q, const __nv_bfloat162* k, const __nv_bfloat162* q_weight,
         const __nv_bfloat162* k_weight, __nv_bfloat162* q_out, __nv_bfloat162* k_out,
         const std::int32_t* positions, std::int32_t axes, std::int32_t head_dim,
@@ -45,7 +46,7 @@ static __global__ __launch_bounds__(kQkNormRopeWarps * 32) void qk_norm_rope_ker
     constexpr int kMaxSlots = 4; // BF16x2 slots a lane holds: head dims up to 256
     const int token         = static_cast<int>(blockIdx.x);
     const int lane          = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
-    const int combined_head = static_cast<int>(blockIdx.y) * kQkNormRopeWarps + (static_cast<int>(threadIdx.x) >> 5);
+    const int combined_head = static_cast<int>(blockIdx.y) * Warps + (static_cast<int>(threadIdx.x) >> 5);
     const bool active       = (token < tokens) && (combined_head < q_heads + k_heads);
     const int slots         = head_dim / 2;
     const int half          = rotary_dim / 2;

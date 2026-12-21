@@ -154,10 +154,13 @@ inline constexpr std::uint32_t kSpeculateAtAnyWidth = 0xFFFFFFFFu;
 /// then: the round where the head pays, and the only width at which two verifying flights can
 /// never be in flight together on a pipeline.
 inline constexpr std::uint32_t kDefaultSpeculationLanes = 1;
-/// Default max speculative lanes for non-DSpark DFlash (Qwen4Exp) when `--spec-max-lanes`
-/// is omitted: covers concurrent decode widths up to 32 while capping DFlash graph/workspace
-/// allocation at 32 * 8 = 256 tokens.
-inline constexpr std::uint32_t kDefaultDFlashSpeculationLanes = 32;
+/// Default max speculative lanes for non-DSpark DFlash (Qwen4Exp / Muse-Glimmer) when
+/// `--spec-max-lanes` is omitted: covers concurrent decode widths up to 64 with smooth token-budget
+/// tapering (`LUMENFOLD_DFLASH_MAX_SPEC_TOKENS`, default 256: `k<=7` through B=32, `k<=3` through
+/// B=64, and `k<=1` up to B=128 when `LUMENFOLD_DFLASH_MAX_SPEC_LANES=128`) while adding +0 MiB
+/// logits/workspace VRAM over B=32 k=7 and keeping `gdn_replay_pool_` `row_floor_slots = 0`.
+inline constexpr std::uint32_t kDefaultDFlashSpeculationLanes  = 64;
+inline constexpr std::uint32_t kDefaultDFlashMaxSpecTokens     = 256;
 /// The default for a GPU of compute capability `sm`. On a DGX Spark (GB10, sm_121) decode is
 /// bound by its 222 GiB/s of shared memory well past sixteen lanes, so a verify column costs
 /// little and the head pays at every width. Measured there on real text (distinct passages,

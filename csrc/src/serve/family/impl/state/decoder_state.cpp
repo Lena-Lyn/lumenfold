@@ -258,14 +258,28 @@ public:
         }
         const std::uint32_t floor_cap = plan.reserved_capacity();
         if (plan.slot_bytes) {
+            static const std::size_t ckpt_min_headroom = []() -> std::size_t {
+                const char* raw = std::getenv("LUMENFOLD_CHECKPOINT_VRAM_HEADROOM_MIB");
+                if (raw != nullptr && *raw != '\0') {
+                    char* end        = nullptr;
+                    const long value = std::strtol(raw, &end, 10);
+                    if (end != raw && *end == '\0' && value >= 0 && value <= 32768) {
+                        return static_cast<std::size_t>(value) << 20;
+                    }
+                }
+                return std::size_t{1536} << 20;
+            }();
+            const std::size_t base_headroom = options.state_headroom_bytes != 0
+                                                  ? options.state_headroom_bytes
+                                                  : options.headroom_bytes;
+            const std::size_t effective_headroom = std::max(base_headroom, ckpt_min_headroom);
             region = std::make_unique<ElasticKvRegion>(ElasticKvRegionSpec{
                 .device = options.device, .fence_stream = options.fence_stream,
                 .bytes = plan.slot_bytes * plan.capacity, .page_count = plan.capacity,
                 .granule_pages = 1, .reserve_granules = 0, .cap_pages = floor_cap,
                 .zero_floor = plan.zero_floor && floor_cap == 0,
                 .overcommit = plan.overcommit && floor_cap < plan.capacity,
-                .headroom_bytes = options.state_headroom_bytes != 0 ? options.state_headroom_bytes
-                                                                    : options.headroom_bytes,
+                .headroom_bytes = effective_headroom,
                 .free_bytes_probe = options.free_bytes_probe,
                 .engine_scope = options.engine_scope,
                 .planes = {{.offset = 0, .page_bytes = plan.slot_bytes}}});

@@ -6,6 +6,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace sinfer::ops {
 
@@ -70,6 +72,17 @@ void dflash_shortlist_sync_and_upload(const Weight& output_head, const std::int3
 [[nodiscard]] bool dflash_shortlist_views(const Weight& output_head, const Tensor* base_token_ids,
                                           const Tensor*& out_row_ids, const Tensor*& out_scratch,
                                           std::int32_t& out_domain) noexcept;
+
+void dflash_shortlist_register_static_base(const Weight& output_head,
+                                           std::vector<std::int32_t> base_ids);
+
+[[nodiscard]] bool dflash_shortlist_active(const Weight& output_head,
+                                           const Tensor* base_token_ids = nullptr) noexcept;
+
+[[nodiscard]] bool dflash_conv_nvfp4_supported() noexcept;
+
+bool dflash_quantize_bf16_to_nvfp4_a16(Weight& weight, std::shared_ptr<void>& owner_out,
+                                       cudaStream_t stream = nullptr);
 
 } // namespace detail
 

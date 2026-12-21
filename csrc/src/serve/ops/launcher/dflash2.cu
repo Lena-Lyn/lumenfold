@@ -7,10 +7,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace sinfer::ops::detail {
 namespace {
@@ -381,7 +384,7 @@ void dflash_shortlist_append_launch(const std::int32_t* tokens, const std::int32
                                     std::int32_t ring_cap, std::uint32_t* cursor,
                                     cudaStream_t stream) {
     if (tokens == nullptr || batch_or_count <= 0 || base_bits == nullptr || ring == nullptr ||
-        cursor == nullptr || ring_cap <= 0 || ring_cap > 1024) {
+        cursor == nullptr || ring_cap <= 0 || ring_cap > 4096) {
         return;
     }
     dflash_shortlist_append_kernel<<<1, 256, 0, stream>>>(
@@ -453,14 +456,20 @@ void prepare_nvfp4_topk_attrs() {
 template <class Schedule>
 int launch_nvfp4_head_topk_sched(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                                  std::int32_t domain, Tensor& ids, Tensor& values,
-                                 const Tensor& scratch, cudaStream_t stream) {
+                                 const Tensor& scratch, cudaStream_t stream,
+                                 const std::int32_t* remap_ids = nullptr) {
     constexpr int MaxK     = Schedule::kMaxK;
     constexpr int FanIn    = head_topk::kMergeFanIn<MaxK>;
     const std::int32_t cols = ids.ne[1];
     const std::int32_t req_k = ids.ne[0];
     const int num_tiles     = (domain + Schedule::kBlockRows - 1) / Schedule::kBlockRows;
     const int max_allowed   = (MaxK <= 16) ? 1024 : 256;
-    const int target        = std::min(nvfp4_head_topk_target_ctas(), max_allowed);
+    const int raw_target = nvfp4_head_topk_target_ctas();
+    const int wave_cap =
+        (Schedule::kTileTokens > 16 && std::getenv("LUMENFOLD_NVFP4_HEAD_TOPK_CTAS") == nullptr)
+            ? std::min(raw_target, Schedule::kMinBlocksPerSm * current_device_sm_count(170))
+            : raw_target;
+    const int target        = std::min(wave_cap, max_allowed);
     const int producers     = std::max(1, std::min(num_tiles, target));
     const int merge_groups  = (producers > FanIn) ? ((producers + FanIn - 1) / FanIn) : 0;
 
@@ -501,7 +510,7 @@ int launch_nvfp4_head_topk_sched(const Tensor& hidden, const Weight& head, const
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(static_cast<unsigned>(cols)), dim3(head_topk::kMergeThreads), 0, stream},
         head_topk::dflash_head_topk_final_kernel<MaxK>, final_in, final_groups, 0, req_k,
-        static_cast<std::int32_t*>(ids.data), static_cast<float*>(values.data)));
+        static_cast<std::int32_t*>(ids.data), static_cast<float*>(values.data), remap_ids));
     CUDA_CHECK(cudaGetLastError());
     return producers;
 }
@@ -509,57 +518,76 @@ int launch_nvfp4_head_topk_sched(const Tensor& hidden, const Weight& head, const
 template <int StaticK, bool EvictFirst>
 void dispatch_nvfp4_topk_k16(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                              std::int32_t domain, Tensor& ids, Tensor& values,
-                             const Tensor& scratch, cudaStream_t stream) {
+                             const Tensor& scratch, cudaStream_t stream,
+                             const std::int32_t* remap_ids = nullptr) {
+    if (ids.ne[1] > 16) {
+        // 32-column weight-sharing tile (45.75 KiB static SMEM, 2 CTAs/SM) halves weight HBM traffic
+        // for B=2/4/8 multi-batch proposals (24..64 columns).
+        launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<StaticK, 32, 4, 2, 2, 2, 16, EvictFirst>>(
+            hidden, head, row_ids, domain, ids, values, scratch, stream, remap_ids);
+        return;
+    }
     const int s = nvfp4_head_topk_sched();
     if (s == 1) {
         launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<StaticK, 16, 4, 2, 4, 2, 16, EvictFirst>>(
-            hidden, head, row_ids, domain, ids, values, scratch, stream);
+            hidden, head, row_ids, domain, ids, values, scratch, stream, remap_ids);
     } else if (s == 2) {
         launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<StaticK, 16, 4, 3, 2, 2, 16, EvictFirst>>(
-            hidden, head, row_ids, domain, ids, values, scratch, stream);
+            hidden, head, row_ids, domain, ids, values, scratch, stream, remap_ids);
     } else if (s == 3) {
         launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<StaticK, 16, 4, 2, 2, 3, 16, EvictFirst>>(
-            hidden, head, row_ids, domain, ids, values, scratch, stream);
+            hidden, head, row_ids, domain, ids, values, scratch, stream, remap_ids);
     } else {
         launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<StaticK, 16, 4, 2, 2, 2, 16, EvictFirst>>(
-            hidden, head, row_ids, domain, ids, values, scratch, stream);
+            hidden, head, row_ids, domain, ids, values, scratch, stream, remap_ids);
     }
 }
 
 void launch_nvfp4_fused_topk(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                              std::int32_t domain, Tensor& ids, Tensor& values,
-                             const Tensor& scratch, cudaStream_t stream) {
-    const std::int32_t req_k = ids.ne[0];
-    const bool evict         = nvfp4_head_topk_evict_first();
-    if (req_k <= 16) {
-        if (head.k == 6656) {
-            if (evict) {
-                dispatch_nvfp4_topk_k16<6656, true>(hidden, head, row_ids, domain, ids, values,
-                                                    scratch, stream);
+                             const Tensor& scratch, cudaStream_t stream,
+                             const std::int32_t* remap_ids = nullptr) {
+    const std::int32_t req_k   = ids.ne[0];
+    const std::int32_t columns = ids.ne[1];
+    const bool evict           = nvfp4_head_topk_evict_first();
+    const std::int32_t chunk   = (req_k <= 16) ? 32 : 16;
+    for (std::int32_t first = 0; first < columns; first += chunk) {
+        const std::int32_t n = std::min(chunk, columns - first);
+        Tensor h_chunk       = (first == 0 && n == columns) ? hidden : hidden.slice(1, first, n);
+        Tensor ids_chunk     = (first == 0 && n == columns) ? ids : ids.slice(1, first, n);
+        Tensor vals_chunk    = (first == 0 && n == columns) ? values : values.slice(1, first, n);
+        if (req_k <= 16) {
+            if (head.k == 6656) {
+                if (evict) {
+                    dispatch_nvfp4_topk_k16<6656, true>(h_chunk, head, row_ids, domain, ids_chunk,
+                                                        vals_chunk, scratch, stream, remap_ids);
+                } else {
+                    dispatch_nvfp4_topk_k16<6656, false>(h_chunk, head, row_ids, domain, ids_chunk,
+                                                         vals_chunk, scratch, stream, remap_ids);
+                }
+            } else if (head.k == 4096) {
+                if (evict) {
+                    dispatch_nvfp4_topk_k16<4096, true>(h_chunk, head, row_ids, domain, ids_chunk,
+                                                        vals_chunk, scratch, stream, remap_ids);
+                } else {
+                    dispatch_nvfp4_topk_k16<4096, false>(h_chunk, head, row_ids, domain, ids_chunk,
+                                                         vals_chunk, scratch, stream, remap_ids);
+                }
             } else {
-                dispatch_nvfp4_topk_k16<6656, false>(hidden, head, row_ids, domain, ids, values,
-                                                     scratch, stream);
-            }
-        } else if (head.k == 4096) {
-            if (evict) {
-                dispatch_nvfp4_topk_k16<4096, true>(hidden, head, row_ids, domain, ids, values,
-                                                    scratch, stream);
-            } else {
-                dispatch_nvfp4_topk_k16<4096, false>(hidden, head, row_ids, domain, ids, values,
-                                                     scratch, stream);
+                throw std::invalid_argument("dflash_fused_head_top_k: unsupported NVFP4 K");
             }
         } else {
-            throw std::invalid_argument("dflash_fused_head_top_k: unsupported NVFP4 K");
-        }
-    } else {
-        if (head.k == 6656) {
-            launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<6656, 16, 4, 2, 2, 2, 32, true>>(
-                hidden, head, row_ids, domain, ids, values, scratch, stream);
-        } else if (head.k == 4096) {
-            launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<4096, 16, 4, 2, 2, 2, 32, true>>(
-                hidden, head, row_ids, domain, ids, values, scratch, stream);
-        } else {
-            throw std::invalid_argument("dflash_fused_head_top_k: unsupported NVFP4 K");
+            if (head.k == 6656) {
+                launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<6656, 16, 4, 2, 2, 2, 32, true>>(
+                    h_chunk, head, row_ids, domain, ids_chunk, vals_chunk, scratch, stream,
+                    remap_ids);
+            } else if (head.k == 4096) {
+                launch_nvfp4_head_topk_sched<Nvfp4HeadTopKSchedule<4096, 16, 4, 2, 2, 2, 32, true>>(
+                    h_chunk, head, row_ids, domain, ids_chunk, vals_chunk, scratch, stream,
+                    remap_ids);
+            } else {
+                throw std::invalid_argument("dflash_fused_head_top_k: unsupported NVFP4 K");
+            }
         }
     }
 }
@@ -693,7 +721,7 @@ void launch_fused_topk_impl(const Tensor& hidden, const Weight& head, const Tens
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(static_cast<unsigned>(n)), dim3(head_topk::kMergeThreads), 0, stream},
             head_topk::dflash_head_topk_final_kernel<MaxK>, final_in, final_groups, first, req_k,
-            id_out, value_out));
+            id_out, value_out, static_cast<const std::int32_t*>(nullptr)));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -727,19 +755,29 @@ void dflash_fused_head_top_k_launch(const Tensor& hidden, const Weight& head, co
                                     std::int32_t domain, Tensor& ids, Tensor& values,
                                     const Tensor& scratch, cudaStream_t stream,
                                     const void* q4_base_codes, const void* q4_base_scales,
-                                    std::int32_t q4_base_rows, std::int32_t q4_base_padded_k) {
+                                    std::int32_t q4_base_rows, std::int32_t q4_base_padded_k,
+                                    const Weight* packed_nvfp4_head,
+                                    const std::int32_t* packed_nvfp4_remap) {
     dflash_fused_head_top_k_prepare_attrs();
     if (head.qtype == QType::NVFP4 || head.qtype == QType::NVFP4_A16) {
-        if (ids.ne[1] <= 0 || ids.ne[1] > 16) {
-            throw std::invalid_argument("dflash_fused_head_top_k: NVFP4 supports 1..16 columns");
+        if (ids.ne[1] <= 0 || ids.ne[1] > 256) {
+            throw std::invalid_argument("dflash_fused_head_top_k: NVFP4 supports 1..256 columns");
         }
-        const std::int32_t max_k = ids.ne[0] <= 16 ? 16 : 32;
-        const std::size_t max_p  = (max_k <= 16) ? 1024U : 256U;
-        const std::size_t max_m  = (max_k <= 16) ? 32U : 16U;
-        const std::size_t need   = (max_p + max_m) * static_cast<std::size_t>(ids.ne[1]) *
+        const std::int32_t max_k  = ids.ne[0] <= 16 ? 16 : 32;
+        const std::size_t max_p   = (max_k <= 16) ? 1024U : 256U;
+        const std::size_t max_m   = (max_k <= 16) ? 32U : 16U;
+        const std::size_t ch_cols = std::min<std::size_t>(
+            static_cast<std::size_t>(ids.ne[1]), max_k <= 16 ? 32U : 16U);
+        const std::size_t need    = (max_p + max_m) * ch_cols *
                                  static_cast<std::size_t>(max_k) * sizeof(std::uint64_t);
         if (scratch.data == nullptr || scratch.bytes() < need) {
             throw std::invalid_argument("dflash_fused_head_top_k: insufficient NVFP4 scratch");
+        }
+        if (packed_nvfp4_head != nullptr && packed_nvfp4_remap != nullptr &&
+            packed_nvfp4_head->n >= domain) {
+            launch_nvfp4_fused_topk(hidden, *packed_nvfp4_head, nullptr, domain, ids, values,
+                                    scratch, stream, packed_nvfp4_remap);
+            return;
         }
         launch_nvfp4_fused_topk(hidden, head, row_ids, domain, ids, values, scratch, stream);
         return;
@@ -775,6 +813,134 @@ void dflash_quantize_shortlist_q4_launch(const Weight& w8_head, const std::int32
         static_cast<const __half*>(w8_head.scales), row_ids, n_rows, padded_k,
         static_cast<std::uint8_t*>(q4_codes), static_cast<__half*>(q4_scales));
     CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_pack_nvfp4_shortlist_launch(const Weight& src_head, const std::int32_t* row_ids,
+                                        std::int32_t packed_rows, void* dst_codes,
+                                        void* dst_scales, cudaStream_t stream) {
+    if (packed_rows <= 0 || (packed_rows % 128) != 0 || src_head.qdata == nullptr ||
+        src_head.scales == nullptr || row_ids == nullptr || dst_codes == nullptr ||
+        dst_scales == nullptr || src_head.k <= 0 || (src_head.k % 64) != 0) {
+        return;
+    }
+    head_topk::dflash_pack_nvfp4_shortlist_kernel<<<static_cast<unsigned>(packed_rows), 256, 0,
+                                                    stream>>>(
+        static_cast<const std::uint8_t*>(src_head.qdata),
+        static_cast<const std::uint8_t*>(src_head.scales), row_ids, src_head.n, packed_rows,
+        src_head.k, static_cast<std::uint8_t*>(dst_codes),
+        static_cast<std::uint8_t*>(dst_scales));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool dflash_conv_nvfp4_supported() noexcept {
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return major >= 10;
+}
+
+bool dflash_quantize_bf16_to_nvfp4_a16(Weight& weight, std::shared_ptr<void>& owner_out,
+                                       cudaStream_t stream) {
+    owner_out.reset();
+    if (!dflash_conv_nvfp4_supported()) { return false; }
+    if (weight.qtype != QType::BF16_CTRL || weight.qdata == nullptr || weight.n <= 0 ||
+        (weight.n % 128) != 0 || weight.k <= 0 || (weight.k % 256) != 0 ||
+        !nvfp4_generic_sliced_k(weight.k) || !is_nvfp4_generic_problem(weight.n, weight.k)) {
+        return false;
+    }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const std::size_t elements =
+        static_cast<std::size_t>(weight.n) * static_cast<std::size_t>(weight.k);
+    const std::size_t code_bytes   = elements / 2U;
+    const std::size_t scale_offset = ((code_bytes + 255U) / 256U) * 256U;
+    const std::size_t scale_bytes  = elements / 16U;
+    const std::size_t total_bytes  = scale_offset + scale_bytes + sizeof(float);
+
+    void* payload_dev = nullptr;
+    if (cudaMalloc(&payload_dev, total_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    std::shared_ptr<void> owner(payload_dev, [dev_id](void* p) {
+        if (p == nullptr) { return; }
+        int cur = -1;
+        if (cudaGetDevice(&cur) == cudaSuccess) {
+            if (cur != dev_id) { (void)cudaSetDevice(dev_id); }
+            (void)cudaFree(p);
+            if (cur != dev_id) { (void)cudaSetDevice(cur); }
+        }
+    });
+
+    std::uint32_t* d_amax = nullptr;
+    if (cudaMalloc(&d_amax, sizeof(std::uint32_t)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    CUDA_CHECK(cudaMemsetAsync(d_amax, 0, sizeof(std::uint32_t), stream));
+    const unsigned amax_blocks = static_cast<unsigned>(
+        std::min<std::int64_t>(512, (static_cast<std::int64_t>(elements) / 8 + 255) / 256));
+    head_topk::dflash_bf16_amax_kernel<<<std::max(1U, amax_blocks), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(weight.qdata), static_cast<std::int64_t>(elements),
+        d_amax);
+    CUDA_CHECK(cudaGetLastError());
+    std::uint32_t h_amax_bits = 0U;
+    CUDA_CHECK(cudaMemcpyAsync(&h_amax_bits, d_amax, sizeof(std::uint32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    (void)cudaFree(d_amax);
+
+    float amax = 0.0F;
+    std::memcpy(&amax, &h_amax_bits, sizeof(float));
+    const float scale_divisor =
+        (std::isfinite(amax) && amax > 0.0F) ? ((448.0F * 6.0F) / amax) : 1.0F;
+    const float mult = 1.0F / scale_divisor;
+
+    auto* dst_bytes  = static_cast<std::uint8_t*>(payload_dev);
+    auto* dst_codes  = dst_bytes;
+    auto* dst_scales = dst_bytes + scale_offset;
+    const std::int64_t total_groups = static_cast<std::int64_t>(elements / 16U);
+    const unsigned q_blocks = static_cast<unsigned>((total_groups + 255) / 256);
+    head_topk::dflash_bf16_to_nvfp4_a16_kernel<<<q_blocks, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(weight.qdata), weight.n, weight.k, scale_divisor,
+        dst_codes, dst_scales);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(dst_scales + scale_bytes, &mult, sizeof(float),
+                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    owner_out = std::move(owner);
+
+    const auto* base            = static_cast<const std::byte*>(payload_dev);
+    weight.payload              = base;
+    weight.payload_bytes        = total_bytes;
+    weight.qtype                = QType::NVFP4_A16;
+    weight.layout               = QuantLayout::BlockScaleK16M128x4;
+    weight.scale_dtype          = DType::FP8_E4M3FN;
+    weight.group_size           = 16;
+    weight.group                = 16;
+    weight.ndim                 = 2;
+    weight.qdata                = base;
+    weight.scales               = base + scale_offset;
+    weight.qhigh                = nullptr;
+    weight.high_plane_bytes     = 0;
+    weight.shape[0]             = weight.n;
+    weight.shape[1]             = weight.k;
+    weight.padded_shape[0]      = weight.n;
+    weight.padded_shape[1]      = weight.k;
+    weight.weight_scale_divisor = scale_divisor;
+    weight.input_scale_divisor  = 1.0F;
+    return true;
 }
 
 void dflash_solo_policy_select_launch(const DFlashSoloPolicyParams* d_policy, const float* d_conf,

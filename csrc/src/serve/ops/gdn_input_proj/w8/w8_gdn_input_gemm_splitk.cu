@@ -315,10 +315,11 @@ void launch_active_cols_conv(const Tensor& x, const Weight& weight, const Tensor
             KRows,
             VRows,
             0,
-            ActiveCols,
+            x.ne[1],
             0,
             publish,
             conv_states.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+            x.ne[2],
         },
         static_cast<__nv_bfloat16*>(z.data),
     };
@@ -369,10 +370,15 @@ void launch_active_cols_conv_record(const Tensor& x, const Weight& weight,
                                     const Tensor& valid_columns, const Tensor& initial_slot,
                                     Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                                     Tensor& z, cudaStream_t stream) {
+    const std::int64_t rec_batch_stride =
+        conv_record.is_contiguous()
+            ? 0
+            : conv_record.nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
     launch_active_cols_conv<ActiveCols, RecordColumnPublish, Rows, Hidden, QkvRows, QRows, KRows,
                             VRows, ZRows>(
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
-        RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data), QkvRows, ActiveCols},
+        RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data), QkvRows, x.ne[1],
+                            rec_batch_stride},
         stream);
 }
 
@@ -518,9 +524,12 @@ void w8_gdn_input_splitk_conv_snapshot_launch(
     const Tensor& x, const Weight& weight, const Tensor& conv_weight, Tensor& conv_states,
     const Tensor& valid_columns, const Tensor& initial_slot, const Tensor& snapshot_base_slot,
     Tensor& query, Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
-    const std::int32_t cols = x.ne[1];
-    if (cols < kFirstExactCols || cols > kLastSnapshotExactCols) {
-        throw std::invalid_argument("W8 fused GDN input snapshot requires T=2..16");
+    const std::int32_t width      = x.ne[1];
+    const std::int32_t batch      = x.ne[2];
+    const std::int32_t total_cols = width * batch;
+    if (width <= 0 || batch <= 0 || total_cols < kFirstExactCols ||
+        total_cols > kLastSnapshotExactCols) {
+        throw std::invalid_argument("W8 fused GDN input snapshot requires B*T=2..16");
     }
     const GdnVariant variant = gdn_variant_for(weight);
     const auto& launchers    = variant == GdnVariant::kQ4exp  ? kQ4expSnapshotLaunchers
@@ -528,9 +537,9 @@ void w8_gdn_input_splitk_conv_snapshot_launch(
                                : variant == GdnVariant::kQ2b ? kQ2bSnapshotLaunchers
                                : variant == GdnVariant::kQ08 ? kQ08SnapshotLaunchers
                                                              : kSnapshotLaunchers;
-    launchers[cols - kFirstExactCols](x, weight, conv_weight, conv_states, valid_columns,
-                                      initial_slot, snapshot_base_slot, query, key, value, z,
-                                      stream);
+    launchers[total_cols - kFirstExactCols](x, weight, conv_weight, conv_states, valid_columns,
+                                            initial_slot, snapshot_base_slot, query, key, value, z,
+                                            stream);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -539,9 +548,12 @@ void w8_gdn_input_splitk_conv_record_launch(const Tensor& x, const Weight& weigh
                                             const Tensor& valid_columns, const Tensor& initial_slot,
                                             Tensor& conv_record, Tensor& query, Tensor& key,
                                             Tensor& value, Tensor& z, cudaStream_t stream) {
-    const std::int32_t cols = x.ne[1];
-    if (cols < kFirstExactCols || cols > kLastSnapshotExactCols) {
-        throw std::invalid_argument("W8 fused GDN input record requires T=2..16");
+    const std::int32_t width      = x.ne[1];
+    const std::int32_t batch      = x.ne[2];
+    const std::int32_t total_cols = width * batch;
+    if (width <= 0 || batch <= 0 || total_cols < kFirstExactCols ||
+        total_cols > kLastSnapshotExactCols) {
+        throw std::invalid_argument("W8 fused GDN input record requires B*T=2..16");
     }
     const GdnVariant record_variant = gdn_variant_for(weight);
     const auto& record_launchers    = record_variant == GdnVariant::kQ4exp ? kQ4expRecordLaunchers
@@ -549,9 +561,9 @@ void w8_gdn_input_splitk_conv_record_launch(const Tensor& x, const Weight& weigh
                                       : record_variant == GdnVariant::kQ2b ? kQ2bRecordLaunchers
                                       : record_variant == GdnVariant::kQ08 ? kQ08RecordLaunchers
                                                                            : kRecordLaunchers;
-    record_launchers[cols - kFirstExactCols](x, weight, conv_weight, conv_states, valid_columns,
-                                             initial_slot, conv_record, query, key, value, z,
-                                             stream);
+    record_launchers[total_cols - kFirstExactCols](x, weight, conv_weight, conv_states,
+                                                   valid_columns, initial_slot, conv_record, query,
+                                                   key, value, z, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 

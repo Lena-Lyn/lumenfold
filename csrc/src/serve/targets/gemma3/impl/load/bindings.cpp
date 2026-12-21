@@ -534,7 +534,40 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
 
     runtime.weights_arena = &backing.device_arena();
     runtime.features      = plan.features;
-    if (plan.features.dflash()) { runtime.dflash = family::materialize_dflash(plan.dflash, backing, g); }
+    if (plan.features.dflash()) {
+        runtime.dflash = family::materialize_dflash(plan.dflash, backing, g);
+        if (host_bank && runtime.dflash.has_value() && !plan.host_bank.objects.empty()) {
+            const auto only_converted_dflash_conv = [&]() {
+                const auto& layers = runtime.dflash->layers;
+                for (const auto& obj : plan.host_bank.objects) {
+                    bool matched = false;
+                    for (std::size_t l = 0; l < layers.size(); ++l) {
+                        const std::string pfx = "dflash/layers/" + std::to_string(l) + "/";
+                        if (obj.name == pfx + "attention_conv/kernel_projection" &&
+                            layers[l].attention_conv_projection.qtype == QType::NVFP4_A16) {
+                            matched = true;
+                            break;
+                        }
+                        if (obj.name == pfx + "mlp_conv/kernel_projection" &&
+                            layers[l].mlp_conv_projection.qtype == QType::NVFP4_A16) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) { return false; }
+                }
+                return true;
+            };
+            if (only_converted_dflash_conv()) {
+                host_bank->detach(backing);
+                host_bank.reset();
+                std::fprintf(
+                    stderr,
+                    "gemma3: DFlash NVFP4 conv: released pinned host bank of %zu BF16 conv weights\n",
+                    plan.host_bank.objects.size());
+            }
+        }
+    }
 
     // Keep token_embedding raw (BlockScaleK16M128x4) for ops::embedding; NEVER Marlin-adopt it.
     runtime.token_embedding = materialized_weight(backing, plan.token_embedding,

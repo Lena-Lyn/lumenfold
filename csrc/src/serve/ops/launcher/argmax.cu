@@ -10,9 +10,18 @@
 #include "core/device.h" // CUDA_CHECK
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace sinfer::ops::detail {
 namespace {
+
+bool argmax_ce_zero_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_ARGMAX_CE_ZERO");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
 
 constexpr std::int32_t kFullPhysicalRows      = 248320;
 constexpr std::int32_t kFullValidRows         = 248077;
@@ -81,14 +90,29 @@ void argmax_tiled_atomic_launch(const Tensor& logits, Tensor& out, std::int32_t 
     for_each_token_slice(t_count, 1, [&](int token_offset, int token_count) {
         const Tensor logits_slice = logits.slice(1, token_offset, token_count);
         Tensor out_slice          = out.slice(0, token_offset, token_count);
-        CUDA_CHECK(cudaMemsetAsync(out_slice.data, 0,
-                                   static_cast<std::size_t>(token_count) * sizeof(std::int32_t),
-                                   stream));
         const dim3 grid(static_cast<unsigned int>(tiled_blocks),
                         static_cast<unsigned int>(token_count));
-        argmax_tiled_atomic_kernel<LogitT><<<grid, block, 0, stream>>>(
-            static_cast<const LogitT*>(logits_slice.data),
-            static_cast<std::int32_t*>(out_slice.data), valid_rows, physical_rows);
+        if (argmax_ce_zero_enabled()) {
+            const unsigned int zero_blocks =
+                static_cast<unsigned int>(div_up(token_count, 256));
+            const unsigned int zero_threads =
+                token_count < 256 ? static_cast<unsigned int>(div_up(token_count, 32) * 32) : 256U;
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {dim3(zero_blocks), dim3(zero_threads), 0, stream}, argmax_zero_out_kernel,
+                static_cast<std::int32_t*>(out_slice.data), token_count));
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(static_cast<unsigned int>(block)), 0, stream},
+                argmax_tiled_atomic_kernel<LogitT>,
+                static_cast<const LogitT*>(logits_slice.data),
+                static_cast<std::int32_t*>(out_slice.data), valid_rows, physical_rows));
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(out_slice.data, 0,
+                                       static_cast<std::size_t>(token_count) * sizeof(std::int32_t),
+                                       stream));
+            argmax_tiled_atomic_kernel<LogitT><<<grid, block, 0, stream>>>(
+                static_cast<const LogitT*>(logits_slice.data),
+                static_cast<std::int32_t*>(out_slice.data), valid_rows, physical_rows);
+        }
         CUDA_CHECK(cudaGetLastError());
     });
 }

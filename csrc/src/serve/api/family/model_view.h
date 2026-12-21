@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -95,6 +96,9 @@ struct DFlashWeights {
     Weight selector_projection;
     Tensor predecessor_codebook;
     Tensor successor_codebook;
+    // Model-scoped device allocations for load-time quantized DFlash weights (e.g. BF16 -> NVFP4_A16
+    // conv projections); deterministically cudaFree'd when the model unloads.
+    std::vector<std::shared_ptr<void>> owned_device_buffers;
 };
 
 template <class FullProjectionPayload, class GdnProjectionPayload, class MainPostMixerPayload,

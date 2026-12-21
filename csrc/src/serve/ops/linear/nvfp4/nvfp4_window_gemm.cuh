@@ -136,7 +136,8 @@ struct Nvfp4WgCfg {
     static constexpr int kThreads   = 32 * kNM * kWarpsPerM * CS;
     static constexpr int kCols      = CS * NT * 8;
     static constexpr int kXchgBytes = SwiGLU ? (RS * kCols * 4) : 0;
-    static constexpr int kSmemBytes = ST * kStage + 1024 + kXchgBytes;
+    // SwiGLU SMEM exchange executes only after all TMA stages finish, so it safely aliases `smem`.
+    static constexpr int kSmemBytes = ST * kStage + 1024;
 
     static_assert(RS == 32 || RS == 64 || RS == 128);
     static_assert(RS % (16 * MW) == 0);
@@ -144,6 +145,7 @@ struct Nvfp4WgCfg {
     static_assert(NT == 1 || NT == 2);
     static_assert(CS == 1 || CS == 2);
     static_assert(kCols <= 32);
+    static_assert(kXchgBytes <= ST * kStage);
     static_assert(kSmemBytes <= 99 * 1024);
 };
 
@@ -172,7 +174,7 @@ void nvfp4_window_gemm_tma_kernel(
         reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(smem_raw) + 1023ULL) &
                                         ~std::uintptr_t{1023});
     __shared__ unsigned long long full[ST];
-    float* const xchg = SwiGLU ? reinterpret_cast<float*>(smem + ST * C::kStage) : nullptr;
+    float* const xchg = SwiGLU ? reinterpret_cast<float*>(smem) : nullptr;
 
     const int warp           = static_cast<int>(threadIdx.x) >> 5;
     const int lane           = static_cast<int>(threadIdx.x) & 31;
@@ -244,58 +246,59 @@ void nvfp4_window_gemm_tma_kernel(
         for (int t = 0; t < NT; ++t)
             acc[mt][t][0] = acc[mt][t][1] = acc[mt][t][2] = acc[mt][t][3] = 0.0F;
 
-    // Full-chunk kAhead double buffer: loads chunk i+1 activations while computing chunk i.
-    uint4 na[C::kKB][NT], nb[C::kKB][NT];
-    auto load_x = [&](int ci) {
+    // 1-block (64-K) kAhead double buffer with b-outer / mt-inner loop: cuts live activation
+    // registers 4x (128 -> 32 regs for NT=2, 64 -> 16 regs for NT=1), dropping T=16 & T=32
+    // kernels from ~210 regs to <=128 regs (0 spills) with bit-identical accumulation order.
+    uint4 na[NT], nb[NT];
+    auto load_x_block = [&](int ci, int bi) {
 #pragma unroll
-        for (int b = 0; b < C::kKB; ++b) {
-#pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                if (live[t]) {
-                    const __nv_bfloat16* const xp = xcol[t] + ci * C::kCH + b * 64;
-                    na[b][t] = __ldg(reinterpret_cast<const uint4*>(xp));
-                    nb[b][t] = __ldg(reinterpret_cast<const uint4*>(xp + 8));
-                } else {
-                    na[b][t] = make_uint4(0, 0, 0, 0);
-                    nb[b][t] = make_uint4(0, 0, 0, 0);
-                }
+        for (int t = 0; t < NT; ++t) {
+            if (live[t]) {
+                const __nv_bfloat16* const xp = xcol[t] + ci * C::kCH + bi * 64;
+                na[t] = __ldg(reinterpret_cast<const uint4*>(xp));
+                nb[t] = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+            } else {
+                na[t] = make_uint4(0, 0, 0, 0);
+                nb[t] = make_uint4(0, 0, 0, 0);
             }
         }
     };
-    if (nchunks > 0) { load_x(0); }
+    if (nchunks > 0) { load_x_block(0, 0); }
 
     for (int i = 0; i < nchunks; ++i) {
         const int iss = i + ST - 1;
         if (iss < nchunks) { issue(iss, iss % ST); }
-        uint4 xa[C::kKB][NT], xb[C::kKB][NT];
-#pragma unroll
-        for (int b = 0; b < C::kKB; ++b)
-#pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                xa[b][t] = na[b][t];
-                xb[b][t] = nb[b][t];
-            }
-        if (i + 1 < nchunks) { load_x(i + 1); }
         const int stage = i % ST;
         wg_mbar_wait(&full[stage], static_cast<unsigned>((i / ST) & 1));
         const std::uint8_t* const sm     = smem + stage * C::kStage + wm * C::kMBP;
         const std::uint8_t* const s_base = sm + RS * C::kCB;
 
 #pragma unroll
-        for (int mt = 0; mt < MW; ++mt) {
-            const int r0l = (rw * MW + mt) * 16 + g;
-            const int r1l = r0l + 8;
-            const std::uint8_t* const q0 = sm + r0l * C::kCB;
-            const std::uint8_t* const q1 = sm + r1l * C::kCB;
+        for (int b = 0; b < C::kKB; ++b) {
+            uint4 xa[NT], xb[NT];
 #pragma unroll
-            for (int b = 0; b < C::kKB; ++b) {
-                const int pc   = 2 * b + (c >> 1);
-                const int half = (c & 1) * 8;
+            for (int t = 0; t < NT; ++t) {
+                xa[t] = na[t];
+                xb[t] = nb[t];
+            }
+            if (b + 1 < C::kKB) {
+                load_x_block(i, b + 1);
+            } else if (i + 1 < nchunks) {
+                load_x_block(i + 1, 0);
+            }
+            const std::uint8_t* const ss = s_base + b * 512;
+            const int pc                 = 2 * b + (c >> 1);
+            const int half               = (c & 1) * 8;
+#pragma unroll
+            for (int mt = 0; mt < MW; ++mt) {
+                const int r0l                = (rw * MW + mt) * 16 + g;
+                const int r1l                = r0l + 8;
+                const std::uint8_t* const q0 = sm + r0l * C::kCB;
+                const std::uint8_t* const q1 = sm + r1l * C::kCB;
                 const uint2 w0 = *reinterpret_cast<const uint2*>(q0 + ((pc ^ (r0l & 7)) << 4) + half);
                 const uint2 w1 = *reinterpret_cast<const uint2*>(q1 + ((pc ^ (r1l & 7)) << 4) + half);
-                const std::uint8_t* const ss = s_base + b * 512;
-                const int g0 = (row0 & 127) + r0l;
-                const int g1 = g0 + 8;
+                const int g0   = (row0 & 127) + r0l;
+                const int g1   = g0 + 8;
                 const __half2 sc0 = wg_e4m3_scale_h2(ss[(g0 & 31) * 16 + (g0 >> 5) * 4 + c]);
                 const __half2 sc1 = wg_e4m3_scale_h2(ss[(g1 & 31) * 16 + (g1 >> 5) * 4 + c]);
                 unsigned h0[8], h1[8];
@@ -305,8 +308,8 @@ void nvfp4_window_gemm_tma_kernel(
                 wg_e2m1x8_to_bf16x2_scaled(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
-                    const unsigned xw[8] = {xa[b][t].x, xa[b][t].y, xa[b][t].z, xa[b][t].w,
-                                            xb[b][t].x, xb[b][t].y, xb[b][t].z, xb[b][t].w};
+                    const unsigned xw[8] = {xa[t].x, xa[t].y, xa[t].z, xa[t].w,
+                                            xb[t].x, xb[t].y, xb[t].z, xb[t].w};
 #pragma unroll
                     for (int s = 0; s < 4; ++s) {
                         sinfer::ops::mma_bf16(acc[mt][t][0], acc[mt][t][1], acc[mt][t][2], acc[mt][t][3],

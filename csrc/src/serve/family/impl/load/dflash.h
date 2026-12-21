@@ -1,13 +1,17 @@
 #pragma once
 
 #include "api/family/model_view.h"
+#include "api/ops/dflash2.h"
 #include "api/ops/linear.h"
 #include "api/family/startup_features.h"
 #include "api/family/text_geometry.h"
 #include "artifact/typed_binding.h"
 #include "ops/linear/marlin/marlin_nvfp4.h"
+#include "ops/linear/nvfp4/nvfp4_config.h"
 
+#include <cstdlib>
 #include <optional>
+#include <variant>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +47,14 @@ struct DFlashPlan {
     artifact::ObjectHandle predecessor_codebook;
     artifact::ObjectHandle successor_codebook;
 };
+
+inline bool dflash_conv_nvfp4_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_CONV_NVFP4");
+        return raw != nullptr && raw[0] != '\0' && !(raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
 
 inline DFlashPlan bind_dflash(artifact::Binder& binder, const TextGeometry& g,
                               StartupFeatures features, bool host_codebooks = false) {
@@ -113,18 +125,36 @@ inline DFlashPlan bind_dflash(artifact::Binder& binder, const TextGeometry& g,
             target.down = bind_df_linear(prefix + "mlp/down", d.hidden, d.intermediate);
             if (d.has_conv()) {
                 const auto taps = static_cast<std::uint64_t>(d.conv_kernel);
+                const auto conv_placement = [&](std::string_view name) {
+                    if (dflash_conv_nvfp4_enabled() && features.dflash() &&
+                        ops::detail::dflash_conv_nvfp4_supported() &&
+                        d.hidden == g.hidden && (d.conv_rows() % 128) == 0 &&
+                        (d.hidden % 256) == 0 && ops::detail::nvfp4_generic_sliced_k(d.hidden) &&
+                        ops::detail::is_nvfp4_generic_problem(d.conv_rows(), d.hidden)) {
+                        const auto* desc = binder.reader().find(name);
+                        if (desc != nullptr) {
+                            if (const auto* td = std::get_if<artifact::TensorDescriptor>(desc);
+                                td != nullptr && td->format == NumericFormat::BF16) {
+                                return artifact::TensorPlacement::HostBank;
+                            }
+                        }
+                    }
+                    return dflash_placement;
+                };
                 target.attention_conv_base = bind_df_tensor(
                     prefix + "attention_conv/base_kernel", NumericFormat::BF16,
                     {2, taps, static_cast<std::uint64_t>(g.hidden)}, dflash_placement);
-                target.attention_conv_projection =
-                    bind_df_linear(prefix + "attention_conv/kernel_projection",
-                                   d.conv_rows(), g.hidden);
+                const std::string attn_conv_name = prefix + "attention_conv/kernel_projection";
+                target.attention_conv_projection = artifact::bind_linear(
+                    binder, attn_conv_name, d.conv_rows(), g.hidden,
+                    conv_placement(attn_conv_name));
                 target.mlp_conv_base = bind_df_tensor(
                     prefix + "mlp_conv/base_kernel", NumericFormat::BF16,
                     {2, taps, static_cast<std::uint64_t>(g.hidden)}, dflash_placement);
-                target.mlp_conv_projection =
-                    bind_df_linear(prefix + "mlp_conv/kernel_projection",
-                                   d.conv_rows(), g.hidden);
+                const std::string mlp_conv_name = prefix + "mlp_conv/kernel_projection";
+                target.mlp_conv_projection = artifact::bind_linear(
+                    binder, mlp_conv_name, d.conv_rows(), g.hidden,
+                    conv_placement(mlp_conv_name));
             }
         }
         out.final_norm = bind_df_tensor("dflash/final_norm", NumericFormat::BF16,
@@ -233,6 +263,20 @@ inline DFlashWeights materialize_dflash(const DFlashPlan& plan,
                 backing, source.mlp_conv_base, NumericFormat::BF16, {g.hidden, d.conv_kernel, 2});
             weights.mlp_conv_projection = artifact::materialized_linear(
                 backing, source.mlp_conv_projection, d.conv_rows(), d.hidden);
+            if (dflash_conv_nvfp4_enabled()) {
+                std::shared_ptr<void> attn_owner;
+                if (ops::detail::dflash_quantize_bf16_to_nvfp4_a16(
+                        weights.attention_conv_projection, attn_owner) &&
+                    attn_owner) {
+                    target.owned_device_buffers.push_back(std::move(attn_owner));
+                }
+                std::shared_ptr<void> mlp_owner;
+                if (ops::detail::dflash_quantize_bf16_to_nvfp4_a16(
+                        weights.mlp_conv_projection, mlp_owner) &&
+                    mlp_owner) {
+                    target.owned_device_buffers.push_back(std::move(mlp_owner));
+                }
+            }
         }
     }
     target.final_norm =

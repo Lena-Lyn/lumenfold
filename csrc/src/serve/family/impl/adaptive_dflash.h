@@ -1,17 +1,67 @@
 #pragma once
 
+#include "api/types.h"
 #include "core/limits.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace sinfer::family {
+
+/// Env override `LUMENFOLD_DFLASH_MAX_SPEC_LANES` (default `kDefaultDFlashSpeculationLanes = 64`;
+/// `"0"` or `"unlimited"` disables the width ceiling).
+inline std::uint32_t dflash_default_speculation_lanes() noexcept {
+    static const std::uint32_t value = []() -> std::uint32_t {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_MAX_SPEC_LANES");
+        if (raw == nullptr || *raw == '\0') { return kDefaultDFlashSpeculationLanes; }
+        if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "unlimited") == 0) {
+            return kSpeculateAtAnyWidth;
+        }
+        char* end         = nullptr;
+        const long parsed = std::strtol(raw, &end, 10);
+        if (end != raw && *end == '\0' && parsed >= 1 && parsed <= kMaximumBatchColumns) {
+            return static_cast<std::uint32_t>(parsed);
+        }
+        return kDefaultDFlashSpeculationLanes;
+    }();
+    return value;
+}
+
+/// Env override `LUMENFOLD_DFLASH_MAX_SPEC_TOKENS` (default `kDefaultDFlashMaxSpecTokens = 256`;
+/// `"0"` disables aggregate token-budget tapering). Keeps B*(k+1) <= budget for B >= 2 so high
+/// concurrency smoothly tapers `k` (e.g. B=33..64 -> k<=3, B=65..128 -> k<=1) without a cliff to 0.
+inline std::uint32_t dflash_max_spec_tokens() noexcept {
+    static const std::uint32_t value = []() -> std::uint32_t {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_MAX_SPEC_TOKENS");
+        if (raw == nullptr || *raw == '\0') { return kDefaultDFlashMaxSpecTokens; }
+        if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "unlimited") == 0) { return 0U; }
+        char* end         = nullptr;
+        const long parsed = std::strtol(raw, &end, 10);
+        if (end != raw && *end == '\0' && parsed >= 1 && parsed <= 65536) {
+            return static_cast<std::uint32_t>(parsed);
+        }
+        return kDefaultDFlashMaxSpecTokens;
+    }();
+    return value;
+}
+
+/// Max draft window permitted for `batch` under aggregate verify token budget `max_spec_tokens`.
+inline constexpr std::uint32_t dflash_tapered_window_cap(std::uint32_t batch,
+                                                         std::uint32_t draft_window,
+                                                         std::uint32_t max_spec_tokens) noexcept {
+    if (batch <= 1U || max_spec_tokens == 0U) { return draft_window; }
+    const std::uint32_t max_width = max_spec_tokens / batch;
+    if (max_width <= 1U) { return 0U; }
+    return std::min(draft_window, max_width - 1U);
+}
 
 /// The draft windows the runtime captures and chooses from. `dspark` (a DSpark target, family/impl/runtime/
 /// dspark_round.h): {0, 1, 2, 3, max} -- the arms its acceptance by content kind asks for (a CPU k-policy study);
@@ -30,6 +80,19 @@ inline std::vector<std::uint32_t> dflash_draft_windows(std::uint32_t maximum, bo
     }
     windows.push_back(maximum);
     return windows;
+}
+
+/// Largest captured DFlash draft window `<= min(requested, taper_cap(batch))` (0 when none fits).
+inline std::uint32_t dflash_snap_tapered_window(std::uint32_t requested, std::uint32_t batch,
+                                                std::uint32_t draft_window, bool include_zero,
+                                                bool dspark, std::uint32_t max_spec_tokens) {
+    const std::uint32_t cap =
+        std::min(requested, dflash_tapered_window_cap(batch, draft_window, max_spec_tokens));
+    std::uint32_t best = 0U;
+    for (auto window : dflash_draft_windows(draft_window, include_zero, dspark)) {
+        if (window <= cap) { best = window; }
+    }
+    return best;
 }
 
 // Counterfactual online optimal controller for batched speculative DFlash width selection.
@@ -319,12 +382,27 @@ class AdaptiveDFlash {
         return u;
     }
 
+    [[nodiscard]] std::uint32_t snap_window_le(std::uint32_t target,
+                                               std::uint32_t max_window) const noexcept {
+        const std::uint32_t cap = std::min(target, max_window);
+        std::uint32_t best      = windows_.front();
+        for (auto w : windows_) {
+            if (w <= cap) { best = w; }
+        }
+        return best <= max_window ? best : 0U;
+    }
+
     std::uint32_t choose_counterfactual(History& h, std::uint32_t batch, std::uint32_t context,
-                                        std::uint32_t waiting, std::uint32_t prefilling) noexcept {
+                                        std::uint32_t waiting, std::uint32_t prefilling,
+                                        std::uint32_t max_window) noexcept {
         const std::size_t band = context_band(context);
-        if (lat_obs_ == 0ULL) { return h.incumbent; }
+        std::uint32_t eff_inc  = snap_window_le(h.incumbent, max_window);
+        if (max_window == 0U) { return 0U; }
+        if (lat_obs_ == 0ULL) { return eff_inc; }
         if (!has_accept_obs_) {
-            return h.incumbent > 0U ? h.incumbent : windows_[std::min<std::size_t>(1, windows_.size() - 1)];
+            if (eff_inc > 0U) { return eff_inc; }
+            const std::uint32_t w1 = windows_[std::min<std::size_t>(1, windows_.size() - 1)];
+            return w1 <= max_window ? w1 : 0U;
         }
 
         // Highest window measured directly in this (bucket, band); used to avoid jumping more than
@@ -332,12 +410,13 @@ class AdaptiveDFlash {
         std::size_t max_timed_idx = 0;
         std::uint32_t n_timed     = 0;
         for (std::size_t i = 0; i < windows_.size(); ++i) {
+            if (windows_[i] > max_window) { break; }
             if (h.arms[windows_[i]].ms_samples > 0ULL) {
                 max_timed_idx = i;
                 ++n_timed;
             }
         }
-        const std::size_t inc_idx0 = window_index(h.incumbent);
+        const std::size_t inc_idx0 = window_index(eff_inc);
         const std::size_t cap_idx  = n_timed > 0U ? std::max(max_timed_idx, inc_idx0) : inc_idx0;
 
         const double h_f = last_obs_h_;
@@ -347,17 +426,18 @@ class AdaptiveDFlash {
         // In the peak-bandwidth A16 regime (B >= 2, B*(w+1) <= 16, e.g. B=2, w=7 -> T=16),
         // hold steady without exploratory downward probes (w=5,3,1) during the first 16 rounds
         // unless empirical acceptance is genuinely low (h_f < 0.55).
-        const bool hold_peak_a16_down = (batch >= 2U) && (batch * (h.incumbent + 1U) <= 16U) &&
+        const bool hold_peak_a16_down = (batch >= 2U) && (batch * (eff_inc + 1U) <= 16U) &&
                                         (h.rounds < 16ULL) && (h_f >= 0.55);
 
-        std::uint32_t best = h.incumbent;
+        std::uint32_t best = eff_inc;
         double u_best      = utility(batch, context, best, waiting, prefilling, false);
         for (std::size_t i = 0; i < windows_.size(); ++i) {
             const std::uint32_t w = windows_[i];
-            if (hold_peak_a16_down && w < h.incumbent) { continue; }
+            if (w > max_window) { break; }
+            if (hold_peak_a16_down && w < eff_inc) { continue; }
             if (i > cap_idx + 1U && h.arms[w].ms_samples == 0ULL) { continue; }
-            if (h.arms[w].ms_samples == 0ULL && crosses_a16_w4a4(h.incumbent, w) &&
-                (h.arms[h.incumbent].ms_samples < 8ULL || h_f < 0.85)) {
+            if (h.arms[w].ms_samples == 0ULL && crosses_a16_w4a4(eff_inc, w) &&
+                (h.arms[eff_inc].ms_samples < 8ULL || h_f < 0.85)) {
                 continue;
             }
             const double uw = utility(batch, context, w, waiting, prefilling, false);
@@ -369,15 +449,15 @@ class AdaptiveDFlash {
         // Require the incumbent arm to stabilize (>= 4 measured rounds) before switching
         // incumbent or spending cold graph captures on neighbor probes, respect up/lo cooldowns,
         // and gate A16->W4A4 upward jumps on high empirical continuation probability (h_f >= 0.82).
-        const bool inc_stable = h.arms[h.incumbent].ms_samples >= 4ULL;
+        const bool inc_stable = h.arms[eff_inc].ms_samples >= 4ULL;
 
-        double u_inc       = utility(batch, context, h.incumbent, waiting, prefilling, false);
+        double u_inc       = utility(batch, context, eff_inc, waiting, prefilling, false);
         bool just_promoted = false;
         bool just_demoted  = false;
-        if (inc_stable && best != h.incumbent && u_best > u_inc * 1.01) {
+        if (inc_stable && best != eff_inc && u_best > u_inc * 1.01) {
             if (h.arms[best].ms_samples == 0ULL) {
                 auto& cand = h.arms[best];
-                if (best < h.incumbent) {
+                if (best < eff_inc) {
                     if (total_rounds_ >= cand.lo_cooldown) {
                         cand.lo_cooldown = total_rounds_ + 16ULL;
                         return best;
@@ -389,19 +469,21 @@ class AdaptiveDFlash {
                     }
                 }
             } else {
-                just_promoted = (best > h.incumbent);
-                just_demoted  = (best < h.incumbent);
+                just_promoted = (best > eff_inc);
+                just_demoted  = (best < eff_inc);
+                eff_inc       = best;
                 h.incumbent   = best;
                 u_inc         = u_best;
             }
         }
-        const std::size_t inc_idx = window_index(h.incumbent);
-        if ((just_promoted && h.arms[h.incumbent].ms_samples == 0ULL) || just_demoted) {
-            return h.incumbent;
+        const std::size_t inc_idx = window_index(eff_inc);
+        if ((just_promoted && h.arms[eff_inc].ms_samples == 0ULL) || just_demoted) {
+            return eff_inc;
         }
 
         if (inc_idx == 0U) {
-            if (total_rounds_ >= h.zero_cooldown && windows_.size() > 1U) {
+            if (total_rounds_ >= h.zero_cooldown && windows_.size() > 1U &&
+                windows_[1] <= max_window) {
                 h.zero_cooldown = total_rounds_ + 20ULL;
                 return windows_[1];
             }
@@ -414,11 +496,11 @@ class AdaptiveDFlash {
             inc_stable && (n_timed < 2U) &&
             (popcount_u32(distinct_k_mask_) < 2 || ctx_band_obs_[band] < 2ULL);
         if (need_global_slope && !just_promoted) {
-            if (inc_idx + 1U < windows_.size()) {
+            if (inc_idx + 1U < windows_.size() && windows_[inc_idx + 1U] <= max_window) {
                 const std::uint32_t w_up = windows_[inc_idx + 1U];
                 auto& up_arm             = h.arms[w_up];
-                const bool jump_w4a4     = crosses_a16_w4a4(h.incumbent, w_up);
-                const bool up_allowed    = !jump_w4a4 || (h.arms[h.incumbent].ms_samples >= 8ULL && h_f >= 0.88);
+                const bool jump_w4a4     = crosses_a16_w4a4(eff_inc, w_up);
+                const bool up_allowed    = !jump_w4a4 || (h.arms[eff_inc].ms_samples >= 8ULL && h_f >= 0.88);
                 const double up_ratio    = jump_w4a4 ? 0.82 : 0.78;
                 if (up_arm.ms_samples == 0ULL && total_rounds_ >= up_arm.up_cooldown &&
                     up_allowed &&
@@ -439,11 +521,12 @@ class AdaptiveDFlash {
         }
 
         // Bounded upward probe when optimistic utility is competitive or tail observations aged out.
-        if (inc_stable && !just_promoted && inc_idx + 1U < windows_.size()) {
+        if (inc_stable && !just_promoted && inc_idx + 1U < windows_.size() &&
+            windows_[inc_idx + 1U] <= max_window) {
             const std::uint32_t w_up = windows_[inc_idx + 1U];
             auto& up_arm             = h.arms[w_up];
-            const bool jump_w4a4     = crosses_a16_w4a4(h.incumbent, w_up);
-            const bool up_allowed    = !jump_w4a4 || (h.arms[h.incumbent].ms_samples >= 8ULL && h_f >= 0.88);
+            const bool jump_w4a4     = crosses_a16_w4a4(eff_inc, w_up);
+            const bool up_allowed    = !jump_w4a4 || (h.arms[eff_inc].ms_samples >= 8ULL && h_f >= 0.88);
             const double u_up_opt    = utility(batch, context, w_up, waiting, prefilling, true);
             const bool unmeasured    = up_arm.ms_samples == 0ULL;
             if (up_allowed && total_rounds_ >= up_arm.up_cooldown &&
@@ -465,7 +548,7 @@ class AdaptiveDFlash {
             }
         }
 
-        return h.incumbent;
+        return eff_inc;
     }
 
     void update_latency_model(std::size_t bucket, std::size_t band, std::uint32_t batch,
@@ -672,22 +755,30 @@ public:
         return snap_window(guess);
     }
 
-    [[nodiscard]] bool is_incumbent(std::uint32_t batch, std::uint32_t context,
-                                    std::uint32_t w) const noexcept {
-        if (batch == 0U || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) {
-            return false;
-        }
-        if (batch == 1U && !dspark_) { return w == maximum_; }
+    [[nodiscard]] std::uint32_t incumbent(std::uint32_t batch, std::uint32_t context,
+                                          std::uint32_t max_window = kMaxDrafts) const noexcept {
+        if (batch == 0U || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) { return 0U; }
+        if (batch == 1U && !dspark_) { return snap_window_le(maximum_, max_window); }
         const std::size_t bucket = batch_bucket(batch);
         const std::size_t band   = context_band(context);
         const auto& h            = histories_[bucket][band];
-        if (!h.initialized) { return w == initial_incumbent_for_batch(batch); }
-        return w == h.incumbent;
+        const std::uint32_t raw  = h.initialized ? h.incumbent : initial_incumbent_for_batch(batch);
+        return snap_window_le(raw, max_window);
+    }
+
+    [[nodiscard]] bool is_incumbent(std::uint32_t batch, std::uint32_t context,
+                                    std::uint32_t w,
+                                    std::uint32_t max_window = kMaxDrafts) const noexcept {
+        if (batch == 0U || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) {
+            return false;
+        }
+        return w == incumbent(batch, context, max_window);
     }
 
     std::uint32_t choose(std::uint32_t batch, std::uint32_t context,
                          std::uint32_t waiting_requests = 0U,
-                         std::uint32_t prefilling_requests = 0U) {
+                         std::uint32_t prefilling_requests = 0U,
+                         std::uint32_t max_window = kMaxDrafts) {
         if (batch == 0 || batch > static_cast<std::uint32_t>(kMaximumBatchColumns)) {
             throw std::invalid_argument("adaptive DFlash batch size is out of bounds");
         }
@@ -720,61 +811,62 @@ public:
             return h.incumbent;
         }
 
-        if (batch == 1U) { return maximum_; }
+        if (batch == 1U) { return snap_window_le(maximum_, max_window); }
 
         if (has_counterfactual_) {
-            return choose_counterfactual(h, batch, context, waiting_requests, prefilling_requests);
+            return choose_counterfactual(h, batch, context, waiting_requests, prefilling_requests,
+                                         max_window);
         }
 
+        std::uint32_t eff_inc = snap_window_le(h.incumbent, max_window);
+        if (max_window == 0U) { return 0U; }
         const std::uint64_t kMinSamples = bucket <= 3 ? 4ULL : 2ULL;
         constexpr double kSwitchRatio   = 0.97;
-        if (h.arms[h.incumbent].samples < kMinSamples) { return h.incumbent; }
+        if (h.arms[eff_inc].samples < kMinSamples) { return eff_inc; }
 
-        std::size_t inc_idx = window_index(h.incumbent);
+        std::size_t inc_idx = window_index(eff_inc);
         std::array<std::uint32_t, 2> neighbors{};
         std::size_t n_neighbors = 0;
         const bool down_first   = bucket >= 5;
-        if (down_first) {
+        const auto add_up = [&] {
+            if (inc_idx + 1 < windows_.size() && windows_[inc_idx + 1] <= max_window) {
+                neighbors[n_neighbors++] = windows_[inc_idx + 1];
+            }
+        };
+        const auto add_dn = [&] {
             if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
-            if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
-        } else {
-            if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
-            if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
-        }
+        };
+        if (down_first) { add_dn(); add_up(); } else { add_up(); add_dn(); }
 
-        const bool hold_peak_a16_down = (batch >= 2U) && (batch * (h.incumbent + 1U) <= 16U) &&
+        const bool hold_peak_a16_down = (batch >= 2U) && (batch * (eff_inc + 1U) <= 16U) &&
                                         (h.rounds < 16ULL) && (last_obs_h_ >= 0.55);
         for (std::size_t i = 0; i < n_neighbors; ++i) {
             const std::uint32_t w = neighbors[i];
-            if (hold_peak_a16_down && w < h.incumbent) { continue; }
+            if (hold_peak_a16_down && w < eff_inc) { continue; }
             if (h.arms[w].samples < kMinSamples) {
                 h.arms[w].next_reprobe = h.decisions + kBaseReprobe;
                 return w;
             }
-            if (i == 0 && h.arms[w].cost() < h.arms[h.incumbent].cost() * kSwitchRatio) { break; }
+            if (i == 0 && h.arms[w].cost() < h.arms[eff_inc].cost() * kSwitchRatio) { break; }
         }
 
-        auto best = h.incumbent;
+        auto best = eff_inc;
         for (auto width : windows_) {
+            if (width > max_window) { break; }
             if (h.arms[width].samples >= kMinSamples &&
                 h.arms[width].cost() < h.arms[best].cost()) {
                 best = width;
             }
         }
-        if (best != h.incumbent &&
-            h.arms[best].cost() < h.arms[h.incumbent].cost() * kSwitchRatio) {
+        if (best != eff_inc &&
+            h.arms[best].cost() < h.arms[eff_inc].cost() * kSwitchRatio) {
+            eff_inc         = best;
             h.incumbent     = best;
             h.shift_reprobe = false;
-            inc_idx         = window_index(h.incumbent);
+            inc_idx         = window_index(eff_inc);
             reset_neighbor_cooldowns(h, inc_idx);
             n_neighbors = 0;
-            if (down_first) {
-                if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
-                if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
-            } else {
-                if (inc_idx + 1 < windows_.size()) { neighbors[n_neighbors++] = windows_[inc_idx + 1]; }
-                if (inc_idx > 0) { neighbors[n_neighbors++] = windows_[inc_idx - 1]; }
-            }
+            if (down_first) { add_dn(); add_up(); } else { add_up(); add_dn(); }
             for (std::size_t i = 0; i < n_neighbors; ++i) {
                 if (h.arms[neighbors[i]].samples < kMinSamples) {
                     h.arms[neighbors[i]].next_reprobe = h.decisions + kBaseReprobe;
@@ -783,7 +875,7 @@ public:
             }
         }
 
-        std::uint32_t probe  = h.incumbent;
+        std::uint32_t probe  = eff_inc;
         std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
         for (std::size_t i = 0; i < n_neighbors; ++i) {
             const std::uint32_t w = neighbors[i];
@@ -793,7 +885,7 @@ public:
                 probe  = w;
             }
         }
-        if (probe != h.incumbent) {
+        if (probe != eff_inc) {
             h.shift_reprobe = false;
             auto& arm       = h.arms[probe];
             const std::uint64_t interval =
@@ -801,7 +893,7 @@ public:
             arm.next_reprobe = h.decisions + interval;
             return probe;
         }
-        return h.incumbent;
+        return eff_inc;
     }
 
     // Counterfactual observation using exact per-lane accepted draft counts and drafted extents.

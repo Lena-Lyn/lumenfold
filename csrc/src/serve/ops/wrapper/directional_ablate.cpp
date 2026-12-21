@@ -18,9 +18,22 @@ void directional_ablate_rmsnorm_add_and_norm_launch(const Tensor& x, const Tenso
                                                     float next_eps, bool unit_offset, Tensor& res,
                                                     const Tensor& next_w, Tensor& norm_out,
                                                     cudaStream_t stream);
+void directional_ablate_reduce_ks_rmsnorm_add_launch(const float* partials, std::int32_t ks,
+                                                     float alpha, const Tensor& w,
+                                                     const Tensor* dir, float strength, float eps,
+                                                     bool unit_offset, Tensor& res,
+                                                     cudaStream_t stream);
+void directional_ablate_reduce_ks_rmsnorm_add_and_norm_launch(
+    const float* partials, std::int32_t ks, float alpha, const Tensor& w, const Tensor* dir,
+    float strength, float eps, float next_eps, bool unit_offset, Tensor& res, const Tensor& next_w,
+    Tensor& norm_out, cudaStream_t stream);
 } // namespace detail
 
 namespace {
+
+bool aligned16(const void* ptr) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & 15U) == 0U;
+}
 
 void require_direction(const Tensor& unit_vec_fp32, std::int32_t d, const char* op) {
     if (unit_vec_fp32.dtype != DType::FP32 || !unit_vec_fp32.is_contiguous() ||
@@ -144,6 +157,86 @@ void directional_ablate_rmsnorm_add_and_norm(const Tensor& x, const Tensor& norm
     directional_ablate_rmsnorm_add(x, norm_weight, unit_vec_fp32, strength, eps, unit_offset,
                                    residual, stream);
     rmsnorm(residual, next_norm_weight, next_eps, unit_offset, norm_out, stream);
+}
+
+void directional_ablate_reduce_ks_rmsnorm_add(const float* partials, std::int32_t ks, float alpha,
+                                              const Tensor& norm_weight,
+                                              const Tensor* unit_vec_fp32, float strength,
+                                              float eps, bool unit_offset, Tensor& residual,
+                                              cudaStream_t stream) {
+    if (!std::isfinite(strength) || !std::isfinite(alpha)) {
+        throw std::invalid_argument("directional_ablate_reduce_ks_rmsnorm_add: non-finite scalar");
+    }
+    if (!(eps > 0.0F) || !std::isfinite(eps)) {
+        throw std::invalid_argument(
+            "directional_ablate_reduce_ks_rmsnorm_add: eps must be positive and finite");
+    }
+    if (residual.numel() == 0) { return; }
+    const std::int32_t d = residual.ne[0];
+    if (partials == nullptr || (ks != 3 && ks != 4 && ks != 6) ||
+        residual.dtype != DType::BF16 || norm_weight.dtype != DType::BF16 ||
+        !residual.is_contiguous() || !norm_weight.is_contiguous() ||
+        residual.data == nullptr || norm_weight.data == nullptr ||
+        !aligned16(partials) || !aligned16(residual.data) || !aligned16(norm_weight.data) ||
+        d <= 0 || (d % 8) != 0 || d > 8192 || norm_weight.ne[0] != d) {
+        throw std::invalid_argument("directional_ablate_reduce_ks_rmsnorm_add: invalid arguments");
+    }
+    const bool has_dir =
+        unit_vec_fp32 != nullptr && unit_vec_fp32->data != nullptr && strength != 0.0F;
+    if (has_dir) {
+        require_direction(*unit_vec_fp32, d, "directional_ablate_reduce_ks_rmsnorm_add");
+        if (!aligned16(unit_vec_fp32->data)) {
+            throw std::invalid_argument(
+                "directional_ablate_reduce_ks_rmsnorm_add: direction must be 16-byte aligned");
+        }
+    }
+    detail::directional_ablate_reduce_ks_rmsnorm_add_launch(
+        partials, ks, alpha, norm_weight, has_dir ? unit_vec_fp32 : nullptr, strength, eps,
+        unit_offset, residual, stream);
+}
+
+void directional_ablate_reduce_ks_rmsnorm_add_and_norm(
+    const float* partials, std::int32_t ks, float alpha, const Tensor& norm_weight,
+    const Tensor* unit_vec_fp32, float strength, float eps, bool unit_offset, Tensor& residual,
+    const Tensor& next_norm_weight, Tensor& norm_out, cudaStream_t stream, float next_rms_epsilon) {
+    if (!std::isfinite(strength) || !std::isfinite(alpha)) {
+        throw std::invalid_argument(
+            "directional_ablate_reduce_ks_rmsnorm_add_and_norm: non-finite scalar");
+    }
+    const float next_eps = (next_rms_epsilon < 0.0F) ? eps : next_rms_epsilon;
+    if (!(eps > 0.0F) || !std::isfinite(eps) || !(next_eps > 0.0F) || !std::isfinite(next_eps)) {
+        throw std::invalid_argument(
+            "directional_ablate_reduce_ks_rmsnorm_add_and_norm: eps must be positive and finite");
+    }
+    if (residual.numel() == 0) { return; }
+    const std::int32_t d = residual.ne[0];
+    if (partials == nullptr || (ks != 3 && ks != 4 && ks != 6) ||
+        residual.dtype != DType::BF16 || norm_weight.dtype != DType::BF16 ||
+        next_norm_weight.dtype != DType::BF16 || norm_out.dtype != DType::BF16 ||
+        !residual.is_contiguous() || !norm_weight.is_contiguous() ||
+        !next_norm_weight.is_contiguous() || !norm_out.is_contiguous() ||
+        residual.data == nullptr || norm_weight.data == nullptr ||
+        next_norm_weight.data == nullptr || norm_out.data == nullptr ||
+        !aligned16(partials) || !aligned16(residual.data) || !aligned16(norm_weight.data) ||
+        !aligned16(next_norm_weight.data) || !aligned16(norm_out.data) ||
+        d <= 0 || (d % 8) != 0 || d > 8192 || norm_weight.ne[0] != d ||
+        next_norm_weight.ne[0] != d || norm_out.numel() != residual.numel() ||
+        norm_out.ne[0] != d) {
+        throw std::invalid_argument(
+            "directional_ablate_reduce_ks_rmsnorm_add_and_norm: invalid arguments");
+    }
+    const bool has_dir =
+        unit_vec_fp32 != nullptr && unit_vec_fp32->data != nullptr && strength != 0.0F;
+    if (has_dir) {
+        require_direction(*unit_vec_fp32, d, "directional_ablate_reduce_ks_rmsnorm_add_and_norm");
+        if (!aligned16(unit_vec_fp32->data)) {
+            throw std::invalid_argument(
+                "directional_ablate_reduce_ks_rmsnorm_add_and_norm: direction must be 16-byte aligned");
+        }
+    }
+    detail::directional_ablate_reduce_ks_rmsnorm_add_and_norm_launch(
+        partials, ks, alpha, norm_weight, has_dir ? unit_vec_fp32 : nullptr, strength, eps,
+        next_eps, unit_offset, residual, next_norm_weight, norm_out, stream);
 }
 
 } // namespace sinfer::ops

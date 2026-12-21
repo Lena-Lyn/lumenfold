@@ -743,10 +743,15 @@ std::int32_t trtllm_min_tokens() {
         return std::numeric_limits<std::int32_t>::max();
     }
     static const std::int32_t value = [] {
-        const char* raw = std::getenv("LUMENFOLD_MOE_TRTLLM_MIN");
-        if (raw == nullptr || *raw == '\0') { return kSparseMoeTrtllmMinTokens; }
+        const std::int32_t fallback =
+            detail::nvfp4_tma_prefill_moe::available() ? kSparseMoeTrtllmMinTokens : 256;
+        const char* raw = std::getenv("LUMENFOLD_SPARSE_MOE_TRTLLM_MIN_T");
+        if (raw == nullptr || *raw == '\0') {
+            raw = std::getenv("LUMENFOLD_MOE_TRTLLM_MIN");
+        }
+        if (raw == nullptr || *raw == '\0') { return fallback; }
         const long parsed = std::strtol(raw, nullptr, 10);
-        return parsed > 0 ? static_cast<std::int32_t>(parsed) : kSparseMoeTrtllmMinTokens;
+        return parsed > 0 ? static_cast<std::int32_t>(parsed) : fallback;
     }();
     return value;
 }

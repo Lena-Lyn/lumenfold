@@ -1565,27 +1565,62 @@ struct SelectChunkPlan {
     bool multi_chunk          = false;
 };
 
+int qsa_cluster_topk_max_rows() noexcept {
+    static const int max_rows = [] {
+        const char* raw = std::getenv("LUMENFOLD_QSA_CLUSTER_TOPK_MAX_ROWS");
+        if (raw == nullptr || *raw == '\0') { return 512; }
+        const long parsed = std::strtol(raw, nullptr, 10);
+        return parsed >= 1 ? static_cast<int>(parsed) : 512;
+    }();
+    return max_rows;
+}
+
+int qsa_exact_filter_min_cpr() noexcept {
+    static const int min_cpr = [] {
+        const char* raw = std::getenv("LUMENFOLD_QSA_EXACT_FILTER_MIN_CPR");
+        if (raw == nullptr || *raw == '\0') { return 1; }
+        const long parsed = std::strtol(raw, nullptr, 10);
+        return parsed >= 1 ? static_cast<int>(parsed) : 1;
+    }();
+    return min_cpr;
+}
+
 SelectChunkPlan plan_select_chunks(std::int32_t rows, std::int32_t keys,
                                    const QsaIndexerGeometry& geometry, bool allow_cluster,
-                                   cudaStream_t stream, std::int32_t columns_per_row = 0) {
+                                   cudaStream_t stream, std::int32_t columns_per_row = 0,
+                                   bool check_cluster_device = true) {
     SelectChunkPlan p{};
     p.blocks = (keys + geometry.block - 1) / geometry.block;
     p.budget = geometry.top_k / geometry.block;
     if (p.blocks <= 0 || rows <= 0) { return p; }
-    if (rows <= 16 && p.blocks <= qsa_detail::kTopkClusterMaxBlocks) {
-        p.chunk_blocks    = p.blocks;
-        p.tile            = rows;
-        const bool single = (p.blocks <= 1024) ||
-                            (rows >= 2 && p.blocks <= qsa_detail::kTopkSingleMaxBlocks);
-        p.use_cluster     = allow_cluster && !single && cluster_topk_supported(stream);
-        p.need_partition  = !single && !p.use_cluster;
-    } else if (rows >= 64 && columns_per_row >= 64 && p.blocks > 49152 &&
-               p.budget <= qsa_detail::kTopkCandMaxBudget) {
+    const int max_cluster_rows  = qsa_cluster_topk_max_rows();
+    const bool can_exact_filter = (rows >= 64) &&
+                                  (columns_per_row >= qsa_exact_filter_min_cpr()) &&
+                                  (p.blocks > 49152) &&
+                                  (p.budget <= qsa_detail::kTopkCandMaxBudget);
+    const bool in_cluster_domain =
+        !can_exact_filter && (rows <= max_cluster_rows) &&
+        (p.blocks <= qsa_detail::kTopkClusterMaxBlocks);
+    const bool single_small =
+        in_cluster_domain &&
+        ((p.blocks <= 1024) || (rows >= 2 && p.blocks <= qsa_detail::kTopkSingleMaxBlocks));
+    const bool use_cluster =
+        in_cluster_domain && !single_small && allow_cluster &&
+        (!check_cluster_device || cluster_topk_supported(stream));
+
+    if (can_exact_filter) {
         p.use_exact_filter      = true;
         p.chunk_blocks          = 32768;
         p.fallback_chunk_blocks = std::min(p.blocks, 32768);
         p.tile                  = std::min(rows, 512);
         p.need_partition        = true;
+    } else if (single_small || use_cluster) {
+        p.chunk_blocks   = p.blocks;
+        const int fit    = static_cast<int>((kSelectScoreChunkMaxBytes / sizeof(float)) /
+                                            std::max(p.blocks, 1));
+        p.tile           = std::max(1, std::min(rows, fit));
+        p.use_cluster    = use_cluster;
+        p.need_partition = false;
     } else {
         p.chunk_blocks   = std::min(p.blocks, kMaxScoreChunkBlocks);
         const int fit    = static_cast<int>((kSelectScoreChunkMaxBytes / sizeof(float)) /
@@ -1658,7 +1693,15 @@ void require(bool condition, const char* message) {
 bool qsa_fp8_mma_enabled() {
     static const bool enabled = []() -> bool {
         const char* raw = std::getenv("LUMENFOLD_QSA_FP8_MMA");
-        return raw != nullptr && *raw != '\0' && std::strcmp(raw, "0") != 0;
+        if (raw != nullptr && *raw != '\0') { return std::strcmp(raw, "0") != 0; }
+        int device = 0, major = 0;
+        if (cudaGetDevice(&device) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                cudaSuccess) {
+            return major >= 12;
+        }
+        (void)cudaGetLastError();
+        return false;
     }();
     return enabled;
 }
@@ -2210,8 +2253,12 @@ std::size_t qsa_indexer_select_compact_workspace_capacity_bytes(
             "workspace geometry must be positive");
     if (rows == 0 || keys == 0) { return 256U; }
     const auto round_up = [](std::size_t bytes) { return (bytes + 255U) / 256U * 256U; };
-    const SelectChunkPlan plan_ef = plan_select_chunks(rows, keys, geometry, false, nullptr, rows);
-    const SelectChunkPlan plan_lg = plan_select_chunks(rows, keys, geometry, false, nullptr, 0);
+    const SelectChunkPlan plan_cl =
+        plan_select_chunks(rows, keys, geometry, true, nullptr, 0, false);
+    const SelectChunkPlan plan_ef = plan_select_chunks(
+        rows, keys, geometry, false, nullptr, std::max(rows, qsa_exact_filter_min_cpr()), false);
+    const SelectChunkPlan plan_lg =
+        plan_select_chunks(rows, keys, geometry, false, nullptr, 0, false);
     if (plan_ef.blocks <= plan_ef.budget) { return 256U; }
     const auto bytes_for_plan = [&](const SelectChunkPlan& plan) {
         std::size_t total = 0U;
@@ -2242,7 +2289,7 @@ std::size_t qsa_indexer_select_compact_workspace_capacity_bytes(
         }
         return total;
     };
-    return std::max(bytes_for_plan(plan_ef), bytes_for_plan(plan_lg));
+    return std::max({bytes_for_plan(plan_cl), bytes_for_plan(plan_ef), bytes_for_plan(plan_lg)});
 }
 
 std::size_t qsa_indexer_select_workspace_capacity_bytes(std::int32_t rows, std::int32_t keys,

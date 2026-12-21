@@ -1423,11 +1423,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                  plan.speculative_max_lanes != kSpeculateAtAnyWidth)
                     ? std::min(batch_capacity, static_cast<std::int32_t>(plan.speculative_max_lanes))
                     : batch_capacity;
+            const std::uint32_t dflash_max_tokens =
+                dflash_dspark ? 0U : family::dflash_max_spec_tokens();
+            const bool dflash_taper_active =
+                !dflash_dspark && dflash_max_tokens > 0U && spec_batch_capacity > 1 &&
+                static_cast<std::uint64_t>(spec_batch_capacity) * (plan.draft_window + 1ULL) >
+                    dflash_max_tokens;
             const bool dflash_include_zero =
-                plan.adaptive_dflash || (!dflash_dspark && spec_batch_capacity < batch_capacity);
+                plan.adaptive_dflash || dflash_taper_active ||
+                (!dflash_dspark && spec_batch_capacity < batch_capacity);
             for (auto window : dflash_draft_windows(plan.draft_window, dflash_include_zero, dflash_dspark)) {
                 const auto round_width = static_cast<std::int32_t>(window + 1);
-                const std::int32_t window_max_batch = window == 0 ? batch_capacity : spec_batch_capacity;
+                std::int32_t window_max_batch = window == 0 ? batch_capacity : spec_batch_capacity;
+                if (window > 0 && dflash_max_tokens > 0U) {
+                    const std::int32_t token_cap_batch = std::max<std::int32_t>(
+                        1, static_cast<std::int32_t>(dflash_max_tokens /
+                                                     static_cast<std::uint32_t>(round_width)));
+                    window_max_batch = std::min(window_max_batch, token_cap_batch);
+                }
                 for (std::int32_t batch = 1; batch <= window_max_batch; ++batch) {
                     const std::int32_t aggregate = round_width * batch;
                     WorkspaceLayoutBuilder target;
@@ -1445,7 +1458,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         window == 0 ? 0 : dflash_proposal_capacity(round_width, batch);
                     const std::size_t batch_dflash_bytes =
                         std::max({finish(target), accept,
-                                  dflash_context_capacity(verify * batch, true), proposal});
+                                  dflash_context_capacity(aggregate, true), proposal});
                     if (batch == 1) {
                         out.dflash_round_b1 = std::max(out.dflash_round_b1, batch_dflash_bytes);
                     }
@@ -1865,7 +1878,7 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .speculative_max_lanes = options.speculative.max_lanes != 0 ? options.speculative.max_lanes
                                  : (options.speculative.backend == SpeculativeBackend::DFlash &&
                                     !family::dspark_drafter<Variant>(geometry))
-                                     ? kDefaultDFlashSpeculationLanes
+                                     ? family::dflash_default_speculation_lanes()
                                      : options.pipeline_stage_last != 0 ? kDefaultSpeculationLanes
                                                                         : default_speculation_lanes(device.sm()),
         .speculative_backend   = options.speculative.backend,

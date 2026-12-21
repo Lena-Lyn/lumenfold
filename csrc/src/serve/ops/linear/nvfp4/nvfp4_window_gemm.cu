@@ -19,7 +19,7 @@ constexpr int kWgMaxKs           = 6;
 constexpr int kWgMaxT            = 32;
 constexpr int kWgMaxOutRows      = 16384;
 constexpr std::size_t kWgPartBytes =
-    static_cast<std::size_t>(kWgMaxKs) * kWgMaxT * kWgMaxOutRows * sizeof(float); // 6 MiB/slot
+    static_cast<std::size_t>(kWgMaxKs) * kWgMaxT * kWgMaxOutRows * sizeof(float); // 12 MiB/slot
 
 struct WgMapKey {
     const void* ptr   = nullptr;
@@ -115,9 +115,25 @@ bool valid_wg_weight(const Weight& w) noexcept {
            w.weight_scale_divisor > 0.0F;
 }
 
-template <int RS, int KS, bool SplitOut>
-void launch_splitk(const Tensor& x, const Weight& weight, __nv_bfloat16* out_ptr,
-                   const Nvfp4WgSplitDest4& dst, cudaStream_t stream) {
+bool nvfp4_wg_t16_tuned_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_WG_T16_TUNED");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
+
+bool fused_ablate_reduce_ks_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_FUSED_ABLATE_REDUCE_KS");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
+
+template <int RS, int KS, bool SplitOut, bool EmitReduce = true>
+Nvfp4WindowPartials launch_splitk(const Tensor& x, const Weight& weight, __nv_bfloat16* out_ptr,
+                                  const Nvfp4WgSplitDest4& dst, cudaStream_t stream) {
     const int T = x.ne[1];
     const Nvfp4WgMap map0 = get_code_map(weight.qdata, weight.n, weight.k, RS);
     const Nvfp4WgMap map1{};
@@ -134,16 +150,43 @@ void launch_splitk(const Tensor& x, const Weight& weight, __nv_bfloat16* out_ptr
             static_cast<const std::uint8_t*>(nullptr), alpha, 0.0F,
             static_cast<const __nv_bfloat16*>(x.data), weight.k, T, weight.n, out_ptr, partials));
     } else if (T <= 16) {
-        using C = Nvfp4WgCfg<RS, 2, 2, 2, 1, false>;
-        const auto k = nvfp4_window_gemm_tma_kernel<RS, 2, 2, 2, 1, false, KS, 2>;
-        ensure_smem(k, C::kSmemBytes);
-        CUDA_CHECK(sinfer::pdl::launch_dependent(
-            {grid, dim3(C::kThreads), static_cast<std::size_t>(C::kSmemBytes), stream}, k,
-            map0, map1, static_cast<const std::uint8_t*>(weight.scales),
-            static_cast<const std::uint8_t*>(nullptr), alpha, 0.0F,
-            static_cast<const __nv_bfloat16*>(x.data), weight.k, T, weight.n, out_ptr, partials));
+        if constexpr (RS == 64) {
+            if (nvfp4_wg_t16_tuned_enabled()) {
+                // CS=2, NT=1 doubles active warps/CTA (4 vs 2) sharing the same TMA weight tile,
+                // halving activation registers and lifting o_proj/qkvg bandwidth toward peak.
+                using C = Nvfp4WgCfg<RS, 2, 2, 1, 2, false>;
+                const auto k = nvfp4_window_gemm_tma_kernel<RS, 2, 2, 1, 2, false, KS, 2>;
+                ensure_smem(k, C::kSmemBytes);
+                CUDA_CHECK(sinfer::pdl::launch_dependent(
+                    {grid, dim3(C::kThreads), static_cast<std::size_t>(C::kSmemBytes), stream}, k,
+                    map0, map1, static_cast<const std::uint8_t*>(weight.scales),
+                    static_cast<const std::uint8_t*>(nullptr), alpha, 0.0F,
+                    static_cast<const __nv_bfloat16*>(x.data), weight.k, T, weight.n, out_ptr,
+                    partials));
+            } else {
+                using C = Nvfp4WgCfg<RS, 2, 2, 2, 1, false>;
+                const auto k = nvfp4_window_gemm_tma_kernel<RS, 2, 2, 2, 1, false, KS, 2>;
+                ensure_smem(k, C::kSmemBytes);
+                CUDA_CHECK(sinfer::pdl::launch_dependent(
+                    {grid, dim3(C::kThreads), static_cast<std::size_t>(C::kSmemBytes), stream}, k,
+                    map0, map1, static_cast<const std::uint8_t*>(weight.scales),
+                    static_cast<const std::uint8_t*>(nullptr), alpha, 0.0F,
+                    static_cast<const __nv_bfloat16*>(x.data), weight.k, T, weight.n, out_ptr,
+                    partials));
+            }
+        } else {
+            using C = Nvfp4WgCfg<RS, 2, 2, 2, 1, false>;
+            const auto k = nvfp4_window_gemm_tma_kernel<RS, 2, 2, 2, 1, false, KS, 2>;
+            ensure_smem(k, C::kSmemBytes);
+            CUDA_CHECK(sinfer::pdl::launch_dependent(
+                {grid, dim3(C::kThreads), static_cast<std::size_t>(C::kSmemBytes), stream}, k,
+                map0, map1, static_cast<const std::uint8_t*>(weight.scales),
+                static_cast<const std::uint8_t*>(nullptr), alpha, 0.0F,
+                static_cast<const __nv_bfloat16*>(x.data), weight.k, T, weight.n, out_ptr, partials));
+        }
     } else {
         using C = Nvfp4WgCfg<RS, 2, 2, 2, 2, false>;
+        // 1-block kAhead drops register count to <=128, enabling 2 CTAs/SM even for CS=2.
         constexpr int kMinBlk = (RS >= 128) ? 1 : 2;
         const auto k = nvfp4_window_gemm_tma_kernel<RS, 2, 2, 2, 2, false, KS, kMinBlk>;
         ensure_smem(k, C::kSmemBytes);
@@ -153,13 +196,16 @@ void launch_splitk(const Tensor& x, const Weight& weight, __nv_bfloat16* out_ptr
             static_cast<const std::uint8_t*>(nullptr), alpha, 0.0F,
             static_cast<const __nv_bfloat16*>(x.data), weight.k, T, weight.n, out_ptr, partials));
     }
-    const int total4 = (weight.n * T + 3) / 4;
-    const int rgrid  = (total4 + 255) / 256;
-    CUDA_CHECK(sinfer::pdl::launch_dependent(
-        {dim3(static_cast<unsigned>(rgrid)), dim3(256), 0, stream},
-        nvfp4_window_reduce_ks_kernel<KS, SplitOut>,
-        partials, alpha, weight.n, T, out_ptr, dst));
+    if constexpr (EmitReduce) {
+        const int total4 = (weight.n * T + 3) / 4;
+        const int rgrid  = (total4 + 255) / 256;
+        CUDA_CHECK(sinfer::pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(rgrid)), dim3(256), 0, stream},
+            nvfp4_window_reduce_ks_kernel<KS, SplitOut>,
+            partials, alpha, weight.n, T, out_ptr, dst));
+    }
     CUDA_CHECK(cudaGetLastError());
+    return {partials, alpha, KS};
 }
 
 } // namespace
@@ -192,16 +238,56 @@ std::int32_t nvfp4_window_gemm_max_t() noexcept {
     return max_t;
 }
 
+std::int32_t nvfp4_window_fused_split_max_t() noexcept {
+    static const std::int32_t max_t = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_WINDOW_FUSED_SPLIT_MAX_T");
+        if (raw != nullptr && *raw != '\0') {
+            char* end        = nullptr;
+            const long value = std::strtol(raw, &end, 10);
+            if (end != raw && *end == '\0' && value >= 1 && value <= kWgMaxT) {
+                return static_cast<std::int32_t>(value);
+            }
+        }
+        return std::int32_t{32};
+    }();
+    return max_t;
+}
+
+std::int32_t nvfp4_window_swiglu_max_t() noexcept {
+    static const std::int32_t max_t = [] {
+        const char* raw = std::getenv("LUMENFOLD_NVFP4_WINDOW_SWIGLU_MAX_T");
+        if (raw != nullptr && *raw != '\0') {
+            char* end        = nullptr;
+            const long value = std::strtol(raw, &end, 10);
+            if (end != raw && *end == '\0' && value >= 1 && value <= kWgMaxT) {
+                return static_cast<std::int32_t>(value);
+            }
+        }
+        return std::int32_t{32};
+    }();
+    return max_t;
+}
+
 bool nvfp4_window_gemm_admits(const Weight& weight, std::int32_t tokens) noexcept {
     return nvfp4_window_gemm_enabled() && tokens >= 2 && tokens <= nvfp4_window_gemm_max_t() &&
            valid_wg_weight(weight) && weight.n <= kWgMaxOutRows;
 }
 
+bool nvfp4_window_fused_split_admits(const Weight& fused_weight, std::int32_t tokens) noexcept {
+    return nvfp4_window_gemm_enabled() && tokens >= 2 &&
+           tokens <= nvfp4_window_fused_split_max_t() && valid_wg_weight(fused_weight) &&
+           fused_weight.n <= kWgMaxOutRows;
+}
+
 bool nvfp4_window_swiglu_admits(const Weight& gate, const Weight& up,
                                 std::int32_t tokens) noexcept {
-    return nvfp4_window_gemm_enabled() && tokens >= 2 && tokens <= nvfp4_window_gemm_max_t() &&
+    return nvfp4_window_gemm_enabled() && tokens >= 2 && tokens <= nvfp4_window_swiglu_max_t() &&
            valid_wg_weight(gate) && valid_wg_weight(up) &&
            gate.n == up.n && gate.k == up.k && gate.n < 100000;
+}
+
+bool nvfp4_window_gemm_partials_admits(const Weight& weight, std::int32_t tokens) noexcept {
+    return fused_ablate_reduce_ks_enabled() && nvfp4_window_gemm_admits(weight, tokens);
 }
 
 void launch_nvfp4_window_gemm(const Tensor& x, const Weight& weight, Tensor& out,
@@ -210,14 +296,32 @@ void launch_nvfp4_window_gemm(const Tensor& x, const Weight& weight, Tensor& out
     auto* const out_ptr = static_cast<__nv_bfloat16*>(out.data);
     if (weight.k >= 16384) {
         // down (6656x19968) & df_fc (6656x33280): RS=128, KS=6 -> 312 CTAs, ~1,360-1,460 GB/s cold-L2.
-        launch_splitk<128, 6, false>(x, weight, out_ptr, dst, stream);
+        (void)launch_splitk<128, 6, false, true>(x, weight, out_ptr, dst, stream);
     } else if (weight.n <= 4096) {
         // Narrow projections (e.g. dflash qkv 2048x6656): RS=64, KS=6 -> 192 CTAs.
-        launch_splitk<64, 6, false>(x, weight, out_ptr, dst, stream);
+        (void)launch_splitk<64, 6, false, true>(x, weight, out_ptr, dst, stream);
+    } else if (nvfp4_wg_t16_tuned_enabled() && ((weight.k / 256) % 4) == 0) {
+        // attn_o (6656x4096): 16 K-chunks / KS=4 = exact 4 chunks/slice (0 tail imbalance, 416 CTAs).
+        (void)launch_splitk<64, 4, false, true>(x, weight, out_ptr, dst, stream);
     } else {
-        // attn_o (6656x4096), qkvg (6144x6656): RS=64, KS=3 -> 288-312 CTAs.
-        launch_splitk<64, 3, false>(x, weight, out_ptr, dst, stream);
+        // qkvg (6144x6656): RS=64, KS=3 -> 288 CTAs (26 chunks -> 9, 9, 8).
+        (void)launch_splitk<64, 3, false, true>(x, weight, out_ptr, dst, stream);
     }
+}
+
+Nvfp4WindowPartials launch_nvfp4_window_gemm_partials(const Tensor& x, const Weight& weight,
+                                                      cudaStream_t stream) {
+    const Nvfp4WgSplitDest4 dst{};
+    if (weight.k >= 16384) {
+        return launch_splitk<128, 6, false, false>(x, weight, nullptr, dst, stream);
+    }
+    if (weight.n <= 4096) {
+        return launch_splitk<64, 6, false, false>(x, weight, nullptr, dst, stream);
+    }
+    if (nvfp4_wg_t16_tuned_enabled() && ((weight.k / 256) % 4) == 0) {
+        return launch_splitk<64, 4, false, false>(x, weight, nullptr, dst, stream);
+    }
+    return launch_splitk<64, 3, false, false>(x, weight, nullptr, dst, stream);
 }
 
 void launch_nvfp4_window_swiglu(const Tensor& x, const Weight& gate, const Weight& up,
@@ -252,7 +356,8 @@ void launch_nvfp4_window_swiglu(const Tensor& x, const Weight& gate, const Weigh
             static_cast<__nv_bfloat16*>(out.data), static_cast<float*>(nullptr)));
     } else {
         using C = Nvfp4WgCfg<64, 2, 2, 2, 2, true>;
-        const auto k = nvfp4_window_gemm_tma_kernel<64, 2, 2, 2, 2, true, 1, 1>;
+        // Aliased xchg (41 KiB SMEM) + 1-block kAhead (<=128 regs) fit 2 CTAs/SM at T=17..32!
+        const auto k = nvfp4_window_gemm_tma_kernel<64, 2, 2, 2, 2, true, 1, 2>;
         ensure_smem(k, C::kSmemBytes);
         CUDA_CHECK(sinfer::pdl::launch_dependent(
             {grid, dim3(C::kThreads), static_cast<std::size_t>(C::kSmemBytes), stream}, k,
@@ -276,9 +381,9 @@ void launch_nvfp4_window_fused_split(const Tensor& x, const Weight& fused_weight
         dst.rows[i]   = rows[i];
     }
     if (fused_weight.n <= 4096) {
-        launch_splitk<64, 6, true>(x, fused_weight, nullptr, dst, stream);
+        (void)launch_splitk<64, 6, true, true>(x, fused_weight, nullptr, dst, stream);
     } else {
-        launch_splitk<64, 3, true>(x, fused_weight, nullptr, dst, stream);
+        (void)launch_splitk<64, 3, true, true>(x, fused_weight, nullptr, dst, stream);
     }
 }
 

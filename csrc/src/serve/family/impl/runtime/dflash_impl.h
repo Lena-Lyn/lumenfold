@@ -534,6 +534,20 @@ void ensure_draft_dist_buffers(DFlashBatchContext& state, std::int32_t batch_siz
     }
 }
 
+template <class ModelT>
+inline const Tensor* dflash_shortlist_base_ids(ProposalHead proposal_head,
+                                               const ModelT& model) noexcept {
+    return (proposal_head == ProposalHead::Optimized && model.optimized_proposal.has_value())
+               ? &model.optimized_proposal->token_ids
+               : nullptr;
+}
+
+template <class ModelT>
+inline bool dflash_shortlist_eligible(ProposalHead proposal_head, const ModelT& model) noexcept {
+    return ops::detail::dflash_shortlist_active(
+        model.output_head, dflash_shortlist_base_ids(proposal_head, model));
+}
+
 template <class V>
 void ensure_dflash_shortlist(const ExecutionCore& exec, std::int32_t max_k,
                              std::int32_t max_batch) {
@@ -1974,12 +1988,13 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
                std::move(built)};
 }
 
-inline bool dflash_tree_verify_enabled() noexcept {
-    static const bool enabled = [] {
+inline bool dflash_tree_verify_enabled(bool default_enabled = true) noexcept {
+    static const int env_override = []() noexcept -> int {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_VERIFY");
-        return !(raw != nullptr && std::strcmp(raw, "0") == 0);
+        if (raw == nullptr || *raw == '\0') { return -1; }
+        return (std::strcmp(raw, "0") == 0) ? 0 : 1;
     }();
-    return enabled;
+    return (env_override >= 0) ? (env_override != 0) : default_enabled;
 }
 
 inline std::int32_t dflash_tree_verify_max_nodes() noexcept {
@@ -3578,14 +3593,13 @@ void execute_dflash_verify_and_commit(
               static_cast<std::size_t>(batch_size) * width * sizeof(RawTokenScores)
         : offsetof(family::DFlashDecodeEgress, scores);
     if (primary_stage && !dspark_split && k > 0 &&
-        state.execution.proposal_head == ProposalHead::Optimized &&
-        state.execution.model.optimized_proposal.has_value()) {
+        dflash_shortlist_eligible(state.execution.proposal_head, state.execution.model)) {
         const Tensor& shortlist_tokens =
             frame_licensed_tokens != nullptr ? *frame_licensed_tokens : licensed_tokens;
         ops::detail::dflash_shortlist_record_decode(
             state.execution.model.output_head,
-            &state.execution.model.optimized_proposal->token_ids, shortlist_tokens, &licensed_counts,
-            stream);
+            dflash_shortlist_base_ids(state.execution.proposal_head, state.execution.model),
+            shortlist_tokens, &licensed_counts, stream);
     }
     if (side_commit.started) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, commit_dev->commit_done, 0));
@@ -3717,11 +3731,11 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                          cudaMemcpyDeviceToDevice, stream));
         } else {
             if (primary_stage && !dspark_split && k > 0 &&
-                state.execution.proposal_head == ProposalHead::Optimized &&
-                state.execution.model.optimized_proposal.has_value()) {
+                dflash_shortlist_eligible(state.execution.proposal_head, state.execution.model)) {
                 ops::detail::dflash_shortlist_record_decode(
                     state.execution.model.output_head,
-                    &state.execution.model.optimized_proposal->token_ids, anchors, nullptr, stream);
+                    dflash_shortlist_base_ids(state.execution.proposal_head, state.execution.model),
+                    anchors, nullptr, stream);
             }
             if (!propose_batch_impl<Variant>(state, frame, batch_size, k, envelopes,
                                              &draft_dist_ids, &draft_dist_probs, &draft_chosen_prob)) {
@@ -3843,8 +3857,8 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                        : nullptr;
     const bool draft_needs_append = (draft_commit_dev == nullptr);
     const bool draft_shortlist =
-        primary_stage && state.execution.proposal_head == ProposalHead::Optimized &&
-        state.execution.model.optimized_proposal.has_value();
+        primary_stage &&
+        dflash_shortlist_eligible(state.execution.proposal_head, state.execution.model);
     const bool allow_suffix_override =
         use_suffix && family::detail::dflash_suffix_override_enabled();
     const int draft_variant_key =
@@ -3874,8 +3888,13 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     const std::uint32_t tree_max_ctx = dflash_tree_verify_max_ctx(is_dense_global_kv);
     const bool tree_ctx_ok =
         (tree_max_ctx == 0U || target_envelope.max_visible_keys < tree_max_ctx);
+    // Sparse-MoE + GDN hybrids with block_size <= 8 (e.g. Qwen4-35B-A3B) trip 5 T<=8
+    // MoE/GDN/QSA cliffs under M=16 tree verify; default OFF so they stay on 5-arm SoloCond
+    // (T=4..8) while dense block_size=16 targets (Muse-Glimmer) keep M=16 PackedTree.
+    const bool is_gdn_small_block =
+        !state.execution.model.gdn_layers.empty() && model_geom.dflash.block_size <= 8;
     const bool tree_eligible =
-        dflash_tree_verify_enabled() && tree_ctx_ok &&
+        dflash_tree_verify_enabled(!is_gdn_small_block) && tree_ctx_ok &&
         (tree_is_greedy || !dflash_tree_use_sequoia() ||
          (dflash_sampled_drafts_enabled() && dflash_runtime_draw_temp_scale() > 0.0F)) &&
         state.execution.model.geometry.dflash.selector_top_k > 0 &&
@@ -4066,7 +4085,8 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
             if (draft_shortlist) {
                 ops::detail::dflash_shortlist_record_decode(
                     state.execution.model.output_head,
-                    &state.execution.model.optimized_proposal->token_ids, anchors, nullptr, s);
+                    dflash_shortlist_base_ids(state.execution.proposal_head, state.execution.model),
+                    anchors, nullptr, s);
             }
             Tensor dist_ids;
             Tensor dist_probs;
@@ -4450,8 +4470,9 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                             if (draft_shortlist) {
                                 ops::detail::dflash_shortlist_record_decode(
                                     state.execution.model.output_head,
-                                    &state.execution.model.optimized_proposal->token_ids, anchors,
-                                    nullptr, stream);
+                                    dflash_shortlist_base_ids(state.execution.proposal_head,
+                                                              state.execution.model),
+                                    anchors, nullptr, stream);
                             }
                             Tensor conf_tensor(solo->d_conf, DType::FP32,
                                                {static_cast<std::int32_t>(k), 1});
@@ -4675,7 +4696,8 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         if (draft_shortlist) {
             ops::detail::dflash_shortlist_record_decode(
                 state.execution.model.output_head,
-                &state.execution.model.optimized_proposal->token_ids, anchors, nullptr, s);
+                dflash_shortlist_base_ids(state.execution.proposal_head, state.execution.model),
+                anchors, nullptr, s);
         }
         Tensor conf_tensor(d_conf, DType::FP32, {static_cast<std::int32_t>(k), 1});
         Tensor dist_ids;
@@ -5087,8 +5109,7 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
     if (primary_stage && !dspark_split && batch_size > 0 &&
         batch_size <= static_cast<std::int32_t>(kMaximumBatchColumns) &&
         k <= kDFlashDecodeMaximumDrafts &&
-        state.execution.proposal_head == ProposalHead::Optimized &&
-        state.execution.model.optimized_proposal.has_value()) {
+        dflash_shortlist_eligible(state.execution.proposal_head, state.execution.model)) {
         ops::detail::dflash_shortlist_sync_and_upload(state.execution.model.output_head, nullptr, 0,
                                                      state.execution.device.stream);
     }

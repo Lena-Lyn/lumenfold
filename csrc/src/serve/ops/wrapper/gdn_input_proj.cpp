@@ -797,16 +797,6 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                         "gdn_input_proj_conv_snapshot", "value");
     require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
                         "z");
-    if (geometry.batch > 1) {
-        compose_batched_snapshot(x, conv_weight, conv_states, valid_columns, initial_state_slots,
-                                 snapshot_base_slots, query, key, value, z, kQueryRows, kKeyRows,
-                                 kValueRows, geometry, workspace, stream,
-                                 [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
-                                     gdn_input_proj(x_flat, weight, projected, z_flat, stream);
-                                 });
-        return;
-    }
-
     const detail::W8GdnInputConvPlan plan = resolve_w8_conv_plan(geometry.width, geometry.batch);
     if (plan.schedule == detail::W8GdnInputConvScheduleId::DecodeFused) {
         detail::w8_gdn_input_decode_conv_snapshot_launch(
@@ -815,17 +805,26 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         return;
     }
     if (plan.schedule == detail::W8GdnInputConvScheduleId::SplitKMmaFused) {
-        // The launcher covers every admitted W8 geometry, including 0.8B/2B/4B.
-        // Keep execution on the fused route whose workspace requirement is zero.
+        // The launcher covers every admitted W8 geometry, including 0.8B/2B/4B and packed B>1
+        // rounds (B*T <= 16). Keep execution on the fused route whose workspace requirement is zero.
         detail::w8_gdn_input_splitk_conv_snapshot_launch(
             x, weight, conv_weight, conv_states, valid_columns, initial_state_slots,
             snapshot_base_slots, query, key, value, z, stream);
         return;
     }
+    if (geometry.batch > 1) {
+        compose_batched_snapshot(
+            x, conv_weight, conv_states, valid_columns, initial_state_slots, snapshot_base_slots,
+            query, key, value, z, kQueryRows, kKeyRows, kValueRows, geometry, workspace, stream,
+            [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                gdn_input_proj(x_flat, weight, projected, z_flat, policy, workspace, stream);
+            });
+        return;
+    }
 
     auto scope                 = workspace.scope();
     ProjectedWorkspace scratch = allocate_projected_workspace(workspace, kChannels, geometry.width);
-    gdn_input_proj(x, weight, scratch.projected, z, stream);
+    gdn_input_proj(x, weight, scratch.projected, z, policy, workspace, stream);
     detail::gdn_projected_conv_snapshot_launch(scratch.projected, conv_weight, conv_states,
                                                valid_columns, initial_state_slots,
                                                snapshot_base_slots, query, key, value, stream);
@@ -1026,21 +1025,23 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
     require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                               conv_record, query, key, value, z, workspace);
 
+    const detail::W8GdnInputConvPlan plan = resolve_w8_conv_plan(geometry.width, geometry.batch);
+    if (plan.schedule == detail::W8GdnInputConvScheduleId::SplitKMmaFused) {
+        detail::w8_gdn_input_splitk_conv_record_launch(x, weight, conv_weight, conv_states,
+                                                       valid_columns, initial_state_slots,
+                                                       conv_record, query, key, value, z, stream);
+        return;
+    }
     if (geometry.batch > 1) {
         compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
                        query, key, value, z, geometry, workspace, stream,
                        [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
-                           gdn_input_proj(x_flat, weight, record_flat, z_flat, stream);
+                           gdn_input_proj(x_flat, weight, record_flat, z_flat, policy, workspace,
+                                          stream);
                        });
         return;
     }
-    const detail::W8GdnInputConvPlan plan = resolve_w8_conv_plan(geometry.width, geometry.batch);
-    if (plan.schedule != detail::W8GdnInputConvScheduleId::SplitKMmaFused) {
-        throw std::logic_error("W8 ReplaySSM record domain selected a non-record schedule");
-    }
-    detail::w8_gdn_input_splitk_conv_record_launch(x, weight, conv_weight, conv_states,
-                                                   valid_columns, initial_state_slots, conv_record,
-                                                   query, key, value, z, stream);
+    throw std::logic_error("W8 ReplaySSM record domain selected a non-record schedule");
 }
 
 } // namespace
@@ -1674,14 +1675,24 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
             parent_rows, input_rows, policy, batch_size, min_width, max_width);
     }
     // lumenfold vendor patch (PATCHES.md #13): W8 fused parents (35B 12288/2048,
-    // qwen3.5-0.8b 8192/1024) size through the split-dimension path.
+    // qwen3.5-0.8b 8192/1024) size through the fused / AllowA8 materialized path.
     if (parent_qtype == QType::W8G32_F16S &&
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8) &&
         w8_fused_admits(parent_rows, input_rows)) {
         const std::int32_t value_rows = parent_rows == 12288 ? 4096 : 2048;
-        return gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, value_rows,
-                                                                     batch_size, min_width,
-                                                                     max_width);
+        const std::int32_t channels   = 2048 + 2048 + value_rows;
+        const std::int32_t widest     = batch_size * max_width;
+        const std::size_t proj_ws     = gdn_input_proj_workspace_capacity_bytes(
+            parent_qtype, parent_rows, input_rows, policy, batch_size * min_width, widest);
+        if (batch_size > 1) {
+            (void)resolve_w8_conv_plan(min_width, batch_size);
+            (void)resolve_w8_conv_plan(max_width, batch_size);
+            if (detail::w8_gdn_fused_multibatch_enabled() && widest <= 16) { return 0; }
+            return composed_snapshot_capacity(channels, widest, proj_ws);
+        }
+        const std::size_t plane_ws = gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            2048, 2048, value_rows, 1, min_width, max_width);
+        return plane_ws > 0 ? composed_snapshot_capacity(channels, max_width, proj_ws) : 0;
     }
     if (parent_qtype == QType::NVFP4 &&
         (parent_rows != detail::Nvfp4GdnInputGeometry::kOutputRows ||
@@ -1772,18 +1783,23 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
             strided_conv_record);
     }
     // lumenfold vendor patch (PATCHES.md #13/#15): W8 fused parents (35B
-    // 12288/2048, qwen3.5-0.8b 8192/1024) size through the split-dimension
-    // record path, mirroring the snapshot overload above.
+    // 12288/2048, qwen3.5-0.8b 8192/1024) size through the fused / AllowA8
+    // materialized record path, mirroring the snapshot overload above.
     if (parent_qtype == QType::W8G32_F16S &&
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8) &&
         w8_fused_admits(parent_rows, input_rows)) {
         const std::int32_t value_rows = parent_rows == 12288 ? 4096 : 2048;
-        const std::size_t proj_ws     = gdn_input_proj_conv_record_workspace_capacity_bytes(
-            2048, 2048, value_rows, batch_size, min_width, max_width);
-        return (strided_conv_record && batch_size > 1)
-                   ? composed_snapshot_capacity(2048 + 2048 + value_rows,
-                                                batch_size * max_width, proj_ws)
-                   : proj_ws;
+        const std::int32_t channels   = 2048 + 2048 + value_rows;
+        const std::int32_t widest     = batch_size * max_width;
+        (void)resolve_w8_conv_plan(min_width, batch_size);
+        (void)resolve_w8_conv_plan(max_width, batch_size);
+        if (batch_size == 1 || (detail::w8_gdn_fused_multibatch_enabled() && widest <= 16)) {
+            return 0;
+        }
+        const std::size_t proj_ws = gdn_input_proj_workspace_capacity_bytes(
+            parent_qtype, parent_rows, input_rows, policy, batch_size * min_width, widest);
+        return strided_conv_record ? composed_snapshot_capacity(channels, widest, proj_ws)
+                                   : proj_ws;
     }
     if (parent_qtype == QType::NVFP4 &&
         (parent_rows != detail::Nvfp4GdnInputGeometry::kOutputRows ||

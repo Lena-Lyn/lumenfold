@@ -6,6 +6,8 @@
 #include "ops/kernel/sampling_device.cuh"
 #include "ops/linear/w8/w8_rowsplit_storage.cuh"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
+#include "ops/linear/nvfp4/nvfp4_codec.cuh"
+#include "ops/linear/nvfp4/nvfp4_config.h"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
@@ -1739,11 +1741,12 @@ __global__ void __launch_bounds__(256) dflash_shortlist_append_kernel(
     std::int32_t row_stride, std::int32_t batch_or_count, bool use_counts,
     const std::uint32_t* __restrict__ base_bits, std::int32_t token_domain,
     std::int32_t* __restrict__ ring, std::int32_t ring_cap, std::uint32_t* __restrict__ cursor) {
-    if (ring_cap <= 0 || ring_cap > 1024) { return; }
-    __shared__ std::int32_t s_ring[1024];
+    constexpr int kShortlistMaxRing = 4096;
+    if (ring_cap <= 0 || ring_cap > kShortlistMaxRing) { return; }
+    __shared__ std::int32_t s_ring[kShortlistMaxRing];
     __shared__ std::uint32_t s_cur;
     const int tid = static_cast<int>(threadIdx.x);
-    for (int i = tid; i < 1024; i += 256) {
+    for (int i = tid; i < kShortlistMaxRing; i += 256) {
         s_ring[i] = (i < ring_cap) ? ring[i] : -1;
     }
     if (tid == 0) { s_cur = *cursor; }
@@ -1754,7 +1757,7 @@ __global__ void __launch_bounds__(256) dflash_shortlist_append_kernel(
         if (((__ldg(&base_bits[tok >> 5]) >> (tok & 31)) & 1U) != 0U) { return; }
         bool found = false;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 16; ++k) {
             if (s_ring[k * 256 + tid] == tok) { found = true; }
         }
         if (__syncthreads_or(found) == 0) {
@@ -2598,7 +2601,8 @@ __global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_reduce_kern
 template <int MaxK>
 __global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_final_kernel(
     const std::uint64_t* __restrict__ input, int input_groups, int first_col, int req_k,
-    std::int32_t* __restrict__ ids_out, float* __restrict__ values_out) {
+    std::int32_t* __restrict__ ids_out, float* __restrict__ values_out,
+    const std::int32_t* __restrict__ remap_ids = nullptr) {
     __shared__ typename MergeSort::TempStorage storage;
     const int column = static_cast<int>(blockIdx.x);
     std::uint64_t keys[kMergeItems];
@@ -2617,7 +2621,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_final_kerne
         if (rank < req_k) {
             const std::int32_t id = id_of(keys[item]);
             const std::int64_t at = static_cast<std::int64_t>(first_col + column) * req_k + rank;
-            ids_out[at]           = id >= 0 ? id : 0;
+            ids_out[at]           = (id >= 0) ? (remap_ids != nullptr ? __ldg(remap_ids + id) : id) : 0;
             values_out[at]        = id >= 0 ? score_of(keys[item]) : -CUDART_INF_F;
         }
     }
@@ -2626,13 +2630,102 @@ __global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_final_kerne
     pdl::trigger_dependents();
 }
 
+// One-time load kernel: packs static NVFP4 shortlist rows (codes + BlockScaleK16M128x4 scales)
+// into a contiguous matrix so nvfp4_head_topk_kernel<HasRowIds=false> streams at full HBM speed.
+__global__ void __launch_bounds__(256) dflash_pack_nvfp4_shortlist_kernel(
+    const std::uint8_t* __restrict__ src_codes, const std::uint8_t* __restrict__ src_scales,
+    const std::int32_t* __restrict__ row_ids, std::int32_t src_rows, std::int32_t packed_rows,
+    std::int32_t k, std::uint8_t* __restrict__ dst_codes, std::uint8_t* __restrict__ dst_scales) {
+    const int dst_row = static_cast<int>(blockIdx.x);
+    if (dst_row >= packed_rows) { return; }
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int raw_parent   = __ldg(row_ids + dst_row);
+    const bool valid       = (raw_parent >= 0 && raw_parent < src_rows);
+    const int parent       = valid ? raw_parent : 0;
+    const int code_vec_cnt = (k / 2) / 16;
+    const auto* src_v      = reinterpret_cast<const uint4*>(
+        src_codes + static_cast<std::int64_t>(parent) * (k / 2));
+    auto* dst_v = reinterpret_cast<uint4*>(
+        dst_codes + static_cast<std::int64_t>(dst_row) * (k / 2));
+    for (int i = tid; i < code_vec_cnt; i += 256) {
+        dst_v[i] = valid ? __ldg(src_v + i) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    const int groups      = k / 16;
+    const int tiles_per_r = k / 64;
+    for (int g = tid; g < groups; g += 256) {
+        const std::uint8_t sc =
+            valid ? __ldg(src_scales + detail::nvfp4_tiled_scale_offset(parent, g, tiles_per_r))
+                  : std::uint8_t{0};
+        dst_scales[detail::nvfp4_tiled_scale_offset(dst_row, g, tiles_per_r)] = sc;
+    }
+}
+
+// One-time load kernel (Pass 1): global amax of a [rows, k] BF16 matrix.
+__global__ void __launch_bounds__(256) dflash_bf16_amax_kernel(
+    const __nv_bfloat16* __restrict__ src, std::int64_t total_elems,
+    std::uint32_t* __restrict__ amax_bits) {
+    float local_max        = 0.0F;
+    const std::int64_t vec = total_elems / 8;
+    const auto* src4       = reinterpret_cast<const uint4*>(src);
+    const std::int64_t tid = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t str = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = tid; i < vec; i += str) {
+        const uint4 v = __ldg(src4 + i);
+        const auto* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(p[j]);
+            local_max      = fmaxf(local_max, fabsf(f.x));
+            local_max      = fmaxf(local_max, fabsf(f.y));
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    }
+    __shared__ float warp_max[8];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (lane == 0) { warp_max[warp] = local_max; }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? warp_max[lane] : 0.0F;
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        }
+        if (lane == 0 && v > 0.0F) {
+            atomicMax(amax_bits, __float_as_uint(v));
+        }
+    }
+}
+
+// One-time load kernel (Pass 2): quantizes [rows, k] BF16 -> NVFP4_A16 BlockScaleK16M128x4.
+__global__ void __launch_bounds__(256) dflash_bf16_to_nvfp4_a16_kernel(
+    const __nv_bfloat16* __restrict__ src, std::int32_t rows, std::int32_t k,
+    float scale_divisor, std::uint8_t* __restrict__ dst_codes,
+    std::uint8_t* __restrict__ dst_scales) {
+    const int groups_per_row = k / 16;
+    const int tiles_per_row  = k / 64;
+    const std::int64_t total = static_cast<std::int64_t>(rows) * groups_per_row;
+    const std::int64_t idx   = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) { return; }
+    const int row   = static_cast<int>(idx / groups_per_row);
+    const int group = static_cast<int>(idx - static_cast<std::int64_t>(row) * groups_per_row);
+    const __nv_bfloat16* gsrc =
+        src + static_cast<std::int64_t>(row) * k + static_cast<std::int64_t>(group) * 16;
+    const detail::Nvfp4QuantizedK16 q = detail::quantize_nvfp4_k16<true>(gsrc, scale_divisor);
+    auto* cdst = reinterpret_cast<uint2*>(
+        dst_codes + static_cast<std::int64_t>(row) * (k / 2) + static_cast<std::int64_t>(group) * 8);
+    *cdst = make_uint2(q.codes_lo, q.codes_hi);
+    dst_scales[detail::nvfp4_tiled_scale_offset(row, group, tiles_per_row)] = q.scale;
+}
+
 } // namespace head_topk
 
 namespace dflash2 {
-constexpr int kWalkMaxLanes = 32;
+constexpr int kWalkMaxLanes = 64;
 constexpr int kWalkMaxPos   = 16;
 constexpr int kWalkMaxK     = 16;
-// Per-lane precomputed [pos][prev_slot][cand_slot] edge+logit scores (512 KiB static BSS).
+// Per-lane precomputed [pos][prev_slot][cand_slot] edge+logit scores (1 MiB static BSS).
 __device__ float g_walk_scores[kWalkMaxLanes * kWalkMaxPos * kWalkMaxK * kWalkMaxK];
 __device__ unsigned g_walk_arrivals[kWalkMaxLanes];
 } // namespace dflash2
