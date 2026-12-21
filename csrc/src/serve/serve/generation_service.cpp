@@ -1257,7 +1257,8 @@ bool GenerationService::completed_reasoning_needs_preserve() const {
             }
             input.messages.push_back(std::move(answer));
             input.messages.push_back(message(ChatRole::User, "And three plus three?"));
-            input.options.preserve_thinking = preserve;
+            input.options.preserve_thinking    = preserve;
+            input.options.enable_template_date = options_.template_date;
             return engine_->count_tokens(std::move(input));
         };
         try {

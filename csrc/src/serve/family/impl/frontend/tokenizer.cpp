@@ -1000,9 +1000,12 @@ Tokenizer::render_chat_template(const std::vector<std::pair<std::string, std::st
     for (const auto& [role, content] : messages) { converted.push_back({role, content}); }
     return delegate_->inner.apply_chat_template(
         converted, add_generation_prompt,
-        ::tokenizer::ChatTemplateVariables{.enable_thinking  = variables.enable_thinking,
-                                           .reasoning_effort = variables.reasoning_effort,
-                                           .preserve_thinking = variables.preserve_thinking});
+        ::tokenizer::ChatTemplateVariables{.enable_thinking     = variables.enable_thinking,
+                                           .reasoning_effort    = variables.reasoning_effort,
+                                           .preserve_thinking   = variables.preserve_thinking,
+                                           .current_date_set    = variables.current_date_set,
+                                           .current_date        = variables.current_date,
+                                           .enable_strftime_now = variables.enable_strftime_now});
 }
 
 std::string Tokenizer::render_chat_template_json(
@@ -1010,9 +1013,12 @@ std::string Tokenizer::render_chat_template_json(
     bool add_generation_prompt, const ChatTemplateVariables& variables) const {
     if (!delegate_) { throw std::logic_error("tokenizer has no chat template renderer"); }
     return delegate_->inner.apply_chat_template_json(messages_json, tool_jsons, add_generation_prompt,
-        ::tokenizer::ChatTemplateVariables{.enable_thinking = variables.enable_thinking,
-                                           .reasoning_effort = variables.reasoning_effort,
-                                           .preserve_thinking = variables.preserve_thinking});
+        ::tokenizer::ChatTemplateVariables{.enable_thinking     = variables.enable_thinking,
+                                           .reasoning_effort    = variables.reasoning_effort,
+                                           .preserve_thinking   = variables.preserve_thinking,
+                                           .current_date_set    = variables.current_date_set,
+                                           .current_date        = variables.current_date,
+                                           .enable_strftime_now = variables.enable_strftime_now});
 }
 
 std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {

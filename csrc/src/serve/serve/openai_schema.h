@@ -33,6 +33,7 @@ GenerationRequest parse_chat_completion_request(const nlohmann::ordered_json& bo
 
 std::optional<bool> parse_openai_preserve_thinking(const nlohmann::ordered_json& body);
 void parse_openai_enable_thinking(const nlohmann::ordered_json& body, GenerationRequest& out);
+void parse_openai_current_date(const nlohmann::ordered_json& body, GenerationRequest& out);
 
 // Parse a /v1/completions body. The prompt is carried verbatim in
 // `GenerationRequest::raw_prompt`; everything else -- sampling, stops, streaming, the token

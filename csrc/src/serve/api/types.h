@@ -779,6 +779,9 @@ struct PromptOptions {
     bool enable_thinking       = true;
     std::optional<ReasoningEffort> reasoning_effort;
     bool preserve_thinking = false;
+    bool current_date_set  = false;
+    std::optional<std::string> current_date;
+    std::optional<bool> enable_template_date;
     bool add_vision_id     = false;
     std::vector<std::string> tool_jsons;
     /// The chat-completions request body exactly as the client sent it, for a checkpoint that renders its prompt from

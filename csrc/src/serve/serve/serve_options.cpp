@@ -225,7 +225,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-num-batched-tokens N] [--log-stats-interval-ms N] [--device N] [--devices "
            "A,B,...] [--data-parallel] "
            "[--reasoning-parser NAME] [--tool-call-parser NAME] [--enable-auto-tool-choice] "
-           "[--chat-template FILE] [--enable-prefix-caching|--no-enable-prefix-caching] "
+           "[--chat-template FILE] [--template-date|--no-template-date] "
+           "[--enable-prefix-caching|--no-enable-prefix-caching] "
            "[--max-request-mib N] [--media-cache-mib N] [--media-live-mib N] "
            "[--media-preprocess-threads N] "
            "[--request-log-jsonl FILE] "
@@ -344,6 +345,9 @@ std::string serve_usage_text(const char* argv0) {
            "parser.\n"
            "       --chat-template replaces the artifact's Jinja template with one read from "
            "FILE.\n"
+           "       --template-date enables implicit wall-clock strftime_now() injection in chat\n"
+           "         templates (default off to preserve cross-midnight prefix caches; env\n"
+           "         LUMENFOLD_TEMPLATE_DATE=1 also enables it, --no-template-date forces off).\n"
            "       --enable-prefix-caching is this engine's default; the flag is accepted for\n"
            "         command-line compatibility, and --no-enable-prefix-caching turns it off.\n"
            "       --devices A,B,... splits the model into one pipeline stage per GPU; with\n"
@@ -736,6 +740,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.enable_auto_tool_choice = true;
         } else if (arg == "--chat-template") {
             options.chat_template_path = require_value("--chat-template");
+        } else if (arg == "--template-date") {
+            options.template_date = true;
+        } else if (arg == "--no-template-date") {
+            options.template_date = false;
         } else if (arg == "--model-priority") {
             const std::string value = require_value("--model-priority");
             if (value == "high") {

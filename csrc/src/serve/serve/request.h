@@ -298,6 +298,9 @@ struct GenerationRequest {
     std::optional<RequestedReasoningEffort> reasoning_effort;
     std::string reasoning_effort_param = "reasoning_effort";
     std::optional<bool> preserve_thinking;
+    /// Explicit caller-supplied chat_template_kwargs.current_date (string or null).
+    bool current_date_set = false;
+    std::optional<std::string> current_date;
     /// Per-token log-probabilities in the response (`logprobs`), and the prompt and
     /// completion token ids beside them (`return_token_ids`, vLLM's extension). An
     /// RL trainer needs all three: it scores the exact ids it was given against the

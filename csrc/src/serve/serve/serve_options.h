@@ -204,6 +204,10 @@ struct ServeOptions {
     /// artifact carries. Empty keeps the artifact's.
     std::string chat_template;
     std::string chat_template_path;
+    /// --template-date / --no-template-date: controls implicit `strftime_now()` wall-clock
+    /// date injection in chat templates. Unset falls back to LUMENFOLD_TEMPLATE_DATE (default
+    /// OFF so cross-midnight 3-tier prefix caches survive intact).
+    std::optional<bool> template_date;
 
     /// --enable-lora / --lora-modules name=path[,name=path...]. A request selects an
     /// adapter by naming it in `model`; the base model keeps its own id. vLLM's

@@ -724,7 +724,7 @@ std::optional<bool> parse_openai_preserve_thinking(const OJson& body) {
             // only from the top level, so a client that put it where the model card
             // says to got its whole request refused.
             if (it.key() != "preserve_thinking" && it.key() != "enable_thinking" &&
-                !it.value().is_null()) {
+                it.key() != "current_date" && !it.value().is_null()) {
                 bad_request("chat_template_kwargs." + it.key() + " is not supported",
                             "chat_template_kwargs", "chat_template_option_not_supported");
             }
@@ -743,6 +743,30 @@ std::optional<bool> parse_openai_preserve_thinking(const OJson& body) {
                     "conflicting_template_option");
     }
     return template_value ? template_value : top_level;
+}
+
+void parse_openai_current_date(const OJson& body, GenerationRequest& out) {
+    if (!body.contains("chat_template_kwargs") || body.at("chat_template_kwargs").is_null()) {
+        return;
+    }
+    const OJson& kwargs = body.at("chat_template_kwargs");
+    if (!kwargs.is_object()) {
+        bad_request("chat_template_kwargs must be an object", "chat_template_kwargs");
+    }
+    if (!kwargs.contains("current_date")) { return; }
+    const OJson& value = kwargs.at("current_date");
+    if (value.is_null()) {
+        out.current_date_set = true;
+        out.current_date     = std::nullopt;
+        return;
+    }
+    if (!value.is_string()) {
+        bad_request("chat_template_kwargs.current_date must be a string or null",
+                    "chat_template_kwargs");
+    }
+    out.current_date_set   = true;
+    const std::string text = value.get<std::string>();
+    out.current_date       = text.empty() ? std::nullopt : std::optional<std::string>(text);
 }
 
 void parse_openai_reasoning_effort(const OJson& body, GenerationRequest& out) {
@@ -891,6 +915,7 @@ GenerationRequest parse_chat_completion_request(const OJson& body, const Request
         }
         parse_openai_reasoning_effort(body, out);
         out.preserve_thinking = parse_openai_preserve_thinking(body);
+        parse_openai_current_date(body, out);
     }
 
     parse_max_tokens(body, "max_completion_tokens", limits, out);

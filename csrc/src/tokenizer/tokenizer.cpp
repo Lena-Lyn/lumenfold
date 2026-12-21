@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -238,6 +239,12 @@ struct Tokenizer::Impl {
             ctx_json["preserve_thinking"] = *variables.preserve_thinking;
             ctx_json["clear_thinking"] = !*variables.preserve_thinking;
         }
+        const bool explicit_suppress_date =
+            variables.current_date_set &&
+            (!variables.current_date.has_value() || variables.current_date->empty());
+        if (variables.current_date.has_value() && !variables.current_date->empty()) {
+            ctx_json["current_date"] = *variables.current_date;
+        }
         if (!tool_jsons.empty()) {
             ctx_json["tools"] = json::array();
             for (const auto& tool : tool_jsons) { ctx_json["tools"].push_back(json::parse(tool)); }
@@ -246,7 +253,18 @@ struct Tokenizer::Impl {
         context->set("bos_token", bos_token_str);
         context->set("eos_token", eos_token_str);
 
-        if (template_uses_strftime) {
+        const auto env_template_date_enabled = []() noexcept -> bool {
+            const char* raw = std::getenv("LUMENFOLD_TEMPLATE_DATE");
+            if (raw == nullptr || *raw == '\0') { return false; }
+            return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+                   std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "yes") == 0 ||
+                   std::strcmp(raw, "YES") == 0 || std::strcmp(raw, "on") == 0 ||
+                   std::strcmp(raw, "ON") == 0;
+        };
+        const bool allow_strftime =
+            !explicit_suppress_date &&
+            variables.enable_strftime_now.value_or(env_template_date_enabled());
+        if (template_uses_strftime && allow_strftime) {
             auto now = std::chrono::system_clock::now();
             context->set(
                 "strftime_now",

@@ -45,6 +45,15 @@ struct ChatTemplateVariables {
     std::optional<bool> enable_thinking;
     std::optional<std::string> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    // Explicit caller-supplied `current_date` template variable (e.g. via
+    // chat_template_kwargs.current_date). When `current_date_set` is true with an
+    // empty/null `current_date`, suppresses implicit strftime_now for that render.
+    bool current_date_set = false;
+    std::optional<std::string> current_date;
+    // Opt-in override for binding `strftime_now` in the Jinja context. When unset,
+    // consults LUMENFOLD_TEMPLATE_DATE (default OFF to preserve cross-midnight
+    // prefix caches).
+    std::optional<bool> enable_strftime_now;
 };
 
 class Tokenizer {

@@ -184,6 +184,9 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
             server.enable_thinking.value_or(capabilities.thinking_by_default)),
         .reasoning_effort  = std::nullopt,
         .preserve_thinking = request.preserve_thinking.value_or(server.preserve_thinking),
+        .current_date_set = request.current_date_set,
+        .current_date = request.current_date,
+        .enable_template_date = server.template_date,
         .concatenate_text_parts = capabilities.concatenates_text_parts,
     };
     // Asking a template that always thinks, and carries no switch, to stop thinking.
@@ -283,6 +286,9 @@ sinfer::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.enable_thinking       = semantics.enable_thinking;
     input.options.reasoning_effort      = semantics.reasoning_effort;
     input.options.preserve_thinking     = semantics.preserve_thinking;
+    input.options.current_date_set      = semantics.current_date_set;
+    input.options.current_date          = semantics.current_date;
+    input.options.enable_template_date  = semantics.enable_template_date;
     input.options.add_vision_id         = false;
     input.options.tool_jsons            = effective_tool_jsons(request);
     input.options.raw_chat_request      = request.raw_chat_body;

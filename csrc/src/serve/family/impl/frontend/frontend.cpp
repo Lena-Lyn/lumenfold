@@ -1473,7 +1473,10 @@ public:
     /// and an effort it does not implement is refused rather than dropped.
     [[nodiscard]] fi::ChatTemplateVariables template_variables(const PromptOptions& options) const {
         fi::ChatTemplateVariables variables;
-        variables.preserve_thinking = options.preserve_thinking;
+        variables.preserve_thinking   = options.preserve_thinking;
+        variables.current_date_set    = options.current_date_set;
+        variables.current_date        = options.current_date;
+        variables.enable_strftime_now = options.enable_template_date;
         if (options.preserve_thinking && tokenizer->renders_chat_template() && !preserves_thinking) {
             throw std::invalid_argument("loaded chat template does not support preserving completed-turn reasoning");
         }

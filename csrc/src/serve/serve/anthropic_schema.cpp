@@ -561,6 +561,26 @@ GenerationRequest parse_messages_request(const Json& body, const RequestLimits& 
         }
         out.preserve_thinking = body.at("preserve_thinking").get<bool>();
     }
+    if (body.contains("chat_template_kwargs") && !body.at("chat_template_kwargs").is_null()) {
+        const Json& kwargs = body.at("chat_template_kwargs");
+        if (!kwargs.is_object()) {
+            bad_request("chat_template_kwargs must be an object", "chat_template_kwargs");
+        }
+        if (kwargs.contains("current_date")) {
+            const Json& value = kwargs.at("current_date");
+            if (value.is_null()) {
+                out.current_date_set = true;
+                out.current_date     = std::nullopt;
+            } else if (value.is_string()) {
+                out.current_date_set   = true;
+                const std::string text = value.get<std::string>();
+                out.current_date       = text.empty() ? std::nullopt : std::optional<std::string>(text);
+            } else {
+                bad_request("chat_template_kwargs.current_date must be a string or null",
+                            "chat_template_kwargs");
+            }
+        }
+    }
 
     out.stream = get_bool(body, "stream", false);
 

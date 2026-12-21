@@ -19,6 +19,9 @@ struct ResolvedPromptSemantics {
     bool enable_thinking = true;
     std::optional<sinfer::ReasoningEffort> reasoning_effort;
     bool preserve_thinking = false;
+    bool current_date_set  = false;
+    std::optional<std::string> current_date;
+    std::optional<bool> enable_template_date;
     /// A message's consecutive text parts reach the template as written, one after the other,
     /// rather than joined by a newline (PromptCapabilities::concatenates_text_parts).
     bool concatenate_text_parts = false;

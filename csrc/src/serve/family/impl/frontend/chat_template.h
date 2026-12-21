@@ -82,6 +82,9 @@ struct ChatTemplateVariables {
     std::optional<bool> enable_thinking;
     std::optional<std::string> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    bool current_date_set = false;
+    std::optional<std::string> current_date;
+    std::optional<bool> enable_strftime_now;
 };
 
 struct ChatRenderOptions {

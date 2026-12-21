@@ -723,6 +723,7 @@ ResponsesRequest parse_request_impl(const RJson& body, const RequestLimits& limi
     parse_reasoning(body, out);
     parse_openai_enable_thinking(body, out.generation);
     out.generation.preserve_thinking = parse_openai_preserve_thinking(body);
+    parse_openai_current_date(body, out.generation);
 
     if (const std::optional<double> temperature = optional_number(body, "temperature")) {
         if (*temperature < 0.0 || *temperature > 2.0) {
