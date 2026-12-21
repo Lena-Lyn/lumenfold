@@ -5014,7 +5014,6 @@ void ProgramImplCore::prepare_graphs() {
                 }
             }
             if (prewarm_nvfp4_buckets && has_nvfp4_model) {
-                constexpr std::int32_t kPrewarmT = 32;
                 struct PrewarmShapeKey {
                     int qtype;
                     std::int32_t n;
@@ -5023,148 +5022,10 @@ void ProgramImplCore::prepare_graphs() {
                         return qtype == o.qtype && n == o.n && k == o.k;
                     }
                 };
-                std::vector<PrewarmShapeKey> seen_shapes;
-                const auto tune_single_nvfp4 = [&](const Weight& w) {
-                    if (!is_tunable_w(w) || w.n <= 0 || w.k <= 0) { return; }
-                    const PrewarmShapeKey shape{static_cast<int>(w.qtype), w.n, w.k};
-                    if (std::find(seen_shapes.begin(), seen_shapes.end(), shape) !=
-                        seen_shapes.end()) {
-                        return;
-                    }
-                    const std::size_t avail =
-                        work.capacity() > work.used() ? (work.capacity() - work.used()) : 0U;
-                    const std::size_t io_bytes =
-                        (static_cast<std::size_t>(w.k) + static_cast<std::size_t>(w.n)) *
-                        static_cast<std::size_t>(kPrewarmT) * sizeof(std::uint16_t);
-                    const std::size_t extra_bytes =
-                        (w.qtype == QType::NVFP4)
-                            ? (static_cast<std::size_t>(w.k) * static_cast<std::size_t>(kPrewarmT) +
-                               (std::size_t{2} << 20))
-                            : (std::size_t{1} << 20);
-                    if (avail < io_bytes + extra_bytes) { return; }
-                    seen_shapes.push_back(shape);
-                    auto ws_scope = work.scope();
-                    Tensor x      = work.alloc(DType::BF16, {w.k, kPrewarmT});
-                    Tensor y      = work.alloc(DType::BF16, {w.n, kPrewarmT});
-                    CUDA_CHECK(cudaMemsetAsync(x.data, 0, x.bytes(), device.stream));
-                    ops::linear(x, w, y, proj_policy(w), work, device.stream);
-                };
-                const auto tune_projs_nvfp4 = [&](std::span<const Weight> ws) {
-                    if (ws.empty()) { return; }
-                    std::int32_t total_n = 0;
-                    const std::int32_t k_dim = ws[0].k;
-                    const QType first_qt     = ws[0].qtype;
-                    bool all_nvfp4           = true;
-                    for (const auto& w : ws) {
-                        if (!is_tunable_w(w) || w.n <= 0 || w.k != k_dim || w.qtype != first_qt) {
-                            return;
-                        }
-                        if (!is_nvfp4_w(w)) { all_nvfp4 = false; }
-                        total_n += w.n;
-                    }
-                    const PrewarmShapeKey shape{static_cast<int>(first_qt) + 256, total_n, k_dim};
-                    if (std::find(seen_shapes.begin(), seen_shapes.end(), shape) !=
-                        seen_shapes.end()) {
-                        return;
-                    }
-                    const std::size_t avail =
-                        work.capacity() > work.used() ? (work.capacity() - work.used()) : 0U;
-                    const std::size_t need =
-                        static_cast<std::size_t>(k_dim + total_n) *
-                            static_cast<std::size_t>(kPrewarmT) * sizeof(std::uint16_t) +
-                        (std::size_t{2} << 20);
-                    if (avail < need) { return; }
-                    seen_shapes.push_back(shape);
-                    if (all_nvfp4) {
-                        ops::detail::nvfp4_prewarm_fused_projections(ws, device.stream);
-                    }
-                    auto ws_scope = work.scope();
-                    Tensor x      = work.alloc(DType::BF16, {k_dim, kPrewarmT});
-                    CUDA_CHECK(cudaMemsetAsync(x.data, 0, x.bytes(), device.stream));
-                    std::vector<Tensor> outs;
-                    outs.reserve(ws.size());
-                    std::vector<ops::LinearProjection> projs;
-                    projs.reserve(ws.size());
-                    for (const auto& w : ws) { outs.push_back(work.alloc(DType::BF16, {w.n, kPrewarmT})); }
-                    for (std::size_t i = 0; i < ws.size(); ++i) {
-                        projs.push_back(ops::LinearProjection{ws[i], outs[i], proj_policy(ws[i])});
-                    }
-                    ops::linear_projections(x, std::span<const ops::LinearProjection>(projs), &work,
-                                            device.stream);
-                };
-
-                // All unique (qtype, N, K) shapes across target layers, output_head, and proposal head at bt=32.
-                tune_single_nvfp4(model.output_head);
-                if (model.optimized_proposal.has_value()) {
-                    tune_single_nvfp4(model.optimized_proposal->head);
-                }
-                for (const auto& l0 : model.full_layers) {
-                    [&]<class ProjT, class MixT>(const ProjT& p, const MixT& m) {
-                        if constexpr (requires(const ProjT& q) {
-                                          is_tunable_w(q.query);
-                                          is_tunable_w(q.output_gate);
-                                          is_tunable_w(q.key);
-                                          is_tunable_w(q.value);
-                                      }) {
-                            if (is_tunable_w(p.query) && is_tunable_w(p.output_gate) &&
-                                is_tunable_w(p.key) && is_tunable_w(p.value)) {
-                                const Weight ws[4] = {p.query, p.output_gate, p.key, p.value};
-                                tune_projs_nvfp4(ws);
-                            } else if (is_tunable_w(p.query) && is_tunable_w(p.key) &&
-                                       is_tunable_w(p.value)) {
-                                const Weight ws[3] = {p.query, p.key, p.value};
-                                tune_projs_nvfp4(ws);
-                            }
-                        } else if constexpr (requires(const ProjT& q) {
-                                                 is_tunable_w(q.query);
-                                                 is_tunable_w(q.key);
-                                                 is_tunable_w(q.value);
-                                             }) {
-                            if (is_tunable_w(p.query) && is_tunable_w(p.key) && is_tunable_w(p.value)) {
-                                const Weight ws[3] = {p.query, p.key, p.value};
-                                tune_projs_nvfp4(ws);
-                            }
-                        }
-                        if constexpr (requires(const ProjT& q) { is_tunable_w(q.query_key_value); }) {
-                            tune_single_nvfp4(p.query_key_value);
-                        }
-                        tune_single_nvfp4(l0.output);
-                        bool tuned_mlp_gu = false;
-                        if constexpr (requires(const MixT& x) { is_tunable_w(x.fused_gate_up); }) {
-                            if (is_tunable_w(m.fused_gate_up)) {
-                                tune_single_nvfp4(m.fused_gate_up);
-                                tuned_mlp_gu = true;
-                            }
-                        }
-                        if constexpr (requires(const MixT& x) { is_tunable_w(x.gate_up); }) {
-                            if (!tuned_mlp_gu && is_tunable_w(m.gate_up)) {
-                                tune_single_nvfp4(m.gate_up);
-                                tuned_mlp_gu = true;
-                            }
-                        }
-                        if constexpr (requires(const MixT& x) {
-                                          is_tunable_w(x.gate);
-                                          is_tunable_w(x.up);
-                                      }) {
-                            if (!tuned_mlp_gu && is_tunable_w(m.gate) && is_tunable_w(m.up)) {
-                                const Weight ws[2] = {m.gate, m.up};
-                                tune_projs_nvfp4(ws);
-                            }
-                        }
-                        if constexpr (requires(const MixT& x) { is_tunable_w(x.down); }) {
-                            tune_single_nvfp4(m.down);
-                        }
-                    }(l0.projection, l0.post_mixer);
-                }
-                for (const auto& gl : model.gdn_layers) { tune_single_nvfp4(gl.output); }
-
-                // ALL DFlash layers: materialize FusedProjEntry per layer + tune unique shapes at bt=32.
+                // Materialize FusedProjEntry once across ALL DFlash layers before bucket sweeps.
                 if constexpr (Variant::supports_dflash) {
                     if (model.dflash.has_value()) {
-                        const auto& df = *model.dflash;
-                        tune_single_nvfp4(df.feature_projection);
-                        tune_single_nvfp4(df.selector_projection);
-                        for (const auto& dl : df.layers) {
+                        for (const auto& dl : model.dflash->layers) {
                             if (is_nvfp4_w(dl.query) && is_nvfp4_w(dl.key) && is_nvfp4_w(dl.value)) {
                                 const Weight ws[3] = {dl.query, dl.key, dl.value};
                                 ops::detail::nvfp4_prewarm_fused_projections(ws, device.stream);
@@ -5178,28 +5039,182 @@ void ProgramImplCore::prepare_graphs() {
                                 ops::detail::nvfp4_prewarm_fused_projections(ws, device.stream);
                             }
                         }
-                        if (!df.layers.empty()) {
-                            const auto& l0 = df.layers[0];
-                            if (is_nvfp4_w(l0.query) && is_nvfp4_w(l0.key) && is_nvfp4_w(l0.value)) {
-                                const Weight ws[3] = {l0.query, l0.key, l0.value};
-                                tune_projs_nvfp4(ws);
-                            } else {
-                                tune_single_nvfp4(l0.query_key_value);
+                    }
+                }
+                // Pre-tune cuBLASLt/NVFP4 token buckets {32, 64, 128} so B=2/4/8 (w=7 -> T=16/32/64,
+                // w=15 -> T=32/64/128, and W4A4 output_head proposals) never stall on Round-1 TTFT.
+                constexpr std::int32_t kPrewarmTs[] = {32, 64, 128};
+                for (const std::int32_t prewarm_t : kPrewarmTs) {
+                    std::vector<PrewarmShapeKey> seen_shapes;
+                    const auto tune_single_nvfp4 = [&](const Weight& w) {
+                        if (!is_tunable_w(w) || w.n <= 0 || w.k <= 0) { return; }
+                        const PrewarmShapeKey shape{static_cast<int>(w.qtype), w.n, w.k};
+                        if (std::find(seen_shapes.begin(), seen_shapes.end(), shape) !=
+                            seen_shapes.end()) {
+                            return;
+                        }
+                        const std::size_t avail =
+                            work.capacity() > work.used() ? (work.capacity() - work.used()) : 0U;
+                        const std::size_t io_bytes =
+                            (static_cast<std::size_t>(w.k) + static_cast<std::size_t>(w.n)) *
+                            static_cast<std::size_t>(prewarm_t) * sizeof(std::uint16_t);
+                        const std::size_t extra_bytes =
+                            (w.qtype == QType::NVFP4)
+                                ? (static_cast<std::size_t>(w.k) *
+                                       static_cast<std::size_t>(prewarm_t) +
+                                   (std::size_t{2} << 20))
+                                : (std::size_t{1} << 20);
+                        if (avail < io_bytes + extra_bytes) { return; }
+                        seen_shapes.push_back(shape);
+                        auto ws_scope = work.scope();
+                        Tensor x      = work.alloc(DType::BF16, {w.k, prewarm_t});
+                        Tensor y      = work.alloc(DType::BF16, {w.n, prewarm_t});
+                        CUDA_CHECK(cudaMemsetAsync(x.data, 0, x.bytes(), device.stream));
+                        ops::linear(x, w, y, proj_policy(w), work, device.stream);
+                    };
+                    const auto tune_projs_nvfp4 = [&](std::span<const Weight> ws) {
+                        if (ws.empty()) { return; }
+                        std::int32_t total_n     = 0;
+                        const std::int32_t k_dim = ws[0].k;
+                        const QType first_qt     = ws[0].qtype;
+                        bool all_nvfp4           = true;
+                        for (const auto& w : ws) {
+                            if (!is_tunable_w(w) || w.n <= 0 || w.k != k_dim || w.qtype != first_qt) {
+                                return;
                             }
-                            if (is_nvfp4_w(l0.context_key) && is_nvfp4_w(l0.context_value)) {
-                                const Weight ws[2] = {l0.context_key, l0.context_value};
-                                tune_projs_nvfp4(ws);
+                            if (!is_nvfp4_w(w)) { all_nvfp4 = false; }
+                            total_n += w.n;
+                        }
+                        const PrewarmShapeKey shape{static_cast<int>(first_qt) + 256, total_n, k_dim};
+                        if (std::find(seen_shapes.begin(), seen_shapes.end(), shape) !=
+                            seen_shapes.end()) {
+                            return;
+                        }
+                        const std::size_t avail =
+                            work.capacity() > work.used() ? (work.capacity() - work.used()) : 0U;
+                        const std::size_t need =
+                            static_cast<std::size_t>(k_dim + total_n) *
+                                static_cast<std::size_t>(prewarm_t) * sizeof(std::uint16_t) +
+                            (std::size_t{2} << 20);
+                        if (avail < need) { return; }
+                        seen_shapes.push_back(shape);
+                        if (all_nvfp4 && prewarm_t == 32) {
+                            ops::detail::nvfp4_prewarm_fused_projections(ws, device.stream);
+                        }
+                        auto ws_scope = work.scope();
+                        Tensor x      = work.alloc(DType::BF16, {k_dim, prewarm_t});
+                        CUDA_CHECK(cudaMemsetAsync(x.data, 0, x.bytes(), device.stream));
+                        std::vector<Tensor> outs;
+                        outs.reserve(ws.size());
+                        std::vector<ops::LinearProjection> projs;
+                        projs.reserve(ws.size());
+                        for (const auto& w : ws) {
+                            outs.push_back(work.alloc(DType::BF16, {w.n, prewarm_t}));
+                        }
+                        for (std::size_t i = 0; i < ws.size(); ++i) {
+                            projs.push_back(ops::LinearProjection{ws[i], outs[i], proj_policy(ws[i])});
+                        }
+                        ops::linear_projections(x, std::span<const ops::LinearProjection>(projs), &work,
+                                                device.stream);
+                    };
+
+                    // All unique (qtype, N, K) shapes across target layers, output_head, and proposal head.
+                    tune_single_nvfp4(model.output_head);
+                    if (model.optimized_proposal.has_value()) {
+                        tune_single_nvfp4(model.optimized_proposal->head);
+                    }
+                    for (const auto& l0 : model.full_layers) {
+                        [&]<class ProjT, class MixT>(const ProjT& p, const MixT& m) {
+                            if constexpr (requires(const ProjT& q) {
+                                              is_tunable_w(q.query);
+                                              is_tunable_w(q.output_gate);
+                                              is_tunable_w(q.key);
+                                              is_tunable_w(q.value);
+                                          }) {
+                                if (is_tunable_w(p.query) && is_tunable_w(p.output_gate) &&
+                                    is_tunable_w(p.key) && is_tunable_w(p.value)) {
+                                    const Weight ws[4] = {p.query, p.output_gate, p.key, p.value};
+                                    tune_projs_nvfp4(ws);
+                                } else if (is_tunable_w(p.query) && is_tunable_w(p.key) &&
+                                           is_tunable_w(p.value)) {
+                                    const Weight ws[3] = {p.query, p.key, p.value};
+                                    tune_projs_nvfp4(ws);
+                                }
+                            } else if constexpr (requires(const ProjT& q) {
+                                                     is_tunable_w(q.query);
+                                                     is_tunable_w(q.key);
+                                                     is_tunable_w(q.value);
+                                                 }) {
+                                if (is_tunable_w(p.query) && is_tunable_w(p.key) &&
+                                    is_tunable_w(p.value)) {
+                                    const Weight ws[3] = {p.query, p.key, p.value};
+                                    tune_projs_nvfp4(ws);
+                                }
                             }
-                            tune_single_nvfp4(l0.attention_output);
-                            if (is_nvfp4_w(l0.gate) && is_nvfp4_w(l0.up)) {
-                                const Weight ws[2] = {l0.gate, l0.up};
-                                tune_projs_nvfp4(ws);
-                            } else {
-                                tune_single_nvfp4(l0.gate_up);
+                            if constexpr (requires(const ProjT& q) {
+                                              is_tunable_w(q.query_key_value);
+                                          }) {
+                                tune_single_nvfp4(p.query_key_value);
                             }
-                            tune_single_nvfp4(l0.down);
-                            tune_single_nvfp4(l0.attention_conv_projection);
-                            tune_single_nvfp4(l0.mlp_conv_projection);
+                            tune_single_nvfp4(l0.output);
+                            bool tuned_mlp_gu = false;
+                            if constexpr (requires(const MixT& x) { is_tunable_w(x.fused_gate_up); }) {
+                                if (is_tunable_w(m.fused_gate_up)) {
+                                    tune_single_nvfp4(m.fused_gate_up);
+                                    tuned_mlp_gu = true;
+                                }
+                            }
+                            if constexpr (requires(const MixT& x) { is_tunable_w(x.gate_up); }) {
+                                if (!tuned_mlp_gu && is_tunable_w(m.gate_up)) {
+                                    tune_single_nvfp4(m.gate_up);
+                                    tuned_mlp_gu = true;
+                                }
+                            }
+                            if constexpr (requires(const MixT& x) {
+                                              is_tunable_w(x.gate);
+                                              is_tunable_w(x.up);
+                                          }) {
+                                if (!tuned_mlp_gu && is_tunable_w(m.gate) && is_tunable_w(m.up)) {
+                                    const Weight ws[2] = {m.gate, m.up};
+                                    tune_projs_nvfp4(ws);
+                                }
+                            }
+                            if constexpr (requires(const MixT& x) { is_tunable_w(x.down); }) {
+                                tune_single_nvfp4(m.down);
+                            }
+                        }(l0.projection, l0.post_mixer);
+                    }
+                    for (const auto& gl : model.gdn_layers) { tune_single_nvfp4(gl.output); }
+
+                    if constexpr (Variant::supports_dflash) {
+                        if (model.dflash.has_value()) {
+                            const auto& df = *model.dflash;
+                            tune_single_nvfp4(df.feature_projection);
+                            tune_single_nvfp4(df.selector_projection);
+                            if (!df.layers.empty()) {
+                                const auto& l0 = df.layers[0];
+                                if (is_nvfp4_w(l0.query) && is_nvfp4_w(l0.key) &&
+                                    is_nvfp4_w(l0.value)) {
+                                    const Weight ws[3] = {l0.query, l0.key, l0.value};
+                                    tune_projs_nvfp4(ws);
+                                } else {
+                                    tune_single_nvfp4(l0.query_key_value);
+                                }
+                                if (is_nvfp4_w(l0.context_key) && is_nvfp4_w(l0.context_value)) {
+                                    const Weight ws[2] = {l0.context_key, l0.context_value};
+                                    tune_projs_nvfp4(ws);
+                                }
+                                tune_single_nvfp4(l0.attention_output);
+                                if (is_nvfp4_w(l0.gate) && is_nvfp4_w(l0.up)) {
+                                    const Weight ws[2] = {l0.gate, l0.up};
+                                    tune_projs_nvfp4(ws);
+                                } else {
+                                    tune_single_nvfp4(l0.gate_up);
+                                }
+                                tune_single_nvfp4(l0.down);
+                                tune_single_nvfp4(l0.attention_conv_projection);
+                                tune_single_nvfp4(l0.mlp_conv_projection);
+                            }
                         }
                     }
                 }
@@ -8174,13 +8189,10 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
             !schedule::any_dflash_want_logprobs(
                 *dflash_host_ingress, static_cast<std::int32_t>(padded_rows_u32));
         bool dflash_graph_was_ready   = true;
-        bool dflash_eager_probe_warm  = false;
         bool dflash_did_lazy_capture  = false;
         if (dflash_family != nullptr && dflash_profile != nullptr) {
             if (is_base_tier1) {
                 dflash_graph_was_ready = dflash_profile->definition.ready();
-                const bool was_warmed =
-                    dflash_graph_was_ready || lazy_batch_warmed(*dflash_family, padded_rows_u32);
                 const std::uint32_t live_batch_u32 = static_cast<std::uint32_t>(lanes.size());
                 const std::uint32_t live_taper_cap =
                     family::dspark_drafter<Variant>(cfg)
@@ -8200,7 +8212,6 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
                             dflash_profile->definition, /*runtime_lazy=*/true);
                     });
                 dflash_did_lazy_capture = !dflash_graph_was_ready && dflash_profile->definition.ready();
-                dflash_eager_probe_warm = !can_lazy_capture && was_warmed && executable == nullptr;
             } else {
                 // Skip capturing an unused tier=1 (greedy) graph on sampled/logprob rounds;
                 // run_dflash_variant_graph captures the live variant directly under this anchor.
@@ -8244,7 +8255,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
             }
         }
         if (schedule::consume_dflash_round_cold() ||
-            (use_cuda_graph && !dflash_eager_probe_warm &&
+            (use_cuda_graph &&
              ((is_base_tier1 && (!dflash_graph_was_ready || dflash_did_lazy_capture)) ||
               executable == nullptr))) {
             dflash_measurement_cold = true;

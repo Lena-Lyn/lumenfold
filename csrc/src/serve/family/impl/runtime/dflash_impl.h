@@ -2098,6 +2098,14 @@ inline bool dflash_tree_use_sequoia() noexcept {
     return enabled;
 }
 
+inline bool dflash_tree_allow_uncoupled_t() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_ALLOW_UNCOUPLED_T");
+        return !(raw != nullptr && std::strcmp(raw, "0") == 0);
+    }();
+    return enabled;
+}
+
 inline float dflash_tree_verify_conf_threshold() noexcept {
     static const float thresh = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_CONF");
@@ -3868,10 +3876,13 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         (envelopes.full.max_context == 0U ? 2U : 0U) |
         ((k + 1U > 8U && envelopes.full.max_context > 65536U) ? 4U : 0U);
 
-    const std::int32_t tree_max_nodes_cfg = dflash_tree_verify_long_ctx_max_nodes(
-        target_envelope.max_visible_keys, dflash_tree_verify_max_nodes());
     const std::uint32_t frontier_u =
         static_cast<std::uint32_t>(std::max<std::int32_t>(0, state.host_ingress.execution_frontiers[0]));
+    // Compare against live sequence frontier (not target_envelope.max_visible_keys, whose
+    // coarse profile ceiling jumps 32768 -> 65551 at 32753t and prematurely disabled M=16
+    // PackedTree on 32K..48K prompts; fused_variant_key encodes both use_tree_verify and M).
+    const std::int32_t tree_max_nodes_cfg = dflash_tree_verify_long_ctx_max_nodes(
+        frontier_u, dflash_tree_verify_max_nodes());
     const std::uint32_t orig_ext_u =
         static_cast<std::uint32_t>(std::max<std::int32_t>(0, state.host_ingress.proposal_extents[0]));
     const std::uint32_t mapped_end_inc = (frontier_u + orig_ext_u) | 63U;
@@ -3886,17 +3897,25 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         (model_geom.indexer_head_dim <= 0) && state.execution.model.gdn_layers.empty() &&
         !state.execution.model.full_layers.empty();
     const std::uint32_t tree_max_ctx = dflash_tree_verify_max_ctx(is_dense_global_kv);
-    const bool tree_ctx_ok =
-        (tree_max_ctx == 0U || target_envelope.max_visible_keys < tree_max_ctx);
+    const bool tree_ctx_ok = (tree_max_ctx == 0U || frontier_u < tree_max_ctx);
     // Sparse-MoE + GDN hybrids with block_size <= 8 (e.g. Qwen4-35B-A3B) trip 5 T<=8
     // MoE/GDN/QSA cliffs under M=16 tree verify; default OFF so they stay on 5-arm SoloCond
     // (T=4..8) while dense block_size=16 targets (Muse-Glimmer) keep M=16 PackedTree.
     const bool is_gdn_small_block =
         !state.execution.model.gdn_layers.empty() && model_geom.dflash.block_size <= 8;
+    // At T > 0 when sampled drafts are enabled and Sequoia tree sampling is off, do NOT
+    // override into uncoupled greedy PackedTree (which drops draft-target distribution coupling
+    // on < 48K contexts while >= 48K SoloCond keeps it); route directly to coupled 5-arm SoloCond
+    // unless LUMENFOLD_DFLASH_TREE_ALLOW_UNCOUPLED_T=1 is explicitly requested.
+    const bool tree_sampling_ok =
+        tree_is_greedy ||
+        (dflash_tree_use_sequoia() && dflash_sampled_drafts_enabled() &&
+         dflash_runtime_draw_temp_scale() > 0.0F) ||
+        (!dflash_tree_use_sequoia() &&
+         (!dflash_sampled_drafts_enabled() || dflash_tree_allow_uncoupled_t()));
     const bool tree_eligible =
         dflash_tree_verify_enabled(!is_gdn_small_block) && tree_ctx_ok &&
-        (tree_is_greedy || !dflash_tree_use_sequoia() ||
-         (dflash_sampled_drafts_enabled() && dflash_runtime_draw_temp_scale() > 0.0F)) &&
+        tree_sampling_ok &&
         state.execution.model.geometry.dflash.selector_top_k > 0 &&
         tree_max_nodes_cfg >= 4 && tree_max_nodes_cfg <= ops::kSpeculativeTreeMaxNodes &&
         k >= 2U && orig_ext_u >= 2U &&

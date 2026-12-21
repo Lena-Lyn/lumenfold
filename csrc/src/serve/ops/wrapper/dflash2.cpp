@@ -129,18 +129,6 @@ bool nvfp4_dflash_shortlist_pack_enabled() noexcept {
     return enabled;
 }
 
-std::int32_t nvfp4_head_topk_max_cols() noexcept {
-    static const std::int32_t cap = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_HEAD_TOPK_MAX_COLS");
-        if (raw == nullptr || *raw == '\0') { return std::int32_t{64}; }
-        char* end        = nullptr;
-        const long value = std::strtol(raw, &end, 10);
-        if (end == raw || *end != '\0') { return std::int32_t{64}; }
-        return static_cast<std::int32_t>(std::clamp<long>(value, 16L, 256L));
-    }();
-    return cap;
-}
-
 bool use_shortlist_for_head(const Weight& head, const Tensor* base_token_ids) noexcept {
     if (!is_nvfp4_head_qtype(head.qtype)) { return base_token_ids != nullptr; }
     const std::int32_t mode = nvfp4_dflash_shortlist_mode();
@@ -153,6 +141,26 @@ bool use_shortlist_for_head(const Weight& head, const Tensor* base_token_ids) no
         return false;
     }
     return has_registered_static_base(dev_id, head.qdata);
+}
+
+std::int32_t nvfp4_head_topk_max_cols_for(const Weight& head) noexcept {
+    static const std::int32_t env_override = []() -> std::int32_t {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_HEAD_TOPK_MAX_COLS");
+        if (raw == nullptr || *raw == '\0') { return -1; }
+        char* end        = nullptr;
+        const long value = std::strtol(raw, &end, 10);
+        if (end == raw || *end != '\0') { return -1; }
+        return static_cast<std::int32_t>(std::clamp<long>(value, 16L, 256L));
+    }();
+    if (env_override > 0) { return env_override; }
+    // Full 202K NVFP4 output_head (~757 MB) is fastest on fused A16 TileTokens=16 at cols<=16
+    // (B=1 k=15, B=2 k=7); cols>=17 (B=2 k=15 -> 30, B=4 k=15 -> 60, B=8 k=7 -> 56) avoids
+    // 2x full-head A16 reads by routing to single-pass W4A4 cuBLASLt GEMM.
+    // Allow up to 64 cols on the fused A16 path only when a <=65536 NVFP4 shortlist is active.
+    const std::int32_t mode = nvfp4_dflash_shortlist_mode();
+    const bool small_shortlist =
+        use_shortlist_for_head(head, nullptr) && mode > 0 && mode <= 65536;
+    return small_shortlist ? std::int32_t{64} : std::int32_t{16};
 }
 
 bool valid_fused_nvfp4_head_weight(const Weight& head) noexcept {
@@ -625,7 +633,9 @@ bool dflash_fused_head_supported(const Weight& head, std::int32_t k,
     if (!enabled || !valid_fused_head_weight(head) || k < 1 || k > 32 || columns < 1) {
         return false;
     }
-    if (is_nvfp4_head_qtype(head.qtype) && columns > nvfp4_head_topk_max_cols()) { return false; }
+    if (is_nvfp4_head_qtype(head.qtype) && columns > nvfp4_head_topk_max_cols_for(head)) {
+        return false;
+    }
     return ((reinterpret_cast<std::uintptr_t>(head.qdata) |
              reinterpret_cast<std::uintptr_t>(head.scales)) &
             15U) == 0U;
@@ -684,7 +694,7 @@ bool dflash_shortlist_prepare(const Weight& output_head, const Tensor* base_toke
                               std::int32_t selector_top_k) {
     const std::int32_t prep_cols =
         is_nvfp4_head_qtype(output_head.qtype)
-            ? std::min(std::max(max_columns, 1), nvfp4_head_topk_max_cols())
+            ? std::min(std::max(max_columns, 1), nvfp4_head_topk_max_cols_for(output_head))
             : std::max(max_columns, 1);
     if (!dflash_fused_head_supported(output_head, selector_top_k, prep_cols) ||
         token_domain <= 0 || token_domain > output_head.n) {
