@@ -425,9 +425,9 @@ private:
     // the limit's). Pressure eviction drops idle lazy graphs before KV expansion stalls.
     [[nodiscard]] std::size_t device_available_bytes() const noexcept {
         if (free_bytes_probe_ != nullptr) { return free_bytes_probe_(); }
-        const std::size_t raw_free = device_budget_free_bytes(device_.device);
-        const std::size_t unmapped = elastic_kv_unmapped_commitment(device_.device);
-        return raw_free > unmapped ? raw_free - unmapped : 0;
+        // Lazy prefill graphs are evictable under real VRAM pressure; subtracting the full
+        // virtual unmapped KV ceiling collapses usable free bytes to 0 when pool_bytes >= raw_free.
+        return device_budget_free_bytes(device_.device);
     }
 
     [[nodiscard]] std::size_t effective_lazy_budget_cap() const noexcept {
@@ -500,7 +500,7 @@ private:
             std::fprintf(stderr,
                          "prefill-graph: not capturing the %s graph for chunk %d batch %d band %d ctx %u "
                          "(refusal #%llu): lazy graphs hold %.1f of %.1f MiB (%s), next est %.1f MiB "
-                         "(largest startup %.1f MiB), device usable free (after unmapped KV) %.1f MiB, "
+                         "(largest startup %.1f MiB), device free %.1f MiB, "
                          "floor %.1f MiB. Running eagerly until memory frees or idle graphs evict.\n",
                          key_kind(key), key.chunk, key.batch, key.band, key.context_band,
                          static_cast<unsigned long long>(refusals_), mib(lazy_bytes_),

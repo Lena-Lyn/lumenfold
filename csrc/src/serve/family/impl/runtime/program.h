@@ -407,13 +407,14 @@ struct GpuPrefixStorage {
             now < alloc_retry_after_) {
             return std::nullopt;
         }
+        // Shared-prefix slots are evictable cache reclaimed under real VRAM pressure
+        // (reclaim_graph_memory_under_pressure); gating them against the full virtual
+        // elastic KV ceiling deadlocks capture at 0 entries whenever pool_bytes >= raw_free.
         const std::size_t free_bytes = device_budget_free_bytes(device);
-        const std::size_t unmapped   = elastic_kv_unmapped_commitment(device);
-        const std::size_t usable     = free_bytes > unmapped ? (free_bytes - unmapped) : 0;
         const std::size_t max_sz     = std::numeric_limits<std::size_t>::max();
         const std::size_t needed =
             stride > max_sz - min_free_headroom_bytes ? max_sz : (stride + min_free_headroom_bytes);
-        if (usable < needed) { return std::nullopt; }
+        if (free_bytes < needed) { return std::nullopt; }
         const std::uint32_t idx = free.back();
         if (idx >= slots.size()) {
             free.pop_back();

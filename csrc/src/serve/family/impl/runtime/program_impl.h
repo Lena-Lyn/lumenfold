@@ -821,14 +821,18 @@ void ProgramImplCore::reclaim_graph_memory_under_pressure() noexcept {
     (void)reclaim_wide_graphs_and_excess_pools(keep_batch);
     release_prefill_scratch_if_idle();
     reclaim_kv_reserves_for(*decoder);
-    if (shared_prefix_storage) {
-        shared_prefix_storage->trim_free();
-        if (shared_prefixes.empty()) { shared_prefix_storage.reset(); }
-    }
     const std::size_t target_headroom = std::max<std::size_t>(
         required_admission_headroom_bytes(std::max<std::uint32_t>(1U, count_held_slot_lanes()),
                                           /*include_round_buffers=*/false),
         kDefaultElasticKvHeadroomBytes + (std::size_t{256} << 20));
+    if (shared_prefix_storage) {
+        shared_prefix_storage->trim_free();
+        while (!shared_prefixes.empty() && device_budget_free_bytes(device.device) < target_headroom) {
+            if (!drop_oldest_shared_prefix()) { break; }
+            shared_prefix_storage->trim_free();
+        }
+        if (shared_prefixes.empty()) { shared_prefix_storage.reset(); }
+    }
     schedule::evict_dflash_graphs_under_pressure(device.device, target_headroom);
     evict_cold_decode_graphs(nullptr, target_headroom);
     if (in_flight_.rows == 0 && !mixed_in_flight_.valid) {
