@@ -7,22 +7,39 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 
 namespace sinfer::ops::detail {
 namespace {
 
+// Temperature scale for stochastic top-K draft walk when LUMENFOLD_DFLASH_SAMPLED_DRAFTS=1.
+// Honors explicit LUMENFOLD_DFLASH_DRAW_TEMP_SCALE; if unset, returns 1.0F when
+// LUMENFOLD_DFLASH_SAMPLED_DRAFTS is explicitly enabled (!="0") and 0.0F otherwise so
+// standalone ops::dflash_select_walk() callers keep deterministic greedy defaults.
 float dflash_draw_temp_scale() noexcept {
     static const float scale = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_DRAW_TEMP_SCALE");
-        if (raw == nullptr || raw[0] == '\0') { return 0.0F; }
+        const char* raw     = std::getenv("LUMENFOLD_DFLASH_DRAW_TEMP_SCALE");
+        const char* sampled = std::getenv("LUMENFOLD_DFLASH_SAMPLED_DRAFTS");
+        const float def =
+            (sampled != nullptr && sampled[0] != '\0' && std::strcmp(sampled, "0") != 0) ? 1.0F
+                                                                                         : 0.0F;
+        if (raw == nullptr || raw[0] == '\0') { return def; }
         char* end          = nullptr;
         const float parsed = std::strtof(raw, &end);
-        if (end == raw || !std::isfinite(parsed) || parsed < 0.0F) { return 0.0F; }
+        if (end == raw || !std::isfinite(parsed) || parsed < 0.0F) { return def; }
         return parsed;
     }();
     return scale;
+}
+
+bool dflash_aligned_walk_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_ALIGNED_WALK");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
 }
 
 } // namespace
@@ -42,6 +59,28 @@ void dflash_conv_launch(const Tensor& input, const Tensor& dynamic, const Tensor
         static_cast<const __nv_bfloat16*>(base.data),
         residual != nullptr ? static_cast<const __nv_bfloat16*>(residual->data) : nullptr,
         static_cast<__nv_bfloat16*>(out.data), hidden, columns, groups, stage, width));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, const Tensor& base,
+                                const Tensor& norm_weight, float rms_eps, std::int32_t stage,
+                                std::int32_t width, Tensor& residual, Tensor& norm_out,
+                                std::int32_t groups, cudaStream_t stream) {
+    const std::int32_t hidden  = input.ne[0];
+    const std::int32_t columns = input.ne[1];
+    if (columns <= 0 || hidden <= 0) { return; }
+    if ((hidden & 7) != 0 || groups <= 0 || (hidden % groups) != 0 ||
+        ((hidden / groups) & 7) != 0) {
+        throw std::invalid_argument("dflash_conv_rmsnorm: invalid hidden/group alignment");
+    }
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(static_cast<unsigned>(columns)), dim3(256), 0, stream},
+        dflash_conv_rmsnorm_kernel, static_cast<const __nv_bfloat16*>(input.data),
+        static_cast<const __nv_bfloat16*>(dynamic.data),
+        static_cast<const __nv_bfloat16*>(base.data),
+        static_cast<const __nv_bfloat16*>(norm_weight.data), rms_eps,
+        static_cast<__nv_bfloat16*>(residual.data), static_cast<__nv_bfloat16*>(norm_out.data),
+        hidden, columns, groups, stage, width));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -92,7 +131,8 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                cudaStream_t stream, const Tensor* frontiers,
                                const SamplingConfig* sampling, Tensor* draft_dist_ids,
                                Tensor* draft_dist_probs, Tensor* draft_chosen_prob,
-                               float draw_temp_scale, Tensor* draft_conf) {
+                               float draw_temp_scale, Tensor* draft_conf,
+                               const DFlashTreeLaunchArgs* tree) {
     const std::int32_t k       = ids.ne[0];
     const std::int32_t columns = ids.ne[1];
     const std::int32_t lanes   = columns / positions;
@@ -107,7 +147,33 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                 "dflash_select_walk_launch: draft_conf must be contiguous FP32 [P, B] or [P*B]");
         }
     }
+    DFlashTreeKernelArgs tree_args{};
+    if (tree != nullptr && tree->verify_ids != nullptr) {
+        if (tree->parents == nullptr || tree->depths == nullptr || tree->ancestor_masks == nullptr ||
+            tree->max_nodes < 2 || tree->max_nodes > kDFlashTreeMaxNodes) {
+            throw std::invalid_argument(
+                "dflash_select_walk_launch: invalid DFlashTreeLaunchArgs buffers or max_nodes");
+        }
+        tree_args.verify_ids        = tree->verify_ids;
+        tree_args.parents           = tree->parents;
+        tree_args.depths            = tree->depths;
+        tree_args.ancestor_masks    = tree->ancestor_masks;
+        tree_args.active            = tree->active;
+        tree_args.width_out         = tree->width_out;
+        tree_args.policy_extents    = tree->policy_extents;
+        tree_args.policy_valid_cols = tree->policy_valid_cols;
+        tree_args.node_cap          = tree->node_cap;
+        tree_args.q_ids             = tree->q_ids;
+        tree_args.q_probs           = tree->q_probs;
+        tree_args.q_top_k           = (tree->q_ids != nullptr && tree->q_probs != nullptr)
+                                          ? (tree->q_top_k > 0 ? tree->q_top_k : k)
+                                          : 0;
+        tree_args.max_nodes         = tree->max_nodes;
+        tree_args.conf_threshold    = tree->conf_threshold;
+        tree_args.force_tree        = tree->force_tree;
+    }
     const float temp_scale   = draw_temp_scale >= 0.0F ? draw_temp_scale : dflash_draw_temp_scale();
+    const bool aligned_walk  = dflash_aligned_walk_enabled();
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(static_cast<unsigned>(lanes)), dim3(static_cast<unsigned>(32 * k)), 0, stream},
         dflash_walk_kernel,
@@ -122,7 +188,9 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
         draft_dist_probs != nullptr ? static_cast<float*>(draft_dist_probs->data) : nullptr,
         draft_chosen_prob != nullptr ? static_cast<float*>(draft_chosen_prob->data) : nullptr,
         temp_scale,
-        draft_conf != nullptr ? static_cast<float*>(draft_conf->data) : nullptr));
+        draft_conf != nullptr ? static_cast<float*>(draft_conf->data) : nullptr,
+        aligned_walk,
+        tree_args));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -253,39 +321,50 @@ template <int TileColumns, int kBlockK, int MaxK>
 void launch_topk_mma(const __nv_bfloat16* x, int first_col, int hidden_dim,
                      const std::uint8_t* codes, const __half* scales, int padded_k,
                      const std::int32_t* row_ids, int valid_rows, int req_k, int cols,
-                     std::uint64_t* partial, int producers, cudaStream_t s) {
+                     std::uint64_t* partial, int producers, bool head_is_q4,
+                     const std::uint8_t* q4_base_codes, const __half* q4_base_scales,
+                     int q4_base_rows, int q4_base_padded_k, bool head_is_fp8, cudaStream_t s) {
     constexpr int smem = static_cast<int>(sizeof(head_topk::MmaShared<TileColumns, kBlockK>));
     const dim3 grid(static_cast<unsigned>(producers),
                     static_cast<unsigned>((cols + TileColumns - 1) / TileColumns));
     CUDA_CHECK(pdl::launch_dependent(
         {grid, dim3(head_topk::Schedule<TileColumns, kBlockK>::kThreads), smem, s},
         head_topk::dflash_head_topk_mma_kernel<TileColumns, kBlockK, MaxK>, x, first_col,
-        hidden_dim, codes, scales, padded_k, row_ids, valid_rows, req_k, partial, producers,
-        cols));
+        hidden_dim, codes, scales, padded_k, row_ids, valid_rows, req_k, partial, producers, cols,
+        head_is_q4, q4_base_codes, q4_base_scales, q4_base_rows, q4_base_padded_k, head_is_fp8));
 }
 
 template <int Capacity, int MaxK>
 void launch_topk_sliced(const __nv_bfloat16* x, int first_col, int hidden_dim,
                         const std::uint8_t* codes, const __half* scales, int padded_k,
                         const std::int32_t* row_ids, int valid_rows, int req_k, int cols,
-                        std::uint64_t* partial, int producers, cudaStream_t s) {
+                        std::uint64_t* partial, int producers, bool head_is_q4,
+                        const std::uint8_t* q4_base_codes, const __half* q4_base_scales,
+                        int q4_base_rows, int q4_base_padded_k, bool head_is_fp8, cudaStream_t s) {
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(static_cast<unsigned>(producers)), dim3(head_topk::kSlicedWarps * 32), 0, s},
         head_topk::dflash_head_topk_sliced_kernel<Capacity, MaxK>, x, first_col, hidden_dim, codes,
-        scales, padded_k, row_ids, valid_rows, req_k, partial, producers, cols));
+        scales, padded_k, row_ids, valid_rows, req_k, partial, producers, cols, head_is_q4,
+        q4_base_codes, q4_base_scales, q4_base_rows, q4_base_padded_k, head_is_fp8));
 }
 
 template <int MaxK>
 void launch_fused_topk_impl(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                             std::int32_t domain, Tensor& ids, Tensor& values,
-                            const Tensor& scratch, cudaStream_t stream) {
+                            const Tensor& scratch, const void* q4_base_codes,
+                            const void* q4_base_scales, std::int32_t q4_base_rows,
+                            std::int32_t q4_base_padded_k, cudaStream_t stream) {
     const std::int32_t req_k      = ids.ne[0];
     const std::int32_t columns    = ids.ne[1];
     const std::int32_t hidden_dim = hidden.ne[0];
     const std::int32_t padded_k   = head.padded_shape[1];
+    const bool head_is_q4         = (head.qtype == QType::Q4G64_F16S);
+    const bool head_is_fp8        = (head.qtype == QType::FP8_E4M3FN_ROW_BF16S);
     const auto* x                 = static_cast<const __nv_bfloat16*>(hidden.data);
     const auto* codes             = static_cast<const std::uint8_t*>(head.qdata);
     const auto* scales            = static_cast<const __half*>(head.scales);
+    const auto* q4_codes_ptr      = static_cast<const std::uint8_t*>(q4_base_codes);
+    const auto* q4_scales_ptr     = static_cast<const __half*>(q4_base_scales);
     const std::int32_t* rids =
         row_ids != nullptr ? static_cast<const std::int32_t*>(row_ids->data) : nullptr;
     auto* id_out    = static_cast<std::int32_t*>(ids.data);
@@ -303,29 +382,45 @@ void launch_fused_topk_impl(const Tensor& hidden, const Weight& head, const Tens
         if (use_sliced) {
             if (n <= 8) {
                 launch_topk_sliced<8, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                            domain, req_k, n, partial, g.producer, stream);
+                                            domain, req_k, n, partial, g.producer, head_is_q4,
+                                            q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                            q4_base_padded_k, head_is_fp8, stream);
             } else if (n <= 16) {
                 launch_topk_sliced<16, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                             domain, req_k, n, partial, g.producer, stream);
+                                             domain, req_k, n, partial, g.producer, head_is_q4,
+                                             q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                             q4_base_padded_k, head_is_fp8, stream);
             } else {
                 launch_topk_sliced<24, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                             domain, req_k, n, partial, g.producer, stream);
+                                             domain, req_k, n, partial, g.producer, head_is_q4,
+                                             q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                             q4_base_padded_k, head_is_fp8, stream);
             }
         } else if (n <= 32) {
             launch_topk_mma<32, 128, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                           domain, req_k, n, partial, g.producer, stream);
+                                           domain, req_k, n, partial, g.producer, head_is_q4,
+                                           q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                           q4_base_padded_k, head_is_fp8, stream);
         } else if (n <= 64) {
             launch_topk_mma<64, 128, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                           domain, req_k, n, partial, g.producer, stream);
+                                           domain, req_k, n, partial, g.producer, head_is_q4,
+                                           q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                           q4_base_padded_k, head_is_fp8, stream);
         } else if (n <= 96) {
             launch_topk_mma<96, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                          domain, req_k, n, partial, g.producer, stream);
+                                          domain, req_k, n, partial, g.producer, head_is_q4,
+                                          q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                          q4_base_padded_k, head_is_fp8, stream);
         } else if (n <= 112) {
             launch_topk_mma<112, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                           domain, req_k, n, partial, g.producer, stream);
+                                           domain, req_k, n, partial, g.producer, head_is_q4,
+                                           q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                           q4_base_padded_k, head_is_fp8, stream);
         } else {
             launch_topk_mma<128, 64, MaxK>(x, first, hidden_dim, codes, scales, padded_k, rids,
-                                           domain, req_k, n, partial, g.producer, stream);
+                                           domain, req_k, n, partial, g.producer, head_is_q4,
+                                           q4_codes_ptr, q4_scales_ptr, q4_base_rows,
+                                           q4_base_padded_k, head_is_fp8, stream);
         }
 
         const std::uint64_t* final_in = partial;
@@ -382,17 +477,54 @@ std::size_t dflash_fused_head_top_k_scratch_bytes(std::int64_t rows, std::int32_
 
 void dflash_fused_head_top_k_launch(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                                     std::int32_t domain, Tensor& ids, Tensor& values,
-                                    const Tensor& scratch, cudaStream_t stream) {
+                                    const Tensor& scratch, cudaStream_t stream,
+                                    const void* q4_base_codes, const void* q4_base_scales,
+                                    std::int32_t q4_base_rows, std::int32_t q4_base_padded_k) {
     dflash_fused_head_top_k_prepare_attrs();
     const std::size_t need = dflash_fused_head_top_k_scratch_bytes(domain, ids.ne[1], ids.ne[0]);
     if (scratch.data == nullptr || scratch.bytes() < need) {
         throw std::invalid_argument("dflash_fused_head_top_k: insufficient scratch capacity");
     }
     if (ids.ne[0] <= 16) {
-        launch_fused_topk_impl<16>(hidden, head, row_ids, domain, ids, values, scratch, stream);
+        launch_fused_topk_impl<16>(hidden, head, row_ids, domain, ids, values, scratch,
+                                   q4_base_codes, q4_base_scales, q4_base_rows, q4_base_padded_k,
+                                   stream);
     } else {
-        launch_fused_topk_impl<32>(hidden, head, row_ids, domain, ids, values, scratch, stream);
+        launch_fused_topk_impl<32>(hidden, head, row_ids, domain, ids, values, scratch,
+                                   q4_base_codes, q4_base_scales, q4_base_rows, q4_base_padded_k,
+                                   stream);
     }
+}
+
+void dflash_quantize_shortlist_q4_launch(const Weight& w8_head, const std::int32_t* row_ids,
+                                         std::int32_t n_rows, void* q4_codes, void* q4_scales,
+                                         std::int32_t padded_k, cudaStream_t stream) {
+    if (n_rows <= 0 || padded_k <= 0 || (padded_k % 64) != 0 || w8_head.qdata == nullptr ||
+        w8_head.scales == nullptr || row_ids == nullptr || q4_codes == nullptr ||
+        q4_scales == nullptr) {
+        return;
+    }
+    const std::int64_t total_warps =
+        static_cast<std::int64_t>(n_rows) * static_cast<std::int64_t>(padded_k >> 6);
+    const unsigned blocks = static_cast<unsigned>((total_warps + 3) / 4);
+    head_topk::quantize_w8_rows_to_q4g64_kernel<<<blocks, 128, 0, stream>>>(
+        static_cast<const std::int8_t*>(w8_head.qdata),
+        static_cast<const __half*>(w8_head.scales), row_ids, n_rows, padded_k,
+        static_cast<std::uint8_t*>(q4_codes), static_cast<__half*>(q4_scales));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_solo_policy_select_launch(const DFlashSoloPolicyParams* d_policy, const float* d_conf,
+                                      std::int32_t* d_proposal_extents,
+                                      std::int32_t* d_target_valid_columns,
+                                      std::int32_t* d_chosen_t, cudaStream_t stream) {
+    if (d_policy == nullptr || d_proposal_extents == nullptr ||
+        d_target_valid_columns == nullptr || d_chosen_t == nullptr) {
+        return;
+    }
+    dflash_solo_policy_select_kernel<<<1, 1, 0, stream>>>(
+        d_policy, d_conf, d_proposal_extents, d_target_valid_columns, d_chosen_t);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace sinfer::ops::detail

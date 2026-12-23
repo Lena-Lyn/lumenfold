@@ -481,11 +481,15 @@ void add_budget(PreprocessStats& stats, const VisionItem& item) {
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options) {
     if (stats.raw_patches > options.max_raw_patches) {
         throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "vision raw patches exceed processor budget");
+                             "vision raw patches exceed processor budget (" +
+                                 std::to_string(stats.raw_patches) + " > " +
+                                 std::to_string(options.max_raw_patches) + ")");
     }
     if (stats.vision_tokens > options.max_vision_tokens) {
         throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "vision tokens exceed processor budget");
+                             "vision tokens exceed processor budget (" +
+                                 std::to_string(stats.vision_tokens) + " > " +
+                                 std::to_string(options.max_vision_tokens) + ")");
     }
 }
 

@@ -1,20 +1,27 @@
 #pragma once
 
 #include "core/pdl.cuh"
+#include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/kernel/func_attribute.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/common.cuh"
 
 #include <cmath>
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <string_view>
 
 // Stage 4: chunk_output.
 //
 //   A[t,s] = (s <= t) ? dot(q[t], k[s]) * exp(g[t] - g[s]) : 0
 //   out    = scale * (exp(g) * q @ h_chunk^T + A @ v_new)
 //
-// Q/K/H/V are represented BF16 inputs. Q @ K^T and Q @ H^T therefore use
-// native BF16 MMA with FP32 accumulation. The decayed A matrix is FP32 and
-// remains on the existing TF32-MMA/FP32-accumulation path for A @ V; no FP32
-// intermediate is down-cast to BF16.
+// Q/K/H/V are represented BF16 inputs. Q @ K^T and Q @ H^T use native BF16 MMA
+// with FP32 accumulation. Under LUMENFOLD_GDN_BF16_MMA=1 (default), A @ V
+// splits the FP32 causal attention weights in registers into 2-term BF16
+// (hi + lo) and runs SM120 mma_bf16 with ldmatrix_x4_t over native BF16 V;
+// setting LUMENFOLD_GDN_BF16_MMA=0 selects the legacy TF32 A @ V path.
 //
 // Shared memory: persistent BF16 Q (16 KiB) and two 4 KiB BF16 staging
 // buffers, for 24 KiB total. FP32 g reuses the K buffer that becomes dead
@@ -23,15 +30,32 @@
 namespace sinfer::ops::detail::gated_delta_net::chunked::output {
 
 using sinfer::ops::Cache;
+using sinfer::ops::bf16x2_bits_to_float2;
 using sinfer::ops::cp_async;
 using sinfer::ops::cp_commit;
 using sinfer::ops::cp_wait;
 using sinfer::ops::exp2_approx;
 using sinfer::ops::ldmatrix_x2;
 using sinfer::ops::ldmatrix_x4;
+using sinfer::ops::ldmatrix_x4_t;
 using sinfer::ops::mma_bf16;
 using sinfer::ops::mma_tf32;
+using sinfer::ops::pack_bf16x2;
 using sinfer::ops::smem_addr;
+
+// Runtime toggle LUMENFOLD_GDN_BF16_MMA=1 (default ON) vs =0 (legacy TF32 MMA fallback).
+__device__ __constant__ int g_bf16_mma_enabled = 1;
+
+inline bool bf16_mma_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("LUMENFOLD_GDN_BF16_MMA");
+        if (text == nullptr || *text == '\0') { return true; }
+        const std::string_view value(text);
+        return !(value == "0" || value == "false" || value == "FALSE" || value == "off" ||
+                 value == "OFF");
+    }();
+    return enabled;
+}
 
 static_assert(kChunkSize == 64,
               "stage_chunk_output: kChunkSize must be 64 (kernel hard-codes BT=64)");
@@ -74,7 +98,11 @@ struct Bf16SmemTile {
     static_assert(STRIDE == 16 || STRIDE == 32 || STRIDE == 128);
 
     __device__ __forceinline__ int swizzled_col(int row, int col) const {
-        return col ^ ((row & (STRIDE / 8 - 1)) << 3);
+        if constexpr (STRIDE == 16) {
+            return col ^ (((row >> 2) & 1) << 3);
+        } else {
+            return col ^ ((row & (STRIDE / 8 - 1)) << 3);
+        }
     }
 
     __device__ __forceinline__ __nv_bfloat16* ptr(int row, int col) const {
@@ -126,6 +154,38 @@ mma_bf16_panel(float (&D)[N_TILES][4], Bf16SmemTile<A_STRIDE> A,
     }
 }
 
+__device__ __forceinline__ void split_bf16x2(float f0, float f1, unsigned& hi, unsigned& lo) {
+    hi             = pack_bf16x2(f0, f1);
+    const float2 h = bf16x2_bits_to_float2(hi);
+    lo             = pack_bf16x2(f0 - h.x, f1 - h.y);
+}
+
+template <int N_TILES>
+__device__ __forceinline__ void mma_av_panel_bf16(float (&D)[N_TILES][4],
+                                                   const unsigned A_hi[BT / BF16_MMA_K][4],
+                                                   const unsigned A_lo[BT / BF16_MMA_K][4],
+                                                   Bf16SmemTile<D_PANEL> V, int warp, int lane) {
+    static_assert(N_TILES == 2);
+    const int b_mat  = lane >> 3;
+    const int b_rin  = lane & 7;
+    const int b_koff = (b_mat & 1) << 3;
+    const int b_noff = (b_mat >> 1) << 3;
+
+    for (int kt = 0; kt <= warp; ++kt) {
+        const int k_off = kt * BF16_MMA_K;
+        unsigned bf[4];
+        ldmatrix_x4_t(bf[0], bf[1], bf[2], bf[3], smem_addr(V.ptr(k_off + b_koff + b_rin, b_noff)));
+        mma_bf16(D[0][0], D[0][1], D[0][2], D[0][3], A_hi[kt][0], A_hi[kt][1], A_hi[kt][2],
+                 A_hi[kt][3], bf[0], bf[1]);
+        mma_bf16(D[0][0], D[0][1], D[0][2], D[0][3], A_lo[kt][0], A_lo[kt][1], A_lo[kt][2],
+                 A_lo[kt][3], bf[0], bf[1]);
+        mma_bf16(D[1][0], D[1][1], D[1][2], D[1][3], A_hi[kt][0], A_hi[kt][1], A_hi[kt][2],
+                 A_hi[kt][3], bf[2], bf[3]);
+        mma_bf16(D[1][0], D[1][1], D[1][2], D[1][3], A_lo[kt][0], A_lo[kt][1], A_lo[kt][2],
+                 A_lo[kt][3], bf[2], bf[3]);
+    }
+}
+
 template <int N_TILES>
 __device__ __forceinline__ void mma_av_panel(float (&D)[N_TILES][4],
                                               const float A_a[K_TILES_BT][4],
@@ -144,6 +204,76 @@ __device__ __forceinline__ void mma_av_panel(float (&D)[N_TILES][4],
             const float b0 = __bfloat162float(*V.ptr(k_off + lane_t, col));
             const float b1 = __bfloat162float(*V.ptr(k_off + lane_t + 4, col));
             mma_tf32(D[nt][0], D[nt][1], D[nt][2], D[nt][3], a0, a1, a2, a3, b0, b1);
+        }
+    }
+}
+
+template <typename AvFn>
+__device__ __forceinline__ void
+run_output_panels(Bf16SmemTile<kStateDim> q_view, Bf16SmemTile<kStateDim> h_view,
+                  Bf16SmemTile<D_PANEL> v_view, const __nv_bfloat16* __restrict__ h_chunk_in,
+                  const __nv_bfloat16* __restrict__ v_new_in,
+                  __nv_bfloat16* __restrict__ attn_out, std::int64_t hc_base,
+                  std::int64_t vn_base, std::int64_t value_row_stride, float gamma0, float gamma1,
+                  float scale, int chunk, int warp, int lane, int lane_t, int row_g0, int row_g1,
+                  int valid_tokens, int tid, AvFn&& av_step) {
+    // H and V use disjoint buffers. V[c] is fetched while Q @ H[c]^T runs;
+    // H[c+1] is fetched while A @ V[c] runs.
+#pragma unroll 1
+    for (int panel = 0; panel < N_D_PANELS; ++panel) {
+        const int d_off = panel * D_PANEL;
+
+        issue_cp_bf16<BT, D_PANEL, THREADS>(
+            v_view, v_new_in + vn_base + static_cast<std::int64_t>(d_off), value_row_stride, tid);
+        cp_commit();
+
+        float D_frag[D_PANEL / MMA_N][4] = {};
+        mma_bf16_panel<D_PANEL / MMA_N, kStateDim / BF16_MMA_K>(D_frag, q_view, h_view, warp * MMA_M,
+                                                                0, 0, lane);
+
+#pragma unroll
+        for (int nt = 0; nt < D_PANEL / MMA_N; ++nt) {
+            D_frag[nt][0] *= gamma0;
+            D_frag[nt][1] *= gamma0;
+            D_frag[nt][2] *= gamma1;
+            D_frag[nt][3] *= gamma1;
+        }
+
+        cp_wait<0>();
+        __syncthreads();
+
+        if (panel + 1 < N_D_PANELS) {
+            issue_cp_bf16<D_PANEL, kStateDim, THREADS>(
+                h_view,
+                h_chunk_in + hc_base + static_cast<std::int64_t>(panel + 1) * D_PANEL * kStateDim,
+                kStateDim, tid);
+            cp_commit();
+        }
+
+        av_step(D_frag);
+
+#pragma unroll
+        for (int nt = 0; nt < D_PANEL / MMA_N; ++nt) {
+            const int d_global = d_off + nt * MMA_N + 2 * lane_t;
+            const __nv_bfloat162 out0 =
+                __floats2bfloat162_rn(scale * D_frag[nt][0], scale * D_frag[nt][1]);
+            const __nv_bfloat162 out1 =
+                __floats2bfloat162_rn(scale * D_frag[nt][2], scale * D_frag[nt][3]);
+            if (chunk * BT + row_g0 < valid_tokens) {
+                store_vec(&attn_out[vn_base + static_cast<std::int64_t>(row_g0) * value_row_stride +
+                                    d_global],
+                          out0);
+            }
+            if (chunk * BT + row_g1 < valid_tokens) {
+                store_vec(&attn_out[vn_base + static_cast<std::int64_t>(row_g1) * value_row_stride +
+                                    d_global],
+                          out1);
+            }
+        }
+
+        if (panel + 1 < N_D_PANELS) {
+            cp_wait<0>();
+            __syncthreads();
         }
     }
 }
@@ -252,33 +382,6 @@ output_job(const __nv_bfloat16* __restrict__ q_in,
         A_strip[nt][3] = (s1 <= row_g1) ? A_strip[nt][3] * dec11 : 0.0f;
     }
 
-    // Convert the m16n8 accumulator layout into the TF32 A-operand layout
-    // needed by A @ V. A remains FP32 throughout.
-    float A_a[K_TILES_BT][4];
-    {
-        const int src_lo        = (lane_g << 2) | (lane_t >> 1);
-        const int src_hi        = src_lo + 2;
-        const bool t_odd        = (lane_t & 1) != 0;
-        constexpr unsigned mask = 0xFFFFFFFFu;
-
-#pragma unroll
-        for (int kt = 0; kt < K_TILES_BT; ++kt) {
-            const float d0_lo = __shfl_sync(mask, A_strip[kt][0], src_lo);
-            const float d1_lo = __shfl_sync(mask, A_strip[kt][1], src_lo);
-            const float d2_lo = __shfl_sync(mask, A_strip[kt][2], src_lo);
-            const float d3_lo = __shfl_sync(mask, A_strip[kt][3], src_lo);
-            const float d0_hi = __shfl_sync(mask, A_strip[kt][0], src_hi);
-            const float d1_hi = __shfl_sync(mask, A_strip[kt][1], src_hi);
-            const float d2_hi = __shfl_sync(mask, A_strip[kt][2], src_hi);
-            const float d3_hi = __shfl_sync(mask, A_strip[kt][3], src_hi);
-
-            A_a[kt][0] = t_odd ? d1_lo : d0_lo;
-            A_a[kt][1] = t_odd ? d3_lo : d2_lo;
-            A_a[kt][2] = t_odd ? d1_hi : d0_hi;
-            A_a[kt][3] = t_odd ? d3_hi : d2_hi;
-        }
-    }
-
     // All K reads must finish before stage0 becomes H panel 0.
     __syncthreads();
     issue_cp_bf16<D_PANEL, kStateDim, THREADS>(h_view, h_chunk_in + hc_base, kStateDim, tid);
@@ -286,60 +389,61 @@ output_job(const __nv_bfloat16* __restrict__ q_in,
     cp_wait<0>();
     __syncthreads();
 
-    // H and V use disjoint buffers. V[c] is fetched while Q @ H[c]^T runs;
-    // H[c+1] is fetched while the FP32 A @ V[c] path runs.
-#pragma unroll 1
-    for (int panel = 0; panel < N_D_PANELS; ++panel) {
-        const int d_off = panel * D_PANEL;
-
-        issue_cp_bf16<BT, D_PANEL, THREADS>(
-            v_view, v_new_in + vn_base + static_cast<std::int64_t>(d_off), value_row_stride, tid);
-        cp_commit();
-
-        float D_frag[D_PANEL / MMA_N][4] = {};
-        mma_bf16_panel<D_PANEL / MMA_N, kStateDim / BF16_MMA_K>(
-            D_frag, q_view, h_view, warp * MMA_M, 0, 0, lane);
+    if (g_bf16_mma_enabled != 0) {
+        // A_strip already sits in exact m16n8k16 A-operand ownership; split into
+        // 2-term BF16 (hi + lo) in registers with zero warp shuffles.
+        constexpr int K16_BT = BT / BF16_MMA_K;
+        unsigned A_hi[K16_BT][4];
+        unsigned A_lo[K16_BT][4];
+#pragma unroll
+        for (int kt = 0; kt < K16_BT; ++kt) {
+            const int n0 = kt * 2;
+            const int n1 = n0 + 1;
+            split_bf16x2(A_strip[n0][0], A_strip[n0][1], A_hi[kt][0], A_lo[kt][0]);
+            split_bf16x2(A_strip[n0][2], A_strip[n0][3], A_hi[kt][1], A_lo[kt][1]);
+            split_bf16x2(A_strip[n1][0], A_strip[n1][1], A_hi[kt][2], A_lo[kt][2]);
+            split_bf16x2(A_strip[n1][2], A_strip[n1][3], A_hi[kt][3], A_lo[kt][3]);
+        }
+        run_output_panels(
+            q_view, h_view, v_view, h_chunk_in, v_new_in, attn_out, hc_base, vn_base,
+            value_row_stride, gamma0, gamma1, scale, chunk, warp, lane, lane_t, row_g0, row_g1,
+            valid_tokens, tid,
+            [&](float (&D_frag)[D_PANEL / MMA_N][4]) {
+                mma_av_panel_bf16(D_frag, A_hi, A_lo, v_view, warp, lane);
+            });
+    } else {
+        // Legacy TF32 path gated behind LUMENFOLD_GDN_BF16_MMA=0.
+        float A_a[K_TILES_BT][4];
+        {
+            const int src_lo        = (lane_g << 2) | (lane_t >> 1);
+            const int src_hi        = src_lo + 2;
+            const bool t_odd        = (lane_t & 1) != 0;
+            constexpr unsigned mask = 0xFFFFFFFFu;
 
 #pragma unroll
-        for (int nt = 0; nt < D_PANEL / MMA_N; ++nt) {
-            D_frag[nt][0] *= gamma0;
-            D_frag[nt][1] *= gamma0;
-            D_frag[nt][2] *= gamma1;
-            D_frag[nt][3] *= gamma1;
-        }
+            for (int kt = 0; kt < K_TILES_BT; ++kt) {
+                const float d0_lo = __shfl_sync(mask, A_strip[kt][0], src_lo);
+                const float d1_lo = __shfl_sync(mask, A_strip[kt][1], src_lo);
+                const float d2_lo = __shfl_sync(mask, A_strip[kt][2], src_lo);
+                const float d3_lo = __shfl_sync(mask, A_strip[kt][3], src_lo);
+                const float d0_hi = __shfl_sync(mask, A_strip[kt][0], src_hi);
+                const float d1_hi = __shfl_sync(mask, A_strip[kt][1], src_hi);
+                const float d2_hi = __shfl_sync(mask, A_strip[kt][2], src_hi);
+                const float d3_hi = __shfl_sync(mask, A_strip[kt][3], src_hi);
 
-        cp_wait<0>();
-        __syncthreads();
-
-        if (panel + 1 < N_D_PANELS) {
-            issue_cp_bf16<D_PANEL, kStateDim, THREADS>(
-                h_view, h_chunk_in + hc_base +
-                            static_cast<std::int64_t>(panel + 1) * D_PANEL * kStateDim,
-                kStateDim, tid);
-            cp_commit();
-        }
-
-        mma_av_panel(D_frag, A_a, v_view, lane_g, lane_t);
-
-#pragma unroll
-        for (int nt = 0; nt < D_PANEL / MMA_N; ++nt) {
-            const int d_global = d_off + nt * MMA_N + 2 * lane_t;
-            const __nv_bfloat162 out0 =
-                __floats2bfloat162_rn(scale * D_frag[nt][0], scale * D_frag[nt][1]);
-            const __nv_bfloat162 out1 =
-                __floats2bfloat162_rn(scale * D_frag[nt][2], scale * D_frag[nt][3]);
-            if (chunk * BT + row_g0 < valid_tokens) {
-                store_vec(&attn_out[vn_base + static_cast<std::int64_t>(row_g0) * value_row_stride + d_global], out0);
-            }
-            if (chunk * BT + row_g1 < valid_tokens) {
-                store_vec(&attn_out[vn_base + static_cast<std::int64_t>(row_g1) * value_row_stride + d_global], out1);
+                A_a[kt][0] = t_odd ? d1_lo : d0_lo;
+                A_a[kt][1] = t_odd ? d3_lo : d2_lo;
+                A_a[kt][2] = t_odd ? d1_hi : d0_hi;
+                A_a[kt][3] = t_odd ? d3_hi : d2_hi;
             }
         }
-
-        if (panel + 1 < N_D_PANELS) {
-            cp_wait<0>();
-            __syncthreads();
-        }
+        run_output_panels(
+            q_view, h_view, v_view, h_chunk_in, v_new_in, attn_out, hc_base, vn_base,
+            value_row_stride, gamma0, gamma1, scale, chunk, warp, lane, lane_t, row_g0, row_g1,
+            valid_tokens, tid,
+            [&](float (&D_frag)[D_PANEL / MMA_N][4]) {
+                mma_av_panel(D_frag, A_a, v_view, lane_g, lane_t);
+            });
     }
 }
 
@@ -372,3 +476,34 @@ __launch_bounds__(THREADS, 4) __global__
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net::chunked::output
+
+namespace sinfer::ops::detail::gated_delta_net::chunked {
+
+using sinfer::ops::set_func_attribute_per_device;
+
+inline cudaError_t set_func_attribute_per_device(
+    void (*kernel)(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*,
+                   const __nv_bfloat16*, __nv_bfloat16*, head_map, float, int, int),
+    cudaFuncAttribute attribute, int value) {
+    if (!output::bf16_mma_enabled()) {
+        static std::mutex mutex;
+        static std::set<int> synced_devices;
+        int device               = 0;
+        const cudaError_t dev_er = cudaGetDevice(&device);
+        if (dev_er != cudaSuccess) { return dev_er; }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (synced_devices.count(device) == 0) {
+            const int zero             = 0;
+            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+            cudaThreadExchangeStreamCaptureMode(&mode);
+            const cudaError_t err =
+                cudaMemcpyToSymbol(output::g_bf16_mma_enabled, &zero, sizeof(zero));
+            cudaThreadExchangeStreamCaptureMode(&mode);
+            if (err != cudaSuccess) { return err; }
+            synced_devices.insert(device);
+        }
+    }
+    return sinfer::ops::set_func_attribute_per_device(kernel, attribute, value);
+}
+
+} // namespace sinfer::ops::detail::gated_delta_net::chunked

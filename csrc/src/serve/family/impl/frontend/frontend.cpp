@@ -1170,13 +1170,31 @@ public:
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
-        const std::uint64_t vision_tokens =
+        constexpr std::uint64_t kBytesPerVisionToken =
+            kRawPatchesPerVisionToken * kPreparedVisionPatchFeatures * sizeof(std::uint16_t);
+        std::uint64_t vision_tokens =
             std::min<std::uint64_t>(options.max_context, kMaximumVisionTokens);
+        if (vision_enabled && !inkling) {
+            // Scale the aggregate per-prompt vision budget with --media-live-mib (and context)
+            // instead of clamping 1M-context multi-image histories at 32,768 tokens. Target half
+            // of media_live_bytes per request so two concurrent multi-image requests (e.g. main
+            // turn + background timeline) prepare in parallel without MemoryAccount deadlock,
+            // while clamping to media_live_bytes / kBytesPerVisionToken for smaller budgets.
+            const std::uint64_t hard_cap_tokens = options.media_live_bytes / kBytesPerVisionToken;
+            const std::uint64_t half_live_tokens =
+                (options.media_live_bytes / 2ULL) / kBytesPerVisionToken;
+            const std::uint64_t budget_tokens = std::min(
+                hard_cap_tokens, std::max<std::uint64_t>(kMaximumVisionTokens, half_live_tokens));
+            vision_tokens = std::min<std::uint64_t>(options.max_context, budget_tokens);
+            if (vision_tokens == 0) {
+                throw std::invalid_argument(
+                    "media live-byte capacity cannot hold a Vision prompt");
+            }
+        }
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches   = vision_tokens * kRawPatchesPerVisionToken;
         if (vision_enabled) {
-            const std::uint64_t minimum_live =
-                processor.max_raw_patches * kPreparedVisionPatchFeatures * sizeof(std::uint16_t);
+            const std::uint64_t minimum_live = vision_tokens * kBytesPerVisionToken;
             if (minimum_live > options.media_live_bytes) {
                 throw std::invalid_argument(
                     "media live-byte capacity cannot hold the maximum supported Vision prompt");

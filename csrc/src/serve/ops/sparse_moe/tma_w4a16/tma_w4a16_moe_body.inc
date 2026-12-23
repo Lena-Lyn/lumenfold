@@ -15,12 +15,11 @@ static_assert(!kHasShared || (kSharedIntermediate % 64 == 0));
 __device__ __forceinline__ void router_gemv_t1_cta(const __nv_bfloat16* __restrict__ x,
                                                      const __nv_bfloat16* __restrict__ router,
                                                      float* __restrict__ scores,
-                                                     float* __restrict__ warp_sum) {
+                                                     float* __restrict__ warp_sum, int row) {
     constexpr int kWarps   = 4;
     constexpr int kThreads = kWarps * 32; // 128
     constexpr int kCols    = (kHidden + kThreads * 8 - 1) / (kThreads * 8);
 
-    const int row  = static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -73,7 +72,8 @@ __global__ void router_gemv_t1_kernel(const __nv_bfloat16* __restrict__ x,
                                       const __nv_bfloat16* __restrict__ router,
                                       float* __restrict__ scores) {
     __shared__ float warp_sum[4];
-    router_gemv_t1_cta(x, router, scores, warp_sum);
+    router_gemv_t1_cta(x, router, scores, warp_sum, static_cast<int>(blockIdx.x));
+    pdl::trigger_dependents();
 }
 
 __device__ __forceinline__ float w8g32_dot8(std::int32_t w0, std::int32_t w1, float scale,
@@ -103,85 +103,89 @@ __global__ void router_and_shared_gu_t1_kernel(
     const __half* __restrict__ shared_gu_scales, float* __restrict__ scores,
     __nv_bfloat16* __restrict__ shared_activation) {
     __shared__ float warp_sum[4];
-    const int bid = static_cast<int>(blockIdx.x);
-    if (bid < kRouterRows) {
-        router_gemv_t1_cta(router_x, router, scores, warp_sum);
-        return;
-    }
+    __shared__ float warp_sum_u[4];
+    const int total_work = kRouterRows + (kHasShared ? ((kSharedIntermediate + 1) / 2) : 0);
+    for (int bid = static_cast<int>(blockIdx.x); bid < total_work;
+         bid += static_cast<int>(gridDim.x)) {
+        if (bid < kRouterRows) {
+            router_gemv_t1_cta(router_x, router, scores, warp_sum, bid);
+        } else if constexpr (kHasShared) {
+            const int tid     = static_cast<int>(threadIdx.x); // 0..127 (2 half-CTAs x 64)
+            const int warp    = tid >> 5;
+            const int lane    = tid & 31;
+            const int sub     = tid >> 6;
+            const int sub_tid = tid & 63;
+            const int row     = (bid - kRouterRows) * 2 + sub;
 
+            constexpr int kStoredHidden       = ((kHidden + 127) / 128) * 128;
+            constexpr int kStoredHiddenGroups = kStoredHidden / 32;
+            constexpr int kNumU2              = kHidden / 8;
+            constexpr int kIters              = (kNumU2 + 63) / 64;
+
+            const std::int64_t g_row = row;
+            const std::int64_t u_row = row + kSharedIntermediate;
+            int2 gw[kIters];
+            int2 uw[kIters];
+            __half gs[kIters];
+            __half us[kIters];
+            if (row < kSharedIntermediate) {
+#pragma unroll
+                for (int it = 0; it < kIters; ++it) {
+                    const int c = it * 64 + sub_tid;
+                    if ((kNumU2 % 64 == 0) || (c < kNumU2)) {
+                        gw[it] = __ldg(
+                            reinterpret_cast<const int2*>(shared_gu_codes + g_row * kStoredHidden) +
+                            c);
+                        uw[it] = __ldg(
+                            reinterpret_cast<const int2*>(shared_gu_codes + u_row * kStoredHidden) +
+                            c);
+                        gs[it] = __ldg(shared_gu_scales + g_row * kStoredHiddenGroups + (c >> 2));
+                        us[it] = __ldg(shared_gu_scales + u_row * kStoredHiddenGroups + (c >> 2));
+                    }
+                }
+            }
+
+            pdl::wait_for_dependencies();
+
+            float acc_g = 0.0f;
+            float acc_u = 0.0f;
+            if (row < kSharedIntermediate) {
+#pragma unroll
+                for (int it = 0; it < kIters; ++it) {
+                    const int c = it * 64 + sub_tid;
+                    if ((kNumU2 % 64 == 0) || (c < kNumU2)) {
+                        const uint4 xv = load_ldg<uint4>(x + c * 8);
+                        acc_g          = w8g32_dot8(gw[it].x, gw[it].y, __half2float(gs[it]), xv, acc_g);
+                        acc_u          = w8g32_dot8(uw[it].x, uw[it].y, __half2float(us[it]), xv, acc_u);
+                    }
+                }
+            }
+
+            acc_g = warp_reduce_sum(acc_g);
+            acc_u = warp_reduce_sum(acc_u);
+            if (lane == 0) {
+                warp_sum[warp]   = acc_g;
+                warp_sum_u[warp] = acc_u;
+            }
+            __syncthreads();
+
+            if ((warp & 1) == 0 && lane == 0 && row < kSharedIntermediate) {
+                const int w0      = sub * 2;
+                const float g_tot = warp_sum[w0] + warp_sum[w0 + 1];
+                const float u_tot = warp_sum_u[w0] + warp_sum_u[w0 + 1];
+                shared_activation[row] =
+                    __float2bfloat16_rn(gated_clamped(g_tot, u_tot, kSwigluLimit, kActivation));
+            }
+        }
+        __syncthreads();
+    }
     if constexpr (!kHasShared) {
         (void)x;
         (void)shared_gu_codes;
         (void)shared_gu_scales;
         (void)shared_activation;
-        return;
-    } else {
-        __shared__ float warp_sum_u[4];
-        const int tid     = static_cast<int>(threadIdx.x); // 0..127 (2 half-CTAs x 64)
-        const int warp    = tid >> 5;
-        const int lane    = tid & 31;
-        const int sub     = tid >> 6;
-        const int sub_tid = tid & 63;
-        const int row     = (bid - kRouterRows) * 2 + sub;
-
-        constexpr int kStoredHidden       = ((kHidden + 127) / 128) * 128;
-        constexpr int kStoredHiddenGroups = kStoredHidden / 32;
-        constexpr int kNumU2              = kHidden / 8;
-        constexpr int kIters              = (kNumU2 + 63) / 64;
-
-        const std::int64_t g_row = row;
-        const std::int64_t u_row = row + kSharedIntermediate;
-        int2 gw[kIters];
-        int2 uw[kIters];
-        __half gs[kIters];
-        __half us[kIters];
-        if (row < kSharedIntermediate) {
-#pragma unroll
-            for (int it = 0; it < kIters; ++it) {
-                const int c = it * 64 + sub_tid;
-                if ((kNumU2 % 64 == 0) || (c < kNumU2)) {
-                    gw[it] = __ldg(
-                        reinterpret_cast<const int2*>(shared_gu_codes + g_row * kStoredHidden) + c);
-                    uw[it] = __ldg(
-                        reinterpret_cast<const int2*>(shared_gu_codes + u_row * kStoredHidden) + c);
-                    gs[it] = __ldg(shared_gu_scales + g_row * kStoredHiddenGroups + (c >> 2));
-                    us[it] = __ldg(shared_gu_scales + u_row * kStoredHiddenGroups + (c >> 2));
-                }
-            }
-        }
-
-        pdl::wait_for_dependencies();
-
-        float acc_g = 0.0f;
-        float acc_u = 0.0f;
-        if (row < kSharedIntermediate) {
-#pragma unroll
-            for (int it = 0; it < kIters; ++it) {
-                const int c = it * 64 + sub_tid;
-                if ((kNumU2 % 64 == 0) || (c < kNumU2)) {
-                    const uint4 xv = load_ldg<uint4>(x + c * 8);
-                    acc_g          = w8g32_dot8(gw[it].x, gw[it].y, __half2float(gs[it]), xv, acc_g);
-                    acc_u          = w8g32_dot8(uw[it].x, uw[it].y, __half2float(us[it]), xv, acc_u);
-                }
-            }
-        }
-
-        acc_g = warp_reduce_sum(acc_g);
-        acc_u = warp_reduce_sum(acc_u);
-        if (lane == 0) {
-            warp_sum[warp]   = acc_g;
-            warp_sum_u[warp] = acc_u;
-        }
-        __syncthreads();
-
-        if ((warp & 1) == 0 && lane == 0 && row < kSharedIntermediate) {
-            const int w0      = sub * 2;
-            const float g_tot = warp_sum[w0] + warp_sum[w0 + 1];
-            const float u_tot = warp_sum_u[w0] + warp_sum_u[w0 + 1];
-            shared_activation[row] =
-                __float2bfloat16_rn(gated_clamped(g_tot, u_tot, kSwigluLimit, kActivation));
-        }
     }
+    pdl::trigger_dependents();
 }
 
 __device__ __forceinline__ void convert_bf16x8_to_f16x8(const __nv_bfloat16* __restrict__ src,
@@ -316,6 +320,223 @@ __global__ void router_gemv_small_kernel(const __nv_bfloat16* __restrict__ x,
             }
         }
     }
+    pdl::trigger_dependents();
+}
+
+// Fused T = 2..8 Router GEMV (+ optional BF16->FP16 conversion) + Shared W8G32_F16S GateUp.
+// Blocks [0, kRtrCtas) run router_gemv_small; remaining blocks compute 4 shared intermediate rows
+// per CTA (2 warps per row), writing activation directly to [kSharedIntermediate, tokens].
+template <int MaxT>
+__global__ void router_and_shared_gu_small_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ rx,
+    const __nv_bfloat16* __restrict__ router, const std::int8_t* __restrict__ shared_gu_codes,
+    const __half* __restrict__ shared_gu_scales, float* __restrict__ scores,
+    __nv_bfloat16* __restrict__ shared_act, int tokens, const __nv_bfloat16* __restrict__ x_conv,
+    __half* __restrict__ x_f16) {
+    static_assert(MaxT <= 8);
+    constexpr int kWarps      = 8;
+    constexpr int kRtrRowsPer = (kRouterRows > 170) ? 2 : 1;
+    constexpr int kRtrCtas    = (kRouterRows + kRtrRowsPer - 1) / kRtrRowsPer;
+
+    const int bid  = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (bid < kRtrCtas) {
+        __shared__ float warp_sum[kRtrRowsPer][MaxT][kWarps];
+        constexpr int kCols = (kHidden + 2047) / 2048;
+        const int row0      = bid * kRtrRowsPer;
+        const bool has_r1   = (kRtrRowsPer == 2) && ((row0 + 1) < kRouterRows);
+        const auto* w_row0  = router + static_cast<std::int64_t>(row0) * kHidden;
+        const auto* w_row1  = has_r1 ? (w_row0 + kHidden) : w_row0;
+        uint4 wv0[kCols];
+        uint4 wv1[kCols];
+#pragma unroll
+        for (int i = 0; i < kCols; ++i) {
+            const int col = i * 2048 + tid * 8;
+            if ((kHidden % 2048 == 0) || (col < kHidden)) {
+                wv0[i] = load_vec<uint4>(w_row0 + col);
+                if (has_r1) { wv1[i] = load_vec<uint4>(w_row1 + col); }
+            }
+        }
+        pdl::wait_for_dependencies();
+
+        float acc0[MaxT] = {};
+        float acc1[MaxT] = {};
+#pragma unroll
+        for (int i = 0; i < kCols; ++i) {
+            const int col = i * 2048 + tid * 8;
+            if ((kHidden % 2048 == 0) || (col < kHidden)) {
+                const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&wv0[i]);
+                const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&wv1[i]);
+                float2 wf0[4], wf1[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    wf0[k] = __bfloat1622float2(wp0[k]);
+                    if (has_r1) { wf1[k] = __bfloat1622float2(wp1[k]); }
+                }
+#pragma unroll
+                for (int tb = 0; tb < MaxT; tb += 4) {
+                    uint4 xv[4];
+#pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const int t = tb + dt;
+                        if (t < MaxT && t < tokens) {
+                            xv[dt] = load_ldg<uint4>(rx + static_cast<std::int64_t>(t) * kHidden + col);
+                        }
+                    }
+#pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const int t = tb + dt;
+                        if (t < MaxT && t < tokens) {
+                            const auto* xp = reinterpret_cast<const __nv_bfloat162*>(&xv[dt]);
+#pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                const float2 xf = __bfloat1622float2(xp[k]);
+                                acc0[t]         = fmaf(wf0[k].x, xf.x, acc0[t]);
+                                acc0[t]         = fmaf(wf0[k].y, xf.y, acc0[t]);
+                                if (has_r1) {
+                                    acc1[t] = fmaf(wf1[k].x, xf.x, acc1[t]);
+                                    acc1[t] = fmaf(wf1[k].y, xf.y, acc1[t]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) {
+            if (t < tokens) {
+                const float s0 = warp_reduce_sum(acc0[t]);
+                const float s1 = has_r1 ? warp_reduce_sum(acc1[t]) : 0.0f;
+                if (lane == 0) {
+                    warp_sum[0][t][warp] = s0;
+                    if (has_r1) { warp_sum[1][t][warp] = s1; }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int n_out = tokens * (has_r1 ? 2 : 1);
+            for (int idx = lane; idx < n_out; idx += 32) {
+                const int r = has_r1 ? (idx & 1) : 0;
+                const int t = has_r1 ? (idx >> 1) : idx;
+                float total = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w) { total += warp_sum[r][t][w]; }
+                scores[static_cast<std::int64_t>(t) * kRouterRows + (row0 + r)] = total;
+            }
+        } else if (x_conv != nullptr && x_f16 != nullptr && warp == 1) {
+            constexpr int kConvCtas = kRtrCtas < 64 ? kRtrCtas : 64;
+            if (bid < kConvCtas) {
+                const int total_u4 = (tokens * kHidden) / 8;
+                for (int idx = bid * 32 + lane; idx < total_u4; idx += kConvCtas * 32) {
+                    convert_bf16x8_to_f16x8(x_conv, x_f16, idx);
+                }
+            }
+        }
+        pdl::trigger_dependents();
+        return;
+    }
+
+    if constexpr (!kHasShared) {
+        (void)x;
+        (void)shared_gu_codes;
+        (void)shared_gu_scales;
+        (void)shared_act;
+        pdl::trigger_dependents();
+        return;
+    } else {
+        const int sh_bid  = bid - kRtrCtas;
+        const int local_r = warp >> 1; // 0..3 rows per CTA
+        const int sub_w   = warp & 1;  // 0..1 (2 warps = 64 lanes per row)
+        const int lane64  = (sub_w << 5) + lane;
+        const int row     = sh_bid * 4 + local_r;
+        constexpr int kStoredHidden       = ((kHidden + 127) / 128) * 128;
+        constexpr int kStoredHiddenGroups = kStoredHidden / 32;
+        constexpr int kNumU4              = kHidden / 16;
+        constexpr int kMaxPass            = (kNumU4 + 63) / 64;
+        const std::int64_t g_row          = row;
+        const std::int64_t u_row          = row + kSharedIntermediate;
+
+        int4 gw[kMaxPass];
+        int4 uw[kMaxPass];
+        __half gs[kMaxPass];
+        __half us[kMaxPass];
+        if (row < kSharedIntermediate) {
+#pragma unroll
+            for (int it = 0; it < kMaxPass; ++it) {
+                const int c = it * 64 + lane64;
+                if (c < kNumU4) {
+                    gw[it] = __ldg(reinterpret_cast<const int4*>(shared_gu_codes +
+                                                                 g_row * kStoredHidden) +
+                                   c);
+                    uw[it] = __ldg(reinterpret_cast<const int4*>(shared_gu_codes +
+                                                                 u_row * kStoredHidden) +
+                                   c);
+                    gs[it] = __ldg(shared_gu_scales + g_row * kStoredHiddenGroups + (c >> 1));
+                    us[it] = __ldg(shared_gu_scales + u_row * kStoredHiddenGroups + (c >> 1));
+                }
+            }
+        }
+        pdl::wait_for_dependencies();
+
+        float acc_g[MaxT] = {};
+        float acc_u[MaxT] = {};
+        if (row < kSharedIntermediate) {
+#pragma unroll
+            for (int it = 0; it < kMaxPass; ++it) {
+                const int c = it * 64 + lane64;
+                if (c < kNumU4) {
+                    const float g_sc = __half2float(gs[it]);
+                    const float u_sc = __half2float(us[it]);
+#pragma unroll
+                    for (int t = 0; t < MaxT; ++t) {
+                        if (t < tokens) {
+                            const std::int64_t xb = static_cast<std::int64_t>(t) * kHidden + c * 16;
+                            const uint4 x0        = __ldg(reinterpret_cast<const uint4*>(x + xb));
+                            const uint4 x1        = __ldg(reinterpret_cast<const uint4*>(x + xb + 8));
+                            acc_g[t] = w8g32_dot8(gw[it].x, gw[it].y, g_sc, x0, acc_g[t]);
+                            acc_g[t] = w8g32_dot8(gw[it].z, gw[it].w, g_sc, x1, acc_g[t]);
+                            acc_u[t] = w8g32_dot8(uw[it].x, uw[it].y, u_sc, x0, acc_u[t]);
+                            acc_u[t] = w8g32_dot8(uw[it].z, uw[it].w, u_sc, x1, acc_u[t]);
+                        }
+                    }
+                }
+            }
+        }
+
+        __shared__ float sg_sum[4][2][MaxT];
+        __shared__ float su_sum[4][2][MaxT];
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) {
+            if (t < tokens) {
+                const float gs_w = warp_reduce_sum(acc_g[t]);
+                const float us_w = warp_reduce_sum(acc_u[t]);
+                if (lane == 0) {
+                    sg_sum[local_r][sub_w][t] = gs_w;
+                    su_sum[local_r][sub_w][t] = us_w;
+                }
+            }
+        }
+        __syncthreads();
+
+        const int total_out = tokens * 4;
+        if (tid < total_out) {
+            const int t     = tid >> 2;
+            const int r     = tid & 3;
+            const int r_out = sh_bid * 4 + r;
+            if (r_out < kSharedIntermediate) {
+                const float g_tot = sg_sum[r][0][t] + sg_sum[r][1][t];
+                const float u_tot = su_sum[r][0][t] + su_sum[r][1][t];
+                shared_act[static_cast<std::int64_t>(t) * kSharedIntermediate + r_out] =
+                    __float2bfloat16_rn(gated_clamped(g_tot, u_tot, kSwigluLimit, kActivation));
+            }
+        }
+    }
+    pdl::trigger_dependents();
 }
 
 // --- Router MMA (T = 17..256): BM=16, BN=16, BK=64, 4 warps (2N x 2K) -------------------------
@@ -420,6 +641,7 @@ __global__ void router_mma_kernel(const __nv_bfloat16* __restrict__ x,
             if (t1 < tokens) { scores[static_cast<std::int64_t>(t1) * kRouterRows + r1] = v11; }
         }
     }
+    pdl::trigger_dependents();
 }
 
 // --- Top-K Select & Parallel Expert Plan -------------------------------------------------------
@@ -434,6 +656,7 @@ __global__ void select_t1_kernel(const float* __restrict__ scores, int* __restri
                                  kPerExpertScaled>(scores, ids, alpha, shared_scale,
                                                    selected_logits, router_bias, kRoutedScale,
                                                    per_expert_scale);
+    pdl::trigger_dependents();
 }
 
 __global__ void select_multi_kernel(const float* __restrict__ scores, int* __restrict__ ids,
@@ -451,6 +674,7 @@ __global__ void select_multi_kernel(const float* __restrict__ scores, int* __res
             alpha + token * kTopK, kHasShared ? (shared_scale + token) : nullptr,
             selected_logits[warp], router_bias, kRoutedScale, per_expert_scale);
     }
+    pdl::trigger_dependents();
 }
 
 template <int TT>
@@ -582,7 +806,9 @@ __global__ void select_and_plan_t8_kernel(
     const float* __restrict__ per_expert_scale, const int* __restrict__ slot_of_expert,
     int tokens, int* __restrict__ n_groups, int* __restrict__ n_tiles,
     int* __restrict__ group_expert, int* __restrict__ group_start, int* __restrict__ dst_slot,
-    int* __restrict__ tok_of, int2* __restrict__ tile_meta) {
+    int* __restrict__ tok_of, int2* __restrict__ tile_meta,
+    float* __restrict__ routed_sum_clear = nullptr, int clear_floats = 0,
+    int* __restrict__ rblk_done_clear = nullptr, int clear_rblks = 0) {
     static_assert(TT >= 8);
     __shared__ float selected_logits[8][kTopK];
     __shared__ int s_ids[8][kTopK];
@@ -700,6 +926,15 @@ __global__ void select_and_plan_t8_kernel(
             tok_of[idx]       = t_idx;
         }
     }
+    if (routed_sum_clear != nullptr) {
+        auto* clear_u4      = reinterpret_cast<uint4*>(routed_sum_clear);
+        const int vec_count = clear_floats / 4;
+        for (int i = tid; i < vec_count; i += 256) { clear_u4[i] = make_uint4(0u, 0u, 0u, 0u); }
+    }
+    if (rblk_done_clear != nullptr) {
+        for (int i = tid; i < clear_rblks; i += 256) { rblk_done_clear[i] = 0; }
+    }
+    pdl::trigger_dependents();
 }
 
 template <int TT>
@@ -755,6 +990,7 @@ __global__ void select_and_plan_kernel(const float* __restrict__ scores, int* __
 
     moe_plan_device<TT>(ids, slot_of_expert, tokens, n_groups, n_tiles, group_expert, group_start,
                         dst_slot, tok_of, tile_meta);
+    pdl::trigger_dependents();
 }
 
 template <int TT>
@@ -763,10 +999,27 @@ __global__ void plan_only_kernel(const int* __restrict__ ids,
                                  int* __restrict__ n_groups, int* __restrict__ n_tiles,
                                  int* __restrict__ group_expert, int* __restrict__ group_start,
                                  int* __restrict__ dst_slot, int* __restrict__ tok_of,
-                                 int2* __restrict__ tile_meta) {
+                                 int2* __restrict__ tile_meta,
+                                 float* __restrict__ routed_sum_clear = nullptr,
+                                 int clear_floats = 0, int* __restrict__ rblk_done_clear = nullptr,
+                                 int clear_rblks = 0) {
     pdl::wait_for_dependencies();
+    const int tid = static_cast<int>(threadIdx.x);
+    if (routed_sum_clear != nullptr) {
+        auto* clear_u4      = reinterpret_cast<uint4*>(routed_sum_clear);
+        const int vec_count = clear_floats / 4;
+        for (int i = tid; i < vec_count; i += static_cast<int>(blockDim.x)) {
+            clear_u4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    if (rblk_done_clear != nullptr) {
+        for (int i = tid; i < clear_rblks; i += static_cast<int>(blockDim.x)) {
+            rblk_done_clear[i] = 0;
+        }
+    }
     moe_plan_device<TT>(ids, slot_of_expert, tokens, n_groups, n_tiles, group_expert, group_start,
                         dst_slot, tok_of, tile_meta);
+    pdl::trigger_dependents();
 }
 
 // --- Ultra-Fast T = 1 Routed NVFP4 GateUp & Fused Down+Combine ---------------------------------
@@ -936,6 +1189,7 @@ __global__ void t1_gate_up_kernel(const __nv_bfloat16* __restrict__ x, int* __re
         if (h_lane == 0 && j < kIntermediate) {
             h_act[slot * kIntermediate + j] = __float2half_rn(0.0f);
         }
+        pdl::trigger_dependents();
         return;
     }
 
@@ -1009,6 +1263,7 @@ __global__ void t1_gate_up_kernel(const __nv_bfloat16* __restrict__ x, int* __re
         h_act[slot * kIntermediate + j] =
             __float2half_rn(gated_clamped(acc_gate, acc_up, kSwigluLimit, kActivation));
     }
+    pdl::trigger_dependents();
 }
 
 constexpr int kT1DownHStride  = kIntermediate + 8;
@@ -1086,8 +1341,8 @@ __global__ void t1_down_combine_kernel(const __half* __restrict__ h_act,
     __shared__ float path_out[kTopK][Rows];
     __shared__ float shared_row_out[(kHasShared && FusedShared) ? Rows : 1];
 
-    const int tid      = static_cast<int>(threadIdx.x);
-    const int row_base = static_cast<int>(blockIdx.x) * Rows;
+    const int tid        = static_cast<int>(threadIdx.x);
+    constexpr int kTotalRblks = kHidden / Rows;
     constexpr int kPer64 = kIntermediate / 64;
     constexpr int kNumU4 = kIntermediate / 32;
 
@@ -1150,80 +1405,89 @@ __global__ void t1_down_combine_kernel(const __half* __restrict__ h_act,
         }
         __syncthreads();
 
-        if constexpr (kHasShared && FusedShared) {
-            if (tid >= kT1DownBaseThreads && tid < kT1DownBaseThreads + 32) {
-                t1_shared_down_warp<Rows>(tid - kT1DownBaseThreads, row_base, shared_down_codes,
-                                          shared_down_scales, shared_output, shared_row_out);
-            }
-        } else {
-            (void)shared_down_codes;
-            (void)shared_down_scales;
-            (void)shared_row_out;
-        }
-
         constexpr int kSubLanes = 16 / Rows;
         const int r_id          = sg_lane / kSubLanes;
         const int c             = sg_lane & (kSubLanes - 1);
-        float dot               = 0.0f;
-        if (sg < kTopK && block >= 0) {
-            const std::int64_t row = static_cast<std::int64_t>(block) * kHidden + row_base + r_id;
-            const auto* row_codes  = reinterpret_cast<const uint4*>(codes + row * (kIntermediate / 2));
-            for (int chunk = c; chunk < kNumU4; chunk += kSubLanes) {
-                const uint4 wc = __ldg(row_codes + chunk);
-                const std::uint16_t s0 = __ldg(reinterpret_cast<const std::uint16_t*>(
-                    scales +
-                    tma_w4a16::nvfp4_k64_scale_offset(static_cast<int>(row), chunk >> 1, kPer64) +
-                    (chunk & 1) * 2));
-                std::uint32_t sf0_u = 0, sf1_u = 0;
-                tma_w4a16::e4m3x4_f16x2(static_cast<std::uint32_t>(s0), sf0_u, sf1_u);
-                const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&sf0_u));
 
-                const auto* hs_ptr =
-                    reinterpret_cast<const uint4*>(&h_s[sg * kT1DownHStride + chunk * 32]);
-                const uint4 a0 = hs_ptr[0];
-                const uint4 a1 = hs_ptr[1];
-                const uint4 a2 = hs_ptr[2];
-                const uint4 a3 = hs_ptr[3];
-
-                std::uint32_t d0[4], d1[4], d2[4], d3[4];
-                tma_w4a16::e2m1x8_f16x2(wc.x, d0);
-                tma_w4a16::e2m1x8_f16x2(wc.y, d1);
-                tma_w4a16::e2m1x8_f16x2(wc.z, d2);
-                tma_w4a16::e2m1x8_f16x2(wc.w, d3);
-
-                const float g0 = dot16_h2_to_f32(d0, d1, a0, a1);
-                const float g1 = dot16_h2_to_f32(d2, d3, a2, a3);
-                dot            = fmaf(sf.x, g0, fmaf(sf.y, g1, dot));
+        for (int rb = static_cast<int>(blockIdx.x); rb < kTotalRblks;
+             rb += static_cast<int>(gridDim.x)) {
+            const int row_base = rb * Rows;
+            if constexpr (kHasShared && FusedShared) {
+                if (tid >= kT1DownBaseThreads && tid < kT1DownBaseThreads + 32) {
+                    t1_shared_down_warp<Rows>(tid - kT1DownBaseThreads, row_base,
+                                              shared_down_codes, shared_down_scales, shared_output,
+                                              shared_row_out);
+                }
+            } else {
+                (void)shared_down_codes;
+                (void)shared_down_scales;
+                (void)shared_row_out;
             }
-        }
-#pragma unroll
-        for (int off = kSubLanes / 2; off >= 1; off >>= 1) {
-            dot += __shfl_down_sync(kFullWarpMask, dot, off);
-        }
-        if (sg < kTopK && c == 0) {
-            const float weight =
-                (block >= 0) ? (__ldg(alpha + sg) *
-                                ((down_scale != nullptr) ? __ldg(down_scale + block) : 1.0f) *
-                                out_act)
-                             : 0.0f;
-            path_out[sg][r_id] = weight * dot;
-        }
-        __syncthreads();
 
-        if (tid < Rows) {
-            const int out_row = row_base + tid;
-            float val         = Overwrite ? 0.0f : __bfloat162float(destination[out_row]);
-#pragma unroll
-            for (int p = 0; p < kTopK; ++p) { val += path_out[p][tid]; }
-            if constexpr (kHasShared) {
-                if constexpr (FusedShared) {
-                    val = fmaf(__ldg(shared_scale),
-                               __bfloat162float(__float2bfloat16_rn(shared_row_out[tid])), val);
-                } else if (shared_output != nullptr) {
-                    val = fmaf(__ldg(shared_scale), __bfloat162float(shared_output[out_row]), val);
+            float dot = 0.0f;
+            if (sg < kTopK && block >= 0) {
+                const std::int64_t row =
+                    static_cast<std::int64_t>(block) * kHidden + row_base + r_id;
+                const auto* row_codes =
+                    reinterpret_cast<const uint4*>(codes + row * (kIntermediate / 2));
+                for (int chunk = c; chunk < kNumU4; chunk += kSubLanes) {
+                    const uint4 wc = __ldg(row_codes + chunk);
+                    const std::uint16_t s0 = __ldg(reinterpret_cast<const std::uint16_t*>(
+                        scales +
+                        tma_w4a16::nvfp4_k64_scale_offset(static_cast<int>(row), chunk >> 1, kPer64) +
+                        (chunk & 1) * 2));
+                    std::uint32_t sf0_u = 0, sf1_u = 0;
+                    tma_w4a16::e4m3x4_f16x2(static_cast<std::uint32_t>(s0), sf0_u, sf1_u);
+                    const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&sf0_u));
+
+                    const auto* hs_ptr =
+                        reinterpret_cast<const uint4*>(&h_s[sg * kT1DownHStride + chunk * 32]);
+                    const uint4 a0 = hs_ptr[0];
+                    const uint4 a1 = hs_ptr[1];
+                    const uint4 a2 = hs_ptr[2];
+                    const uint4 a3 = hs_ptr[3];
+
+                    std::uint32_t d0[4], d1[4], d2[4], d3[4];
+                    tma_w4a16::e2m1x8_f16x2(wc.x, d0);
+                    tma_w4a16::e2m1x8_f16x2(wc.y, d1);
+                    tma_w4a16::e2m1x8_f16x2(wc.z, d2);
+                    tma_w4a16::e2m1x8_f16x2(wc.w, d3);
+
+                    const float g0 = dot16_h2_to_f32(d0, d1, a0, a1);
+                    const float g1 = dot16_h2_to_f32(d2, d3, a2, a3);
+                    dot            = fmaf(sf.x, g0, fmaf(sf.y, g1, dot));
                 }
             }
-            destination[out_row] = __float2bfloat16_rn(val);
+#pragma unroll
+            for (int off = kSubLanes / 2; off >= 1; off >>= 1) {
+                dot += __shfl_down_sync(kFullWarpMask, dot, off);
+            }
+            if (sg < kTopK && c == 0) {
+                const float weight =
+                    (block >= 0) ? (__ldg(alpha + sg) *
+                                    ((down_scale != nullptr) ? __ldg(down_scale + block) : 1.0f) *
+                                    out_act)
+                                 : 0.0f;
+                path_out[sg][r_id] = weight * dot;
+            }
+            __syncthreads();
+
+            if (tid < Rows) {
+                const int out_row = row_base + tid;
+                float val         = Overwrite ? 0.0f : __bfloat162float(destination[out_row]);
+#pragma unroll
+                for (int p = 0; p < kTopK; ++p) { val += path_out[p][tid]; }
+                if constexpr (kHasShared) {
+                    if constexpr (FusedShared) {
+                        val = fmaf(__ldg(shared_scale),
+                                   __bfloat162float(__float2bfloat16_rn(shared_row_out[tid])), val);
+                    } else if (shared_output != nullptr) {
+                        val = fmaf(__ldg(shared_scale), __bfloat162float(shared_output[out_row]), val);
+                    }
+                }
+                destination[out_row] = __float2bfloat16_rn(val);
+            }
+            __syncthreads();
         }
     } else if constexpr (!kT1DownUseSmemH && Rows == 4) {
         (void)h_s;
@@ -1231,151 +1495,159 @@ __global__ void t1_down_combine_kernel(const __half* __restrict__ h_act,
         const int warp             = tid >> 5;
         const int lane             = tid & 31;
 
-        if (warp < kTopK) {
-            const int half             = lane >> 4;
-            const int c                = lane & 15;
-            const int r_base_h         = row_base + half * kRowsPerHalf;
-            const int expert           = __ldg(ids + warp);
-            const int block =
-                (expert >= 0 && expert < kExperts)
-                    ? (slot_of_expert != nullptr ? __ldg(slot_of_expert + expert) : expert)
-                    : -1;
-            constexpr int kRegsChunks = (kNumU4 + 15) / 16;
+        for (int rb = static_cast<int>(blockIdx.x); rb < kTotalRblks;
+             rb += static_cast<int>(gridDim.x)) {
+            const int row_base = rb * Rows;
+            if (warp < kTopK) {
+                const int half     = lane >> 4;
+                const int c        = lane & 15;
+                const int r_base_h = row_base + half * kRowsPerHalf;
+                const int expert   = __ldg(ids + warp);
+                const int block =
+                    (expert >= 0 && expert < kExperts)
+                        ? (slot_of_expert != nullptr ? __ldg(slot_of_expert + expert) : expert)
+                        : -1;
+                constexpr int kRegsChunks = (kNumU4 + 15) / 16;
 
-            float dot[kRowsPerHalf];
+                float dot[kRowsPerHalf];
 #pragma unroll
-            for (int rr = 0; rr < kRowsPerHalf; ++rr) { dot[rr] = 0.0f; }
+                for (int rr = 0; rr < kRowsPerHalf; ++rr) { dot[rr] = 0.0f; }
 
-            if (block >= 0) {
-                const float weight =
-                    __ldg(alpha + warp) * ((down_scale != nullptr) ? __ldg(down_scale + block) : 1.0f);
-                const auto* act_w          = h_act + static_cast<std::int64_t>(warp) * kIntermediate;
-                const std::int64_t row_off = static_cast<std::int64_t>(block) * kHidden + r_base_h;
-                const std::int64_t g0      = row_off;
-                const std::int64_t g1      = row_off + 1;
+                if (block >= 0) {
+                    const float weight =
+                        __ldg(alpha + warp) *
+                        ((down_scale != nullptr) ? __ldg(down_scale + block) : 1.0f);
+                    const auto* act_w = h_act + static_cast<std::int64_t>(warp) * kIntermediate;
+                    const std::int64_t row_off = static_cast<std::int64_t>(block) * kHidden + r_base_h;
+                    const std::int64_t g0      = row_off;
+                    const std::int64_t g1      = row_off + 1;
 
-                for (int p = 0; p < kRegsChunks; ++p) {
-                    const int chunk = p * 16 + c;
-                    if (chunk < kNumU4) {
-                        const uint4 wc0 = __ldg(
-                            reinterpret_cast<const uint4*>(codes + g0 * (kIntermediate / 2)) +
-                            chunk);
-                        const uint4 wc1 = __ldg(
-                            reinterpret_cast<const uint4*>(codes + g1 * (kIntermediate / 2)) +
-                            chunk);
-                        const std::uint16_t s0 = __ldg(reinterpret_cast<const std::uint16_t*>(
-                            scales +
-                            tma_w4a16::nvfp4_k64_scale_offset(static_cast<int>(g0), chunk >> 1,
-                                                              kPer64) +
-                            (chunk & 1) * 2));
-                        const std::uint16_t s1 = __ldg(reinterpret_cast<const std::uint16_t*>(
-                            scales +
-                            tma_w4a16::nvfp4_k64_scale_offset(static_cast<int>(g1), chunk >> 1,
-                                                              kPer64) +
-                            (chunk & 1) * 2));
+                    for (int p = 0; p < kRegsChunks; ++p) {
+                        const int chunk = p * 16 + c;
+                        if (chunk < kNumU4) {
+                            const uint4 wc0 = __ldg(
+                                reinterpret_cast<const uint4*>(codes + g0 * (kIntermediate / 2)) +
+                                chunk);
+                            const uint4 wc1 = __ldg(
+                                reinterpret_cast<const uint4*>(codes + g1 * (kIntermediate / 2)) +
+                                chunk);
+                            const std::uint16_t s0 = __ldg(reinterpret_cast<const std::uint16_t*>(
+                                scales +
+                                tma_w4a16::nvfp4_k64_scale_offset(static_cast<int>(g0), chunk >> 1,
+                                                                  kPer64) +
+                                (chunk & 1) * 2));
+                            const std::uint16_t s1 = __ldg(reinterpret_cast<const std::uint16_t*>(
+                                scales +
+                                tma_w4a16::nvfp4_k64_scale_offset(static_cast<int>(g1), chunk >> 1,
+                                                                  kPer64) +
+                                (chunk & 1) * 2));
 
-                        const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(act_w + chunk * 32));
-                        const uint4 a1 =
-                            __ldg(reinterpret_cast<const uint4*>(act_w + chunk * 32 + 8));
-                        const uint4 a2 =
-                            __ldg(reinterpret_cast<const uint4*>(act_w + chunk * 32 + 16));
-                        const uint4 a3 =
-                            __ldg(reinterpret_cast<const uint4*>(act_w + chunk * 32 + 24));
+                            const uint4 a0 =
+                                __ldg(reinterpret_cast<const uint4*>(act_w + chunk * 32));
+                            const uint4 a1 =
+                                __ldg(reinterpret_cast<const uint4*>(act_w + chunk * 32 + 8));
+                            const uint4 a2 =
+                                __ldg(reinterpret_cast<const uint4*>(act_w + chunk * 32 + 16));
+                            const uint4 a3 =
+                                __ldg(reinterpret_cast<const uint4*>(act_w + chunk * 32 + 24));
 
-                        auto unpack_half2x4 = [](const uint4& u, float4& lo, float4& hi) {
-                            const auto* h2  = reinterpret_cast<const __half2*>(&u);
-                            const float2 f0 = __half22float2(h2[0]);
-                            const float2 f1 = __half22float2(h2[1]);
-                            const float2 f2 = __half22float2(h2[2]);
-                            const float2 f3 = __half22float2(h2[3]);
-                            lo              = make_float4(f0.x, f0.y, f1.x, f1.y);
-                            hi              = make_float4(f2.x, f2.y, f3.x, f3.y);
-                        };
-                        float4 av0, av1, av2, av3, av4, av5, av6, av7;
-                        unpack_half2x4(a0, av0, av1);
-                        unpack_half2x4(a1, av2, av3);
-                        unpack_half2x4(a2, av4, av5);
-                        unpack_half2x4(a3, av6, av7);
+                            auto unpack_half2x4 = [](const uint4& u, float4& lo, float4& hi) {
+                                const auto* h2  = reinterpret_cast<const __half2*>(&u);
+                                const float2 f0 = __half22float2(h2[0]);
+                                const float2 f1 = __half22float2(h2[1]);
+                                const float2 f2 = __half22float2(h2[2]);
+                                const float2 f3 = __half22float2(h2[3]);
+                                lo              = make_float4(f0.x, f0.y, f1.x, f1.y);
+                                hi              = make_float4(f2.x, f2.y, f3.x, f3.y);
+                            };
+                            float4 av0, av1, av2, av3, av4, av5, av6, av7;
+                            unpack_half2x4(a0, av0, av1);
+                            unpack_half2x4(a1, av2, av3);
+                            unpack_half2x4(a2, av4, av5);
+                            unpack_half2x4(a3, av6, av7);
 
-                        std::uint32_t sf0_u = 0, sf1_u = 0;
-                        tma_w4a16::e4m3x4_f16x2(
-                            static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(s1) << 16),
-                            sf0_u, sf1_u);
-                        const float2 sf0 =
-                            __half22float2(*reinterpret_cast<const __half2*>(&sf0_u));
-                        const float2 sf1 =
-                            __half22float2(*reinterpret_cast<const __half2*>(&sf1_u));
+                            std::uint32_t sf0_u = 0, sf1_u = 0;
+                            tma_w4a16::e4m3x4_f16x2(static_cast<std::uint32_t>(s0) |
+                                                        (static_cast<std::uint32_t>(s1) << 16),
+                                                    sf0_u, sf1_u);
+                            const float2 sf0 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&sf0_u));
+                            const float2 sf1 =
+                                __half22float2(*reinterpret_cast<const __half2*>(&sf1_u));
 
-                        std::uint32_t d0[4], d1[4], d2[4], d3[4];
-                        tma_w4a16::e2m1x8_f16x2(wc0.x, d0);
-                        tma_w4a16::e2m1x8_f16x2(wc0.y, d1);
-                        tma_w4a16::e2m1x8_f16x2(wc0.z, d2);
-                        tma_w4a16::e2m1x8_f16x2(wc0.w, d3);
-                        const float g00 =
-                            dot8_f16x2_f32(d0[0], d0[1], d0[2], d0[3], av0, av1) +
-                            dot8_f16x2_f32(d1[0], d1[1], d1[2], d1[3], av2, av3);
-                        const float g01 =
-                            dot8_f16x2_f32(d2[0], d2[1], d2[2], d2[3], av4, av5) +
-                            dot8_f16x2_f32(d3[0], d3[1], d3[2], d3[3], av6, av7);
-                        dot[0] = fmaf(sf0.x, g00, fmaf(sf0.y, g01, dot[0]));
+                            std::uint32_t d0[4], d1[4], d2[4], d3[4];
+                            tma_w4a16::e2m1x8_f16x2(wc0.x, d0);
+                            tma_w4a16::e2m1x8_f16x2(wc0.y, d1);
+                            tma_w4a16::e2m1x8_f16x2(wc0.z, d2);
+                            tma_w4a16::e2m1x8_f16x2(wc0.w, d3);
+                            const float g00 =
+                                dot8_f16x2_f32(d0[0], d0[1], d0[2], d0[3], av0, av1) +
+                                dot8_f16x2_f32(d1[0], d1[1], d1[2], d1[3], av2, av3);
+                            const float g01 =
+                                dot8_f16x2_f32(d2[0], d2[1], d2[2], d2[3], av4, av5) +
+                                dot8_f16x2_f32(d3[0], d3[1], d3[2], d3[3], av6, av7);
+                            dot[0] = fmaf(sf0.x, g00, fmaf(sf0.y, g01, dot[0]));
 
-                        tma_w4a16::e2m1x8_f16x2(wc1.x, d0);
-                        tma_w4a16::e2m1x8_f16x2(wc1.y, d1);
-                        tma_w4a16::e2m1x8_f16x2(wc1.z, d2);
-                        tma_w4a16::e2m1x8_f16x2(wc1.w, d3);
-                        const float g10 =
-                            dot8_f16x2_f32(d0[0], d0[1], d0[2], d0[3], av0, av1) +
-                            dot8_f16x2_f32(d1[0], d1[1], d1[2], d1[3], av2, av3);
-                        const float g11 =
-                            dot8_f16x2_f32(d2[0], d2[1], d2[2], d2[3], av4, av5) +
-                            dot8_f16x2_f32(d3[0], d3[1], d3[2], d3[3], av6, av7);
-                        dot[1] = fmaf(sf1.x, g10, fmaf(sf1.y, g11, dot[1]));
+                            tma_w4a16::e2m1x8_f16x2(wc1.x, d0);
+                            tma_w4a16::e2m1x8_f16x2(wc1.y, d1);
+                            tma_w4a16::e2m1x8_f16x2(wc1.z, d2);
+                            tma_w4a16::e2m1x8_f16x2(wc1.w, d3);
+                            const float g10 =
+                                dot8_f16x2_f32(d0[0], d0[1], d0[2], d0[3], av0, av1) +
+                                dot8_f16x2_f32(d1[0], d1[1], d1[2], d1[3], av2, av3);
+                            const float g11 =
+                                dot8_f16x2_f32(d2[0], d2[1], d2[2], d2[3], av4, av5) +
+                                dot8_f16x2_f32(d3[0], d3[1], d3[2], d3[3], av6, av7);
+                            dot[1] = fmaf(sf1.x, g10, fmaf(sf1.y, g11, dot[1]));
+                        }
+                    }
+
+#pragma unroll
+                    for (int rr = 0; rr < kRowsPerHalf; ++rr) {
+#pragma unroll
+                        for (int off = 8; off >= 1; off >>= 1) {
+                            dot[rr] += __shfl_down_sync(kFullWarpMask, dot[rr], off);
+                        }
+                        if (c == 0) { path_out[warp][half * kRowsPerHalf + rr] = weight * dot[rr]; }
+                    }
+                } else if (c == 0) {
+#pragma unroll
+                    for (int rr = 0; rr < kRowsPerHalf; ++rr) {
+                        path_out[warp][half * kRowsPerHalf + rr] = 0.0f;
                     }
                 }
+            } else if constexpr (kHasShared && FusedShared) {
+                if (warp == kTopK) {
+                    t1_shared_down_warp<Rows>(lane, row_base, shared_down_codes, shared_down_scales,
+                                              shared_output, shared_row_out);
+                }
+            } else {
+                (void)shared_down_codes;
+                (void)shared_down_scales;
+                (void)shared_row_out;
+            }
 
+            __syncthreads();
+
+            if (warp == 0 && lane < Rows) {
+                const int out_row = row_base + lane;
+                float val         = Overwrite ? 0.0f : __bfloat162float(destination[out_row]);
 #pragma unroll
-                for (int rr = 0; rr < kRowsPerHalf; ++rr) {
-#pragma unroll
-                    for (int off = 8; off >= 1; off >>= 1) {
-                        dot[rr] += __shfl_down_sync(kFullWarpMask, dot[rr], off);
+                for (int p = 0; p < kTopK; ++p) { val += path_out[p][lane]; }
+                if constexpr (kHasShared) {
+                    if constexpr (FusedShared) {
+                        val = fmaf(__ldg(shared_scale),
+                                   __bfloat162float(__float2bfloat16_rn(shared_row_out[lane])), val);
+                    } else if (shared_output != nullptr) {
+                        val = fmaf(__ldg(shared_scale), __bfloat162float(shared_output[out_row]), val);
                     }
-                    if (c == 0) { path_out[warp][half * kRowsPerHalf + rr] = weight * dot[rr]; }
                 }
-            } else if (c == 0) {
-#pragma unroll
-                for (int rr = 0; rr < kRowsPerHalf; ++rr) {
-                    path_out[warp][half * kRowsPerHalf + rr] = 0.0f;
-                }
+                destination[out_row] = __float2bfloat16_rn(val);
             }
-        } else if constexpr (kHasShared && FusedShared) {
-            if (warp == kTopK) {
-                t1_shared_down_warp<Rows>(lane, row_base, shared_down_codes, shared_down_scales,
-                                          shared_output, shared_row_out);
-            }
-        } else {
-            (void)shared_down_codes;
-            (void)shared_down_scales;
-            (void)shared_row_out;
-        }
-
-        __syncthreads();
-
-        if (warp == 0 && lane < Rows) {
-            const int out_row = row_base + lane;
-            float val         = Overwrite ? 0.0f : __bfloat162float(destination[out_row]);
-#pragma unroll
-            for (int p = 0; p < kTopK; ++p) { val += path_out[p][lane]; }
-            if constexpr (kHasShared) {
-                if constexpr (FusedShared) {
-                    val = fmaf(__ldg(shared_scale),
-                               __bfloat162float(__float2bfloat16_rn(shared_row_out[lane])), val);
-                } else if (shared_output != nullptr) {
-                    val = fmaf(__ldg(shared_scale), __bfloat162float(shared_output[out_row]), val);
-                }
-            }
-            destination[out_row] = __float2bfloat16_rn(val);
+            __syncthreads();
         }
     }
+    pdl::trigger_dependents();
 }
 
 // --- Persistent Warp-Specialized W4A16 Tensor Core GateUp & Down (T = 2..256) ------------------
@@ -1385,20 +1657,177 @@ __global__ void bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ src, __half
     pdl::wait_for_dependencies();
     const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (idx < total_u4) { convert_bf16x8_to_f16x8(src, dst, idx); }
+    pdl::trigger_dependents();
 }
 
-template <class Cfg>
+template <int LogicalPerCta, int ConsumerThreads, bool Overwrite>
+__device__ __forceinline__ void finalize_rblk_to_destination(
+    int rblk, int cid, int tokens, const float* __restrict__ routed_sum,
+    const int* __restrict__ ids, const int* __restrict__ slot_of_expert,
+    const float* __restrict__ shared_scale, const __nv_bfloat16* __restrict__ shared_output,
+    __nv_bfloat16* __restrict__ destination) {
+    static_assert(LogicalPerCta % 8 == 0);
+    constexpr int kVecsPerRow = LogicalPerCta / 8;
+    const int total_vecs      = tokens * kVecsPerRow;
+    for (int v = cid; v < total_vecs; v += ConsumerThreads) {
+        const int t             = v / kVecsPerRow;
+        const int ch8           = (v - t * kVecsPerRow) * 8;
+        const int out_col       = rblk * LogicalPerCta + ch8;
+        const std::int64_t toff = static_cast<std::int64_t>(t) * kHidden + out_col;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        if constexpr (!Overwrite) {
+            const uint4 dv  = *reinterpret_cast<const uint4*>(destination + toff);
+            const auto* dp  = reinterpret_cast<const __nv_bfloat162*>(&dv);
+            const float2 f0 = __bfloat1622float2(dp[0]);
+            const float2 f1 = __bfloat1622float2(dp[1]);
+            const float2 f2 = __bfloat1622float2(dp[2]);
+            const float2 f3 = __bfloat1622float2(dp[3]);
+            s0              = f0.x;
+            s1              = f0.y;
+            s2              = f1.x;
+            s3              = f1.y;
+            s4              = f2.x;
+            s5              = f2.y;
+            s6              = f3.x;
+            s7              = f3.y;
+        }
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k) {
+            const int e     = (ids != nullptr) ? __ldg(ids + t * kTopK + k) : -1;
+            const bool ok_k = (e >= 0 && e < kExperts) &&
+                              ((slot_of_expert == nullptr) || (__ldg(slot_of_expert + e) >= 0));
+            if (ok_k) {
+                const std::int64_t poff =
+                    (static_cast<std::int64_t>(t) * kTopK + k) * kHidden + out_col;
+                const float4 p0 = __ldcg(reinterpret_cast<const float4*>(routed_sum + poff));
+                const float4 p1 = __ldcg(reinterpret_cast<const float4*>(routed_sum + poff + 4));
+                s0 += p0.x;
+                s1 += p0.y;
+                s2 += p0.z;
+                s3 += p0.w;
+                s4 += p1.x;
+                s5 += p1.y;
+                s6 += p1.z;
+                s7 += p1.w;
+            }
+        }
+        if constexpr (kHasShared) {
+            if (shared_output != nullptr) {
+                const float sh_sc = __ldg(shared_scale + t);
+                const uint4 sv    = __ldg(reinterpret_cast<const uint4*>(shared_output + toff));
+                const auto* sp    = reinterpret_cast<const __nv_bfloat162*>(&sv);
+                const float2 f0   = __bfloat1622float2(sp[0]);
+                const float2 f1   = __bfloat1622float2(sp[1]);
+                const float2 f2   = __bfloat1622float2(sp[2]);
+                const float2 f3   = __bfloat1622float2(sp[3]);
+                s0                = fmaf(sh_sc, f0.x, s0);
+                s1                = fmaf(sh_sc, f0.y, s1);
+                s2                = fmaf(sh_sc, f1.x, s2);
+                s3                = fmaf(sh_sc, f1.y, s3);
+                s4                = fmaf(sh_sc, f2.x, s4);
+                s5                = fmaf(sh_sc, f2.y, s5);
+                s6                = fmaf(sh_sc, f3.x, s6);
+                s7                = fmaf(sh_sc, f3.y, s7);
+            }
+        }
+        uint4 out_u4;
+        auto* op = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+        op[0]    = __floats2bfloat162_rn(s0, s1);
+        op[1]    = __floats2bfloat162_rn(s2, s3);
+        op[2]    = __floats2bfloat162_rn(s4, s5);
+        op[3]    = __floats2bfloat162_rn(s6, s7);
+        *reinterpret_cast<uint4*>(destination + toff) = out_u4;
+    }
+}
+
+template <class Cfg, bool FusedCombine, bool Overwrite>
+__device__ __forceinline__ void persistent_down_epilogue(
+    int n_entries, int entry0, int rblk, int block, int warp, int lane, int cid,
+    const int* __restrict__ dst_slot, const int* __restrict__ ids,
+    const int* __restrict__ slot_of_expert, const float* __restrict__ alpha,
+    const float* __restrict__ weight_scales, const float (&acc)[Cfg::kNC][4],
+    float* __restrict__ partials, int* __restrict__ rblk_done, int total_tiles,
+    const float* __restrict__ shared_scale, const __nv_bfloat16* __restrict__ shared_output,
+    __nv_bfloat16* __restrict__ destination, int tokens, int* last_flag_smem) {
+    constexpr int kLogicalPerCta = Cfg::kRows;
+    const int g                  = lane >> 2;
+    const int c                  = lane & 3;
+    const float dscale           = weight_scales != nullptr ? __ldg(weight_scales + block) : 1.0f;
+    const int ch0                = rblk * kLogicalPerCta + 16 * warp + g;
+    const int ch1                = ch0 + 8;
+
+    int my_dst = 0;
+    float my_w = 0.0f;
+    if (lane < n_entries) {
+        my_dst = __ldg(dst_slot + entry0 + lane);
+        my_w   = __ldg(alpha + my_dst) * dscale;
+    }
+
+#pragma unroll
+    for (int nb = 0; nb < Cfg::kNC; ++nb) {
+        const int col0 = nb * 8 + 2 * c;
+        const int col1 = col0 + 1;
+        const int dst0 = __shfl_sync(kFullWarpMask, my_dst, col0);
+        const int dst1 = __shfl_sync(kFullWarpMask, my_dst, col1);
+        const float w0 = __shfl_sync(kFullWarpMask, my_w, col0);
+        const float w1 = __shfl_sync(kFullWarpMask, my_w, col1);
+        if (col0 < n_entries) {
+            const std::int64_t base0 = static_cast<std::int64_t>(dst0) * kHidden;
+            partials[base0 + ch0]    = w0 * acc[nb][0];
+            partials[base0 + ch1]    = w0 * acc[nb][2];
+        }
+        if (col1 < n_entries) {
+            const std::int64_t base1 = static_cast<std::int64_t>(dst1) * kHidden;
+            partials[base1 + ch0]    = w1 * acc[nb][1];
+            partials[base1 + ch1]    = w1 * acc[nb][3];
+        }
+    }
+
+    if constexpr (FusedCombine) {
+        __threadfence();
+        tma_w4a16::bar_sync(1, Cfg::kCW * 32);
+        if (cid == 0) {
+            const int prev  = atomicAdd(&rblk_done[rblk], 1);
+            *last_flag_smem = (prev + 1 == total_tiles) ? 1 : 0;
+        }
+        tma_w4a16::bar_sync(1, Cfg::kCW * 32);
+        if (*last_flag_smem != 0) {
+            finalize_rblk_to_destination<kLogicalPerCta, Cfg::kCW * 32, Overwrite>(
+                rblk, cid, tokens, partials, ids, slot_of_expert, shared_scale, shared_output,
+                destination);
+        }
+    } else {
+        (void)ids;
+        (void)slot_of_expert;
+        (void)rblk_done;
+        (void)total_tiles;
+        (void)shared_scale;
+        (void)shared_output;
+        (void)destination;
+        (void)tokens;
+        (void)last_flag_smem;
+        (void)cid;
+    }
+}
+
+template <class Cfg, bool FusedCombine = false, bool Overwrite = true>
 __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
     const int* __restrict__ n_tiles_ptr, const int2* __restrict__ tile_meta,
     const int* __restrict__ group_expert, const int* __restrict__ group_start,
     const int* __restrict__ dst_slot, const int* __restrict__ tok_of,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     const float* __restrict__ weight_scales, const float* __restrict__ alpha,
-    const __half* __restrict__ x_f16, __half* __restrict__ h_act, float* __restrict__ partials) {
+    const __half* __restrict__ x_f16, __half* __restrict__ h_act, float* __restrict__ partials,
+    int* __restrict__ rblk_done = nullptr, const int* __restrict__ ids = nullptr,
+    const int* __restrict__ slot_of_expert = nullptr, const float* __restrict__ shared_scale = nullptr,
+    const __nv_bfloat16* __restrict__ shared_output = nullptr,
+    __nv_bfloat16* __restrict__ destination = nullptr, int tokens = 0) {
     extern __shared__ std::uint8_t smem_raw[];
-    auto* full  = reinterpret_cast<std::uint64_t*>(smem_raw);
-    auto* empty = full + Cfg::kStages;
-    auto* stage_base = smem_raw + Cfg::kBarBytes;
+    auto* full          = reinterpret_cast<std::uint64_t*>(smem_raw);
+    auto* empty         = full + Cfg::kStages;
+    auto* stage_base    = smem_raw + Cfg::kBarBytes;
+    int* last_flag_smem = reinterpret_cast<int*>(smem_raw + Cfg::kSmemBytes);
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1531,14 +1960,236 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
                 ++fill_step;
             }
         }
-    } else {
-        // Consumer warps (`kCW` warps)
-        const int g = lane >> 2;
-        const int c = lane & 3;
-        const int ra = Cfg::kIsGateUp ? (8 * warp + g) : (16 * warp + g);
-        const int rb = Cfg::kIsGateUp ? (kLogicalPerCta + 8 * warp + g) : (16 * warp + 8 + g);
-        const unsigned perm_sel = static_cast<unsigned>(c) | ((4u + static_cast<unsigned>(c)) << 4);
-        int consume_step        = 0;
+        return;
+    }
+
+    // Consumer warps (`kCW` warps)
+    if constexpr (!Cfg::kIsGateUp && FusedCombine) {
+        if (total_tiles == 0) {
+            for (int rb = static_cast<int>(blockIdx.x); rb < kRowBlocks;
+                 rb += static_cast<int>(gridDim.x)) {
+                finalize_rblk_to_destination<kLogicalPerCta, Cfg::kCW * 32, Overwrite>(
+                    rb, tid, tokens, partials, ids, slot_of_expert, shared_scale, shared_output,
+                    destination);
+            }
+            tma_w4a16::bar_sync(1, Cfg::kCW * 32);
+            pdl::trigger_dependents();
+            return;
+        }
+    }
+
+    const int g             = lane >> 2;
+    const int c             = lane & 3;
+    const int ra            = Cfg::kIsGateUp ? (8 * warp + g) : (16 * warp + g);
+    const int rb            = Cfg::kIsGateUp ? (kLogicalPerCta + 8 * warp + g) : (16 * warp + 8 + g);
+    const unsigned perm_sel = static_cast<unsigned>(c) | ((4u + static_cast<unsigned>(c)) << 4);
+    int consume_step        = 0;
+
+    for (int item = static_cast<int>(blockIdx.x); item < total_work;
+         item += static_cast<int>(gridDim.x)) {
+        const int tile_idx  = item / kRowBlocks;
+        const int rblk      = item - tile_idx * kRowBlocks;
+        const int2 meta     = __ldg(tile_meta + tile_idx);
+        const int g_idx     = meta.x;
+        const int entry0    = meta.y;
+        const int block     = __ldg(group_expert + g_idx);
+        const int g_end     = __ldg(group_start + g_idx + 1);
+        const int n_entries = (g_end - entry0) < Cfg::kTT ? (g_end - entry0) : Cfg::kTT;
+
+        float acc[Cfg::kNC][4];
+#pragma unroll
+        for (int nb = 0; nb < Cfg::kNC; ++nb) {
+            acc[nb][0] = acc[nb][1] = acc[nb][2] = acc[nb][3] = 0.0f;
+        }
+
+#pragma unroll 1
+        for (int sk = 0; sk < Cfg::kStagesK; ++sk) {
+            const int s            = consume_step % Cfg::kStages;
+            const std::uint32_t ph = (static_cast<unsigned>(consume_step) / Cfg::kStages) & 1u;
+            tma_w4a16::bar_wait(&full[s], ph);
+
+            const std::uint8_t* W_s = stage_base + s * Cfg::kSlotBytes;
+            const std::uint8_t* S_s = W_s + Cfg::kWSlotBytes;
+            const std::uint8_t* A_s = S_s + Cfg::kSSlotBytes;
+
+            const uint2 sca_u2 = *reinterpret_cast<const uint2*>(S_s + ra * Cfg::kSRowStride);
+            const uint2 scb_u2 = *reinterpret_cast<const uint2*>(S_s + rb * Cfg::kSRowStride);
+            std::uint32_t sa_01, sa_23, sa_45, sa_67;
+            std::uint32_t sb_01, sb_23, sb_45, sb_67;
+            tma_w4a16::e4m3x4_f16x2(sca_u2.x, sa_01, sa_23);
+            tma_w4a16::e4m3x4_f16x2(sca_u2.y, sa_45, sa_67);
+            tma_w4a16::e4m3x4_f16x2(scb_u2.x, sb_01, sb_23);
+            tma_w4a16::e4m3x4_f16x2(scb_u2.y, sb_45, sb_67);
+
+            const std::uint32_t s_a[8] = {
+                __byte_perm(sa_01, 0u, 0x1010u), __byte_perm(sa_01, 0u, 0x3232u),
+                __byte_perm(sa_23, 0u, 0x1010u), __byte_perm(sa_23, 0u, 0x3232u),
+                __byte_perm(sa_45, 0u, 0x1010u), __byte_perm(sa_45, 0u, 0x3232u),
+                __byte_perm(sa_67, 0u, 0x1010u), __byte_perm(sa_67, 0u, 0x3232u)};
+            const std::uint32_t s_b[8] = {
+                __byte_perm(sb_01, 0u, 0x1010u), __byte_perm(sb_01, 0u, 0x3232u),
+                __byte_perm(sb_23, 0u, 0x1010u), __byte_perm(sb_23, 0u, 0x3232u),
+                __byte_perm(sb_45, 0u, 0x1010u), __byte_perm(sb_45, 0u, 0x3232u),
+                __byte_perm(sb_67, 0u, 0x1010u), __byte_perm(sb_67, 0u, 0x3232u)};
+
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const uint4 raw_a =
+                    *reinterpret_cast<const uint4*>(W_s + ra * Cfg::kWRowStride + h * 16);
+                const uint4 raw_b =
+                    *reinterpret_cast<const uint4*>(W_s + rb * Cfg::kWRowStride + h * 16);
+                const std::uint32_t pa =
+                    __byte_perm(__byte_perm(raw_a.x, raw_a.y, perm_sel),
+                                __byte_perm(raw_a.z, raw_a.w, perm_sel), 0x5410u);
+                const std::uint32_t pb =
+                    __byte_perm(__byte_perm(raw_b.x, raw_b.y, perm_sel),
+                                __byte_perm(raw_b.z, raw_b.w, perm_sel), 0x5410u);
+                std::uint32_t da[4], db[4];
+                tma_w4a16::e2m1x8_f16x2(pa, da);
+                tma_w4a16::e2m1x8_f16x2(pb, db);
+
+                da[0] = tma_w4a16::hmul2_u32(da[0], s_a[2 * h]);
+                da[1] = tma_w4a16::hmul2_u32(da[1], s_a[2 * h]);
+                da[2] = tma_w4a16::hmul2_u32(da[2], s_a[2 * h + 1]);
+                da[3] = tma_w4a16::hmul2_u32(da[3], s_a[2 * h + 1]);
+
+                db[0] = tma_w4a16::hmul2_u32(db[0], s_b[2 * h]);
+                db[1] = tma_w4a16::hmul2_u32(db[1], s_b[2 * h]);
+                db[2] = tma_w4a16::hmul2_u32(db[2], s_b[2 * h + 1]);
+                db[3] = tma_w4a16::hmul2_u32(db[3], s_b[2 * h + 1]);
+
+#pragma unroll
+                for (int nb = 0; nb < Cfg::kNC; ++nb) {
+                    const int ag = (Cfg::kTT < 8 && g >= Cfg::kTT) ? 0 : g;
+                    const std::uint8_t* ptr =
+                        A_s + (nb * 8 + ag) * Cfg::kAStride + h * 64 + c * 4;
+                    const std::uint32_t b0_m0 = *reinterpret_cast<const std::uint32_t*>(ptr);
+                    const std::uint32_t b1_m0 = *reinterpret_cast<const std::uint32_t*>(ptr + 16);
+                    const std::uint32_t b0_m1 = *reinterpret_cast<const std::uint32_t*>(ptr + 32);
+                    const std::uint32_t b1_m1 = *reinterpret_cast<const std::uint32_t*>(ptr + 48);
+                    mma_f16(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3], da[0], db[0], da[1],
+                            db[1], b0_m0, b1_m0);
+                    mma_f16(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3], da[2], db[2], da[3],
+                            db[3], b0_m1, b1_m1);
+                }
+            }
+
+            __syncwarp();
+            tma_w4a16::fence_reads();
+            if (lane == 0) { tma_w4a16::bar_arrive(&empty[s]); }
+            ++consume_step;
+        }
+
+        if constexpr (Cfg::kIsGateUp) {
+            const int ch         = rblk * kLogicalPerCta + 8 * warp + g;
+            const float gate_sc  = weight_scales != nullptr ? __ldg(weight_scales + block * 2) : 1.0f;
+            const float up_scale =
+                weight_scales != nullptr ? __ldg(weight_scales + block * 2 + 1) : 1.0f;
+#pragma unroll
+            for (int nb = 0; nb < Cfg::kNC; ++nb) {
+                const int col0 = nb * 8 + 2 * c;
+                const int col1 = col0 + 1;
+                if (col0 < n_entries) {
+                    const float act0 = gated_clamped(acc[nb][2] * gate_sc, acc[nb][0] * up_scale,
+                                                     kSwigluLimit, kActivation);
+                    h_act[static_cast<std::int64_t>(entry0 + col0) * kIntermediate + ch] =
+                        __float2half_rn(act0);
+                }
+                if (col1 < n_entries) {
+                    const float act1 = gated_clamped(acc[nb][3] * gate_sc, acc[nb][1] * up_scale,
+                                                     kSwigluLimit, kActivation);
+                    h_act[static_cast<std::int64_t>(entry0 + col1) * kIntermediate + ch] =
+                        __float2half_rn(act1);
+                }
+            }
+        } else {
+            persistent_down_epilogue<Cfg, FusedCombine, Overwrite>(
+                n_entries, entry0, rblk, block, warp, lane, tid, dst_slot, ids, slot_of_expert,
+                alpha, weight_scales, acc, partials, rblk_done, total_tiles, shared_scale,
+                shared_output, destination, tokens, last_flag_smem);
+        }
+    }
+
+    tma_w4a16::bar_sync(1, Cfg::kCW * 32);
+    pdl::trigger_dependents();
+}
+
+template <class Cfg, bool FusedCombine = false, bool Overwrite = true>
+__global__ __launch_bounds__(Cfg::kThreads) void persistent_nvfp4_mma_kernel(
+    const __grid_constant__ CUtensorMap w_tma, const int* __restrict__ n_tiles_ptr,
+    const int2* __restrict__ tile_meta, const int* __restrict__ group_expert,
+    const int* __restrict__ group_start, const int* __restrict__ dst_slot,
+    const int* __restrict__ tok_of, const std::uint8_t* __restrict__ scales,
+    const float* __restrict__ weight_scales, const float* __restrict__ alpha,
+    const __nv_bfloat16* __restrict__ x_bf16, __half* __restrict__ h_act_f16,
+    float* __restrict__ partials, int* __restrict__ rblk_done = nullptr,
+    const int* __restrict__ ids = nullptr, const int* __restrict__ slot_of_expert = nullptr,
+    const float* __restrict__ shared_scale = nullptr,
+    const __nv_bfloat16* __restrict__ shared_output = nullptr,
+    __nv_bfloat16* __restrict__ destination = nullptr, int tokens = 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    (void)w_tma;
+    (void)n_tiles_ptr;
+    (void)tile_meta;
+    (void)group_expert;
+    (void)group_start;
+    (void)dst_slot;
+    (void)tok_of;
+    (void)scales;
+    (void)weight_scales;
+    (void)alpha;
+    (void)x_bf16;
+    (void)h_act_f16;
+    (void)partials;
+    (void)rblk_done;
+    (void)ids;
+    (void)slot_of_expert;
+    (void)shared_scale;
+    (void)shared_output;
+    (void)destination;
+    (void)tokens;
+    __trap();
+    return;
+#else
+    extern __shared__ __align__(512) std::uint8_t smem_raw[];
+    std::uint8_t* w_base    = smem_raw;
+    std::uint8_t* s_base    = smem_raw + Cfg::kWAllBytes;
+    std::uint8_t* a_base    = s_base + Cfg::kSAllBytes;
+    auto* full              = reinterpret_cast<std::uint64_t*>(smem_raw + Cfg::kBarOffset);
+    auto* empty             = full + Cfg::kStages;
+    std::uint8_t* aq_base   = smem_raw + Cfg::kAQOffset;
+    auto* asf_base          = reinterpret_cast<std::uint32_t*>(smem_raw + Cfg::kASFOffset);
+    auto* a_inv_ps          = reinterpret_cast<float*>(smem_raw + Cfg::kInvPsOff);
+    int* last_flag_smem     = reinterpret_cast<int*>(smem_raw + Cfg::kSmemBytes);
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    constexpr int kProdThreads = Cfg::kPW * 32;
+    if (tid == 0) {
+        for (int s = 0; s < Cfg::kStages; ++s) {
+            tma_w4a16::bar_init(&full[s], kProdThreads + 1);
+            tma_w4a16::bar_init(&empty[s], Cfg::kCW);
+        }
+        tma_w4a16::fence_mbarrier_init();
+    }
+    __syncthreads();
+
+    pdl::wait_for_dependencies();
+
+    constexpr int kOutRows       = Cfg::kIsGateUp ? kIntermediate : kHidden;
+    constexpr int kLogicalPerCta = Cfg::kIsGateUp ? (Cfg::kRows / 2) : Cfg::kRows;
+    constexpr int kRowBlocks     = kOutRows / kLogicalPerCta;
+    constexpr int kKPer64        = Cfg::kK / 64;
+
+    const int total_tiles = *n_tiles_ptr;
+    const int total_work  = total_tiles * kRowBlocks;
+
+    if (warp >= Cfg::kCW) {
+        const int p_tid  = tid - Cfg::kCW * 32;
+        const int p_lane = p_tid & 31;
+        int fill_step    = 0;
 
         for (int item = static_cast<int>(blockIdx.x); item < total_work;
              item += static_cast<int>(gridDim.x)) {
@@ -1551,145 +2202,337 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
             const int g_end     = __ldg(group_start + g_idx + 1);
             const int n_entries = (g_end - entry0) < Cfg::kTT ? (g_end - entry0) : Cfg::kTT;
 
-            float acc[Cfg::kNC][4];
-#pragma unroll
-            for (int nb = 0; nb < Cfg::kNC; ++nb) {
-                acc[nb][0] = acc[nb][1] = acc[nb][2] = acc[nb][3] = 0.0f;
+            int my_tok = 0;
+            if constexpr (Cfg::kIsGateUp) {
+                if (p_lane < n_entries) { my_tok = __ldg(tok_of + entry0 + p_lane); }
             }
+
+            constexpr int kScaleTasks = Cfg::kRows * 2;
+            constexpr int kActTasks   = Cfg::kTT * 16;
 
 #pragma unroll 1
             for (int sk = 0; sk < Cfg::kStagesK; ++sk) {
-                const int s            = consume_step % Cfg::kStages;
-                const std::uint32_t ph = (static_cast<unsigned>(consume_step) / Cfg::kStages) & 1u;
-                tma_w4a16::bar_wait(&full[s], ph);
+                const int s            = fill_step % Cfg::kStages;
+                const std::uint32_t ph = 1u ^ ((static_cast<unsigned>(fill_step) / Cfg::kStages) & 1u);
+                tma_w4a16::bar_wait(&empty[s], ph);
 
-                const std::uint8_t* W_s = stage_base + s * Cfg::kSlotBytes;
-                const std::uint8_t* S_s = W_s + Cfg::kWSlotBytes;
-                const std::uint8_t* A_s = S_s + Cfg::kSSlotBytes;
+                std::uint8_t* W_s = w_base + s * Cfg::kWSlotBytes;
+                std::uint8_t* S_s = s_base + s * Cfg::kSSlotBytes;
+                std::uint8_t* A_s = a_base + s * Cfg::kASlotBytes;
 
-                const uint2 sca_u2 = *reinterpret_cast<const uint2*>(S_s + ra * Cfg::kSRowStride);
-                const uint2 scb_u2 = *reinterpret_cast<const uint2*>(S_s + rb * Cfg::kSRowStride);
-                std::uint32_t sa_01, sa_23, sa_45, sa_67;
-                std::uint32_t sb_01, sb_23, sb_45, sb_67;
-                tma_w4a16::e4m3x4_f16x2(sca_u2.x, sa_01, sa_23);
-                tma_w4a16::e4m3x4_f16x2(sca_u2.y, sa_45, sa_67);
-                tma_w4a16::e4m3x4_f16x2(scb_u2.x, sb_01, sb_23);
-                tma_w4a16::e4m3x4_f16x2(scb_u2.y, sb_45, sb_67);
-
-                const std::uint32_t s_a[8] = {
-                    __byte_perm(sa_01, 0u, 0x1010u), __byte_perm(sa_01, 0u, 0x3232u),
-                    __byte_perm(sa_23, 0u, 0x1010u), __byte_perm(sa_23, 0u, 0x3232u),
-                    __byte_perm(sa_45, 0u, 0x1010u), __byte_perm(sa_45, 0u, 0x3232u),
-                    __byte_perm(sa_67, 0u, 0x1010u), __byte_perm(sa_67, 0u, 0x3232u)};
-                const std::uint32_t s_b[8] = {
-                    __byte_perm(sb_01, 0u, 0x1010u), __byte_perm(sb_01, 0u, 0x3232u),
-                    __byte_perm(sb_23, 0u, 0x1010u), __byte_perm(sb_23, 0u, 0x3232u),
-                    __byte_perm(sb_45, 0u, 0x1010u), __byte_perm(sb_45, 0u, 0x3232u),
-                    __byte_perm(sb_67, 0u, 0x1010u), __byte_perm(sb_67, 0u, 0x3232u)};
-
-#pragma unroll
-                for (int h = 0; h < 4; ++h) {
-                    const uint4 raw_a =
-                        *reinterpret_cast<const uint4*>(W_s + ra * Cfg::kWRowStride + h * 16);
-                    const uint4 raw_b =
-                        *reinterpret_cast<const uint4*>(W_s + rb * Cfg::kWRowStride + h * 16);
-                    const std::uint32_t pa =
-                        __byte_perm(__byte_perm(raw_a.x, raw_a.y, perm_sel),
-                                    __byte_perm(raw_a.z, raw_a.w, perm_sel), 0x5410u);
-                    const std::uint32_t pb =
-                        __byte_perm(__byte_perm(raw_b.x, raw_b.y, perm_sel),
-                                    __byte_perm(raw_b.z, raw_b.w, perm_sel), 0x5410u);
-                    std::uint32_t da[4], db[4];
-                    tma_w4a16::e2m1x8_f16x2(pa, da);
-                    tma_w4a16::e2m1x8_f16x2(pb, db);
-
-                    da[0] = tma_w4a16::hmul2_u32(da[0], s_a[2 * h]);
-                    da[1] = tma_w4a16::hmul2_u32(da[1], s_a[2 * h]);
-                    da[2] = tma_w4a16::hmul2_u32(da[2], s_a[2 * h + 1]);
-                    da[3] = tma_w4a16::hmul2_u32(da[3], s_a[2 * h + 1]);
-
-                    db[0] = tma_w4a16::hmul2_u32(db[0], s_b[2 * h]);
-                    db[1] = tma_w4a16::hmul2_u32(db[1], s_b[2 * h]);
-                    db[2] = tma_w4a16::hmul2_u32(db[2], s_b[2 * h + 1]);
-                    db[3] = tma_w4a16::hmul2_u32(db[3], s_b[2 * h + 1]);
-
-#pragma unroll
-                    for (int nb = 0; nb < Cfg::kNC; ++nb) {
-                        const int ag = (Cfg::kTT < 8 && g >= Cfg::kTT) ? 0 : g;
-                        const std::uint8_t* ptr =
-                            A_s + (nb * 8 + ag) * Cfg::kAStride + h * 64 + c * 4;
-                        const std::uint32_t b0_m0 = *reinterpret_cast<const std::uint32_t*>(ptr);
-                        const std::uint32_t b1_m0 = *reinterpret_cast<const std::uint32_t*>(ptr + 16);
-                        const std::uint32_t b0_m1 = *reinterpret_cast<const std::uint32_t*>(ptr + 32);
-                        const std::uint32_t b1_m1 = *reinterpret_cast<const std::uint32_t*>(ptr + 48);
-                        mma_f16(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3], da[0], db[0], da[1],
-                                db[1], b0_m0, b1_m0);
-                        mma_f16(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3], da[2], db[2], da[3],
-                                db[3], b0_m1, b1_m1);
+                // 1. Async 2D TMA load of Weight Codes (64B swizzled)
+                if (p_tid == 0) {
+                    tma_w4a16::mbar_expect_tx(&full[s], static_cast<std::uint32_t>(Cfg::kWSlotBytes));
+                    const std::int32_t c0 = sk * 64;
+                    if constexpr (Cfg::kIsGateUp) {
+                        const std::int32_t c1_up =
+                            block * (2 * kIntermediate) + rblk * kLogicalPerCta;
+                        tma_w4a16::tma_load_2d(W_s, &w_tma, c0, c1_up, &full[s]);
+                        tma_w4a16::tma_load_2d(W_s + kLogicalPerCta * Cfg::kWRowStride, &w_tma, c0,
+                                               c1_up + kIntermediate, &full[s]);
+                    } else {
+                        const std::int32_t c1 = block * kHidden + rblk * kLogicalPerCta;
+                        tma_w4a16::tma_load_2d(W_s, &w_tma, c0, c1, &full[s]);
                     }
                 }
 
-                __syncwarp();
-                tma_w4a16::fence_reads();
-                if (lane == 0) { tma_w4a16::bar_arrive(&empty[s]); }
-                ++consume_step;
-            }
+                // 2. Async cp.async load of Weight Scales (`Cfg::kRows * 2` x 4B)
+                for (int idx = p_tid; idx < kScaleTasks; idx += kProdThreads) {
+                    const int sr    = idx >> 1;
+                    const int u     = idx & 1;
+                    const int k64   = sk * 2 + u;
+                    const bool ok_s = (Cfg::kK % 128 == 0) || (k64 < kKPer64);
+                    int g_row_scale = 0;
+                    if constexpr (Cfg::kIsGateUp) {
+                        const int j0 = rblk * kLogicalPerCta;
+                        const int lr = (sr < kLogicalPerCta)
+                                           ? (j0 + sr)
+                                           : (kIntermediate + j0 + (sr - kLogicalPerCta));
+                        g_row_scale  = block * (2 * kIntermediate) + lr;
+                    } else {
+                        g_row_scale = block * kHidden + rblk * kLogicalPerCta + sr;
+                    }
+                    const auto* src =
+                        scales + (ok_s ? tma_w4a16::nvfp4_k64_scale_offset(g_row_scale, k64, kKPer64)
+                                       : 0);
+                    cp_async_zfill<4, Cache::ca>(S_s + sr * Cfg::kSRowStride + u * 4, src,
+                                                 ok_s ? 4 : 0);
+                }
 
-            if constexpr (Cfg::kIsGateUp) {
-                const int ch          = rblk * kLogicalPerCta + 8 * warp + g;
-                const float gate_sc   = weight_scales != nullptr ? __ldg(weight_scales + block * 2) : 1.0f;
-                const float up_scale  = weight_scales != nullptr ? __ldg(weight_scales + block * 2 + 1) : 1.0f;
-#pragma unroll
-                for (int nb = 0; nb < Cfg::kNC; ++nb) {
-                    const int col0 = nb * 8 + 2 * c;
-                    const int col1 = col0 + 1;
-                    if (col0 < n_entries) {
-                        const float act0 =
-                            gated_clamped(acc[nb][2] * gate_sc, acc[nb][0] * up_scale, kSwigluLimit,
-                                          kActivation);
-                        h_act[static_cast<std::int64_t>(entry0 + col0) * kIntermediate + ch] =
-                            __float2half_rn(act0);
-                    }
-                    if (col1 < n_entries) {
-                        const float act1 =
-                            gated_clamped(acc[nb][3] * gate_sc, acc[nb][1] * up_scale, kSwigluLimit,
-                                          kActivation);
-                        h_act[static_cast<std::int64_t>(entry0 + col1) * kIntermediate + ch] =
-                            __float2half_rn(act1);
+                // 3. Async cp.async load of BF16 Activations (`Cfg::kTT * 16` x 16B)
+                for (int idx = p_tid; idx < kActTasks; idx += kProdThreads) {
+                    const int e       = idx >> 4;
+                    const int chunk16 = idx & 15;
+                    const int k0      = sk * 128 + chunk16 * 8;
+                    const bool ok     = (e < n_entries) && ((Cfg::kK % 128 == 0) || (k0 < Cfg::kK));
+                    void* dst         = A_s + e * Cfg::kAStride + chunk16 * 16;
+                    if constexpr (Cfg::kIsGateUp) {
+                        const int tok   = __shfl_sync(kFullWarpMask, my_tok, e);
+                        const auto* src = x_bf16 + static_cast<std::int64_t>(ok ? tok : 0) * Cfg::kK +
+                                          (ok ? k0 : 0);
+                        cp_async_zfill<16, Cache::ca>(dst, src, ok ? 16 : 0);
+                    } else {
+                        const int entry = ok ? (entry0 + e) : 0;
+                        const auto* src = h_act_f16 +
+                                          static_cast<std::int64_t>(entry) * Cfg::kK +
+                                          (ok ? k0 : 0);
+                        cp_async_zfill<16, Cache::ca>(dst, src, ok ? 16 : 0);
                     }
                 }
-            } else {
-                const float dscale = weight_scales != nullptr ? __ldg(weight_scales + block) : 1.0f;
-                int my_dst   = 0;
-                float my_w   = 0.0f;
-                if (lane < n_entries) {
-                    my_dst = __ldg(dst_slot + entry0 + lane);
-                    my_w   = __ldg(alpha + my_dst) * dscale;
-                }
-                const int ch0 = rblk * kLogicalPerCta + 16 * warp + g;
-                const int ch1 = ch0 + 8;
-#pragma unroll
-                for (int nb = 0; nb < Cfg::kNC; ++nb) {
-                    const int col0   = nb * 8 + 2 * c;
-                    const int col1   = col0 + 1;
-                    const int dst0   = __shfl_sync(kFullWarpMask, my_dst, col0);
-                    const float w0   = __shfl_sync(kFullWarpMask, my_w, col0);
-                    const int dst1   = __shfl_sync(kFullWarpMask, my_dst, col1);
-                    const float w1   = __shfl_sync(kFullWarpMask, my_w, col1);
-                    if (col0 < n_entries) {
-                        const std::int64_t base0 = static_cast<std::int64_t>(dst0) * kHidden;
-                        partials[base0 + ch0]    = w0 * acc[nb][0];
-                        partials[base0 + ch1]    = w0 * acc[nb][2];
-                    }
-                    if (col1 < n_entries) {
-                        const std::int64_t base1 = static_cast<std::int64_t>(dst1) * kHidden;
-                        partials[base1 + ch0]    = w1 * acc[nb][1];
-                        partials[base1 + ch1]    = w1 * acc[nb][3];
-                    }
-                }
+
+                tma_w4a16::cp_arrive(&full[s]);
+                ++fill_step;
             }
         }
+        return;
     }
+
+    // Consumer warps (`kCW` warps)
+    if constexpr (!Cfg::kIsGateUp && FusedCombine) {
+        if (total_tiles == 0) {
+            for (int rb = static_cast<int>(blockIdx.x); rb < kRowBlocks;
+                 rb += static_cast<int>(gridDim.x)) {
+                finalize_rblk_to_destination<kLogicalPerCta, Cfg::kCW * 32, Overwrite>(
+                    rb, tid, tokens, partials, ids, slot_of_expert, shared_scale, shared_output,
+                    destination);
+            }
+            tma_w4a16::bar_sync(1, Cfg::kCW * 32);
+            pdl::trigger_dependents();
+            return;
+        }
+    }
+
+    const int g             = lane >> 2;
+    const int c             = lane & 3;
+    const int x2_col_in_k64 = ((lane >> 3) & 1) * 16;
+    const int x4_col_in_k64 = (lane >> 4) * 16;
+    const int x4_row_in_m16 = (lane & 7) + (((lane >> 3) & 1) << 3);
+    int consume_step        = 0;
+
+    for (int item = static_cast<int>(blockIdx.x); item < total_work;
+         item += static_cast<int>(gridDim.x)) {
+        const int tile_idx  = item / kRowBlocks;
+        const int rblk      = item - tile_idx * kRowBlocks;
+        const int2 meta     = __ldg(tile_meta + tile_idx);
+        const int g_idx     = meta.x;
+        const int entry0    = meta.y;
+        const int block     = __ldg(group_expert + g_idx);
+        const int g_end     = __ldg(group_start + g_idx + 1);
+        const int n_entries = (g_end - entry0) < Cfg::kTT ? (g_end - entry0) : Cfg::kTT;
+
+        float acc[Cfg::kNC][4];
+#pragma unroll
+        for (int nb = 0; nb < Cfg::kNC; ++nb) {
+            acc[nb][0] = acc[nb][1] = acc[nb][2] = acc[nb][3] = 0.0f;
+        }
+
+#pragma unroll 1
+        for (int sk = 0; sk < Cfg::kStagesK; ++sk) {
+            const int s            = consume_step % Cfg::kStages;
+            const std::uint32_t ph = (static_cast<unsigned>(consume_step) / Cfg::kStages) & 1u;
+            tma_w4a16::bar_wait(&full[s], ph);
+
+            const std::uint8_t* W_s = w_base + s * Cfg::kWSlotBytes;
+            const std::uint8_t* S_s = s_base + s * Cfg::kSSlotBytes;
+            const std::uint8_t* A_s = a_base + s * Cfg::kASlotBytes;
+            auto* asf_bytes         = reinterpret_cast<std::uint8_t*>(asf_base);
+
+            // Cooperative 3-term residual BF16 -> NVFP4 activation quantization across whole consumer
+            // warps (100% full-warp execution, zero shfl divergence).
+            if (tid < Cfg::kTT * 8) {
+                const int r = tid >> 3;
+                const int q = tid & 7;
+                float vals[16];
+                float block_max = 0.0f;
+                if (r < n_entries) {
+                    if constexpr (Cfg::kIsGateUp) {
+                        const auto* src_row = reinterpret_cast<const __nv_bfloat16*>(
+                                                  A_s + r * Cfg::kAStride) +
+                                              q * 16;
+                        const uint4 lo             = *reinterpret_cast<const uint4*>(src_row);
+                        const uint4 hi             = *reinterpret_cast<const uint4*>(src_row + 8);
+                        const std::uint32_t w[8]   = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float2 f = __bfloat1622float2(
+                                *reinterpret_cast<const __nv_bfloat162*>(&w[i]));
+                            vals[2 * i]     = f.x;
+                            vals[2 * i + 1] = f.y;
+                            block_max       = fmaxf(block_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+                        }
+                    } else {
+                        const auto* src_row = reinterpret_cast<const __half*>(
+                                                  A_s + r * Cfg::kAStride) +
+                                              q * 16;
+                        const uint4 lo             = *reinterpret_cast<const uint4*>(src_row);
+                        const uint4 hi             = *reinterpret_cast<const uint4*>(src_row + 8);
+                        const std::uint32_t w[8]   = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float2 f = __half22float2(
+                                *reinterpret_cast<const __half2*>(&w[i]));
+                            vals[2 * i]     = f.x;
+                            vals[2 * i + 1] = f.y;
+                            block_max       = fmaxf(block_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) { vals[i] = 0.0f; }
+                }
+
+                float stage_max = block_max;
+                stage_max = fmaxf(stage_max, __shfl_xor_sync(kFullWarpMask, stage_max, 1));
+                stage_max = fmaxf(stage_max, __shfl_xor_sync(kFullWarpMask, stage_max, 2));
+                stage_max = fmaxf(stage_max, __shfl_xor_sync(kFullWarpMask, stage_max, 4));
+                const bool nonzero = isfinite(stage_max) && (stage_max > 1.0e-20f);
+                const float ps     = nonzero ? (2640.0f / stage_max) : 0.0f;
+                const float inv_ps = nonzero ? (stage_max * (1.0f / 2640.0f)) : 0.0f;
+                if (q == 0) { a_inv_ps[r] = inv_ps; }
+                if (nonzero) {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) { vals[i] *= ps; }
+                }
+
+                const int phys_seg = (q >> 1) ^ ((r >> 1) & 3);
+                const int aq_byte  = r * 64 + phys_seg * 16 + (q & 1) * 8;
+#pragma unroll
+                for (int m = 0; m < 3; ++m) {
+                    std::uint32_t c_lo = 0u, c_hi = 0u;
+                    std::uint8_t sb = 0u;
+                    if (nonzero) {
+                        if (m < 2) {
+                            tma_w4a16::quant_k16_e2m1_residual<true>(vals, c_lo, c_hi, sb);
+                        } else {
+                            tma_w4a16::quant_k16_e2m1_residual<false>(vals, c_lo, c_hi, sb);
+                        }
+                    }
+                    *reinterpret_cast<uint2*>(aq_base + m * Cfg::kActRows * 64 + aq_byte) =
+                        make_uint2(c_lo, c_hi);
+                    asf_bytes[(m * Cfg::kActRows + r) * 8 + q] = sb;
+                }
+            } else if constexpr (Cfg::kTT == 4) {
+                // Zero-fill padded entries 4..7 so ldmatrix_x2/sfb in nc=0 never sees uninit SMEM.
+                if (tid < 64) {
+                    const int zr       = 4 + ((tid - 32) >> 3);
+                    const int zq       = tid & 7;
+                    const int phys_seg = (zq >> 1) ^ ((zr >> 1) & 3);
+                    const int aq_byte  = zr * 64 + phys_seg * 16 + (zq & 1) * 8;
+                    if (zq == 0) { a_inv_ps[zr] = 0.0f; }
+#pragma unroll
+                    for (int m = 0; m < 3; ++m) {
+                        *reinterpret_cast<uint2*>(aq_base + m * Cfg::kActRows * 64 + aq_byte) =
+                            make_uint2(0u, 0u);
+                        asf_bytes[(m * Cfg::kActRows + zr) * 8 + zq] = 0u;
+                    }
+                }
+            }
+            tma_w4a16::bar_sync(1, Cfg::kCW * 32);
+
+            float k_acc[Cfg::kNC][4];
+#pragma unroll
+            for (int nb = 0; nb < Cfg::kNC; ++nb) {
+                k_acc[nb][0] = k_acc[nb][1] = k_acc[nb][2] = k_acc[nb][3] = 0.0f;
+            }
+
+#pragma unroll
+            for (int k64 = 0; k64 < 2; ++k64) {
+                if ((Cfg::kK % 128 == 0) || (sk * 2 + k64 < kKPer64)) {
+                    unsigned a0, a1, a2, a3, sfa;
+                    if constexpr (Cfg::kIsGateUp) {
+                        const int col_b   = k64 * 32 + x2_col_in_k64;
+                        const int r_up    = 8 * warp + (lane & 7);
+                        const int r_gt    = kLogicalPerCta + r_up;
+                        const int seg_up  = (col_b >> 4) ^ ((r_up >> 1) & 3);
+                        const int seg_gt  = (col_b >> 4) ^ ((r_gt >> 1) & 3);
+                        ldmatrix_x2(a0, a2, smem_addr(W_s + r_up * 64 + seg_up * 16));
+                        ldmatrix_x2(a1, a3, smem_addr(W_s + r_gt * 64 + seg_gt * 16));
+                        const int sfa_row = ((lane & 1) ? kLogicalPerCta : 0) + 8 * warp + g;
+                        sfa               = tma_w4a16::sanitize_ue4m3x4(
+                            *reinterpret_cast<const std::uint32_t*>(
+                                S_s + sfa_row * Cfg::kSRowStride + k64 * 4));
+                    } else {
+                        const int w_row   = 16 * warp + x4_row_in_m16;
+                        const int w_col   = k64 * 32 + x4_col_in_k64;
+                        const int w_seg   = (w_col >> 4) ^ ((w_row >> 1) & 3);
+                        ldmatrix_x4(a0, a1, a2, a3, smem_addr(W_s + w_row * 64 + w_seg * 16));
+                        const int sfa_row = 16 * warp + (((lane & 1) << 3) | g);
+                        sfa               = tma_w4a16::sanitize_ue4m3x4(
+                            *reinterpret_cast<const std::uint32_t*>(
+                                S_s + sfa_row * Cfg::kSRowStride + k64 * 4));
+                    }
+
+#pragma unroll
+                    for (int m = 0; m < 3; ++m) {
+#pragma unroll
+                        for (int nb = 0; nb < Cfg::kNC; ++nb) {
+                            const int b_row = nb * 8 + (lane & 7);
+                            const int b_col = k64 * 32 + x2_col_in_k64;
+                            const int b_seg = (b_col >> 4) ^ ((b_row >> 1) & 3);
+                            unsigned b0, b1;
+                            ldmatrix_x2(b0, b1,
+                                        smem_addr(aq_base + m * Cfg::kActRows * 64 + b_row * 64 +
+                                                  b_seg * 16));
+                            const int sfb_row      = nb * 8 + g;
+                            const unsigned sfb_raw = asf_base[(m * Cfg::kActRows + sfb_row) * 2 + k64];
+                            const unsigned sfb     = tma_w4a16::sanitize_ue4m3x4(sfb_raw);
+                            mma_nvfp4_e4m3(k_acc[nb][0], k_acc[nb][1], k_acc[nb][2], k_acc[nb][3],
+                                           a0, a1, a2, a3, b0, b1, sfa, sfb);
+                        }
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int nb = 0; nb < Cfg::kNC; ++nb) {
+                const int col0     = nb * 8 + 2 * c;
+                const float ips0   = a_inv_ps[col0];
+                const float ips1   = a_inv_ps[col0 + 1];
+                acc[nb][0]         = fmaf(k_acc[nb][0], ips0, acc[nb][0]);
+                acc[nb][1]         = fmaf(k_acc[nb][1], ips1, acc[nb][1]);
+                acc[nb][2]         = fmaf(k_acc[nb][2], ips0, acc[nb][2]);
+                acc[nb][3]         = fmaf(k_acc[nb][3], ips1, acc[nb][3]);
+            }
+
+            tma_w4a16::fence_reads();
+            tma_w4a16::bar_sync(1, Cfg::kCW * 32);
+            if (lane == 0) { tma_w4a16::bar_arrive(&empty[s]); }
+            ++consume_step;
+        }
+
+        if constexpr (Cfg::kIsGateUp) {
+            const int ch         = rblk * kLogicalPerCta + 8 * warp + g;
+            const float gate_sc  = weight_scales != nullptr ? __ldg(weight_scales + block * 2) : 1.0f;
+            const float up_scale =
+                weight_scales != nullptr ? __ldg(weight_scales + block * 2 + 1) : 1.0f;
+#pragma unroll
+            for (int nb = 0; nb < Cfg::kNC; ++nb) {
+                const int col0 = nb * 8 + 2 * c;
+                const int col1 = col0 + 1;
+                if (col0 < n_entries) {
+                    const float act0 = gated_clamped(acc[nb][2] * gate_sc, acc[nb][0] * up_scale,
+                                                     kSwigluLimit, kActivation);
+                    h_act_f16[static_cast<std::int64_t>(entry0 + col0) * kIntermediate + ch] =
+                        __float2half_rn(act0);
+                }
+                if (col1 < n_entries) {
+                    const float act1 = gated_clamped(acc[nb][3] * gate_sc, acc[nb][1] * up_scale,
+                                                     kSwigluLimit, kActivation);
+                    h_act_f16[static_cast<std::int64_t>(entry0 + col1) * kIntermediate + ch] =
+                        __float2half_rn(act1);
+                }
+            }
+        } else {
+            persistent_down_epilogue<Cfg, FusedCombine, Overwrite>(
+                n_entries, entry0, rblk, block, warp, lane, tid, dst_slot, ids, slot_of_expert,
+                alpha, weight_scales, acc, partials, rblk_done, total_tiles, shared_scale,
+                shared_output, destination, tokens, last_flag_smem);
+        }
+    }
+
+    tma_w4a16::bar_sync(1, Cfg::kCW * 32);
+    pdl::trigger_dependents();
+#endif
 }
 
 template <bool Overwrite, int Threads = 32>
@@ -1706,7 +2549,10 @@ __global__ void combine_w4a16_kernel(const float* __restrict__ partials,
     const int tid   = static_cast<int>(threadIdx.x); // 0..Threads-1 (2*Threads cols/CTA)
     const int lane  = tid & 31;
     const int col   = (static_cast<int>(blockIdx.x) * Threads + tid) * 2;
-    if (token >= tokens) { return; }
+    if (token >= tokens) {
+        pdl::trigger_dependents();
+        return;
+    }
 
     pdl::wait_for_dependencies();
 
@@ -1752,6 +2598,109 @@ __global__ void combine_w4a16_kernel(const float* __restrict__ partials,
     }
 
     *reinterpret_cast<__nv_bfloat162*>(destination + tok_off) = __floats2bfloat162_rn(sum0, sum1);
+    pdl::trigger_dependents();
+}
+
+// Fused T = 2..8 Combine + Inline W8G32_F16S Shared Down (`32` hidden cols/CTA, 8 warps = 4 rows/warp).
+// Eliminates the separate W8 shared_down launch, side-stream join barrier, and [hidden, T] HBM roundtrip.
+template <bool Overwrite>
+__global__ void combine_w4a16_fused_shared_kernel(
+    const float* __restrict__ partials, const int* __restrict__ ids,
+    const int* __restrict__ slot_of_expert, const float* __restrict__ shared_scale,
+    const std::int8_t* __restrict__ shared_down_codes,
+    const __half* __restrict__ shared_down_scales, const __nv_bfloat16* __restrict__ shared_act,
+    __nv_bfloat16* __restrict__ destination, int tokens) {
+    if constexpr (!kHasShared || (kHidden % 32) != 0 || (kSharedIntermediate % 16) != 0) {
+        (void)partials;
+        (void)ids;
+        (void)slot_of_expert;
+        (void)shared_scale;
+        (void)shared_down_codes;
+        (void)shared_down_scales;
+        (void)shared_act;
+        (void)destination;
+        (void)tokens;
+        pdl::trigger_dependents();
+        return;
+    } else {
+        static_assert(kTopK <= 32);
+        constexpr int kCombRows           = 32;
+        constexpr int kSNumU4             = kSharedIntermediate / 16;
+        constexpr int kStoredSharedInter  = ((kSharedIntermediate + 127) / 128) * 128;
+        constexpr int kStoredSharedGroups = kStoredSharedInter / 32;
+
+        const int token    = static_cast<int>(blockIdx.y);
+        const int col_base = static_cast<int>(blockIdx.x) * kCombRows;
+        if (token >= tokens) {
+            pdl::trigger_dependents();
+            return;
+        }
+
+        const int tid  = static_cast<int>(threadIdx.x); // 0..255
+        const int warp = tid >> 5;                      // 0..7
+        const int lane = tid & 31;
+
+        __shared__ __align__(16) __nv_bfloat16 s_act[kSharedIntermediate];
+        __shared__ float s_shared[kCombRows];
+
+        pdl::wait_for_dependencies();
+
+        const __nv_bfloat16* tok_act =
+            shared_act + static_cast<std::int64_t>(token) * kSharedIntermediate;
+        for (int i = tid; i < kSharedIntermediate / 8; i += 256) {
+            *reinterpret_cast<uint4*>(&s_act[i * 8]) =
+                __ldg(reinterpret_cast<const uint4*>(tok_act) + i);
+        }
+        __syncthreads();
+
+        const int row_base = col_base + warp * 4;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row     = row_base + r;
+            float s_acc       = 0.0f;
+            const std::int64_t row64 = static_cast<std::int64_t>(row);
+            for (int c = lane; c < kSNumU4; c += 32) {
+                const int4 dw = __ldg(
+                    reinterpret_cast<const int4*>(shared_down_codes + row64 * kStoredSharedInter) +
+                    c);
+                const float ds =
+                    __half2float(__ldg(shared_down_scales + row64 * kStoredSharedGroups + (c >> 1)));
+                const std::int64_t ab = static_cast<std::int64_t>(c) * 16;
+                const uint4 a0        = *reinterpret_cast<const uint4*>(&s_act[ab]);
+                const uint4 a1        = *reinterpret_cast<const uint4*>(&s_act[ab + 8]);
+                s_acc                 = w8g32_dot8(dw.x, dw.y, ds, a0, s_acc);
+                s_acc                 = w8g32_dot8(dw.z, dw.w, ds, a1, s_acc);
+            }
+            s_acc = warp_reduce_sum(s_acc);
+            if (lane == 0) { s_shared[warp * 4 + r] = s_acc; }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            bool ok_k = false;
+            if (lane < kTopK) {
+                const int e = __ldg(ids + token * kTopK + lane);
+                ok_k        = (e >= 0 && e < kExperts) &&
+                              ((slot_of_expert == nullptr) || (__ldg(slot_of_expert + e) >= 0));
+            }
+            const unsigned res_mask    = __ballot_sync(kFullWarpMask, ok_k);
+            const float shared_sc      = __ldg(shared_scale + token);
+            const int out_col          = col_base + lane;
+            const std::int64_t tok_off = static_cast<std::int64_t>(token) * kHidden + out_col;
+            float val = Overwrite ? 0.0f : __bfloat162float(__ldg(destination + tok_off));
+#pragma unroll
+            for (int k = 0; k < kTopK; ++k) {
+                if ((res_mask & (1u << k)) != 0u) {
+                    const std::int64_t base =
+                        (static_cast<std::int64_t>(token) * kTopK + k) * kHidden + out_col;
+                    val += __ldg(partials + base);
+                }
+            }
+            val = fmaf(shared_sc, __bfloat162float(__float2bfloat16_rn(s_shared[lane])), val);
+            destination[tok_off] = __float2bfloat16_rn(val);
+        }
+    }
+    pdl::trigger_dependents();
 }
 
 // --- Concurrent Side-Stream W8G32_F16S Shared GateUp (Supports swiglu_limit & GeluTanh) --------
@@ -1768,12 +2717,16 @@ __global__ void shared_w8_gate_up_small_kernel(const __nv_bfloat16* __restrict__
         (void)scales;
         (void)activation;
         (void)tokens;
+        pdl::trigger_dependents();
         return;
     } else {
         const int warp = static_cast<int>(threadIdx.x) >> 5;
         const int lane = static_cast<int>(threadIdx.x) & 31;
         const int row  = static_cast<int>(blockIdx.x) * 2 + warp;
-        if (row >= kSharedIntermediate) { return; }
+        if (row >= kSharedIntermediate) {
+            pdl::trigger_dependents();
+            return;
+        }
 
         const std::int64_t g_row          = row;
         const std::int64_t u_row          = row + kSharedIntermediate;
@@ -1850,6 +2803,7 @@ __global__ void shared_w8_gate_up_small_kernel(const __nv_bfloat16* __restrict__
             }
         }
     }
+    pdl::trigger_dependents();
 }
 
 template <int BN, int EpCols>
@@ -1909,6 +2863,7 @@ __global__ void shared_w8_gate_up_mma_kernel(const __nv_bfloat16* __restrict__ x
         (void)scales;
         (void)activation;
         (void)tokens;
+        pdl::trigger_dependents();
         return;
     } else {
         constexpr int kBK    = 64;
@@ -2010,6 +2965,7 @@ __global__ void shared_w8_gate_up_mma_kernel(const __nv_bfloat16* __restrict__ x
             }
         }
     }
+    pdl::trigger_dependents();
 }
 
 template <int MaxT>
@@ -2023,6 +2979,7 @@ __global__ void shared_w8_down_small_kernel(const __nv_bfloat16* __restrict__ ac
         (void)scales;
         (void)out;
         (void)tokens;
+        pdl::trigger_dependents();
         return;
     } else {
         // 8 lanes per row, 16 rows per 128-thread CTA -> kNumU4 = 40 / 8 = 5 exact passes (0 idle
@@ -2096,6 +3053,7 @@ __global__ void shared_w8_down_small_kernel(const __nv_bfloat16* __restrict__ ac
             }
         }
     }
+    pdl::trigger_dependents();
 }
 
 template <int BN>
@@ -2109,6 +3067,7 @@ __global__ void shared_w8_down_mma_kernel(const __nv_bfloat16* __restrict__ acti
         (void)scales;
         (void)out;
         (void)tokens;
+        pdl::trigger_dependents();
         return;
     } else {
         constexpr int kBM    = 64;
@@ -2209,6 +3168,7 @@ __global__ void shared_w8_down_mma_kernel(const __nv_bfloat16* __restrict__ acti
             }
         }
     }
+    pdl::trigger_dependents();
 }
 
 // --- Per-Geometry Entry Points -----------------------------------------------------------------
@@ -2221,64 +3181,156 @@ void launch_w4a16_persistent_slice(int tokens, const int* ids, const int* slot_o
                                    const __nv_bfloat16* shared_output,
                                    __nv_bfloat16* destination, int* n_groups, int* n_tiles,
                                    int* group_expert, int* group_start, int* dst_slot, int* tok_of,
-                                   int2* tile_meta, __half* h_act, float* partials,
-                                   bool need_plan_only, bool convert_x, SparseMoeEpilogue epilogue,
-                                   const SparseMoeSharedJoin* shared_join, cudaStream_t stream) {
+                                   int2* tile_meta, void* h_act_raw, float* partials,
+                                   int* rblk_done, bool need_plan_only, bool convert_x,
+                                   bool use_nvfp4_mma, bool use_fused_combine,
+                                   SparseMoeEpilogue epilogue,
+                                   const SparseMoeSharedJoin* shared_join, cudaStream_t stream,
+                                   const std::int8_t* fused_shared_down_codes = nullptr,
+                                   const __half* fused_shared_down_scales     = nullptr) {
+    auto* h_act_f16  = static_cast<__half*>(h_act_raw);
+
+    constexpr int kDownRows = SmallT ? 32 : 64;
+    const int clear_rblks   = use_fused_combine ? (kHidden / kDownRows) : 0;
+
     if (need_plan_only) {
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(1), dim3(512), 0, stream}, plan_only_kernel<TT>, ids, slot_of_expert, tokens,
-            n_groups, n_tiles, group_expert, group_start, dst_slot, tok_of, tile_meta));
+            n_groups, n_tiles, group_expert, group_start, dst_slot, tok_of, tile_meta,
+            nullptr, 0, use_fused_combine ? rblk_done : nullptr, clear_rblks));
     }
 
-    if (convert_x) {
+    if (!use_nvfp4_mma && convert_x) {
         const int total_u4  = (tokens * kHidden) / 8;
         const int conv_grid = (total_u4 + 255) / 256;
         CUDA_CHECK(pdl::launch_dependent({dim3(conv_grid), dim3(256), 0, stream},
                                          bf16_to_f16_kernel, x_ptr, x_f16, total_u4));
     }
 
-    // Specialize SmallT (`T <= 8`, TT=4 for T<=4 and TT=8 for 5<=T<=8) GateUp & Down with
-    // Rows=32, Stages=3 (`gu/down_blocks = 1,360` at TT=4 or `1,020` at TT=8) to eliminate
-    // Down's `680`-CTA wave-3 cliff at T=5..8 and hide cold HBM latency behind 3 stages.
-    using GateCfg =
-        std::conditional_t<(SmallT || TT == 8),
-                           tma_w4a16::W4A16StageConfig<kHidden, TT, true, 32, 2, 1, 3>,
-                           tma_w4a16::W4A16StageConfig<kHidden, TT, true, 64, 4, 2, 2>>;
-    using DownCfg =
-        std::conditional_t<SmallT,
-                           tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 32, 2, 1, 3>,
-                           tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 64, 4, 2, 2>>;
+    auto resolve_blocks = [&]<class Kernel>(Kernel* kernel, int threads, int smem_bytes) -> int {
+        CUDA_CHECK(set_func_attribute_per_device(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                 smem_bytes));
+        int blocks = cooperative_capacity_per_device(kernel, threads, smem_bytes);
+        if (blocks <= 0) { blocks = current_device_sm_count(170); }
+        return blocks;
+    };
 
-    auto* gu_kernel   = persistent_w4a16_kernel<GateCfg>;
-    auto* down_kernel = persistent_w4a16_kernel<DownCfg>;
+    const auto* gu_codes  = static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata);
+    const auto* gu_scales = static_cast<const std::uint8_t*>(weights.routed_gate_up.scales);
+    const auto* dn_codes  = static_cast<const std::uint8_t*>(weights.routed_down.qdata);
+    const auto* dn_scales = static_cast<const std::uint8_t*>(weights.routed_down.scales);
 
-    CUDA_CHECK(set_func_attribute_per_device(
-        gu_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, GateCfg::kSmemBytes));
-    CUDA_CHECK(set_func_attribute_per_device(
-        down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DownCfg::kSmemBytes));
+    if (use_nvfp4_mma) {
+        using GateMmaCfg =
+            std::conditional_t<(SmallT || TT == 8),
+                               tma_w4a16::Nvfp4MmaStageConfig<kHidden, TT, true, 32, 2, 1, 3>,
+                               tma_w4a16::Nvfp4MmaStageConfig<kHidden, TT, true, 64, 4, 1, 3>>;
+        using DownMmaCfg =
+            std::conditional_t<SmallT,
+                               tma_w4a16::Nvfp4MmaStageConfig<kIntermediate, TT, false, 32, 2, 1, 3>,
+                               tma_w4a16::Nvfp4MmaStageConfig<kIntermediate, TT, false, 64, 4, 1, 3>>;
 
-    int gu_blocks   = cooperative_capacity_per_device(gu_kernel, GateCfg::kThreads,
-                                                      GateCfg::kSmemBytes);
-    int down_blocks = cooperative_capacity_per_device(down_kernel, DownCfg::kThreads,
-                                                      DownCfg::kSmemBytes);
-    if (gu_blocks <= 0) { gu_blocks = current_device_sm_count(170); }
-    if (down_blocks <= 0) { down_blocks = current_device_sm_count(170); }
+        auto* gu_kernel = persistent_nvfp4_mma_kernel<GateMmaCfg, false, true>;
+        const int gu_blocks =
+            resolve_blocks(gu_kernel, GateMmaCfg::kThreads, GateMmaCfg::kSmemBytes);
+        const CUtensorMap gu_map = tma_w4a16::cached_w4a16_weight_tma_2d(
+            gu_codes, static_cast<std::uint64_t>(kHidden / 2),
+            static_cast<std::uint64_t>(weights.routed_gate_up.n), 64,
+            static_cast<std::uint32_t>(GateMmaCfg::kRows / 2));
 
-    CUDA_CHECK(pdl::launch_dependent(
-        {dim3(gu_blocks), dim3(GateCfg::kThreads), GateCfg::kSmemBytes, stream}, gu_kernel,
-        n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of,
-        static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
-        static_cast<const std::uint8_t*>(weights.routed_gate_up.scales),
-        weights.routed_gate_up_scale, alpha, x_f16, h_act, partials));
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(gu_blocks), dim3(GateMmaCfg::kThreads), GateMmaCfg::kSmemBytes, stream},
+            gu_kernel, gu_map, n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of,
+            gu_scales, weights.routed_gate_up_scale, alpha, x_ptr, h_act_f16, partials,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tokens));
 
-    CUDA_CHECK(pdl::launch_dependent(
-        {dim3(down_blocks), dim3(DownCfg::kThreads), DownCfg::kSmemBytes, stream}, down_kernel,
-        n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of,
-        static_cast<const std::uint8_t*>(weights.routed_down.qdata),
-        static_cast<const std::uint8_t*>(weights.routed_down.scales),
-        weights.routed_down_scale, alpha, x_f16, h_act, partials));
+        if (use_fused_combine && shared_join != nullptr) { shared_join->wait_on(stream); }
+
+        const CUtensorMap dn_map = tma_w4a16::cached_w4a16_weight_tma_2d(
+            dn_codes, static_cast<std::uint64_t>(kIntermediate / 2),
+            static_cast<std::uint64_t>(weights.routed_down.n), 64,
+            static_cast<std::uint32_t>(DownMmaCfg::kRows));
+        auto launch_dn = [&]<bool FusedComb, bool Overwrite>() {
+            auto* down_kernel  = persistent_nvfp4_mma_kernel<DownMmaCfg, FusedComb, Overwrite>;
+            const int smem     = DownMmaCfg::kSmemBytes + (FusedComb ? 16 : 0);
+            const int dn_blks  = resolve_blocks(down_kernel, DownMmaCfg::kThreads, smem);
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(dn_blks), dim3(DownMmaCfg::kThreads), smem, stream}, down_kernel, dn_map,
+                n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of, dn_scales,
+                weights.routed_down_scale, alpha, x_ptr, h_act_f16, partials, rblk_done, ids,
+                weights.slot_of_expert, shared_scale, shared_output, destination, tokens));
+        };
+        if (use_fused_combine) {
+            if (epilogue == SparseMoeEpilogue::Overwrite) {
+                launch_dn.template operator()<true, true>();
+            } else {
+                launch_dn.template operator()<true, false>();
+            }
+            return;
+        }
+        launch_dn.template operator()<false, true>();
+    } else {
+        using GateCfg =
+            std::conditional_t<(SmallT || TT == 8),
+                               tma_w4a16::W4A16StageConfig<kHidden, TT, true, 32, 2, 1, 3>,
+                               tma_w4a16::W4A16StageConfig<kHidden, TT, true, 64, 4, 2, 3>>;
+        using DownCfg =
+            std::conditional_t<SmallT,
+                               tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 32, 2, 1, 3>,
+                               tma_w4a16::W4A16StageConfig<kIntermediate, TT, false, 64, 4, 2, 3>>;
+
+        auto* gu_kernel = persistent_w4a16_kernel<GateCfg, false, true>;
+        const int gu_blocks =
+            resolve_blocks(gu_kernel, GateCfg::kThreads, GateCfg::kSmemBytes);
+
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(gu_blocks), dim3(GateCfg::kThreads), GateCfg::kSmemBytes, stream}, gu_kernel,
+            n_tiles, tile_meta, group_expert, group_start, dst_slot, tok_of, gu_codes, gu_scales,
+            weights.routed_gate_up_scale, alpha, x_f16, h_act_f16, partials,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tokens));
+
+        if (use_fused_combine && shared_join != nullptr) { shared_join->wait_on(stream); }
+
+        auto launch_dn = [&]<bool FusedComb, bool Overwrite>() {
+            auto* down_kernel = persistent_w4a16_kernel<DownCfg, FusedComb, Overwrite>;
+            const int smem    = DownCfg::kSmemBytes + (FusedComb ? 16 : 0);
+            const int dn_blks = resolve_blocks(down_kernel, DownCfg::kThreads, smem);
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(dn_blks), dim3(DownCfg::kThreads), smem, stream}, down_kernel, n_tiles,
+                tile_meta, group_expert, group_start, dst_slot, tok_of, dn_codes, dn_scales,
+                weights.routed_down_scale, alpha, x_f16, h_act_f16, partials, rblk_done, ids,
+                weights.slot_of_expert, shared_scale, shared_output, destination, tokens));
+        };
+        if (use_fused_combine) {
+            if (epilogue == SparseMoeEpilogue::Overwrite) {
+                launch_dn.template operator()<true, true>();
+            } else {
+                launch_dn.template operator()<true, false>();
+            }
+            return;
+        }
+        launch_dn.template operator()<false, true>();
+    }
 
     if (shared_join != nullptr) { shared_join->wait_on(stream); }
+
+    if (kHasShared && fused_shared_down_codes != nullptr && fused_shared_down_scales != nullptr &&
+        shared_output != nullptr && tokens <= 8 && (kHidden % 32) == 0 &&
+        (kSharedIntermediate % 16) == 0) {
+        const dim3 comb_grid(kHidden / 32, tokens);
+        if (epilogue == SparseMoeEpilogue::Overwrite) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {comb_grid, dim3(256), 0, stream}, combine_w4a16_fused_shared_kernel<true>,
+                partials, ids, slot_of_expert, shared_scale, fused_shared_down_codes,
+                fused_shared_down_scales, shared_output, destination, tokens));
+        } else {
+            CUDA_CHECK(pdl::launch_dependent(
+                {comb_grid, dim3(256), 0, stream}, combine_w4a16_fused_shared_kernel<false>,
+                partials, ids, slot_of_expert, shared_scale, fused_shared_down_codes,
+                fused_shared_down_scales, shared_output, destination, tokens));
+        }
+        return;
+    }
 
     auto launch_combine = [&]<int CombThreads>() {
         const dim3 comb_grid(kHidden / (CombThreads * 2), tokens);
@@ -2319,17 +3371,21 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
 
     const auto* router = static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata);
     const bool hook_resolves = hook != nullptr && hook->resolve != nullptr;
+    const bool fp4_supported = tma_w4a16::current_device_fp4_supported();
 
     for (std::int32_t offset = 0; offset < total_tokens; offset += kW4A16SliceMax) {
         const std::int32_t tokens = std::min(kW4A16SliceMax, total_tokens - offset);
-        auto slice_scope          = workspace.scope();
+        const bool use_nvfp4_mma =
+            fp4_supported &&
+            tma_w4a16::sm120_moe_nvfp4_mma_enabled_for(tokens, kExperts, kTopK);
+        auto slice_scope = workspace.scope();
 
         const Tensor x_slice      = x.slice(1, offset, tokens);
         const Tensor r_slice      = router_x.slice(1, offset, tokens);
         Tensor dst_slice          = destination.slice(1, offset, tokens);
         const __nv_bfloat16* shared_out_slice =
             kHasShared ? (static_cast<const __nv_bfloat16*>(weights.shared_output.data) +
-                          static_cast<std::int64_t>(offset) * kHidden)
+                          static_cast<std::int64_t>(offset) * weights.shared_output.ne[0])
                        : nullptr;
 
         Tensor scores_t = workspace.alloc(DType::FP32, {kRouterRows, tokens});
@@ -2337,15 +3393,19 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         Tensor alpha_t  = workspace.alloc(DType::FP32, {kTopK, tokens});
         Tensor sscale_t =
             kHasShared ? workspace.alloc(DType::FP32, {tokens}) : Tensor{};
-        Tensor h_act_t = workspace.alloc(DType::FP16, {kIntermediate, tokens * kTopK});
-        Tensor x_f16_t = (tokens >= 2) ? workspace.alloc(DType::FP16, {kHidden, tokens}) : Tensor{};
+        Tensor h_act_t = workspace.alloc(
+            (tokens >= 2 && use_nvfp4_mma) ? DType::BF16 : DType::FP16,
+            {kIntermediate, tokens * kTopK});
+        Tensor x_f16_t = (tokens >= 2 && !use_nvfp4_mma)
+                             ? workspace.alloc(DType::FP16, {kHidden, tokens})
+                             : Tensor{};
 
         auto* scores       = static_cast<float*>(scores_t.data);
         auto* ids          = static_cast<int*>(ids_t.data);
         auto* alpha        = static_cast<float*>(alpha_t.data);
         auto* shared_scale = kHasShared ? static_cast<float*>(sscale_t.data) : nullptr;
-        auto* h_act        = static_cast<__half*>(h_act_t.data);
-        auto* x_f16        = (tokens >= 2) ? static_cast<__half*>(x_f16_t.data) : nullptr;
+        auto* h_act_f16    = static_cast<__half*>(h_act_t.data);
+        auto* x_f16 = (tokens >= 2 && !use_nvfp4_mma) ? static_cast<__half*>(x_f16_t.data) : nullptr;
         const auto* x_ptr  = static_cast<const __nv_bfloat16*>(x_slice.data);
         const auto* rx_ptr = static_cast<const __nv_bfloat16*>(r_slice.data);
         auto* out_ptr      = static_cast<__nv_bfloat16*>(dst_slice.data);
@@ -2358,17 +3418,23 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             kHasShared && (kSharedIntermediate < kHidden) && (tokens == 1) &&
             (total_tokens == 1) && (weights.shared_output.data != nullptr) &&
             (weights.shared_output.ne[0] == kSharedIntermediate);
-        const bool rtr_conv_x  = !hook_resolves && (tokens >= 2) && (tokens <= 16);
+        const bool fused_shared_t8 =
+            kHasShared && (kSharedIntermediate < kHidden) && (tokens >= 2 && tokens <= 8) &&
+            (total_tokens <= 8) && !hook_resolves && (kHidden % 32) == 0 &&
+            (kSharedIntermediate % 16) == 0 && (weights.shared_output.data != nullptr) &&
+            (weights.shared_output.ne[0] == kSharedIntermediate);
+        const bool rtr_conv_x  = !hook_resolves && (tokens >= 2) && (tokens <= 16) && !use_nvfp4_mma;
         const auto* rtr_x_conv = rtr_conv_x ? x_ptr : nullptr;
         __half* rtr_x_f16      = rtr_conv_x ? x_f16 : nullptr;
 
-        // 1. Router logits (+ fused shared W8 GateUp on T == 1)
+        // 1. Router logits (+ fused shared W8 GateUp on T == 1 and T == 2..8)
         if (tokens == 1) {
             if constexpr (kHasShared) {
                 if (fused_shared_t1) {
                     auto* shared_act_t1 = static_cast<__nv_bfloat16*>(weights.shared_output.data);
+                    const int grid_work = kRouterRows + (kSharedIntermediate + 1) / 2;
                     CUDA_CHECK(pdl::launch_dependent(
-                        {dim3(kRouterRows + (kSharedIntermediate + 1) / 2), dim3(128), 0, stream},
+                        {dim3(grid_work), dim3(128), 0, stream},
                         router_and_shared_gu_t1_kernel, x_ptr, rx_ptr, router,
                         static_cast<const std::int8_t*>(weights.shared_gate_up.qdata),
                         static_cast<const __half*>(weights.shared_gate_up.scales), scores,
@@ -2383,8 +3449,25 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             }
         } else if (tokens <= 16) {
             constexpr int kRtrRowsPerCta = (kRouterRows > 170) ? 2 : 1;
-            const dim3 rtr_grid((kRouterRows + kRtrRowsPerCta - 1) / kRtrRowsPerCta);
-            if (tokens <= 4) {
+            constexpr int kRtrCtas       = (kRouterRows + kRtrRowsPerCta - 1) / kRtrRowsPerCta;
+            const dim3 rtr_grid(kRtrCtas);
+            if (fused_shared_t8) {
+                auto* shared_act_t8 = static_cast<__nv_bfloat16*>(weights.shared_output.data);
+                const dim3 fused_grid(kRtrCtas + (kSharedIntermediate + 3) / 4);
+                const auto* gu_codes  = static_cast<const std::int8_t*>(weights.shared_gate_up.qdata);
+                const auto* gu_scales = static_cast<const __half*>(weights.shared_gate_up.scales);
+                if (tokens <= 4) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {fused_grid, dim3(256), 0, stream}, router_and_shared_gu_small_kernel<4>,
+                        x_ptr, rx_ptr, router, gu_codes, gu_scales, scores, shared_act_t8, tokens,
+                        rtr_x_conv, rtr_x_f16));
+                } else {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {fused_grid, dim3(256), 0, stream}, router_and_shared_gu_small_kernel<8>,
+                        x_ptr, rx_ptr, router, gu_codes, gu_scales, scores, shared_act_t8, tokens,
+                        rtr_x_conv, rtr_x_f16));
+                }
+            } else if (tokens <= 4) {
                 CUDA_CHECK(pdl::launch_dependent({rtr_grid, dim3(256), 0, stream},
                                                  router_gemv_small_kernel<4>, rx_ptr, router,
                                                  scores, tokens, rtr_x_conv, rtr_x_f16));
@@ -2413,7 +3496,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
                     ids, weights.slot_of_expert,
                     static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
                     static_cast<const std::uint8_t*>(weights.routed_gate_up.scales),
-                    weights.routed_gate_up_scale, h_act, scores, alpha, shared_scale,
+                    weights.routed_gate_up_scale, h_act_f16, scores, alpha, shared_scale,
                     weights.router_bias, weights.per_expert_scale));
             } else {
                 CUDA_CHECK(pdl::launch_dependent(
@@ -2433,7 +3516,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
                     ids, weights.slot_of_expert,
                     static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
                     static_cast<const std::uint8_t*>(weights.routed_gate_up.scales),
-                    weights.routed_gate_up_scale, h_act, scores, alpha, shared_scale,
+                    weights.routed_gate_up_scale, h_act_f16, scores, alpha, shared_scale,
                     weights.router_bias, weights.per_expert_scale));
             }
 
@@ -2452,8 +3535,8 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             auto launch_t1_down = [&]<bool Overwrite, bool FusedShared>() {
                 CUDA_CHECK(pdl::launch_dependent(
                     {d_grid, dim3(t1_down_threads<FusedShared>()), 0, stream},
-                    t1_down_combine_kernel<kT1DownRows, Overwrite, FusedShared>, h_act, ids, alpha,
-                    shared_scale, weights.slot_of_expert,
+                    t1_down_combine_kernel<kT1DownRows, Overwrite, FusedShared>, h_act_f16, ids,
+                    alpha, shared_scale, weights.slot_of_expert,
                     static_cast<const std::uint8_t*>(weights.routed_down.qdata),
                     static_cast<const std::uint8_t*>(weights.routed_down.scales),
                     weights.routed_down_scale, shared_dn_codes, shared_dn_scales, shared_in_ptr,
@@ -2475,11 +3558,12 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             continue;
         }
 
-        // 3. T >= 2 persistent warp-specialized W4A16 Tensor Core path
+        // 3. T >= 2 persistent warp-specialized Tensor Core path (SM120 NVFP4 MMA default ON)
         const std::int32_t paths     = tokens * kTopK;
         const std::int32_t max_tiles = kExperts + paths / 8;
+        const std::int32_t max_rblks = kHidden / 32;
         Tensor plan_ints = workspace.alloc(DType::I32, {2 + kExperts + (kExperts + 1) + 2 * paths +
-                                                        2 * max_tiles});
+                                                        2 * max_tiles + max_rblks});
         Tensor partials_t = workspace.alloc(DType::FP32, {kHidden, paths});
 
         // Place `tile_meta` (`int2`, 8-byte aligned) at offset 0 of the 256B-aligned buffer
@@ -2492,20 +3576,24 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         int* group_start   = group_expert + kExperts;
         int* dst_slot      = group_start + (kExperts + 1);
         int* tok_of        = dst_slot + paths;
+        int* rblk_done     = tok_of + paths;
         auto* partials     = static_cast<float*>(partials_t.data);
 
-        const bool use_tt4  = !hook_resolves && (tokens <= 4);
-        const bool use_tt8  = (tokens <= 32);
-        const bool small_t  = (tokens <= 8);
+        const bool use_tt4 = !hook_resolves && (tokens <= 4);
+        const bool use_tt8 = (tokens <= 32);
+        const bool small_t = (tokens <= 8);
+        const bool use_fused_combine =
+            !fused_shared_t8 && (tokens <= 8) && tma_w4a16::fused_combine_enabled();
         bool need_plan_only = false;
-        bool convert_x      = true;
+        bool convert_x      = !use_nvfp4_mma;
 
         if (!hook_resolves && tokens <= 8) {
+            const int clear_rblks = use_fused_combine ? max_rblks : 0;
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(1), dim3(256), 0, stream}, select_and_plan_t8_kernel<8>, scores, ids, alpha,
                 shared_scale, weights.router_bias, weights.per_expert_scale, weights.slot_of_expert,
                 tokens, n_groups, n_tiles, group_expert, group_start, dst_slot, tok_of,
-                tile_meta));
+                tile_meta, nullptr, 0, use_fused_combine ? rblk_done : nullptr, clear_rblks));
             if (hook != nullptr && hook->capture != nullptr) {
                 hook->capture(hook->capture_context, ids_t, hook->capture_base + offset, tokens,
                               stream);
@@ -2515,8 +3603,9 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(1), dim3(512), 0, stream}, select_and_plan_kernel<8>, scores, ids, alpha,
                 shared_scale, weights.router_bias, weights.per_expert_scale, weights.slot_of_expert,
-                rtr_conv_x ? nullptr : x_ptr, rtr_conv_x ? nullptr : x_f16, tokens, n_groups,
-                n_tiles, group_expert, group_start, dst_slot, tok_of, tile_meta));
+                (use_nvfp4_mma || rtr_conv_x) ? nullptr : x_ptr,
+                (use_nvfp4_mma || rtr_conv_x) ? nullptr : x_f16, tokens, n_groups, n_tiles,
+                group_expert, group_start, dst_slot, tok_of, tile_meta));
             if (hook != nullptr && hook->capture != nullptr) {
                 hook->capture(hook->capture_context, ids_t, hook->capture_base + offset, tokens,
                               stream);
@@ -2537,30 +3626,40 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         }
 
         const SparseMoeSharedJoin* slice_join = (offset == 0) ? shared_join : nullptr;
+        const auto* t8_dn_codes =
+            (kHasShared && fused_shared_t8)
+                ? static_cast<const std::int8_t*>(weights.shared_down.qdata)
+                : nullptr;
+        const auto* t8_dn_scales =
+            (kHasShared && fused_shared_t8)
+                ? static_cast<const __half*>(weights.shared_down.scales)
+                : nullptr;
         if (use_tt4) {
             launch_w4a16_persistent_slice<4, true>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
-                tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
-                slice_join, stream);
+                tok_of, tile_meta, h_act_t.data, partials, rblk_done, need_plan_only, convert_x,
+                use_nvfp4_mma, use_fused_combine, epilogue, slice_join, stream, t8_dn_codes,
+                t8_dn_scales);
         } else if (small_t) {
             launch_w4a16_persistent_slice<8, true>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
-                tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
-                slice_join, stream);
+                tok_of, tile_meta, h_act_t.data, partials, rblk_done, need_plan_only, convert_x,
+                use_nvfp4_mma, use_fused_combine, epilogue, slice_join, stream, t8_dn_codes,
+                t8_dn_scales);
         } else if (use_tt8) {
             launch_w4a16_persistent_slice<8, false>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
-                tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
-                slice_join, stream);
+                tok_of, tile_meta, h_act_t.data, partials, rblk_done, need_plan_only, convert_x,
+                use_nvfp4_mma, false, epilogue, slice_join, stream);
         } else {
             launch_w4a16_persistent_slice<16, false>(
                 tokens, ids, weights.slot_of_expert, weights, x_ptr, x_f16, alpha, shared_scale,
                 shared_out_slice, out_ptr, n_groups, n_tiles, group_expert, group_start, dst_slot,
-                tok_of, tile_meta, h_act, partials, need_plan_only, convert_x, epilogue,
-                slice_join, stream);
+                tok_of, tile_meta, h_act_t.data, partials, rblk_done, need_plan_only, convert_x,
+                use_nvfp4_mma, false, epilogue, slice_join, stream);
         }
     }
 }

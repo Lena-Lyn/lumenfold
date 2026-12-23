@@ -69,13 +69,19 @@ Fp8WeightGeometry validate_fp8_weight(const Weight& weight, const char* operatio
         weight.scale_nb[1] != scale_stride || weight.scale_nb[2] != scale_stride ||
         weight.scale_nb[3] != scale_stride || weight.payload == nullptr ||
         weight.qdata == nullptr || weight.scales == nullptr || weight.qhigh != nullptr ||
-        weight.high_plane_bytes != 0 || weight.payload_bytes < geometry.required_payload_bytes ||
+        weight.high_plane_bytes != 0 || weight.payload_bytes < geometry.code_plane_bytes ||
         !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 16)) {
         throw std::invalid_argument(std::string(operation) + ": invalid FP8 weight");
     }
 
-    const auto* payload = static_cast<const std::byte*>(weight.payload);
-    if (weight.qdata != payload || weight.scales != payload + geometry.scale_plane_offset) {
+    const auto* payload       = static_cast<const std::byte*>(weight.payload);
+    const auto* scales        = static_cast<const std::byte*>(weight.scales);
+    const bool full_packed    = weight.scales == payload + geometry.scale_plane_offset &&
+                                weight.payload_bytes >= geometry.required_payload_bytes;
+    const bool row_slice_view = weight.payload_bytes == geometry.code_plane_bytes &&
+                                scales != payload + geometry.scale_plane_offset &&
+                                (scales >= payload + geometry.code_plane_bytes || scales < payload);
+    if (weight.qdata != payload || (!full_packed && !row_slice_view)) {
         throw std::invalid_argument(std::string(operation) + ": invalid FP8 plane geometry");
     }
     return geometry;

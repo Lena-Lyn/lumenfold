@@ -37,8 +37,25 @@ struct GqaBlockMask {
     const std::int32_t* selected_blocks = nullptr;
     const std::int32_t* selected_counts = nullptr;
     std::int32_t selected_stride        = 0;
+    /// Optional multi-branch tree verification mask (`W <= 16`).
+    /// Bit `j` of `tree_ancestor_mask[b * width + q_col]` is 1 iff tree node `j`
+    /// (cached at `base_pos + j`) lies on path `0 .. q_col` (inclusive).
+    const std::uint16_t* tree_ancestor_mask = nullptr;
+    const std::int8_t* tree_depths          = nullptr;
+    std::int32_t tree_base_pos              = -1;
     [[nodiscard]] __host__ __device__ bool uses_compact_ids() const {
         return selected_blocks != nullptr && selected_counts != nullptr && selected_stride > 0;
+    }
+    [[nodiscard]] __host__ __device__ bool has_tree_mask() const {
+        return tree_ancestor_mask != nullptr;
+    }
+    [[nodiscard]] __host__ __device__ bool tree_allows(std::int32_t key_pos,
+                                                       std::int32_t resolved_tree_base,
+                                                       std::int32_t valid_w,
+                                                       std::uint16_t q_mask) const {
+        if (tree_ancestor_mask == nullptr || key_pos < resolved_tree_base) { return true; }
+        const std::int32_t rel = key_pos - resolved_tree_base;
+        return rel >= 0 && rel < valid_w && (((q_mask >> rel) & 1u) != 0u);
     }
     __host__ __device__ std::int32_t last_key(std::int32_t query) const {
         return query >= image_begin && query < image_end ? image_end - 1 : query;
@@ -197,7 +214,9 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                    const Tensor& valid_columns, const Tensor& kv_table_rows, float scale,
                    PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                   GqaBlockMask selection = {}, GqaRoundMetadata* round = nullptr);
+                   GqaBlockMask selection = {}, GqaRoundMetadata* round = nullptr,
+                   const Tensor* gate = nullptr, bool* gate_fused = nullptr,
+                   bool q_fwht256 = false);
 
 /**
  * A2: perform only the cache-write part of A1. k/v are contiguous BF16 `[256,4|2,T]`, positions is
@@ -216,7 +235,8 @@ void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
                           const PagedKVLayerView& cache, GqaExecutionEnvelope envelope,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                          GqaBlockMask selection = {});
+                          GqaBlockMask selection = {}, const Tensor* gate = nullptr,
+                          bool* gate_fused = nullptr, bool q_fwht256 = false);
 
 /**
  * A3 across a batch of sequences: A1's shapes and execution envelope, over a cache this call
@@ -231,7 +251,8 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
                           const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
                           GqaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
                           cudaStream_t stream, GqaBlockMask selection = {},
-                          GqaRoundMetadata* round = nullptr);
+                          GqaRoundMetadata* round = nullptr, const Tensor* gate = nullptr,
+                          bool* gate_fused = nullptr, bool q_fwht256 = false);
 
 /// One sequence's part of gqa_attention_packed_prompts: its query columns
 /// [column, column + width) of q, k, v, positions and out, the block-table row its cache is

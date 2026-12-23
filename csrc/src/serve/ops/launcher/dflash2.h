@@ -13,8 +13,31 @@ void dflash_conv_launch(const Tensor& input, const Tensor& dynamic, const Tensor
                         std::int32_t stage, std::int32_t width, const Tensor* residual, Tensor& out,
                         std::int32_t groups, cudaStream_t stream);
 
+void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, const Tensor& base,
+                                const Tensor& norm_weight, float rms_eps, std::int32_t stage,
+                                std::int32_t width, Tensor& residual, Tensor& norm_out,
+                                std::int32_t groups, cudaStream_t stream);
+
 void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tensor& ids,
                                 Tensor& values, cudaStream_t stream);
+
+struct DFlashTreeLaunchArgs {
+    std::int32_t* verify_ids        = nullptr; // [max_nodes * batch] I32
+    std::int8_t* parents            = nullptr; // [max_nodes * batch] I8
+    std::int8_t* depths             = nullptr; // [max_nodes * batch] I8
+    std::uint16_t* ancestor_masks   = nullptr; // [max_nodes * batch] U16
+    std::int32_t* active            = nullptr; // [batch] I32 (0 = linear, 1 = branched tree)
+    std::int32_t* width_out         = nullptr; // [batch] I32
+    std::int32_t* policy_extents    = nullptr; // optional [batch] I32 (width_out - 1)
+    std::int32_t* policy_valid_cols = nullptr; // optional [batch] I32 (width_out)
+    const std::int32_t* node_cap    = nullptr; // optional [batch] I32 upper node cap <= max_nodes
+    std::int32_t* q_ids             = nullptr; // optional [max_nodes * q_top_k * batch] I32
+    float* q_probs                  = nullptr; // optional [max_nodes * q_top_k * batch] FP32
+    std::int32_t q_top_k            = 0;       // <= 32, selector top-k for Sequoia exact walk
+    std::int32_t max_nodes          = 0;       // <= 16
+    float conf_threshold            = 0.88F;
+    bool force_tree                 = false;
+};
 
 void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const Tensor& values,
                                const Tensor& hidden, const Tensor& predecessor,
@@ -26,7 +49,17 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
                                Tensor* draft_dist_probs = nullptr,
                                Tensor* draft_chosen_prob = nullptr,
                                float draw_temp_scale = -1.0F,
-                               Tensor* draft_conf = nullptr);
+                               Tensor* draft_conf = nullptr,
+                               const DFlashTreeLaunchArgs* tree = nullptr);
+
+void dflash_select_walk_tree(const Tensor& anchors, const Tensor& ids, const Tensor& values,
+                             const Tensor& hidden, const Tensor& predecessor,
+                             const Tensor& successor, std::int32_t positions, Tensor& drafts,
+                             cudaStream_t stream, const Tensor* frontiers,
+                             const SamplingConfig* sampling, Tensor* draft_dist_ids,
+                             Tensor* draft_dist_probs, Tensor* draft_chosen_prob,
+                             float draw_temp_scale, Tensor* draft_conf,
+                             const DFlashTreeLaunchArgs& tree);
 
 void dflash_hc_mean_streams_launch(const Tensor& residual, std::int32_t streams,
                                    Tensor& hidden, cudaStream_t stream);
@@ -47,7 +80,18 @@ void dflash_fused_head_top_k_prepare_attrs() noexcept;
 
 void dflash_fused_head_top_k_launch(const Tensor& hidden, const Weight& head, const Tensor* row_ids,
                                     std::int32_t domain, Tensor& ids, Tensor& values,
-                                    const Tensor& scratch, cudaStream_t stream);
+                                    const Tensor& scratch, cudaStream_t stream,
+                                    const void* q4_base_codes       = nullptr,
+                                    const void* q4_base_scales      = nullptr,
+                                    std::int32_t q4_base_rows       = 0,
+                                    std::int32_t q4_base_padded_k   = 0);
+
+void dflash_quantize_shortlist_q4_launch(const Weight& w8_head, const std::int32_t* row_ids,
+                                         std::int32_t n_rows, void* q4_codes, void* q4_scales,
+                                         std::int32_t padded_k, cudaStream_t stream);
+
+void dflash_shortlist_register_q4_head(const Weight& output_head, const Tensor* base_token_ids,
+                                       const Weight& q4_head) noexcept;
 
 void dflash_shortlist_append_launch(const std::int32_t* tokens, const std::int32_t* counts,
                                     std::int32_t row_stride, std::int32_t batch_or_count,
@@ -61,5 +105,25 @@ void dflash_shortlist_record_decode(const Weight& output_head, const Tensor* bas
                                     cudaStream_t stream);
 
 void dflash_shortlist_release(const Weight& output_head) noexcept;
+
+inline constexpr int kDFlashSoloCondMaxArms = 5;
+inline constexpr int kDFlashSoloPolicyBins  = 9;
+
+struct DFlashSoloPolicyParams {
+    std::int32_t orig_extent = 1;
+    std::int32_t k_max       = 1;
+    std::int32_t num_arms    = 0;
+    std::int32_t force_arm   = -1;
+    std::int32_t arm_k[kDFlashSoloCondMaxArms]{};
+    float arm_cost_ms[kDFlashSoloCondMaxArms]{};
+    float c_ok[kDFlashSoloPolicyBins]{};
+    float c_n[kDFlashSoloPolicyBins]{};
+    unsigned long long cond_handles[kDFlashSoloCondMaxArms]{};
+};
+
+void dflash_solo_policy_select_launch(const DFlashSoloPolicyParams* d_policy, const float* d_conf,
+                                      std::int32_t* d_proposal_extents,
+                                      std::int32_t* d_target_valid_columns,
+                                      std::int32_t* d_chosen_t, cudaStream_t stream);
 
 } // namespace sinfer::ops::detail

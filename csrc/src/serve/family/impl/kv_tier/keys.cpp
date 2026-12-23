@@ -19,6 +19,13 @@ kvtier::Key truncate(const Digest& digest) {
     return key;
 }
 
+void append_salt(std::vector<std::uint8_t>& out, const std::optional<Digest>& salt) {
+    if (!salt) { return; }
+    static constexpr char kMediaTag[] = "mm";
+    out.insert(out.end(), kMediaTag, kMediaTag + sizeof(kMediaTag));
+    out.insert(out.end(), salt->begin(), salt->end());
+}
+
 } // namespace
 
 Digest namespace_root(std::span<const std::uint8_t> model, const AdapterDigest& adapter, std::string_view tenant) {
@@ -33,16 +40,22 @@ Digest namespace_root(std::span<const std::uint8_t> model, const AdapterDigest& 
 }
 
 std::vector<Digest> chunk_chain(const Digest& root, std::span<const std::int32_t> tokens, std::size_t chunks) {
+    return chunk_chain(root, tokens, chunks, {});
+}
+
+std::vector<Digest> chunk_chain(const Digest& root, std::span<const std::int32_t> tokens, std::size_t chunks,
+                                std::span<const std::optional<Digest>> chunk_salts) {
     std::vector<Digest> chain;
     chain.reserve(chunks);
     std::vector<std::uint8_t> bytes;
-    bytes.reserve(root.size() + 4 * kvtier::kChunkTokens);
+    bytes.reserve(root.size() + 4 * kvtier::kChunkTokens + 35);
     Digest previous = root;
     for (std::size_t c = 0; c < chunks && (c + 1) * kvtier::kChunkTokens <= tokens.size(); ++c) {
         bytes.assign(previous.begin(), previous.end());
         for (std::size_t i = c * kvtier::kChunkTokens; i < (c + 1) * kvtier::kChunkTokens; ++i) {
             append_u32(bytes, static_cast<std::uint32_t>(tokens[i]));
         }
+        if (c < chunk_salts.size()) { append_salt(bytes, chunk_salts[c]); }
         previous = sha(bytes);
         chain.push_back(previous);
     }
@@ -59,11 +72,17 @@ kvtier::Key chunk_key(const Digest& chain, std::optional<std::int32_t> next_toke
 
 kvtier::Key boundary_key(const Digest& chain, std::span<const std::int32_t> tail, BoundaryKind kind,
                          std::uint32_t frontier) {
+    return boundary_key(chain, tail, kind, frontier, std::nullopt);
+}
+
+kvtier::Key boundary_key(const Digest& chain, std::span<const std::int32_t> tail, BoundaryKind kind,
+                         std::uint32_t frontier, const std::optional<Digest>& tail_salt) {
     std::vector<std::uint8_t> bytes(chain.begin(), chain.end());
     for (const char c : std::string_view("boundary")) { bytes.push_back(static_cast<std::uint8_t>(c)); }
     for (const std::int32_t token : tail) { append_u32(bytes, static_cast<std::uint32_t>(token)); }
     bytes.push_back(static_cast<std::uint8_t>(kind));
     append_u32(bytes, frontier);
+    append_salt(bytes, tail_salt);
     return truncate(sha(bytes));
 }
 

@@ -57,7 +57,8 @@ std::size_t sparse_moe_tma_w4a16_workspace_bytes(const SparseMoeGeometry& geomet
     if (slice >= 2) {
         const std::size_t plan_count =
             2 + static_cast<std::size_t>(geometry.experts) +
-            (static_cast<std::size_t>(geometry.experts) + 1) + 2 * paths + 2 * max_tiles;
+            (static_cast<std::size_t>(geometry.experts) + 1) + 2 * paths + 2 * max_tiles +
+            static_cast<std::size_t>(geometry.hidden / 32);
         bytes += align256(plan_count * sizeof(std::int32_t));
         bytes += align256(slice * static_cast<std::size_t>(geometry.hidden) * sizeof(__half));
         bytes += align256(paths * static_cast<std::size_t>(geometry.hidden) * sizeof(float));

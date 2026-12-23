@@ -43,7 +43,7 @@ PrefillQuantMode w8_prefill_quant_mode() noexcept;
     const std::size_t code_bytes    = rows * (cols / 2);
     const std::size_t sf_bytes      = rows * (cols / 16);
     const std::size_t sf_atom_bytes = w4fp4_sf_atom_bytes(n, k);
-    const std::size_t scale_bytes   = rows * sizeof(float);
+    const std::size_t scale_bytes   = (rows + 1) * sizeof(float);
     return code_bytes + sf_bytes + sf_atom_bytes + scale_bytes;
 }
 
@@ -57,11 +57,15 @@ PrefillQuantMode w8_prefill_quant_mode() noexcept;
 struct W4Fp4Plane {
     const std::uint8_t* codes;       // [n, k/2] e2m1 pairs
     const std::uint8_t* sf;          // [n, k/16] ue4m3 row-major (decode/kt4 path)
-    const float* row_scales;         // [n] (decode/kt4 path)
-    // cutlass path (PATCHES.md #25): ue4m3 block scales in the Sm1xx SF atom
-    // layout with the per-row scale FOLDED in (alpha is 1).
+    const float* row_scales;         // [n] uniform tensor_scale (decode/kt4/cutlass)
+    // cutlass path (PATCHES.md #25): unfolded ue4m3 block scales in the Sm1xx
+    // SF atom layout (matching `sf`), paired with `tensor_scale` via alpha_ptr.
     const std::uint8_t* sf_atom;
 };
+
+// Looks up device-resident tensor_scale pointer for any code slice belonging to
+// a derived W4Fp4Plane (`w_codes` inside [entry.codes, entry.codes + code_bytes)).
+[[nodiscard]] const float* w4fp4_tensor_scale_for_codes(const std::uint8_t* w_codes) noexcept;
 
 // Derive-on-first-use registry, mirroring w8fp8_plane_for (enabled flag is
 // shared via w8fp8_plane_set_enabled; the mode above picks the plane).

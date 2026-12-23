@@ -53,6 +53,7 @@
 #include <functional>
 #include <map>
 #include <stdexcept>
+#include <vector>
 
 namespace sinfer::family::detail {
 
@@ -176,14 +177,41 @@ public:
     // Context-length bands for prefill graphs so short, medium, and long prompts do not inherit
     // full-kv_capacity QSA indexer scans. 2048 stays within qsa_selection_is_dense, skipping
     // QSA select completely; 512K and 768K prevent 262K..500K prefills from scanning 1M+ blocks.
+    static constexpr std::array<std::uint32_t, 7> kContextBands{
+        2048U, 32768U, 65536U, 131072U, 262144U, 524288U, 786432U};
+
     [[nodiscard]] static constexpr std::uint32_t
     prefill_context_band_for(std::uint32_t visible_tokens, std::uint32_t kv_capacity) noexcept {
-        constexpr std::array<std::uint32_t, 7> kBands{
-            2048U, 32768U, 65536U, 131072U, 262144U, 524288U, 786432U};
-        for (const std::uint32_t band : kBands) {
+        for (const std::uint32_t band : kContextBands) {
             if (band <= kv_capacity && visible_tokens <= band) { return band; }
         }
         return kv_capacity;
+    }
+
+    // Ordered context bands beyond the dense 2048 threshold (up to `kv_capacity`) to pre-capture
+    // at startup so 64K / 131K / 262K / 512K / 768K / full-capacity prefills hit warm graphs.
+    [[nodiscard]] static std::vector<std::uint32_t>
+    precapture_context_bands(std::uint32_t kv_capacity) {
+        std::vector<std::uint32_t> bands;
+        bands.reserve(kContextBands.size());
+        for (const std::uint32_t band : kContextBands) {
+            if (band > kContextBands.front() && band <= kv_capacity) { bands.push_back(band); }
+        }
+        if (kv_capacity > 0U && (bands.empty() || bands.back() != kv_capacity)) {
+            bands.push_back(kv_capacity);
+        }
+        return bands;
+    }
+
+    void prewarm_cublaslt() noexcept {
+        if (cublaslt_prewarmed_) { return; }
+        ops::detail::bf16_cublaslt_prewarm();
+        ops::detail::fp8_cublaslt_prewarm();
+        ops::detail::nvfp4_cublaslt_prewarm();
+        if (ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4) {
+            (void)ops::detail::w4fp4_alpha_one();
+        }
+        cublaslt_prewarmed_ = true;
     }
 
     [[nodiscard]] std::uint32_t context_band_for(std::uint32_t visible_tokens) const noexcept {
@@ -290,18 +318,9 @@ public:
                          key.base ? " (base round)" : "");
         }
         try {
-            // A prefill bucket is captured lazily, under a live request, on whichever thread
-            // and device the round is running -- not on the one that built the program. Every
-            // cuBLASLt plane creates its handle and workspace on first use, and creating them
-            // allocates, which a capture forbids. Prewarming here is what makes "the first
-            // request on a device captures" a legal thing to do; the program constructor's
-            // prewarm only covers the device and context it was built in.
-            ops::detail::bf16_cublaslt_prewarm();
-            ops::detail::fp8_cublaslt_prewarm();
-            ops::detail::nvfp4_cublaslt_prewarm();
-            if (ops::detail::w8_prefill_quant_mode() == ops::detail::PrefillQuantMode::Fp4) {
-                (void)ops::detail::w4fp4_alpha_one();
-            }
+            // Prewarm cuBLASLt handles once per device family before stream capture so neither
+            // handle creation nor workspace allocation happens inside cudaStreamBeginCapture.
+            prewarm_cublaslt();
 
             // Sampled after the prewarm, whose workspaces are not this graph's. KV the
             // elastic cache maps or unmaps meanwhile is not either.
@@ -504,6 +523,7 @@ private:
     std::uint64_t refusals_            = 0;
     bool refusal_reported_             = false;
     bool startup_                      = true;
+    bool cublaslt_prewarmed_           = false;
     Clock::duration eviction_idle_     = kEvictionIdle;
     std::size_t (*free_bytes_probe_)() = nullptr;
 };

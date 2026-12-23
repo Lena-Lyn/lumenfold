@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ops/linear/fp8/fp8_a8_plan.h"
 
 #include <cuda_runtime.h>
 
@@ -10,6 +11,10 @@ void launch_fp8_decode(const Tensor& x, const Weight& weight, Tensor& out, cudaS
 void launch_fp8_small_t(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
 void launch_fp8_vocabulary_a16_mma(const Tensor& x, const Weight& weight, Tensor& out,
                                    cudaStream_t stream);
+void launch_fp8_qwen4_a16_mma(const Tensor& x, const Weight& weight, Tensor& out,
+                              cudaStream_t stream);
+void launch_fp8_qwen4_a8(const Weight& weight, Tensor& out, Fp8A8Workspace workspace,
+                         std::int32_t tokens, cudaStream_t stream);
 
 /// The shape-generic route: out[n, T] = W . x for any (n, k) the registered table does not hold,
 /// at any width, over BF16 activations; `accumulate` adds into `out` instead of overwriting it,

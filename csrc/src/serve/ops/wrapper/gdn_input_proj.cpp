@@ -469,10 +469,16 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
-        constexpr std::int32_t kHidden  = 5120;
-        constexpr std::int32_t kQkvRows = 10240;
-        constexpr std::int32_t kZRows   = 6144;
-        constexpr std::int32_t kRows    = kQkvRows + kZRows;
+        const bool is_qwen4 = weight.n == detail::Fp8Qwen4GdnInputGeometry::kOutputRows &&
+                              weight.k == detail::Fp8Qwen4GdnInputGeometry::kInputRows;
+        const bool is_27b = weight.n == detail::Fp8GdnInputGeometry::kOutputRows &&
+                            weight.k == detail::Fp8GdnInputGeometry::kInputRows;
+        if (!is_qwen4 && !is_27b) {
+            throw std::invalid_argument("fp8 gdn_input_proj: unsupported weight shape");
+        }
+        const std::int32_t kHidden  = weight.k;
+        const std::int32_t kQkvRows = is_qwen4 ? 8192 : 10240;
+        const std::int32_t kZRows   = is_qwen4 ? 4096 : 6144;
         if (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA8) {
             throw std::invalid_argument("FP8 gdn_input_proj admits only A16 or A8");
         }
@@ -480,9 +486,6 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         require_matrix(qkv, kQkvRows, cols, "qkv");
         require_matrix(z, kZRows, cols, "z");
         require_single_parent_nonoverlap(x, qkv, z);
-        if (weight.n != kRows || weight.k != kHidden) {
-            throw std::invalid_argument("fp8 gdn_input_proj: unsupported weight shape");
-        }
         detail::validate_fp8_weight(weight, "fp8 gdn_input_proj");
         detail::fp8_gdn_input_dispatch(x, weight, qkv, z, policy, workspace, stream);
         return;
@@ -721,22 +724,25 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
     }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
-        constexpr std::int32_t kHidden     = 5120;
-        constexpr std::int32_t kQueryRows  = 2048;
-        constexpr std::int32_t kKeyRows    = 2048;
-        constexpr std::int32_t kValueRows  = 6144;
-        constexpr std::int32_t kZRows      = 6144;
-        constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
-        constexpr std::int32_t kParentRows = kChannels + kZRows;
-        const ConvGeometry geometry        = require_snapshot_input(x, kHidden);
+        const bool is_qwen4 = weight.n == detail::Fp8Qwen4GdnInputGeometry::kOutputRows &&
+                              weight.k == detail::Fp8Qwen4GdnInputGeometry::kInputRows;
+        const bool is_27b = weight.n == detail::Fp8GdnInputGeometry::kOutputRows &&
+                            weight.k == detail::Fp8GdnInputGeometry::kInputRows;
+        if (!is_qwen4 && !is_27b) {
+            throw std::invalid_argument(
+                "fp8 gdn_input_proj_conv_snapshot: unsupported weight shape");
+        }
+        const std::int32_t kHidden    = weight.k;
+        const std::int32_t kQueryRows = 2048;
+        const std::int32_t kKeyRows   = 2048;
+        const std::int32_t kValueRows = is_qwen4 ? 4096 : 6144;
+        const std::int32_t kZRows     = is_qwen4 ? 4096 : 6144;
+        const std::int32_t kChannels  = kQueryRows + kKeyRows + kValueRows;
+        const ConvGeometry geometry   = require_snapshot_input(x, kHidden);
         if (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA8) {
             throw std::invalid_argument("FP8 gdn_input_proj_conv_snapshot admits only A16 or A8");
         }
         detail::validate_fp8_weight(weight, "fp8 gdn_input_proj_conv_snapshot");
-        if (weight.n != kParentRows || weight.k != kHidden) {
-            throw std::invalid_argument(
-                "fp8 gdn_input_proj_conv_snapshot: unsupported weight shape");
-        }
         require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                                   snapshot_base_slots, kChannels, geometry);
         require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
@@ -945,21 +951,24 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
     }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
-        constexpr std::int32_t kHidden     = 5120;
-        constexpr std::int32_t kQueryRows  = 2048;
-        constexpr std::int32_t kKeyRows    = 2048;
-        constexpr std::int32_t kValueRows  = 6144;
-        constexpr std::int32_t kZRows      = 6144;
-        constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
-        constexpr std::int32_t kParentRows = kChannels + kZRows;
-        const ConvGeometry geometry        = require_record_input(x, kHidden);
+        const bool is_qwen4 = weight.n == detail::Fp8Qwen4GdnInputGeometry::kOutputRows &&
+                              weight.k == detail::Fp8Qwen4GdnInputGeometry::kInputRows;
+        const bool is_27b = weight.n == detail::Fp8GdnInputGeometry::kOutputRows &&
+                            weight.k == detail::Fp8GdnInputGeometry::kInputRows;
+        if (!is_qwen4 && !is_27b) {
+            throw std::invalid_argument("fp8 gdn_input_proj_conv_record: unsupported weight shape");
+        }
+        const std::int32_t kHidden    = weight.k;
+        const std::int32_t kQueryRows = 2048;
+        const std::int32_t kKeyRows   = 2048;
+        const std::int32_t kValueRows = is_qwen4 ? 4096 : 6144;
+        const std::int32_t kZRows     = is_qwen4 ? 4096 : 6144;
+        const std::int32_t kChannels  = kQueryRows + kKeyRows + kValueRows;
+        const ConvGeometry geometry   = require_record_input(x, kHidden);
         if (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA8) {
             throw std::invalid_argument("FP8 gdn_input_proj_conv_record admits only A16 or A8");
         }
         detail::validate_fp8_weight(weight, "fp8 gdn_input_proj_conv_record");
-        if (weight.n != kParentRows || weight.k != kHidden) {
-            throw std::invalid_argument("fp8 gdn_input_proj_conv_record: unsupported weight shape");
-        }
         require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                                 kChannels, geometry);
         require_conv_record_tensor(conv_record, kChannels, geometry.width, geometry.batch,
@@ -1082,12 +1091,16 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
                                                                 parent_rows, input_rows);
     }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16S) {
-        if (parent_rows != detail::Fp8GdnInputGeometry::kOutputRows ||
-            input_rows != detail::Fp8GdnInputGeometry::kInputRows ||
+        const bool is_qwen4 = parent_rows == detail::Fp8Qwen4GdnInputGeometry::kOutputRows &&
+                              input_rows == detail::Fp8Qwen4GdnInputGeometry::kInputRows;
+        const bool is_27b = parent_rows == detail::Fp8GdnInputGeometry::kOutputRows &&
+                            input_rows == detail::Fp8GdnInputGeometry::kInputRows;
+        if ((!is_qwen4 && !is_27b) ||
             (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA8)) {
             throw std::invalid_argument("gdn_input_proj workspace: unsupported FP8 profile");
         }
-        return detail::fp8_gdn_input_workspace_capacity_bytes(policy, min_tokens, max_tokens);
+        return detail::fp8_gdn_input_workspace_capacity_bytes(parent_rows, input_rows, policy,
+                                                              min_tokens, max_tokens);
     }
     // lumenfold vendor patches (PATCHES.md #13/#16/#17): W8 fused parents
     // (35B 12288/2048; 0.8b 8192/1024; 2b 8192/2048) at A16 or AllowA8;
@@ -1652,11 +1665,13 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                                                      policy));
     }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16S &&
-        parent_rows == detail::Fp8GdnInputGeometry::kOutputRows &&
-        input_rows == detail::Fp8GdnInputGeometry::kInputRows &&
+        ((parent_rows == detail::Fp8GdnInputGeometry::kOutputRows &&
+          input_rows == detail::Fp8GdnInputGeometry::kInputRows) ||
+         (parent_rows == detail::Fp8Qwen4GdnInputGeometry::kOutputRows &&
+          input_rows == detail::Fp8Qwen4GdnInputGeometry::kInputRows)) &&
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8)) {
-        return detail::fp8_gdn_snapshot_workspace_capacity_bytes(policy, batch_size, min_width,
-                                                                 max_width);
+        return detail::fp8_gdn_snapshot_workspace_capacity_bytes(
+            parent_rows, input_rows, policy, batch_size, min_width, max_width);
     }
     // lumenfold vendor patch (PATCHES.md #13): W8 fused parents (35B 12288/2048,
     // qwen3.5-0.8b 8192/1024) size through the split-dimension path.
@@ -1747,11 +1762,14 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
                    : proj_ws;
     }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16S &&
-        parent_rows == detail::Fp8GdnInputGeometry::kOutputRows &&
-        input_rows == detail::Fp8GdnInputGeometry::kInputRows &&
+        ((parent_rows == detail::Fp8GdnInputGeometry::kOutputRows &&
+          input_rows == detail::Fp8GdnInputGeometry::kInputRows) ||
+         (parent_rows == detail::Fp8Qwen4GdnInputGeometry::kOutputRows &&
+          input_rows == detail::Fp8Qwen4GdnInputGeometry::kInputRows)) &&
         (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8)) {
-        return detail::fp8_gdn_record_workspace_capacity_bytes(policy, batch_size, min_width,
-                                                               max_width, strided_conv_record);
+        return detail::fp8_gdn_record_workspace_capacity_bytes(
+            parent_rows, input_rows, policy, batch_size, min_width, max_width,
+            strided_conv_record);
     }
     // lumenfold vendor patch (PATCHES.md #13/#15): W8 fused parents (35B
     // 12288/2048, qwen3.5-0.8b 8192/1024) size through the split-dimension

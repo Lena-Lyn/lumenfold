@@ -117,8 +117,11 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         // Marlin band (PATCHES.md #33): A16 batches (and AllowA8 calls below the
         // W8A8/FP8 threshold or without caller workspace) run the vendored kernel
         // straight into `out` (its row-major [T,N] result is this column-major [N,T] buffer).
+        // Skip 2048x4096 (qwen4exp attention/GDN output) so T=17..31 decode never materializes
+        // +340 MiB of duplicate Marlin planes across 40 layers when running W8 fallback.
         if (!(policy == LinearPolicy::AllowA8 &&
               x.ne[1] >= detail::kW8A8LinearMinTokens && workspace != nullptr) &&
+            !(w.n == 2048 && w.k == 4096) &&
             detail::w8_marlin_eligible(w.n, w.k) &&
             x.ne[1] >= detail::marlin_min_band_tokens() && x.ne[1] <= detail::marlin_fixed_m() &&
             detail::marlin_w8_run(x, w, out, stream)) {
@@ -385,6 +388,27 @@ Weight weight_row_view(const Weight& w, std::int32_t row_begin, std::int32_t row
         out.payload_bytes = static_cast<std::uint64_t>(rows) * row_bytes;
         return out;
     }
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S && w.layout == QuantLayout::RowScale) {
+        const std::uint64_t row_bytes = static_cast<std::uint64_t>(w.padded_shape[1]);
+        out.qdata         = static_cast<const std::byte*>(w.qdata) +
+                            static_cast<std::uint64_t>(row_begin) * row_bytes;
+        out.payload       = out.qdata;
+        out.payload_bytes = static_cast<std::uint64_t>(rows) * row_bytes;
+        out.scales        = static_cast<const std::byte*>(w.scales) +
+                            static_cast<std::uint64_t>(row_begin) * 2ULL;
+        out.scale_ne[0]   = rows;
+        out.scale_ne[1]   = 1;
+        out.scale_ne[2]   = 1;
+        out.scale_ne[3]   = 1;
+        const std::int64_t scale_stride = static_cast<std::int64_t>(rows) * 2;
+        out.scale_nb[0]   = 2;
+        out.scale_nb[1]   = scale_stride;
+        out.scale_nb[2]   = scale_stride;
+        out.scale_nb[3]   = scale_stride;
+        out.qhigh         = nullptr;
+        out.high_plane_bytes = 0;
+        return out;
+    }
     const std::uint64_t groups = static_cast<std::uint64_t>(w.padded_shape[1] / w.group);
     // Bytes per row in each plane. The low plane carries four bits per value for the groupwise
     // trio and eight for W8, which at their group sizes is the same 32 bytes per group for all
@@ -411,6 +435,14 @@ Weight weight_rows(const Weight& w, std::int32_t row_begin, std::int32_t rows) {
     }
     if (detail::ggml::is_ggml_qtype(w.qtype)) { return detail::ggml::ggml_weight_rows(w, row_begin, rows); }
     if (detail::fp8_block::is_fp8_block_qtype(w.qtype)) { return detail::fp8_block::weight_rows(w, row_begin, rows); }
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+        if (w.layout != QuantLayout::RowScale || w.padded_shape[1] != w.k || w.k <= 0 ||
+            (w.k % 16) != 0 || (row_begin % 8) != 0) {
+            throw std::invalid_argument(
+                "weight_rows: FP8 row-scaled slicing requires RowScale layout, k%16==0, and row_begin%8==0");
+        }
+        return weight_row_view(w, row_begin, rows);
+    }
     if (w.layout != QuantLayout::RowSplit && w.layout != QuantLayout::Contiguous) {
         throw std::invalid_argument("weight_rows: this weight's rows are not independently addressable");
     }
@@ -433,6 +465,20 @@ void linear_rows(const Tensor& x, const Weight& w, std::int32_t row_begin, Tenso
     }
     if (detail::fp8_block::is_fp8_block_qtype(w.qtype)) {
         detail::fp8_block::project_rows(x, w, row_begin, out, workspace, stream);
+        return;
+    }
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+        if (w.layout != QuantLayout::RowScale || w.padded_shape[1] != w.k || w.k <= 0 ||
+            (w.k % 16) != 0 || (row_begin % 8) != 0) {
+            throw std::invalid_argument(
+                "linear_rows: FP8 row-scaled slicing requires RowScale layout, k%16==0, and row_begin%8==0");
+        }
+        const Weight view = weight_row_view(w, row_begin, rows);
+        if (workspace != nullptr) {
+            linear(x, view, out, LinearPolicy::A16Only, *workspace, stream);
+        } else {
+            linear(x, view, out, stream);
+        }
         return;
     }
     if (w.layout != QuantLayout::RowSplit && w.layout != QuantLayout::Contiguous) {

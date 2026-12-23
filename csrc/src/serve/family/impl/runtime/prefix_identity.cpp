@@ -27,8 +27,8 @@ bool same_item(const VisionItem& left, const VisionItem& right) {
            same_spans(left.token_spans, right.token_spans);
 }
 
-bool prefix_item_count(const std::vector<VisionItem>& items, std::size_t tokens,
-                       std::size_t* count) {
+bool prefix_item_count(std::span<const VisionItem> items, std::size_t tokens,
+                       std::size_t* count) noexcept {
     *count          = 0;
     bool saw_suffix = false;
     for (const VisionItem& item : items) {
@@ -177,6 +177,11 @@ bool ResidentPrefixIdentity::is_prefix_of(const ResidentPrefixIdentity& longer) 
         if (!same_item(vision_items_[i], longer.vision_items_[i])) { return false; }
     }
     return true;
+}
+
+bool vision_boundary_valid(std::span<const VisionItem> items, std::size_t tokens) noexcept {
+    std::size_t unused = 0;
+    return prefix_item_count(items, tokens, &unused);
 }
 
 bool prefix_matches(const PreparedPromptData& prompt, const std::vector<TokenId>& resident_tokens,

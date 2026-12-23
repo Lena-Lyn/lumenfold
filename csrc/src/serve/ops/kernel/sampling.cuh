@@ -29,6 +29,31 @@ namespace sinfer::ops {
 /// and are served by the candidate routes, which skip these rows in turn. Exactly
 /// one route writes each column, so neither the token counts nor the output is
 /// touched twice.
+__device__ __forceinline__ bool sampling_has_penalties(const SamplingConfig& cfg) {
+    return cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F ||
+           cfg.repetition_penalty != 1.0F;
+}
+
+__device__ __forceinline__ float sampling_greedy_adjusted_logit(float raw, int v,
+                                                                const SamplingConfig& cfg,
+                                                                int col = 0) {
+    if (sampling_suppressed(cfg, v, col)) { return -CUDART_INF_F; }
+    if (!sampling_has_penalties(cfg)) {
+        return raw + (cfg.logit_bias != nullptr ? cfg.logit_bias[v] : 0.0F);
+    }
+    if (col == 0 || cfg.token_bitmask == nullptr) {
+        return sampling_adjusted_logit(raw, v, cfg);
+    }
+    float x       = raw + (cfg.logit_bias != nullptr ? cfg.logit_bias[v] : 0.0F);
+    const int cnt = cfg.token_counts != nullptr ? cfg.token_counts[v] : 0;
+    if (cnt > 0 && cfg.repetition_penalty != 1.0F) {
+        x = x > 0.0F ? x / cfg.repetition_penalty : x * cfg.repetition_penalty;
+    }
+    if (cnt > 0) { x -= cfg.presence_penalty; }
+    if (cfg.frequency_penalty != 0.0F) { x -= cfg.frequency_penalty * static_cast<float>(cnt); }
+    return x;
+}
+
 template <typename LogitT>
 __global__ void sampling_update_greedy_targets_kernel(
     const LogitT* logits, std::int32_t* targets, const SamplingConfig* configs,
@@ -36,14 +61,18 @@ __global__ void sampling_update_greedy_targets_kernel(
     const int col = blockIdx.x;
     const int row = blockIdx.y;
     const SamplingConfig cfg = configs[row];
-    if (cfg.temperature > 0.0F || (cfg.logit_bias == nullptr && cfg.token_bitmask == nullptr && cfg.suppressed_count == 0)) { return; }
+    const bool has_penalties = sampling_has_penalties(cfg);
+    if (cfg.temperature > 0.0F ||
+        (!has_penalties && cfg.logit_bias == nullptr && cfg.token_bitmask == nullptr &&
+         cfg.suppressed_count == 0)) {
+        return;
+    }
     __shared__ unsigned long long warp_keys[kSamplerBlock / 32];
     unsigned long long best = 0;
     const auto base = (static_cast<std::int64_t>(row) * width + col) * physical_rows;
     for (int v = threadIdx.x; v < domain; v += blockDim.x) {
         if (sampling_suppressed(cfg, v, col)) { continue; }
-        const float value = logit_value(logits[base + v]) +
-                            (cfg.logit_bias != nullptr ? cfg.logit_bias[v] : 0.0F);
+        const float value = sampling_greedy_adjusted_logit(logit_value(logits[base + v]), v, cfg, col);
         const auto key = sampling_sort_key(value, v);
         if (key > best) { best = key; }
     }
@@ -293,14 +322,17 @@ __launch_bounds__(kSamplerBlock) __global__
     __shared__ float red_val[kSamplerBlock];
     __shared__ int red_idx[kSamplerBlock];
 
-    // Greedy: exact argmax over raw logits. Bit-identical to argmax().
+    // Greedy: exact argmax over logits (applying penalties when configured).
     if (!(cfg.temperature > 0.0f)) {
+        const bool has_penalties = sampling_has_penalties(cfg);
         float bv = -CUDART_INF_F;
         int bi   = INT_MAX;
         for (int v = tid; v < token_domain; v += blockDim.x) {
             if (sampling_suppressed(cfg, v)) { continue; }
-            const float x = logit_value(logits[base + v]) +
-                            (cfg.logit_bias != nullptr ? cfg.logit_bias[v] : 0.0F);
+            const float x = has_penalties
+                                  ? sampling_adjusted_logit(logit_value(logits[base + v]), v, cfg)
+                                  : (logit_value(logits[base + v]) +
+                                     (cfg.logit_bias != nullptr ? cfg.logit_bias[v] : 0.0F));
             if (sampling_better(x, v, bv, bi)) {
                 bv = x;
                 bi = v;
@@ -317,7 +349,14 @@ __launch_bounds__(kSamplerBlock) __global__
             }
             __syncthreads();
         }
-        if (tid == 0) { out[row] = red_idx[0]; }
+        if (tid == 0) {
+            const int picked = red_idx[0];
+            out[row]         = picked;
+            if (has_penalties && cfg.token_counts != nullptr && picked >= 0 &&
+                picked < token_domain) {
+                atomicAdd(&cfg.token_counts[picked], 1);
+            }
+        }
         return;
     }
 
@@ -411,8 +450,10 @@ __launch_bounds__(kSamplerBlock) __global__
     }
     const SamplingConfig& cfg = cfg_ptr[col];
     if (cfg.temperature > 0.0f) { return; }
-    const float* bias = cfg.logit_bias;
-    const bool plain  = bias == nullptr && cfg.token_bitmask == nullptr && cfg.suppressed_count == 0;
+    const bool has_penalties = sampling_has_penalties(cfg);
+    const float* bias        = cfg.logit_bias;
+    const bool plain         = !has_penalties && bias == nullptr &&
+                               cfg.token_bitmask == nullptr && cfg.suppressed_count == 0;
     unsigned long long best = 0ull;
     int scalar_begin        = begin;
     if (plain) {
@@ -432,10 +473,10 @@ __launch_bounds__(kSamplerBlock) __global__
         scalar_begin = vector_end;
     }
     for (int v = scalar_begin + static_cast<int>(threadIdx.x); v < end; v += kSamplerBlock) {
-        // The raw logit plus bias: a greedy row takes no temperature or penalty, and
-        // a barred token is skipped outright.
         if (!plain && sampling_suppressed(cfg, v)) { continue; }
-        const float x = logit_value(row[v]) + (bias != nullptr ? bias[v] : 0.0F);
+        const float x = has_penalties
+                              ? sampling_adjusted_logit(logit_value(row[v]), v, cfg)
+                              : (logit_value(row[v]) + (bias != nullptr ? bias[v] : 0.0F));
         const unsigned long long key = sampling_sort_key(x, v);
         if (key > best) { best = key; }
     }
@@ -454,8 +495,13 @@ __launch_bounds__(kSamplerBlock) __global__
     }
     best = sampling_block_max_key(best, warp_keys);
     if (threadIdx.x == 0) {
-        out[col]                  = sampling_key_index(best);
+        const int picked          = sampling_key_index(best);
+        out[col]                  = picked;
         workspace.group_done[col] = 0;
+        if (has_penalties && cfg.token_counts != nullptr && picked >= 0 &&
+            picked < token_domain) {
+            atomicAdd(&cfg.token_counts[picked], 1);
+        }
     }
 }
 

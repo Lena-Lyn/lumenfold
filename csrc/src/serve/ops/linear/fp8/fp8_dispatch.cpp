@@ -23,6 +23,18 @@ Fp8LinearRoute resolve_route(std::int32_t output_rows, std::int32_t input_rows, 
     if (tokens <= 0 || !is_fp8_linear_problem(output_rows, input_rows)) {
         throw std::invalid_argument("fp8 linear: unsupported shape");
     }
+    if (is_fp8_qwen4_problem(output_rows, input_rows)) {
+        const Fp8Qwen4Problem problem = resolve_fp8_qwen4_problem(output_rows, input_rows);
+        if (policy == LinearPolicy::A16Only) { return Fp8LinearRoute::A16; }
+        if (problem == Fp8Qwen4Problem::Vocabulary &&
+            (policy == LinearPolicy::AllowA8 || policy == LinearPolicy::AllowA4)) {
+            return Fp8LinearRoute::A16;
+        }
+        if (policy != LinearPolicy::AllowA8) {
+            throw std::invalid_argument("fp8 linear: unsupported policy");
+        }
+        return tokens >= 17 ? Fp8LinearRoute::A8 : Fp8LinearRoute::A16;
+    }
     if (!is_fp8_registered_problem(output_rows, input_rows)) {
         // The generic shape's A8 path is the cuBLASLt GEMM, which starts at its own width;
         // below it, and for a policy that does not ask for quantised activations, the generic
@@ -61,6 +73,30 @@ Fp8LinearRoute resolve_route(std::int32_t output_rows, std::int32_t input_rows, 
 }
 
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    if (is_fp8_qwen4_problem(weight.n, weight.k)) {
+        const Fp8Qwen4Problem problem = resolve_fp8_qwen4_problem(weight.n, weight.k);
+        const std::int32_t chunk = problem == Fp8Qwen4Problem::Vocabulary
+                                       ? kFp8VocabularyLastA16MmaT
+                                       : kFp8Qwen4LastA16MmaT;
+        for (std::int32_t token_begin = 0; token_begin < x.ne[1]; token_begin += chunk) {
+            const std::int32_t active = std::min(chunk, x.ne[1] - token_begin);
+            auto* input               = static_cast<std::uint8_t*>(x.data) +
+                          static_cast<std::int64_t>(token_begin) * weight.k * sizeof(std::uint16_t);
+            auto* output =
+                static_cast<std::uint8_t*>(out.data) +
+                static_cast<std::int64_t>(token_begin) * weight.n * sizeof(std::uint16_t);
+            Tensor input_chunk(input, DType::BF16, {weight.k, active});
+            Tensor output_chunk(output, DType::BF16, {weight.n, active});
+            if (problem == Fp8Qwen4Problem::Vocabulary) {
+                launch_fp8_vocabulary_a16_mma(input_chunk, weight, output_chunk, stream);
+            } else if (active == 1) {
+                launch_fp8_decode(input_chunk, weight, output_chunk, stream);
+            } else {
+                launch_fp8_qwen4_a16_mma(input_chunk, weight, output_chunk, stream);
+            }
+        }
+        return;
+    }
     if (!is_fp8_registered_problem(weight.n, weight.k)) {
         launch_fp8_generic(x, weight, out, /*accumulate=*/false, stream);
         return;
@@ -123,7 +159,12 @@ std::size_t fp8_linear_workspace_capacity_bytes(std::int32_t output_rows, std::i
         is_fp8_registered_problem(output_rows, input_rows)
             ? interval_uses_a8(resolve_fp8_problem(output_rows, input_rows), policy, min_tokens,
                                max_tokens)
-            : (policy == LinearPolicy::AllowA8 && fp8_cublaslt_route(max_tokens));
+            : (is_fp8_qwen4_problem(output_rows, input_rows)
+                   ? (policy == LinearPolicy::AllowA8 &&
+                      resolve_fp8_qwen4_problem(output_rows, input_rows) !=
+                          Fp8Qwen4Problem::Vocabulary &&
+                      max_tokens >= 17)
+                   : (policy == LinearPolicy::AllowA8 && fp8_cublaslt_route(max_tokens)));
     return uses_a8
                ? fp8_a8_workspace_capacity_bytes(max_tokens, input_rows,
                                                  fp8_cublaslt_route(max_tokens) ? output_rows : 0)

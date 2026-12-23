@@ -138,7 +138,7 @@ SINFER_NVFP4_HD inline std::uint8_t nvfp4_e2m1_from_float(float value) {
     std::uint8_t index;
     if (!(magnitude == magnitude)) {
         index = 7u;
-    } else if (magnitude < 0.25f) {
+    } else if (magnitude <= 0.25f) {
         index = 0u;
     } else if (magnitude <= 0.75f) {
         index = magnitude == 0.75f ? 2u : 1u;
@@ -169,13 +169,15 @@ struct Nvfp4KvGroup {
     std::uint8_t scale;
 };
 
-// `values` is one group of 16 along the head. A zero scale means the group was too small
-// to encode and every code is zero.
+// `values` is one group of 16 along the head. Sub-scale floor protection promotes non-zero
+// groups with max_abs >= 0.25 * 2^-9 (~0.000488, covering [0.000488, 0.00586) where pure RN
+// would underflow to 0x00) to min subnormal scale 0x01 (2^-9). Zero groups stay zero.
 SINFER_NVFP4_HD inline Nvfp4KvGroup quantize_nvfp4_kv_group(const float values[16]) {
     float max_abs = 0.0f;
     for (int i = 0; i < 16; ++i) { max_abs = fmaxf(max_abs, fabsf(values[i])); }
     Nvfp4KvGroup result{};
     result.scale = nvfp4_e4m3_from_float(max_abs / 6.0f);
+    if (result.scale == 0 && max_abs >= 0.25f * 0x1p-9f) { result.scale = 0x01u; }
     if (result.scale == 0) { return result; }
     const float decoded = nvfp4_e4m3_to_float(result.scale);
     for (int i = 0; i < 8; ++i) {

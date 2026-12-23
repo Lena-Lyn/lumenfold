@@ -645,6 +645,7 @@ double dot_fp64(const std::vector<float>& matrix, std::int32_t row, std::int32_t
 struct Nvfp4ActivationModel {
     const std::vector<float>* gate_up_scale = nullptr;
     const std::vector<float>* down_scale    = nullptr;
+    bool dynamic_fc1_per_token              = false;
 
     [[nodiscard]] bool enabled() const noexcept { return gate_up_scale != nullptr; }
 };
@@ -802,13 +803,21 @@ std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
         const HostExpert& expert = find_expert(experts, selected[route]);
         std::vector<double> expert_x = x;
         if (activation.enabled()) {
-            round_activation_to_nvfp4(
-                expert_x, (*activation.gate_up_scale)[static_cast<std::size_t>(expert.id)]);
+            if (activation.dynamic_fc1_per_token) {
+                double tok_max = 0.0;
+                for (double v : expert_x) { tok_max = std::max(tok_max, std::fabs(v)); }
+                const float dyn_scale =
+                    tok_max > 1.0e-20 ? static_cast<float>(2688.0 / tok_max) : 0.0f;
+                round_activation_to_nvfp4(expert_x, dyn_scale);
+            } else {
+                round_activation_to_nvfp4(
+                    expert_x, (*activation.gate_up_scale)[static_cast<std::size_t>(expert.id)]);
+            }
         }
         sinfer::test::parallel_rows(kIntermediate, [&](std::int32_t row) {
             double gate = dot_fp64(expert.gate_up.dequant, row, kHidden, expert_x);
             double up   = dot_fp64(expert.gate_up.dequant, kIntermediate + row, kHidden, expert_x);
-            if (activation.enabled()) {
+            if (activation.enabled() && !activation.dynamic_fc1_per_token) {
                 // The runner writes the first GEMM's result as BF16 and reads it back to form the
                 // SwiGLU, so the reference rounds there too.
                 gate = static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(gate))));
@@ -1595,7 +1604,10 @@ public:
 
     [[nodiscard]] Nvfp4ActivationModel activation_model() const {
         if (profile_.routed_gate_up != QType::NVFP4) { return {}; }
-        return {&gate_up_act_host_, &down_act_host_};
+        return {&gate_up_act_host_, &down_act_host_,
+                tma_prefill_moe_enabled() && (kGeometry == ops::kSparseMoeQwen36Geometry) &&
+                    profile_.routed_gate_up == QType::NVFP4 &&
+                    profile_.routed_down == QType::NVFP4};
     }
 
     [[nodiscard]] const ReductionCriterion& tolerance(std::int32_t tokens) const {

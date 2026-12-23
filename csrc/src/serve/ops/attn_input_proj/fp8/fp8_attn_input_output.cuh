@@ -16,11 +16,24 @@ inline constexpr std::int32_t kFp8AttnInputGateBegin = kFp8AttnInputKeyBegin + k
 inline constexpr std::int32_t kFp8AttnInputValueBegin =
     kFp8AttnInputGateBegin + kFp8AttnInputGateRows;
 
-static_assert((kFp8AttnInputQueryRows % 8) == 0);
-static_assert((kFp8AttnInputKeyRows % 8) == 0);
-static_assert((kFp8AttnInputGateRows % 8) == 0);
+inline constexpr std::int32_t kFp8Qwen4AttnInputQueryRows = 4096;
+inline constexpr std::int32_t kFp8Qwen4AttnInputKeyRows   = 512;
+inline constexpr std::int32_t kFp8Qwen4AttnInputGateRows  = 4096;
 
-struct Fp8AttentionInputOutput {
+template <std::int32_t QueryRows, std::int32_t KeyRows, std::int32_t GateRows>
+struct Fp8AttentionInputOutputT {
+    static constexpr std::int32_t kQueryRows  = QueryRows;
+    static constexpr std::int32_t kKeyRows    = KeyRows;
+    static constexpr std::int32_t kGateRows   = GateRows;
+    static constexpr std::int32_t kKeyBegin   = kQueryRows;
+    static constexpr std::int32_t kGateBegin  = kKeyBegin + kKeyRows;
+    static constexpr std::int32_t kValueBegin = kGateBegin + kGateRows;
+    static constexpr std::int32_t kTotalRows  = kValueBegin + kKeyRows;
+
+    static_assert((kQueryRows % 8) == 0);
+    static_assert((kKeyRows % 8) == 0);
+    static_assert((kGateRows % 8) == 0);
+
     __nv_bfloat16* query;
     __nv_bfloat16* key;
     __nv_bfloat16* gate;
@@ -28,19 +41,16 @@ struct Fp8AttentionInputOutput {
 
     __device__ __forceinline__ __nv_bfloat16* destination(std::int32_t parent_row,
                                                           std::int32_t token) const {
-        if (parent_row < kFp8AttnInputKeyBegin) {
-            return query + static_cast<std::int64_t>(token) * kFp8AttnInputQueryRows + parent_row;
+        if (parent_row < kKeyBegin) {
+            return query + static_cast<std::int64_t>(token) * kQueryRows + parent_row;
         }
-        if (parent_row < kFp8AttnInputGateBegin) {
-            return key + static_cast<std::int64_t>(token) * kFp8AttnInputKeyRows + parent_row -
-                   kFp8AttnInputKeyBegin;
+        if (parent_row < kGateBegin) {
+            return key + static_cast<std::int64_t>(token) * kKeyRows + parent_row - kKeyBegin;
         }
-        if (parent_row < kFp8AttnInputValueBegin) {
-            return gate + static_cast<std::int64_t>(token) * kFp8AttnInputGateRows + parent_row -
-                   kFp8AttnInputGateBegin;
+        if (parent_row < kValueBegin) {
+            return gate + static_cast<std::int64_t>(token) * kGateRows + parent_row - kGateBegin;
         }
-        return value + static_cast<std::int64_t>(token) * kFp8AttnInputKeyRows + parent_row -
-               kFp8AttnInputValueBegin;
+        return value + static_cast<std::int64_t>(token) * kKeyRows + parent_row - kValueBegin;
     }
 
     __device__ __forceinline__ void store(std::int32_t parent_row, std::int32_t token,
@@ -53,5 +63,11 @@ struct Fp8AttentionInputOutput {
         store_vec(destination(parent_row, token), values);
     }
 };
+
+using Fp8AttentionInputOutput =
+    Fp8AttentionInputOutputT<kFp8AttnInputQueryRows, kFp8AttnInputKeyRows, kFp8AttnInputGateRows>;
+using Fp8Qwen4AttentionInputOutput =
+    Fp8AttentionInputOutputT<kFp8Qwen4AttnInputQueryRows, kFp8Qwen4AttnInputKeyRows,
+                             kFp8Qwen4AttnInputGateRows>;
 
 } // namespace sinfer::ops::detail

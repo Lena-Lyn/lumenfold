@@ -16,7 +16,9 @@ namespace sinfer::ops::detail {
 // route stages one segment at a time. The launcher asserts it against the output layout.
 constexpr std::int32_t kFp8AttnInputCublasLtStagingRows = 6144;
 
-[[nodiscard]] std::size_t fp8_attn_input_workspace_capacity_bytes(LinearPolicy policy,
+[[nodiscard]] std::size_t fp8_attn_input_workspace_capacity_bytes(std::int32_t output_rows,
+                                                                  std::int32_t input_rows,
+                                                                  LinearPolicy policy,
                                                                   std::int32_t min_tokens,
                                                                   std::int32_t max_tokens);
 

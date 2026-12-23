@@ -43,7 +43,7 @@ __device__ __forceinline__ std::uint8_t encode_nvfp4_e2m1(float x) {
     std::uint8_t idx;
     if (!(a == a)) {                 // NaN: satfinite maps to max magnitude
         idx = 7u;
-    } else if (a < 0.25f)  idx = 0u;                      // -> 0
+    } else if (a <= 0.25f) idx = 0u;                      // tie 0.25 -> 0.0 (even)
     else if (a <= 0.75f)   idx = (a == 0.75f) ? 2u : 1u;  // tie 0.75 -> 1.0 (even)
     else if (a <= 1.25f)   idx = 2u;                      // tie 1.25 -> 1.0 (even)
     else if (a <= 1.75f)   idx = (a == 1.75f) ? 4u : 3u;  // tie 1.75 -> 2.0 (even)
@@ -76,7 +76,34 @@ pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint
     codes_lo = lo;
     codes_hi = hi;
 }
+
+__device__ __forceinline__ std::uint32_t pack_nvfp4_e2m1x8(const float2 (&values)[4]) {
+    std::uint32_t lo = 0u;
+    for (int i = 0; i < 4; ++i) {
+        const std::uint32_t byte =
+            static_cast<std::uint32_t>(encode_nvfp4_e2m1(values[i].x)) |
+            (static_cast<std::uint32_t>(encode_nvfp4_e2m1(values[i].y)) << 4);
+        lo |= byte << (8 * i);
+    }
+    return lo;
+}
 #else
+__device__ __forceinline__ std::uint32_t pack_nvfp4_e2m1x8(const float2 (&values)[4]) {
+    std::uint32_t codes_lo = 0u;
+    asm volatile("{\n"
+                 ".reg .b8 b0, b1, b2, b3;\n"
+                 "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+                 "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+                 "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+                 "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+                 "mov.b32 %0, {b0,b1,b2,b3};\n"
+                 "}\n"
+                 : "=r"(codes_lo)
+                 : "f"(values[0].x), "f"(values[0].y), "f"(values[1].x), "f"(values[1].y),
+                   "f"(values[2].x), "f"(values[2].y), "f"(values[3].x), "f"(values[3].y));
+    return codes_lo;
+}
+
 __device__ __forceinline__ void
 pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint32_t& codes_hi) {
     asm volatile("{\n"
@@ -108,6 +135,7 @@ pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint
 #endif  // __CUDA_ARCH__ < 1200
 
 /// Sixteen values already in registers (BF16-exact, as the pointer form loads them).
+template <bool ProtectSmallScale = false>
 __device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16_values(float2 (&values)[8],
                                                                        float input_scale_divisor) {
     float max_abs = 0.0F;
@@ -120,6 +148,12 @@ __device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16_values(float2 (&
     Nvfp4QuantizedK16 result{};
     const float scale_unencoded = __fdiv_rn(input_scale_divisor * max_abs, 6.0F);
     result.scale                = __nv_cvt_float_to_fp8(scale_unencoded, __NV_SATFINITE, __NV_E4M3);
+    if ((result.scale & 0x7Fu) == 0x7Fu) { result.scale = 0x7Eu; }
+    if constexpr (ProtectSmallScale) {
+        if (result.scale == 0u && input_scale_divisor * max_abs >= 0.25F * 0x1p-9F) {
+            result.scale = 0x01u;
+        }
+    }
     if (result.scale == 0) { return result; }
 
     const float decoded_scale = decode_nvfp4_e4m3(result.scale);
@@ -132,6 +166,7 @@ __device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16_values(float2 (&
     return result;
 }
 
+template <bool ProtectSmallScale = false>
 __device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16(const __nv_bfloat16* source,
                                                                 float input_scale_divisor) {
     const uint4 packed0                = load_vec<uint4>(source);
@@ -142,7 +177,7 @@ __device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16(const __nv_bfloa
     float2 values[8];
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) { values[pair] = bf16x2_bits_to_float2(represented[pair]); }
-    return quantize_nvfp4_k16_values(values, input_scale_divisor);
+    return quantize_nvfp4_k16_values<ProtectSmallScale>(values, input_scale_divisor);
 }
 
 } // namespace sinfer::ops::detail

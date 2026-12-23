@@ -33,6 +33,21 @@ struct ElasticKvPlane {
     std::size_t page_bytes = 0; ///< bytes one page occupies in this plane (its page stride)
 };
 
+/// Describes one contiguous CUDA VMM allocation span covering `[first_g, first_g + count)` granules.
+struct ElasticVmmSpan {
+    std::uint32_t first_g = 0;
+    std::uint32_t count   = 0;
+    std::uint64_t handle  = 0; ///< primary-plane CUmemGenericAllocationHandle while mapped
+};
+
+/// Returns true when coalesced multi-granule VMM batch mapping is enabled
+/// (`LUMENFOLD_VMM_BATCH_MAP`, default ON; `"0"` falls back to single-granule maps).
+[[nodiscard]] bool vmm_batch_map_enabled() noexcept;
+
+/// Triggers non-blocking background VMM prefetch across eligible elastic regions on
+/// `device` for an incoming request with `prompt_tokens`. Leaves zero-floor/idle pools reclaimable.
+void prefetch_elastic_regions_async(int device, std::size_t prompt_tokens) noexcept;
+
 struct ElasticKvRegionSpec {
     int device                 = 0;
     cudaStream_t fence_stream  = nullptr; ///< the stream whose completion retires a granule
@@ -100,9 +115,29 @@ public:
 
     /// The page is now in use: its granule is mapped before this returns.
     void acquire_page(std::int32_t page);
+    /// Ensures every granule covering `[first_g, first_g + count)` is mapped, coalescing
+    /// contiguous unmapped runs into bounded batch VMM allocations.
+    void map_granules_batch(std::uint32_t first_g, std::uint32_t count);
+    /// Batch-acquires pages, coalescing unmapped granules before bumping refcounts.
+    void acquire_pages(std::span<const std::int32_t> pages);
+    /// Acquires one reference on each granule in `[first_g, first_g + count)`.
+    void acquire_granule_range(std::uint32_t first_g, std::uint32_t count);
+    /// Acquires one reference on each distinct granule id in `granules`.
+    void acquire_granules(std::span<const std::uint32_t> granules);
     /// The page is free again. A granule with no pages left is unmapped on the worker once
     /// the fence stream has drained, unless it is inside the reserve.
     void release_page(std::int32_t page) noexcept;
+    /// Batch-releases pages; unmaps a multi-granule span only once all of its granules are free.
+    void release_pages(std::span<const std::int32_t> pages) noexcept;
+    /// Releases one reference on each granule in `[first_g, first_g + count)`.
+    void release_granule_range(std::uint32_t first_g, std::uint32_t count) noexcept;
+    /// Releases one reference on each distinct granule id in `granules`.
+    void release_granules(std::span<const std::uint32_t> granules) noexcept;
+    /// Non-blocking submission-time VMM prefetch onto the worker thread without bumping refcounts.
+    void prefetch_range_async(std::uint32_t first_g, std::uint32_t count) noexcept;
+    void prefetch_granules_async(std::span<const std::uint32_t> granules) noexcept;
+    /// Returns the currently mapped VMM spans (primary-plane handles).
+    [[nodiscard]] std::vector<ElasticVmmSpan> mapped_spans() const;
 
     [[nodiscard]] std::size_t mapped_bytes() const noexcept;
     [[nodiscard]] std::uint32_t mapped_granules() const noexcept;
@@ -159,8 +194,11 @@ public:
     void wait_idle();
 
 private:
+    friend class ElasticPrefixPool;
+    void shrink_partial_spans() noexcept;
+
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 struct ElasticSlotPoolSpec {
@@ -228,6 +266,8 @@ struct ElasticPrefixRange {
 /// with batch width or active lanes while keeping fixed virtual addresses for CUDA Graphs.
 class ElasticPrefixPool {
 public:
+    using Span = ElasticVmmSpan;
+
     explicit ElasticPrefixPool(const ElasticPrefixPoolSpec& spec);
 
     [[nodiscard]] void* base() const noexcept;
@@ -249,13 +289,21 @@ public:
     void release_range(std::size_t byte_offset, std::size_t byte_len) noexcept;
     void release_all() noexcept;
     void flush_releases();
+    /// Non-blocking submission-time prefetch for byte range `[byte_offset, byte_offset + byte_len)`.
+    void prefetch_range_async(std::size_t byte_offset, std::size_t byte_len) noexcept;
+    /// Non-blocking submission-time prefetch for specific granule indices.
+    void prefetch_granules_async(std::span<const std::uint32_t> granules) noexcept;
+    [[nodiscard]] const std::vector<Span>& spans() const noexcept { return spans_; }
 
 private:
+    void sync_spans() noexcept;
+
     std::size_t total_bytes_   = 0;
     std::size_t granule_bytes_ = 0;
     std::uint32_t granules_    = 0;
     std::unique_ptr<ElasticKvRegion> region_;
     std::vector<std::uint8_t> active_;
+    std::vector<Span> spans_;
     std::uint32_t active_count_ = 0;
     std::size_t peak_bytes_     = 0;
 };

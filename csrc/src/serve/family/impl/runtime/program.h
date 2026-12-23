@@ -949,6 +949,7 @@ public:
     struct HostTier;
     std::unique_ptr<HostTier> host_tier_state;
     bool host_tier = false;
+    family::detail::VisionOutputCache vision_output_cache;
     void configure_host_tier(const std::optional<std::size_t>& budget, std::uint64_t weights_identity,
                              const std::optional<std::size_t>& disk_budget = std::nullopt,
                              const std::string& disk_dir = {});
@@ -1051,6 +1052,7 @@ public:
     [[nodiscard]] std::uint32_t shared_prefix_pages() const noexcept;
     void drop_shared_prefixes() noexcept;
     [[nodiscard]] bool drop_oldest_shared_prefix() noexcept;
+    [[nodiscard]] bool drop_oldest_shared_prefix_impl(bool allow_borrowed_pages) noexcept;
     [[nodiscard]] std::uint32_t shared_prefix_min_tokens() const noexcept;
     [[nodiscard]] std::optional<family::InFlightPrefillPrefix>
     prefill_prefix_state(std::uint32_t lane) const noexcept;

@@ -34,16 +34,19 @@ float half_to_float(std::uint16_t bits) {
 // --- host mirrors of the device encoders (w4fp4_plane.cu) -------------------
 
 int e2m1_encode(float value) {
-    const int sign  = value < 0.0f ? 8 : 0;
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const int sign  = (bits >> 31) ? 8 : 0;
     const float mag = std::fabs(value);
     int code;
-    if (mag < 0.25f) { code = 0; }
+    if (!(mag == mag)) { code = 7; }
+    else if (mag <= 0.25f) { code = 0; }
     else if (mag < 0.75f) { code = 1; }
-    else if (mag < 1.25f) { code = 2; }
+    else if (mag <= 1.25f) { code = 2; }
     else if (mag < 1.75f) { code = 3; }
-    else if (mag < 2.5f) { code = 4; }
+    else if (mag <= 2.5f) { code = 4; }
     else if (mag < 3.5f) { code = 5; }
-    else if (mag < 5.0f) { code = 6; }
+    else if (mag <= 5.0f) { code = 6; }
     else { code = 7; }
     return sign | code;
 }
@@ -57,7 +60,7 @@ float ue4m3_decode(int byte) {
 
 int ue4m3_encode_up(float value) {
     if (!(value > 0.0f)) { return 0; }
-    if (value >= 448.0f) { return 0x7F; }
+    if (value >= 448.0f) { return 0x7E; }
     int e;
     const float frac = std::frexp(value, &e);
     int exp_field    = (e - 1) + 7;
@@ -66,9 +69,9 @@ int ue4m3_encode_up(float value) {
     if (exp_field <= 0) {
         m = static_cast<int>(std::ceil(std::ldexp(value, 6) * 8.0f));
         if (m > 7) { return 1 << 3; }
-        return m;
+        return m < 0 ? 0 : m;
     }
-    if (exp_field > 15) { return 0x7F; }
+    if (exp_field > 15 || (exp_field == 15 && m >= 7)) { return 0x7E; }
     return (exp_field << 3) | m;
 }
 
@@ -205,24 +208,29 @@ int main() {
         cudaMemcpy(row_scales.data(), plane.row_scales, kRows * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(atom.data(), plane.sf_atom, atom.size(), cudaMemcpyDeviceToHost);
 
-        bool codes_ok = true, sf_ok = true, atom_ok = true, rs_ok = true;
+        bool codes_ok = true, sf_ok = true, atom_ok = true, rs_ok = true, no_nan = true;
+        float tensor_amax = 0.0f;
         for (int r = 0; r < kRows; ++r) {
-            float rowmax = 0.0f;
-            for (int i = 0; i < kK; ++i) { rowmax = std::fmax(rowmax, std::fabs(dequant(r, i))); }
-            if (rowmax <= 0.0f) { rowmax = 1.0f; }
-            const float row_scale = rowmax / (448.0f * 6.0f);
-            if (row_scales[r] != row_scale) { rs_ok = false; }
+            for (int i = 0; i < kK; ++i) {
+                tensor_amax = std::fmax(tensor_amax, std::fabs(dequant(r, i)));
+            }
+        }
+        const float tensor_scale = (tensor_amax > 0.0f ? tensor_amax : 1.0f) / (448.0f * 6.0f);
+        for (int r = 0; r < kRows; ++r) {
+            if (row_scales[r] != tensor_scale) { rs_ok = false; }
             for (int g = 0; g < kK / 16; ++g) {
                 float gmax = 0.0f;
                 for (int i = 0; i < 16; ++i) {
                     gmax = std::fmax(gmax, std::fabs(dequant(r, g * 16 + i)));
                 }
-                const int sf_byte  = ue4m3_encode_up(gmax / (6.0f * row_scale));
+                const int sf_byte  = ue4m3_encode_up(gmax / (6.0f * tensor_scale));
                 const float sf_dec = ue4m3_decode(sf_byte);
-                if (sf[static_cast<std::size_t>(r) * (kK / 16) + g] != sf_byte) { sf_ok = false; }
-                const int atom_want = ue4m3_encode_rn(sf_dec * row_scale);
-                if (atom[sf_atom_offset(r, g, kK / 16)] != atom_want) { atom_ok = false; }
-                const float inv = sf_dec > 0.0f ? 1.0f / (row_scale * sf_dec) : 0.0f;
+                const std::uint8_t got_sf   = sf[static_cast<std::size_t>(r) * (kK / 16) + g];
+                const std::uint8_t got_atom = atom[sf_atom_offset(r, g, kK / 16)];
+                if (got_sf == 0x7Fu || got_atom == 0x7Fu) { no_nan = false; }
+                if (got_sf != sf_byte) { sf_ok = false; }
+                if (got_atom != sf_byte) { atom_ok = false; }
+                const float inv = sf_dec > 0.0f ? 1.0f / (tensor_scale * sf_dec) : 0.0f;
                 for (int p = 0; p < 8; ++p) {
                     const int lo   = e2m1_encode(dequant(r, g * 16 + 2 * p) * inv);
                     const int hi   = e2m1_encode(dequant(r, g * 16 + 2 * p + 1) * inv);
@@ -231,10 +239,69 @@ int main() {
                 }
             }
         }
-        expect(rs_ok, "fp4 row scales exact");
+        expect(no_nan, "fp4 never emits 0x7F NaN sentinel");
+        expect(rs_ok, "fp4 row scales == uniform tensor scale");
         expect(sf_ok, "fp4 row-major sf byte-exact");
-        expect(atom_ok, "fp4 atom sf placement + folded value byte-exact");
+        expect(atom_ok, "fp4 atom sf equals unfolded row-major sf");
         expect(codes_ok, "fp4 e2m1 nibbles byte-exact");
+    }
+
+    // ---- Realistic small-magnitude weights (gmax in [0.001, 0.05]) ----------
+    {
+        std::vector<std::int8_t> small_codes(static_cast<std::size_t>(kRows) * kK);
+        std::vector<std::uint16_t> small_scales(static_cast<std::size_t>(kRows) * (kK / 32));
+        for (std::size_t i = 0; i < small_codes.size(); ++i) {
+            small_codes[i] = static_cast<std::int8_t>((i & 1) ? 100 : -100);
+        }
+        for (std::size_t i = 0; i < small_scales.size(); ++i) {
+            // Peak weights in [0.001, 0.05] (100 * scale -> scale in [1e-5, 5e-4]), straddling 0.00586.
+            const float target_gmax = (i % 4 == 0) ? 0.0012f : ((i % 4 == 1) ? 0.0045f : 0.048f);
+            __half h                = __float2half(target_gmax / 100.0f);
+            std::memcpy(&small_scales[i], &h, sizeof(small_scales[i]));
+        }
+        void* d_small_codes  = nullptr;
+        void* d_small_scales = nullptr;
+        cudaMalloc(&d_small_codes, small_codes.size());
+        cudaMalloc(&d_small_scales, small_scales.size() * 2);
+        cudaMemcpy(d_small_codes, small_codes.data(), small_codes.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_small_scales, small_scales.data(), small_scales.size() * 2,
+                   cudaMemcpyHostToDevice);
+
+        sinfer::Weight small_w = weight;
+        small_w.qdata          = d_small_codes;
+        small_w.scales         = d_small_scales;
+        const auto small_plane = sinfer::ops::detail::w4fp4_plane_for(small_w, stream);
+        expect(small_plane.codes != nullptr && small_plane.sf_atom != nullptr,
+               "small-magnitude fp4 plane derives");
+        const float* scale_lookup =
+            sinfer::ops::detail::w4fp4_tensor_scale_for_codes(small_plane.codes + kK / 2);
+        expect(scale_lookup == small_plane.row_scales,
+               "tensor scale lookup resolves interior code slices");
+        cudaStreamSynchronize(stream);
+
+        std::vector<std::uint8_t> sf(static_cast<std::size_t>(kRows) * kK / 16);
+        std::vector<std::uint8_t> atom(sinfer::ops::detail::w4fp4_sf_atom_bytes(kRows, kK));
+        std::vector<float> rs(kRows);
+        cudaMemcpy(sf.data(), small_plane.sf, sf.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(atom.data(), small_plane.sf_atom, atom.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(rs.data(), small_plane.row_scales, kRows * 4, cudaMemcpyDeviceToHost);
+
+        bool small_nonzero = true, small_atom_match = true, small_no_nan = true;
+        for (int r = 0; r < kRows; ++r) {
+            if (rs[r] != rs[0] || !(rs[r] > 0.0f && rs[r] < 1.0e-4f)) { small_atom_match = false; }
+            for (int g = 0; g < kK / 16; ++g) {
+                const std::uint8_t s_val = sf[static_cast<std::size_t>(r) * (kK / 16) + g];
+                const std::uint8_t a_val = atom[sf_atom_offset(r, g, kK / 16)];
+                if (s_val == 0u || a_val == 0u) { small_nonzero = false; }
+                if (s_val == 0x7Fu || a_val == 0x7Fu) { small_no_nan = false; }
+                if (s_val != a_val) { small_atom_match = false; }
+            }
+        }
+        expect(small_nonzero, "small-magnitude weights (<0.00586) preserve nonzero scale atoms");
+        expect(small_no_nan, "small-magnitude plane emits zero 0x7F NaN bytes");
+        expect(small_atom_match, "small-magnitude sf_atom matches sf_plane with uniform tensor_scale");
+        cudaFree(d_small_codes);
+        cudaFree(d_small_scales);
     }
 
     cudaFree(d_codes);

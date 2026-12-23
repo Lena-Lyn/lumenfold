@@ -1,0 +1,162 @@
+#pragma once
+
+#include "core/device.h"
+
+#include <cuda_runtime.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace sinfer::family::detail {
+
+struct VisionOutputCacheKey {
+    std::array<std::uint8_t, 32> content_digest{};
+    std::uint8_t modality         = 0;
+    std::int32_t grid_t           = 0;
+    std::int32_t grid_h           = 0;
+    std::int32_t grid_w           = 0;
+    std::uint64_t patch_count     = 0;
+    std::uint64_t merged_count    = 0;
+    std::int32_t output_hidden    = 0;
+    std::int32_t deepstack_layers = 0;
+    std::uint64_t timestamps_hash = 0;
+
+    bool operator==(const VisionOutputCacheKey& other) const noexcept {
+        return content_digest == other.content_digest && modality == other.modality &&
+               grid_t == other.grid_t && grid_h == other.grid_h && grid_w == other.grid_w &&
+               patch_count == other.patch_count && merged_count == other.merged_count &&
+               output_hidden == other.output_hidden &&
+               deepstack_layers == other.deepstack_layers &&
+               timestamps_hash == other.timestamps_hash;
+    }
+};
+
+struct VisionOutputCacheKeyHash {
+    std::size_t operator()(const VisionOutputCacheKey& key) const noexcept {
+        std::uint64_t h = 0xcbf29ce484222325ULL;
+        const auto mix = [&](std::uint64_t v) noexcept {
+            h ^= v;
+            h *= 0x100000001b3ULL;
+        };
+        for (std::size_t i = 0; i < 4; ++i) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, key.content_digest.data() + i * 8, sizeof(word));
+            mix(word);
+        }
+        mix(static_cast<std::uint64_t>(key.modality));
+        mix(static_cast<std::uint32_t>(key.grid_t));
+        mix(static_cast<std::uint32_t>(key.grid_h));
+        mix(static_cast<std::uint32_t>(key.grid_w));
+        mix(key.patch_count);
+        mix(key.merged_count);
+        mix(static_cast<std::uint32_t>(key.output_hidden));
+        mix(static_cast<std::uint32_t>(key.deepstack_layers));
+        mix(key.timestamps_hash);
+        return static_cast<std::size_t>(h ^ (h >> 33));
+    }
+};
+
+/// Host-RAM LRU cache of encoded ViT output tensors indexed by image digest and grid geometry.
+/// Lets requests with non-matching text prefixes (e.g., background helpers with altered tools)
+/// skip re-running the vision transformer on unchanged history images.
+class VisionOutputCache {
+public:
+    using Payload = std::shared_ptr<const std::vector<std::byte>>;
+
+    explicit VisionOutputCache(std::size_t capacity_bytes = default_capacity_bytes())
+        : capacity_bytes_(capacity_bytes) {}
+
+    [[nodiscard]] static std::size_t default_capacity_bytes() noexcept {
+        const char* raw = std::getenv("LUMENFOLD_VISION_OUTPUT_CACHE_MIB");
+        if (raw == nullptr) { return 256ULL << 20; }
+        char* end             = nullptr;
+        const unsigned long v = std::strtoul(raw, &end, 10);
+        if (end == raw) { return 256ULL << 20; }
+        return static_cast<std::size_t>(v) << 20;
+    }
+
+    [[nodiscard]] bool enabled() const noexcept { return capacity_bytes_ != 0; }
+    [[nodiscard]] std::size_t used_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return used_bytes_;
+    }
+
+    [[nodiscard]] Payload lookup(const VisionOutputCacheKey& key, void* device_dst,
+                                 std::size_t expected_bytes, cudaStream_t stream) {
+        if (capacity_bytes_ == 0 || device_dst == nullptr || expected_bytes == 0) { return {}; }
+        Payload payload;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = map_.find(key);
+            if (it == map_.end() || !it->second.payload ||
+                it->second.payload->size() != expected_bytes) {
+                return {};
+            }
+            lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+            payload = it->second.payload;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(device_dst, payload->data(), payload->size(),
+                                   cudaMemcpyHostToDevice, stream));
+        return payload;
+    }
+
+    void insert(const VisionOutputCacheKey& key, const void* device_src, std::size_t bytes,
+                cudaStream_t stream) {
+        if (capacity_bytes_ == 0 || device_src == nullptr || bytes == 0 ||
+            bytes > capacity_bytes_ / 4) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = map_.find(key);
+            if (it != map_.end() && it->second.payload && it->second.payload->size() == bytes) {
+                return;
+            }
+        }
+        auto buf = std::make_shared<std::vector<std::byte>>(bytes);
+        CUDA_CHECK(cudaMemcpyAsync(buf->data(), device_src, bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (const auto existing = map_.find(key); existing != map_.end()) {
+            used_bytes_ -= existing->second.payload ? existing->second.payload->size() : 0;
+            lru_.erase(existing->second.lru_it);
+            map_.erase(existing);
+        }
+        while (used_bytes_ + bytes > capacity_bytes_ && !lru_.empty()) {
+            const auto victim_key = lru_.back();
+            lru_.pop_back();
+            const auto victim = map_.find(victim_key);
+            if (victim != map_.end()) {
+                used_bytes_ -= victim->second.payload ? victim->second.payload->size() : 0;
+                map_.erase(victim);
+            }
+        }
+        if (used_bytes_ + bytes > capacity_bytes_) { return; }
+        lru_.push_front(key);
+        map_.emplace(key, Entry{std::move(buf), lru_.begin()});
+        used_bytes_ += bytes;
+    }
+
+private:
+    struct Entry {
+        Payload payload;
+        std::list<VisionOutputCacheKey>::iterator lru_it;
+    };
+
+    mutable std::mutex mutex_;
+    std::size_t capacity_bytes_ = 0;
+    std::size_t used_bytes_     = 0;
+    std::list<VisionOutputCacheKey> lru_;
+    std::unordered_map<VisionOutputCacheKey, Entry, VisionOutputCacheKeyHash> map_;
+};
+
+} // namespace sinfer::family::detail

@@ -40,9 +40,10 @@ VisionPrefillSession::VisionPrefillSession(DeviceContext& device, const LoadedMo
                                            WorkspaceArena& workspace,
                                            family::PreparedPromptData& prompt,
                                            const VisionPrefillPlan& plan,
-                                           runtime::TransientRegion transient)
+                                           runtime::TransientRegion transient,
+                                           family::detail::VisionOutputCache* output_cache)
     : device_(device), workspace_(workspace), prompt_(prompt), plan_(plan), transient_(transient),
-      context_(vision_context_for(device, model)) {
+      context_(vision_context_for(device, model)), output_cache_(output_cache) {
     if (plan_.control == nullptr || plan_.control->items.empty() || plan_.uses.empty()) {
         throw std::invalid_argument("Vision prefill plan has no suffix item spans");
     }
@@ -150,6 +151,38 @@ bool VisionPrefillSession::advance_encoding(std::uint32_t begin, std::uint32_t n
     Tensor output(transient_.data, DType::BF16,
                   {g.output_hidden, static_cast<std::int32_t>(control.merged_count), 1 + g.deepstack_layers});
 
+    const auto make_cache_key = [&]() {
+        family::detail::VisionOutputCacheKey key;
+        key.content_digest   = source.content_digest;
+        key.modality         = static_cast<std::uint8_t>(source.modality);
+        key.grid_t           = control.grid.temporal;
+        key.grid_h           = control.grid.height;
+        key.grid_w           = control.grid.width;
+        key.patch_count      = control.patch_count;
+        key.merged_count     = control.merged_count;
+        key.output_hidden    = g.output_hidden;
+        key.deepstack_layers = g.deepstack_layers;
+        std::uint64_t ts_h   = 0xcbf29ce484222325ULL;
+        for (const double ts : source.timestamps) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &ts, sizeof(bits));
+            ts_h ^= bits;
+            ts_h *= 0x100000001b3ULL;
+        }
+        key.timestamps_hash = source.timestamps.empty() ? 0ULL : ts_h;
+        return key;
+    };
+
+    if (!encoding_item_ && output_cache_ != nullptr && output_cache_->enabled()) {
+        if (auto cached = output_cache_->lookup(make_cache_key(), output.data, output.bytes(),
+                                                device_.stream)) {
+            cached_outputs_.push_back(std::move(cached));
+            active_item_ = active->item_index;
+            encoded_payloads_pending_release_.push_back(active->item_index);
+            return true;
+        }
+    }
+
     if (!encoding_item_) {
         if (active_item_ && active->item_index <= *active_item_) {
             throw std::logic_error("Vision items are not consumed in strictly increasing order");
@@ -177,6 +210,9 @@ bool VisionPrefillSession::advance_encoding(std::uint32_t begin, std::uint32_t n
     timers_.back().record_stop();
     workspace_.reset();
     if (complete) {
+        if (output_cache_ != nullptr && output_cache_->enabled()) {
+            output_cache_->insert(make_cache_key(), output.data, output.bytes(), device_.stream);
+        }
         active_item_ = active->item_index;
         encoding_item_.reset();
         encoded_payloads_pending_release_.push_back(active->item_index);

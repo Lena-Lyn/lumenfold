@@ -5,9 +5,105 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace sinfer::ops {
+
+inline constexpr std::int32_t kSpeculativeTreeMaxNodes         = 16;
+inline constexpr std::int32_t kSpeculativeTreeMaxCompactLayers = 32;
+
+struct SpeculativeTreeSpec {
+    const std::int32_t* tree_ids      = nullptr; // I32 [M] device: verify token IDs (node 0 = anchor)
+    const std::int8_t*  tree_parents  = nullptr; // I8  [M] device: parent[0] = -1, 0 <= parent[i] < i
+    const std::int8_t*  tree_depths   = nullptr; // I8  [M] device: depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    const std::int32_t* tree_count    = nullptr; // optional I32 [1] device active node count in [1, M]
+    std::int32_t        max_nodes     = 0;       // fixed tree width M in [1, 16]
+    std::int32_t*       winning_nodes = nullptr; // I32 [M] device output: winning path [0, v_1, ..., v_a]
+    std::int32_t*       winning_leaf  = nullptr; // I32 [1] device output: winning_nodes[accepted]
+    const std::int32_t* tree_q_ids    = nullptr; // optional I32 [M * tree_q_top_k] device
+    const float*        tree_q_probs  = nullptr; // optional FP32 [M * tree_q_top_k] device
+    std::int32_t        tree_q_top_k  = 0;       // <= 32; when > 0 with non-null q_ids/q_probs, runs Sequoia exact walk
+};
+
+struct SpeculativeTreeKvLayerCompaction {
+    void* k_pages                      = nullptr;
+    void* v_pages                      = nullptr;
+    void* k_scales                     = nullptr;
+    void* v_scales                     = nullptr;
+    const std::int32_t* block_tables   = nullptr;
+    std::int32_t table_stride          = 0;
+    std::int32_t kv_heads              = 0;
+    std::int32_t head_dim              = 0;
+    std::int32_t code_bytes_per_cell   = 0; // NVFP4: head_dim/2, BF16: head_dim*2, FP8/I8: head_dim
+    std::int32_t scale_bytes_per_cell  = 0; // NVFP4: head_dim/16, I8: (head_dim/64)*2, else 0
+};
+
+struct SpeculativeTreeGdnCompaction {
+    const void* src_conv               = nullptr;
+    void* dst_conv                     = nullptr;
+    std::size_t src_conv_layer_stride  = 0;
+    std::size_t dst_conv_layer_stride  = 0;
+    std::size_t conv_col_bytes         = 0;
+    const void* src_key                = nullptr;
+    void* dst_key                      = nullptr;
+    std::size_t src_key_layer_stride   = 0;
+    std::size_t dst_key_layer_stride   = 0;
+    std::size_t key_col_bytes          = 0;
+    const void* src_value              = nullptr;
+    void* dst_value                    = nullptr;
+    std::size_t src_value_layer_stride = 0;
+    std::size_t dst_value_layer_stride = 0;
+    std::size_t value_col_bytes        = 0;
+    const void* src_gate               = nullptr;
+    void* dst_gate                     = nullptr;
+    std::size_t src_gate_layer_stride  = 0;
+    std::size_t dst_gate_layer_stride  = 0;
+    std::size_t gate_col_bytes         = 0;
+    const void* src_beta               = nullptr;
+    void* dst_beta                     = nullptr;
+    std::size_t src_beta_layer_stride  = 0;
+    std::size_t dst_beta_layer_stride  = 0;
+    std::size_t beta_col_bytes         = 0;
+    std::int32_t layers                = 0;
+};
+
+struct SpeculativeTreeDFlashFeatureCompaction {
+    const void* src_features           = nullptr; // BF16 [feature_rows, src_width, 1]
+    void* dst_features                 = nullptr; // BF16 [feature_rows, dst_width, max_concurrency]
+    std::int32_t feature_rows          = 0;
+    std::int32_t src_width             = 0;
+    std::int32_t dst_width             = 0;
+    const std::int32_t* dst_lane       = nullptr; // optional I32 [1] device lane index (nullptr -> 0)
+};
+
+struct SpeculativeTreeQsaRawKeysCompaction {
+    void* raw_keys                     = nullptr; // BF16 [qsa_head_dim, width, num_layers]
+    std::int32_t qsa_head_dim          = 0;
+    std::int32_t width                 = 0;
+    std::int32_t num_layers            = 0;
+};
+
+/**
+ * Installs an active thread-local tree verification binding so `speculative_accept_greedy_drafts`
+ * and `speculative_select_accepted_hidden` execute coupled tree verification and extract the
+ * winning tree leaf's hidden state without altering outer runtime callers.
+ */
+class ScopedSpeculativeTreeContext {
+public:
+    ScopedSpeculativeTreeContext(const SpeculativeTreeSpec* spec,
+                                 const void* expected_hidden,
+                                 const void* expected_selectors) noexcept;
+    ~ScopedSpeculativeTreeContext();
+    ScopedSpeculativeTreeContext(const ScopedSpeculativeTreeContext&) = delete;
+    ScopedSpeculativeTreeContext& operator=(const ScopedSpeculativeTreeContext&) = delete;
+
+private:
+    bool active_                 = false;
+    SpeculativeTreeSpec prev_spec_{};
+    const void* prev_hidden_     = nullptr;
+    const void* prev_selectors_  = nullptr;
+};
 
 // Caller-owned transient capacity for every draft-count and batch-size pair in the inclusive
 // domains. token_domain is the fixed sampling profile; invalid domains throw.
@@ -147,5 +243,47 @@ void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& sele
  */
 void proposal_remap_token_ids(Tensor& proposal_tokens, const std::int32_t* id_map,
                               std::int32_t count, cudaStream_t stream);
+
+/**
+ * Fills `cache_positions[0..M-1] = base_cache[0] + i`, `rope_positions[0..M-1] = base_rope[0] + tree_depths[i]`,
+ * and optional `compact_rope_positions[0..M-1] = base_rope[0] + i` (`batch == 1` tree verify).
+ */
+void speculative_prepare_tree_positions(const Tensor& tree_depths, const Tensor& base_positions,
+                                        Tensor& cache_positions, Tensor& rope_positions,
+                                        cudaStream_t stream,
+                                        const Tensor* base_rope_positions = nullptr,
+                                        Tensor* compact_rope_positions    = nullptr);
+
+/**
+ * Lossless coupled multi-branch tree verification (`batch == 1`, `M <= 16`).
+ * Evaluates an exact target draw at each active tree node (honoring path penalties, depth RNG,
+ * temp, top_k, top_p, min_p), walks `u = 0 -> matching child v` until mismatch, and emits the
+ * winning token sequence, accepted count, winning node indices, and winning leaf selector.
+ */
+void speculative_accept_tree_drafts(const SpeculativeTreeSpec& tree, const Tensor& target_tokens,
+                                    const Tensor& logits, const Tensor& current_extents,
+                                    Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
+                                    Tensor& licensed_counts, Tensor& accepted,
+                                    std::int32_t token_domain, const SamplingConfig* configs,
+                                    WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * Compacts surviving winning-tree-path slots (`winning_nodes[0..accepted]`) across GQA KV cache
+ * layers (`base_pos + winning_nodes[i] -> base_pos + i`), optional GDN replay records, optional
+ * DFlash pending features, optional QSA raw keys, and optional `dst_licensed_tokens`.
+ */
+void speculative_compact_tree_state(const std::int32_t* winning_nodes,
+                                    const std::int32_t* accepted_drafts,
+                                    const std::int32_t* base_positions,
+                                    const std::int32_t* kv_table_row,
+                                    const SpeculativeTreeKvLayerCompaction* kv_layers,
+                                    std::int32_t num_kv_layers,
+                                    const SpeculativeTreeGdnCompaction* gdn,
+                                    const SpeculativeTreeDFlashFeatureCompaction* dflash,
+                                    const SpeculativeTreeQsaRawKeysCompaction* qsa,
+                                    const std::int32_t* src_licensed_tokens,
+                                    std::int32_t* dst_licensed_tokens,
+                                    std::int32_t dst_licensed_width,
+                                    cudaStream_t stream);
 
 } // namespace sinfer::ops

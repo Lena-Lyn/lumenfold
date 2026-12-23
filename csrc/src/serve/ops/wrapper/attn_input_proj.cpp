@@ -231,11 +231,17 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
     }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
-        constexpr std::int32_t kHidden = 5120;
-        constexpr std::int32_t kQRows  = 6144;
-        constexpr std::int32_t kKvRows = 1024;
-        constexpr std::int32_t kRows   = 14336;
-        const std::int32_t cols        = x.ne[1];
+        const bool is_qwen4 = weight.n == detail::Fp8Qwen4AttnInputGeometry::kOutputRows &&
+                              weight.k == detail::Fp8Qwen4AttnInputGeometry::kInputRows;
+        const bool is_27b = weight.n == detail::Fp8AttnInputGeometry::kOutputRows &&
+                            weight.k == detail::Fp8AttnInputGeometry::kInputRows;
+        if (!is_qwen4 && !is_27b) {
+            throw std::invalid_argument("fp8 attn_input_proj: unsupported weight shape");
+        }
+        const std::int32_t kHidden = weight.k;
+        const std::int32_t kQRows  = is_qwen4 ? 4096 : 6144;
+        const std::int32_t kKvRows = is_qwen4 ? 512 : 1024;
+        const std::int32_t cols    = x.ne[1];
         if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
         if (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA8) {
             throw std::invalid_argument("FP8 attn_input_proj admits only A16 or A8");
@@ -245,9 +251,6 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
         require_matrix(gate, kQRows, cols, "gate");
         require_matrix(k, kKvRows, cols, "k");
         require_matrix(v, kKvRows, cols, "v");
-        if (weight.n != kRows || weight.k != kHidden) {
-            throw std::invalid_argument("fp8 attn_input_proj: unsupported weight shape");
-        }
         detail::validate_fp8_weight(weight, "fp8 attn_input_proj");
         detail::fp8_attn_input_dispatch(x, weight, q, gate, k, v, policy, workspace, stream);
         return;
@@ -333,12 +336,17 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
         return detail::nvfp4_attn_input_workspace_capacity_bytes(policy, min_tokens, max_tokens,
                                                                  parent_rows, input_rows);
     }
-    case QType::FP8_E4M3FN_ROW_BF16S:
-        if (parent_rows != detail::Fp8AttnInputGeometry::kOutputRows ||
-            input_rows != detail::Fp8AttnInputGeometry::kInputRows) {
+    case QType::FP8_E4M3FN_ROW_BF16S: {
+        const bool is_qwen4 = parent_rows == detail::Fp8Qwen4AttnInputGeometry::kOutputRows &&
+                              input_rows == detail::Fp8Qwen4AttnInputGeometry::kInputRows;
+        const bool is_27b = parent_rows == detail::Fp8AttnInputGeometry::kOutputRows &&
+                            input_rows == detail::Fp8AttnInputGeometry::kInputRows;
+        if (!is_qwen4 && !is_27b) {
             throw std::invalid_argument("attn_input_proj workspace: unsupported FP8 profile");
         }
-        return detail::fp8_attn_input_workspace_capacity_bytes(policy, min_tokens, max_tokens);
+        return detail::fp8_attn_input_workspace_capacity_bytes(parent_rows, input_rows, policy,
+                                                               min_tokens, max_tokens);
+    }
     case QType::W8G32_F16S:
         if (w8_row_projected(parent_qtype, parent_rows, input_rows)) {
             const std::size_t a16 = linear_workspace_capacity_bytes(
@@ -493,6 +501,26 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
         if (rows_q + rows_k + rows_v != query_key_value_weight.n) {
             throw std::invalid_argument("attn_input_proj: row-projected parent rows must equal q+k+v");
         }
+        linear_projections(x, {{query_key_value_weight, q, LinearPolicy::A16Only, 0},
+                              {query_key_value_weight, k, LinearPolicy::A16Only, rows_q},
+                              {query_key_value_weight, v, LinearPolicy::A16Only, rows_q + rows_k}},
+                           nullptr, stream);
+        return;
+    }
+    if (query_key_value_weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+        const std::int32_t kRows   = query_key_value_weight.n;
+        const std::int32_t kHidden = query_key_value_weight.k;
+        const std::int32_t cols    = x.ne[1];
+        const std::int32_t rows_q = q.ne[0], rows_k = k.ne[0], rows_v = v.ne[0];
+        if (cols <= 0 || rows_q <= 0 || rows_k <= 0 || rows_v <= 0 ||
+            static_cast<std::int64_t>(rows_q) + rows_k + rows_v != kRows) {
+            throw std::invalid_argument("attn_input_proj: invalid FP8 ungated dimensions");
+        }
+        require_matrix(x, kHidden, cols, "x");
+        require_matrix(q, rows_q, cols, "q");
+        require_matrix(k, rows_k, cols, "k");
+        require_matrix(v, rows_v, cols, "v");
+        detail::validate_fp8_weight(query_key_value_weight, "fp8 attn_input_proj");
         linear_projections(x, {{query_key_value_weight, q, LinearPolicy::A16Only, 0},
                               {query_key_value_weight, k, LinearPolicy::A16Only, rows_q},
                               {query_key_value_weight, v, LinearPolicy::A16Only, rows_q + rows_k}},

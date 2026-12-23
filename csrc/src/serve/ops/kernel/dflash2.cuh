@@ -4,12 +4,14 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/kernel/sampling_device.cuh"
+#include "ops/linear/w8/w8_rowsplit_storage.cuh"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <math_constants.h>
 
 #include <climits>
@@ -84,6 +86,147 @@ __global__ void dflash_conv_kernel(const __nv_bfloat16* __restrict__ input,
 #pragma unroll
         for (int i = 0; i < 4; ++i) { pairs[i] = __floats2bfloat162_rn(value[2 * i], value[2 * i + 1]); }
         *reinterpret_cast<uint4*>(out + offset) = packed;
+    }
+    __threadfence();
+    __syncthreads();
+    pdl::trigger_dependents();
+}
+
+// Fused DFlash2 post-sublayer conv(stage, residual) + RMSNorm into the next sublayer's
+// normalized hidden buffer. One 256-thread CTA owns one column across all `hidden` channels:
+// writes the bit-exact BF16-rounded `residual` update, reduces sum-of-squares in SMEM with
+// uniform warp collectives, and emits `norm_out` directly from registers when `hidden <= 2048`.
+__global__ __launch_bounds__(256) void dflash_conv_rmsnorm_kernel(
+    const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ dynamic,
+    const __nv_bfloat16* __restrict__ base, const __nv_bfloat16* __restrict__ norm_weight,
+    float rms_eps, __nv_bfloat16* __restrict__ residual, __nv_bfloat16* __restrict__ norm_out,
+    int hidden, int columns, int groups, int stage, int width) {
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int lane         = tid & 31;
+    const int warp         = tid >> 5;
+    const int column       = static_cast<int>(blockIdx.x);
+    const int vectors      = hidden >> 3;
+    const int ch_per_group = hidden / groups;
+    const int row          = column % width;
+
+    __shared__ float warp_sums[8];
+    __shared__ float inv_rms_sh;
+
+    const auto load_f8 = [](const __nv_bfloat16* source, float (&values)[8]) {
+        const uint4 packed = *reinterpret_cast<const uint4*>(source);
+        const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 pair = __bfloat1622float2(pairs[i]);
+            values[2 * i]     = pair.x;
+            values[2 * i + 1] = pair.y;
+        }
+    };
+
+    float pre_cur[8]{};
+    float pre_prev[8]{};
+    const bool preload_base = (column < columns) && (tid < vectors);
+    if (preload_base) {
+        const int channel = tid * 8;
+        load_f8(base + (stage * 2) * hidden + channel, pre_cur);
+        if (row > 0) { load_f8(base + (stage * 2 + 1) * hidden + channel, pre_prev); }
+    }
+    pdl::wait_for_dependencies();
+
+    float sum_sq                 = 0.0F;
+    uint4 cached_r               = {0U, 0U, 0U, 0U};
+    const __nv_bfloat16* weights = dynamic + static_cast<long long>(column) * 4 * groups;
+    if (column < columns) {
+        for (int vec = tid; vec < vectors; vec += 256) {
+            const int channel   = vec * 8;
+            const int group     = channel / ch_per_group;
+            const long long off = static_cast<long long>(column) * hidden + channel;
+            float current[8];
+            float previous[8];
+            if (vec == tid) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    current[i]  = pre_cur[i];
+                    previous[i] = pre_prev[i];
+                }
+            } else {
+                load_f8(base + (stage * 2) * hidden + channel, current);
+                if (row > 0) { load_f8(base + (stage * 2 + 1) * hidden + channel, previous); }
+            }
+            const float current_dynamic =
+                __bfloat162float(weights[(stage * 2) * groups + group]);
+            const float previous_dynamic =
+                __bfloat162float(weights[(stage * 2 + 1) * groups + group]);
+            float x[8];
+            float value[8];
+            load_f8(input + off, x);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] = x[i] * (current[i] + current_dynamic); }
+            if (row > 0) {
+                float before[8];
+                load_f8(input + off - hidden, before);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    value[i] += before[i] * (previous[i] + previous_dynamic);
+                }
+            }
+            float stream[8];
+            load_f8(residual + off, stream);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] += stream[i]; }
+
+            uint4 packed_res;
+            auto* res_pairs = reinterpret_cast<__nv_bfloat162*>(&packed_res);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                res_pairs[i] = __floats2bfloat162_rn(value[2 * i], value[2 * i + 1]);
+            }
+            *reinterpret_cast<uint4*>(residual + off) = packed_res;
+            if (vec == tid) { cached_r = packed_res; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 rp = __bfloat1622float2(res_pairs[i]);
+                sum_sq += rp.x * rp.x + rp.y * rp.y;
+            }
+        }
+    }
+
+    float wsum = sum_sq;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        wsum += __shfl_xor_sync(0xffffffffU, wsum, off);
+    }
+    if (lane == 0) { warp_sums[warp] = wsum; }
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0F;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { total += warp_sums[w]; }
+        inv_rms_sh = rsqrtf(total / static_cast<float>(hidden) + rms_eps);
+    }
+    __syncthreads();
+
+    if (column < columns) {
+        const float inv_rms = inv_rms_sh;
+        for (int vec = tid; vec < vectors; vec += 256) {
+            const int channel   = vec * 8;
+            const long long off = static_cast<long long>(column) * hidden + channel;
+            const uint4 res_vec =
+                (vec == tid) ? cached_r : *reinterpret_cast<const uint4*>(residual + off);
+            const uint4 nw_vec    = *reinterpret_cast<const uint4*>(norm_weight + channel);
+            const auto* res_pairs = reinterpret_cast<const __nv_bfloat162*>(&res_vec);
+            const auto* nw_pairs  = reinterpret_cast<const __nv_bfloat162*>(&nw_vec);
+            uint4 out_vec;
+            auto* out_pairs = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 rp = __bfloat1622float2(res_pairs[i]);
+                const float2 np = __bfloat1622float2(nw_pairs[i]);
+                out_pairs[i] =
+                    __floats2bfloat162_rn(rp.x * inv_rms * np.x, rp.y * inv_rms * np.y);
+            }
+            *reinterpret_cast<uint4*>(norm_out + off) = out_vec;
+        }
     }
     __threadfence();
     __syncthreads();
@@ -414,7 +557,346 @@ __global__ void dflash_apply_suffix_overrides_kernel(std::int32_t* __restrict__ 
     }
 }
 
-__global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
+inline constexpr int kDFlashTreeMaxNodes = 16;
+
+struct DFlashTreeKernelArgs {
+    std::int32_t* verify_ids        = nullptr; // [max_nodes * batch]
+    std::int8_t* parents            = nullptr; // [max_nodes * batch]
+    std::int8_t* depths             = nullptr; // [max_nodes * batch]
+    std::uint16_t* ancestor_masks   = nullptr; // [max_nodes * batch]
+    std::int32_t* active            = nullptr; // [batch]: 1 if branched tree, 0 if linear chain
+    std::int32_t* width_out         = nullptr; // [batch]: emitted verify width <= max_nodes
+    std::int32_t* policy_extents    = nullptr; // optional [batch]: width_out - 1
+    std::int32_t* policy_valid_cols = nullptr; // optional [batch]: width_out
+    const std::int32_t* node_cap    = nullptr; // optional [batch]: dynamic upper cap <= max_nodes
+    std::int32_t* q_ids             = nullptr; // optional [max_nodes * q_top_k * batch]
+    float* q_probs                  = nullptr; // optional [max_nodes * q_top_k * batch]
+    std::int32_t q_top_k            = 0;       // <= 32, selector top-k for Sequoia exact walk
+    std::int32_t max_nodes          = 0;       // M in [2, kDFlashTreeMaxNodes]
+    float conf_threshold            = 0.88F;
+    bool force_tree                 = false;
+};
+
+__device__ __forceinline__ void dflash_walk_score_step(
+    int before, const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ predecessor,
+    const __nv_bfloat16* __restrict__ successor, const std::int32_t* __restrict__ col_ids,
+    const float* __restrict__ col_values, int k, int dims, int vocab, bool cache_lm, int dvec,
+    int tid, int warp, int lane, float4 (&lm_lo)[128], float4 (&lm_hi)[128], float (&scores)[32]) {
+    const int clamped_before  = before < 0 ? 0 : (before >= vocab ? vocab - 1 : before);
+    const __nv_bfloat16* left = predecessor + static_cast<long long>(clamped_before) * dims;
+    if (cache_lm) {
+        const auto* l4 = reinterpret_cast<const uint4*>(left);
+        const auto* m4 = reinterpret_cast<const uint4*>(mid);
+        for (int dv = tid; dv < dvec; dv += blockDim.x) {
+            const uint4 lv  = l4[dv];
+            const uint4 mv  = m4[dv];
+            const auto* lp  = reinterpret_cast<const __nv_bfloat162*>(&lv);
+            const auto* mp  = reinterpret_cast<const __nv_bfloat162*>(&mv);
+            const float2 p0 = __bfloat1622float2(lp[0]);
+            const float2 q0 = __bfloat1622float2(mp[0]);
+            const float2 p1 = __bfloat1622float2(lp[1]);
+            const float2 q1 = __bfloat1622float2(mp[1]);
+            const float2 p2 = __bfloat1622float2(lp[2]);
+            const float2 q2 = __bfloat1622float2(mp[2]);
+            const float2 p3 = __bfloat1622float2(lp[3]);
+            const float2 q3 = __bfloat1622float2(mp[3]);
+            lm_lo[dv]       = make_float4(p0.x * q0.x, p0.y * q0.y, p1.x * q1.x, p1.y * q1.y);
+            lm_hi[dv]       = make_float4(p2.x * q2.x, p2.y * q2.y, p3.x * q3.x, p3.y * q3.y);
+        }
+        __syncthreads();
+    }
+    if (warp < k) {
+        const int raw_id           = col_ids[warp];
+        const int candidate        = raw_id < 0 ? 0 : (raw_id >= vocab ? vocab - 1 : raw_id);
+        const __nv_bfloat16* right = successor + static_cast<long long>(candidate) * dims;
+        float sum                  = 0.0F;
+        if (cache_lm) {
+            const auto* r4 = reinterpret_cast<const uint4*>(right);
+            for (int dv = lane; dv < dvec; dv += 32) {
+                const float4 a0 = lm_lo[dv];
+                const float4 a1 = lm_hi[dv];
+                const uint4 rv  = r4[dv];
+                const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
+                const float2 r0 = __bfloat1622float2(rp[0]);
+                const float2 r1 = __bfloat1622float2(rp[1]);
+                const float2 r2 = __bfloat1622float2(rp[2]);
+                const float2 r3 = __bfloat1622float2(rp[3]);
+                sum             = fmaf(a0.x, r0.x, sum);
+                sum             = fmaf(a0.y, r0.y, sum);
+                sum             = fmaf(a0.z, r1.x, sum);
+                sum             = fmaf(a0.w, r1.y, sum);
+                sum             = fmaf(a1.x, r2.x, sum);
+                sum             = fmaf(a1.y, r2.y, sum);
+                sum             = fmaf(a1.z, r3.x, sum);
+                sum             = fmaf(a1.w, r3.y, sum);
+            }
+        } else if ((dims & 7) == 0) {
+            const auto* l4 = reinterpret_cast<const uint4*>(left);
+            const auto* m4 = reinterpret_cast<const uint4*>(mid);
+            const auto* r4 = reinterpret_cast<const uint4*>(right);
+            for (int dv = lane; dv < dvec; dv += 32) {
+                const uint4 lv = l4[dv];
+                const uint4 mv = m4[dv];
+                const uint4 rv = r4[dv];
+                const auto* lp = reinterpret_cast<const __nv_bfloat162*>(&lv);
+                const auto* mp = reinterpret_cast<const __nv_bfloat162*>(&mv);
+                const auto* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 lf = __bfloat1622float2(lp[i]);
+                    const float2 mf = __bfloat1622float2(mp[i]);
+                    const float2 rf = __bfloat1622float2(rp[i]);
+                    sum             = fmaf(lf.x * mf.x, rf.x, sum);
+                    sum             = fmaf(lf.y * mf.y, rf.y, sum);
+                }
+            }
+        } else {
+            for (int d = lane; d < dims; d += 32) {
+                sum += __bfloat162float(left[d]) * __bfloat162float(mid[d]) *
+                       __bfloat162float(right[d]);
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        }
+        if (lane == 0) { scores[warp] = col_values[warp] + sum; }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int dflash_extract_top_distinct(
+    const float (&scores)[32], const std::int32_t* __restrict__ col_ids, int k, float temp,
+    std::int32_t* __restrict__ out_ids, float* __restrict__ out_probs, int max_out,
+    float& out_uncooled_conf, int (&ord)[32]) {
+    int n_valid   = 0;
+    float best_s  = -CUDART_INF_F;
+    for (int j = 0; j < k; ++j) {
+        const int id = col_ids[j];
+        const float s = scores[j];
+        if (id >= 0 && isfinite(s)) {
+            ord[n_valid++] = j;
+            best_s         = fmaxf(best_s, s);
+        }
+    }
+    if (n_valid == 0 || !isfinite(best_s)) {
+        out_uncooled_conf = 0.0F;
+        out_ids[0]        = max(0, col_ids[0]);
+        out_probs[0]      = 1.0F;
+        return 1;
+    }
+    float uncooled_z = 0.0F;
+    float eval_z     = 0.0F;
+    const float inv_t = temp > 0.0F ? (1.0F / temp) : 1.0F;
+    for (int i = 0; i < n_valid; ++i) {
+        const int j   = ord[i];
+        const float s = scores[j];
+        uncooled_z += (s == best_s) ? 1.0F : expf(s - best_s);
+        eval_z     += (s == best_s) ? 1.0F : expf((s - best_s) * inv_t);
+    }
+    out_uncooled_conf = uncooled_z > 0.0F ? (1.0F / uncooled_z) : 0.0F;
+    // Insertion sort descending by score, tie-breaking lower token id.
+    for (int a = 1; a < n_valid; ++a) {
+        const int key_j = ord[a];
+        const float ks  = scores[key_j];
+        const int kid   = col_ids[key_j];
+        int b           = a - 1;
+        while (b >= 0) {
+            const int bj   = ord[b];
+            const float bs = scores[bj];
+            const int bid  = col_ids[bj];
+            if (ks > bs || (ks == bs && kid < bid)) {
+                ord[b + 1] = bj;
+                --b;
+            } else {
+                break;
+            }
+        }
+        ord[b + 1] = key_j;
+    }
+    int kept = 0;
+    for (int i = 0; i < n_valid && kept < max_out; ++i) {
+        const int j   = ord[i];
+        const int tok = col_ids[j];
+        bool dup      = false;
+        for (int p = 0; p < kept; ++p) {
+            if (out_ids[p] == tok) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out_ids[kept]   = tok;
+            const float e   = (scores[j] == best_s) ? 1.0F : expf((scores[j] - best_s) * inv_t);
+            out_probs[kept] = eval_z > 0.0F ? (e / eval_z) : ((kept == 0) ? 1.0F : 0.0F);
+            ++kept;
+        }
+    }
+    if (kept == 0) {
+        out_ids[0]   = max(0, col_ids[0]);
+        out_probs[0] = 1.0F;
+        return 1;
+    }
+    return kept;
+}
+
+__device__ __forceinline__ int dflash_build_aligned_q(
+    const float (&scores)[32], const std::int32_t* __restrict__ col_ids, int k,
+    const SamplingConfig& cfg, float eff_temp, bool apply_target_filters,
+    std::int32_t* __restrict__ out_ids, float* __restrict__ out_probs,
+    float& out_uncooled_conf, int (&ord)[32]) {
+    int raw[32];
+    int raw_cnt = 0;
+    for (int j = 0; j < k; ++j) {
+        const int id  = col_ids[j];
+        const float s = scores[j];
+        if (id >= 0 && isfinite(s)) { raw[raw_cnt++] = j; }
+    }
+    if (raw_cnt == 0) {
+        out_uncooled_conf = 0.0F;
+        out_ids[0]        = max(0, col_ids[0]);
+        out_probs[0]      = 1.0F;
+        for (int j = 1; j < k; ++j) {
+            out_ids[j]   = -1;
+            out_probs[j] = 0.0F;
+        }
+        return 1;
+    }
+    for (int a = 1; a < raw_cnt; ++a) {
+        const int key_j = raw[a];
+        const float ks  = scores[key_j];
+        const int kid   = col_ids[key_j];
+        int b           = a - 1;
+        while (b >= 0) {
+            const int bj   = raw[b];
+            const float bs = scores[bj];
+            const int bid  = col_ids[bj];
+            if (ks > bs || (ks == bs && kid < bid)) {
+                raw[b + 1] = bj;
+                --b;
+            } else {
+                break;
+            }
+        }
+        raw[b + 1] = key_j;
+    }
+    int n_dist   = 0;
+    float best_s = -CUDART_INF_F;
+    for (int a = 0; a < raw_cnt; ++a) {
+        const int j   = raw[a];
+        const int tok = col_ids[j];
+        bool dup      = false;
+        for (int p = 0; p < n_dist; ++p) {
+            if (col_ids[ord[p]] == tok) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            ord[n_dist++] = j;
+            best_s        = fmaxf(best_s, scores[j]);
+        }
+    }
+    float uncooled_z = 0.0F;
+    for (int r = 0; r < n_dist; ++r) {
+        const float s = scores[ord[r]];
+        uncooled_z += (s == best_s) ? 1.0F : expf(s - best_s);
+    }
+    out_uncooled_conf = uncooled_z > 0.0F ? (1.0F / uncooled_z) : 0.0F;
+
+    int support = n_dist;
+    if (apply_target_filters && cfg.temperature > 0.0F) {
+        const float inv_target_t = 1.0F / cfg.temperature;
+        const int eff_k =
+            (cfg.top_k > 0 && cfg.top_k < n_dist) ? cfg.top_k : n_dist;
+        const float minp_floor = (cfg.min_p > 0.0F) ? cfg.min_p : -1.0F;
+        float sum_minp         = 0.0F;
+        for (int r = 0; r < eff_k; ++r) {
+            const float s  = scores[ord[r]];
+            const float wt = (s == best_s) ? 1.0F : expf((s - best_s) * inv_target_t);
+            if (r == 0 || minp_floor < 0.0F || wt >= minp_floor) { sum_minp += wt; }
+        }
+        const bool top_p_active = (cfg.top_p > 0.0F && cfg.top_p < 1.0F);
+        const float top_p_goal  = cfg.top_p * sum_minp;
+        float cum               = 0.0F;
+        support                 = 0;
+        for (int r = 0; r < eff_k; ++r) {
+            const float s  = scores[ord[r]];
+            const float wt = (s == best_s) ? 1.0F : expf((s - best_s) * inv_target_t);
+            if (r > 0 && minp_floor >= 0.0F && wt < minp_floor) { break; }
+            cum += wt;
+            support = r + 1;
+            if (top_p_active && cum >= top_p_goal) { break; }
+        }
+        if (support < 1) { support = 1; }
+    }
+
+    const float inv_draw_t = eff_temp > 0.0F ? (1.0F / eff_temp) : 1.0F;
+    float zt               = 0.0F;
+    for (int r = 0; r < support; ++r) {
+        const int j   = ord[r];
+        const float s = scores[j];
+        const float e = (s == best_s) ? 1.0F : expf((s - best_s) * inv_draw_t);
+        out_ids[r]    = col_ids[j];
+        out_probs[r]  = e;
+        zt += e;
+    }
+    for (int r = 0; r < support; ++r) {
+        out_probs[r] = (zt > 0.0F) ? (out_probs[r] / zt) : (r == 0 ? 1.0F : 0.0F);
+    }
+    for (int r = support; r < k; ++r) {
+        out_ids[r]   = -1;
+        out_probs[r] = 0.0F;
+    }
+    return support;
+}
+
+__device__ __forceinline__ int dflash_sample_without_replacement(
+    const std::int32_t* q_ids, const float* q_probs, int support, int count,
+    unsigned long long seed, int rng_pos, unsigned int rng_sub_base,
+    std::int32_t* out_tokens) {
+    bool used[32];
+    for (int i = 0; i < support; ++i) { used[i] = false; }
+    int drawn      = 0;
+    float rem_mass = 0.0F;
+    for (int i = 0; i < support; ++i) {
+        if (q_ids[i] >= 0 && q_probs[i] > 0.0F) { rem_mass += q_probs[i]; }
+    }
+    const int target = min(count, support);
+    for (int m = 0; m < target; ++m) {
+        if (m > 0 && !(rem_mass > 1e-7F)) { break; }
+        int first_avail = -1;
+        for (int i = 0; i < support; ++i) {
+            if (!used[i] && q_ids[i] >= 0 && (m == 0 || q_probs[i] > 0.0F)) {
+                first_avail = i;
+                break;
+            }
+        }
+        if (first_avail < 0) { break; }
+        int chosen = first_avail;
+        if (rem_mass > 0.0F) {
+            const float u =
+                sampling_uniform(seed, rng_pos, kDFlashSamplePurposeDraft, rng_sub_base + m) *
+                rem_mass;
+            float acc = 0.0F;
+            for (int i = first_avail; i < support; ++i) {
+                if (used[i] || q_ids[i] < 0) { continue; }
+                const float p = q_probs[i];
+                if (p > 0.0F) {
+                    acc += p;
+                    chosen = i;
+                    if (u < acc) { break; }
+                }
+            }
+        }
+        used[chosen]        = true;
+        rem_mass            = fmaxf(0.0F, rem_mass - q_probs[chosen]);
+        out_tokens[drawn++] = q_ids[chosen];
+    }
+    return drawn;
+}
+
+__global__ void __launch_bounds__(1024, 1) dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                                    const std::int32_t* __restrict__ ids,
                                    const float* __restrict__ values,
                                    const __nv_bfloat16* __restrict__ hidden,
@@ -427,245 +909,761 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                                    float* __restrict__ draft_dist_probs,
                                    float* __restrict__ draft_chosen_prob,
                                    float draw_temp_scale,
-                                   float* __restrict__ draft_conf = nullptr) {
+                                   float* __restrict__ draft_conf = nullptr,
+                                   bool aligned_walk              = true,
+                                   DFlashTreeKernelArgs tree      = {}) {
     __shared__ float scores[32];
+    __shared__ float walk_s[32];
+    __shared__ int walk_ids[32];
+    __shared__ float walk_wt[32];
+    __shared__ float walk_ed[32];
+    __shared__ float walk_zt;
     __shared__ float4 lm_lo[128];
     __shared__ float4 lm_hi[128];
     __shared__ int previous;
+    __shared__ int sh_want_tree;
+    __shared__ int sh_eval_before;
+    __shared__ int sh_eval_steps;
+    __shared__ int sh_actual_b1;
+    __shared__ int sh_cur_node;
+    __shared__ int sh_ord[32];
+    __shared__ bool sh_kept[32];
+    __shared__ std::int32_t sh_tmp_ids[4];
+    __shared__ float sh_tmp_probs[4];
+    __shared__ std::int32_t sh_root_toks[4];
+    __shared__ int sh_sub_extra[4];
+    __shared__ int sh_branch_carry;
+    __shared__ int sh_drawn2;
+    __shared__ std::int32_t sh_d2_toks[2];
+    __shared__ int sh_ch0_steps;
+    __shared__ int sh_ch1_steps;
+    __shared__ int sh_branch_root_node;
+    __shared__ float sh_spine_conf[kDFlashTreeMaxNodes];
+    __shared__ std::int32_t sh_node_q_ids[kDFlashTreeMaxNodes][32];
+    __shared__ float sh_node_q_probs[kDFlashTreeMaxNodes][32];
+    __shared__ std::int8_t sh_node_q_cnt[kDFlashTreeMaxNodes];
+    __shared__ std::int32_t sh_tree_tok[kDFlashTreeMaxNodes];
+    __shared__ std::int8_t sh_tree_par[kDFlashTreeMaxNodes];
+    __shared__ std::int8_t sh_tree_dep[kDFlashTreeMaxNodes];
+    __shared__ std::uint16_t sh_tree_msk[kDFlashTreeMaxNodes];
+    __shared__ int sh_tree_n;
+    __shared__ int sh_tree_branched;
+
     const int lane_index = static_cast<int>(blockIdx.x);
     const int tid        = static_cast<int>(threadIdx.x);
     const int warp       = tid >> 5;
     const int lane       = tid & 31;
     const auto clamp     = [vocab](int token) { return token < 0 ? 0 : (token >= vocab ? vocab - 1 : token); };
     pdl::wait_for_dependencies();
-    if (tid == 0) previous = anchors[lane_index];
+    if (tid == 0) {
+        previous     = clamp(anchors[lane_index]);
+        sh_want_tree = 0;
+    }
     __syncthreads();
-    const bool use_stochastic = sampling != nullptr && frontiers != nullptr &&
-                                sampling[lane_index].temperature > 0.0F && draw_temp_scale > 0.0F;
-    const SamplingConfig cfg = sampling != nullptr ? sampling[lane_index] : SamplingConfig{};
-    const int base_frontier  = frontiers != nullptr ? frontiers[lane_index] : 0;
-    const bool cache_lm      = (dims & 7) == 0 && dims <= 1024;
-    const int dvec           = dims >> 3;
-    for (int position = 0; position < positions; ++position) {
-        const int column        = lane_index * positions + position;
-        const long long col_off = static_cast<long long>(column) * k;
-        const int before        = clamp(previous);
-        const __nv_bfloat16* left = predecessor + static_cast<long long>(before) * dims;
-        const __nv_bfloat16* mid  = hidden + static_cast<long long>(column) * dims;
-        if (cache_lm) {
-            const auto* l4 = reinterpret_cast<const uint4*>(left);
-            const auto* m4 = reinterpret_cast<const uint4*>(mid);
-            for (int dv = tid; dv < dvec; dv += blockDim.x) {
-                const uint4 lv  = l4[dv];
-                const uint4 mv  = m4[dv];
-                const auto* lp  = reinterpret_cast<const __nv_bfloat162*>(&lv);
-                const auto* mp  = reinterpret_cast<const __nv_bfloat162*>(&mv);
-                const float2 p0 = __bfloat1622float2(lp[0]);
-                const float2 q0 = __bfloat1622float2(mp[0]);
-                const float2 p1 = __bfloat1622float2(lp[1]);
-                const float2 q1 = __bfloat1622float2(mp[1]);
-                const float2 p2 = __bfloat1622float2(lp[2]);
-                const float2 q2 = __bfloat1622float2(mp[2]);
-                const float2 p3 = __bfloat1622float2(lp[3]);
-                const float2 q3 = __bfloat1622float2(mp[3]);
-                lm_lo[dv] = make_float4(p0.x * q0.x, p0.y * q0.y, p1.x * q1.x, p1.y * q1.y);
-                lm_hi[dv] = make_float4(p2.x * q2.x, p2.y * q2.y, p3.x * q3.x, p3.y * q3.y);
+    const bool has_sampling   = sampling != nullptr && frontiers != nullptr;
+    const SamplingConfig cfg  = sampling != nullptr ? sampling[lane_index] : SamplingConfig{};
+    const bool use_stochastic = has_sampling && cfg.temperature > 0.0F && draw_temp_scale > 0.0F;
+    const int base_frontier   = frontiers != nullptr ? frontiers[lane_index] : 0;
+    const bool cache_lm       = (dims & 7) == 0 && dims <= 1024;
+    const int dvec            = dims >> 3;
+
+    // Score position 0 first using the anchor token so both linear and tree modes share the pass.
+    {
+        const int column0        = lane_index * positions;
+        const long long col0_off = static_cast<long long>(column0) * k;
+        dflash_walk_score_step(previous, hidden + static_cast<long long>(column0) * dims,
+                               predecessor, successor, ids + col0_off, values + col0_off, k, dims,
+                               vocab, cache_lm, dvec, tid, warp, lane, lm_lo, lm_hi, scores);
+    }
+
+    if (tid == 0) {
+        const int column0        = lane_index * positions;
+        const long long col0_off = static_cast<long long>(column0) * k;
+        float p0_uncooled        = 0.0F;
+        const float eval_t       = (cfg.temperature > 0.0F) ? cfg.temperature : 1.0F;
+        const int root_cnt       = dflash_extract_top_distinct(
+            scores, ids + col0_off, k, eval_t, sh_tmp_ids, sh_tmp_probs, 4, p0_uncooled, sh_ord);
+        const bool stoch_or_forced =
+            tree.force_tree ||
+            (use_stochastic && cfg.top_k != 1 &&
+             isfinite(p0_uncooled) && p0_uncooled < tree.conf_threshold && root_cnt >= 2);
+        const bool can_tree = tree.verify_ids != nullptr && tree.parents != nullptr &&
+                              tree.depths != nullptr && tree.ancestor_masks != nullptr &&
+                              tree.max_nodes >= 2 && tree.max_nodes <= kDFlashTreeMaxNodes &&
+                              stoch_or_forced;
+        sh_want_tree = can_tree ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (sh_want_tree == 0) {
+        for (int position = 0; position < positions; ++position) {
+            const int column        = lane_index * positions + position;
+            const long long col_off = static_cast<long long>(column) * k;
+            if (position > 0) {
+                dflash_walk_score_step(previous, hidden + static_cast<long long>(column) * dims,
+                                       predecessor, successor, ids + col_off, values + col_off, k,
+                                       dims, vocab, cache_lm, dvec, tid, warp, lane, lm_lo, lm_hi,
+                                       scores);
             }
-            __syncthreads();
-        }
-        if (warp < k) {
-            const int candidate        = clamp(ids[col_off + warp]);
-            const __nv_bfloat16* right = successor + static_cast<long long>(candidate) * dims;
-            float sum                  = 0.0F;
-            if (cache_lm) {
-                const auto* r4 = reinterpret_cast<const uint4*>(right);
-                for (int dv = lane; dv < dvec; dv += 32) {
-                    const float4 a0 = lm_lo[dv];
-                    const float4 a1 = lm_hi[dv];
-                    const uint4 rv  = r4[dv];
-                    const auto* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
-                    const float2 r0 = __bfloat1622float2(rp[0]);
-                    const float2 r1 = __bfloat1622float2(rp[1]);
-                    const float2 r2 = __bfloat1622float2(rp[2]);
-                    const float2 r3 = __bfloat1622float2(rp[3]);
-                    sum = fmaf(a0.x, r0.x, sum);
-                    sum = fmaf(a0.y, r0.y, sum);
-                    sum = fmaf(a0.z, r1.x, sum);
-                    sum = fmaf(a0.w, r1.y, sum);
-                    sum = fmaf(a1.x, r2.x, sum);
-                    sum = fmaf(a1.y, r2.y, sum);
-                    sum = fmaf(a1.z, r3.x, sum);
-                    sum = fmaf(a1.w, r3.y, sum);
-                }
-            } else if ((dims & 7) == 0) {
-                const auto* l4 = reinterpret_cast<const uint4*>(left);
-                const auto* m4 = reinterpret_cast<const uint4*>(mid);
-                const auto* r4 = reinterpret_cast<const uint4*>(right);
-                for (int dv = lane; dv < dvec; dv += 32) {
-                    const uint4 lv = l4[dv];
-                    const uint4 mv = m4[dv];
-                    const uint4 rv = r4[dv];
-                    const auto* lp = reinterpret_cast<const __nv_bfloat162*>(&lv);
-                    const auto* mp = reinterpret_cast<const __nv_bfloat162*>(&mv);
-                    const auto* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+            if (warp == 0) {
+                const int cand_id = (lane < k) ? ids[col_off + lane] : -1;
+                const float s_val = (lane < k) ? scores[lane] : -CUDART_INF_F;
+                if (draft_conf != nullptr) {
+                    const bool conf_valid = (lane < k) && isfinite(s_val) && (cand_id >= 0);
+                    float best_conf_s     = conf_valid ? s_val : -CUDART_INF_F;
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const float2 lf = __bfloat1622float2(lp[i]);
-                        const float2 mf = __bfloat1622float2(mp[i]);
-                        const float2 rf = __bfloat1622float2(rp[i]);
-                        sum             = fmaf(lf.x * mf.x, rf.x, sum);
-                        sum             = fmaf(lf.y * mf.y, rf.y, sum);
+                    for (int off = 16; off > 0; off >>= 1) {
+                        best_conf_s =
+                            fmaxf(best_conf_s, __shfl_xor_sync(0xffffffffu, best_conf_s, off));
                     }
-                }
-            } else {
-                for (int d = lane; d < dims; d += 32) {
-                    sum += __bfloat162float(left[d]) * __bfloat162float(mid[d]) *
-                           __bfloat162float(right[d]);
-                }
-            }
+                    const float conf_e =
+                        (conf_valid && isfinite(best_conf_s))
+                            ? ((s_val == best_conf_s) ? 1.0F : expf(s_val - best_conf_s))
+                            : 0.0F;
+                    float conf_z = conf_e;
 #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-            }
-            if (lane == 0) scores[warp] = values[col_off + warp] + sum;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            const int cand_id = (lane < k) ? ids[col_off + lane] : -1;
-            const float s_val = (lane < k) ? scores[lane] : -CUDART_INF_F;
-            if (draft_conf != nullptr) {
-                // Export uncooled softmax confidence 1/Z over valid selector candidates before any
-                // stochastic temperature scaling mutates `scores` (adapted from basalt candidate_pick, MIT).
-                const bool conf_valid = (lane < k) && isfinite(s_val) && (cand_id >= 0);
-                float best_conf_s     = conf_valid ? s_val : -CUDART_INF_F;
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    best_conf_s = fmaxf(best_conf_s, __shfl_xor_sync(0xffffffffu, best_conf_s, off));
-                }
-                const float conf_e =
-                    (conf_valid && isfinite(best_conf_s))
-                        ? ((s_val == best_conf_s) ? 1.0F : expf(s_val - best_conf_s))
-                        : 0.0F;
-                float conf_z = conf_e;
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    conf_z += __shfl_xor_sync(0xffffffffu, conf_z, off);
-                }
-                if (lane == 0) {
-                    draft_conf[column] = (conf_z > 0.0F) ? (1.0F / conf_z) : 0.0F;
-                }
-            }
-            if (!use_stochastic) {
-                if (lane == 0) {
-                    int best = 0;
-                    for (int j = 1; j < k; ++j) {
-                        if (scores[j] > scores[best]) best = j;
+                    for (int off = 16; off > 0; off >>= 1) {
+                        conf_z += __shfl_xor_sync(0xffffffffu, conf_z, off);
                     }
-                    const int token = ids[col_off + best];
-                    drafts[column]  = token;
-                    previous        = token;
-                    if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 0.0F; }
-                }
-                if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
-                    draft_dist_ids[col_off + lane]   = cand_id;
-                    draft_dist_probs[col_off + lane] = 0.0F;
-                }
-            } else {
-                const bool valid = (lane < k) && isfinite(s_val) && (cand_id >= 0);
-                float best_s     = valid ? s_val : -CUDART_INF_F;
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    best_s = fmaxf(best_s, __shfl_xor_sync(0xffffffffu, best_s, off));
-                }
-                if (!isfinite(best_s)) {
                     if (lane == 0) {
-                        const int token = ids[col_off];
-                        drafts[column]  = token;
-                        previous        = token;
+                        draft_conf[column] = (conf_z > 0.0F) ? (1.0F / conf_z) : 0.0F;
+                    }
+                }
+                if (!use_stochastic) {
+                    int chosen_tok = 0;
+                    if (lane == 0) {
+                        int best = 0;
+                        for (int j = 1; j < k; ++j) {
+                            if (scores[j] > scores[best]) best = j;
+                        }
+                        chosen_tok     = ids[col_off + best];
+                        drafts[column] = chosen_tok;
+                        previous       = chosen_tok;
                         if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 0.0F; }
                     }
+                    chosen_tok = __shfl_sync(0xffffffffu, chosen_tok, 0);
                     if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
                         draft_dist_ids[col_off + lane]   = cand_id;
                         draft_dist_probs[col_off + lane] = 0.0F;
                     }
-                } else if (cfg.top_k == 1) {
-                    const float e = (valid && s_val == best_s) ? 1.0F : 0.0F;
-                    scores[lane]  = e;
-                    __syncwarp();
-                    int chosen = 0;
-                    if (lane == 0) {
-                        int best_id = INT_MAX;
-                        for (int j = 0; j < k; ++j) {
-                            if (scores[j] > 0.0F) {
-                                const int id = ids[col_off + j];
-                                if (id < best_id) {
-                                    best_id = id;
-                                    chosen  = j;
-                                }
-                            }
-                        }
-                        const int token = ids[col_off + chosen];
-                        drafts[column]  = token;
-                        previous        = token;
-                        if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 1.0F; }
-                    }
-                    chosen = __shfl_sync(0xffffffffu, chosen, 0);
-                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
-                        draft_dist_ids[col_off + lane]   = cand_id;
-                        draft_dist_probs[col_off + lane] = (lane == chosen) ? 1.0F : 0.0F;
+                    if (tree.q_ids != nullptr && tree.q_probs != nullptr && tree.q_top_k > 0 &&
+                        position < tree.max_nodes - 1 && lane < tree.q_top_k) {
+                        const long long q_off =
+                            (static_cast<long long>(lane_index) * tree.max_nodes + position) *
+                                tree.q_top_k +
+                            lane;
+                        tree.q_ids[q_off]   = (lane == 0) ? chosen_tok : -1;
+                        tree.q_probs[q_off] = (lane == 0) ? 1.0F : 0.0F;
                     }
                 } else {
-                    // Untruncated cooled softmax across valid shortlist/selector candidates (adapted
-                    // from basalt dense_ops.cu candidate_pick, MIT): avoids top_p/min_p pruning at
-                    // cooled draft temperature and eliminates serial FP64 exp stalls on SM120.
-                    const float inv_t =
-                        1.0F / (cfg.temperature * draw_temp_scale);
-                    const float e =
-                        valid ? ((s_val == best_s) ? 1.0F : expf((s_val - best_s) * inv_t)) : 0.0F;
-                    float zt = e;
+                    const bool valid = (lane < k) && isfinite(s_val) && (cand_id >= 0);
+                    float best_s     = valid ? s_val : -CUDART_INF_F;
 #pragma unroll
                     for (int off = 16; off > 0; off >>= 1) {
-                        zt += __shfl_xor_sync(0xffffffffu, zt, off);
+                        best_s = fmaxf(best_s, __shfl_xor_sync(0xffffffffu, best_s, off));
                     }
-                    const float qp = (zt > 0.0F) ? (e / zt) : ((lane == 0) ? 1.0F : 0.0F);
-                    if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
-                        draft_dist_ids[col_off + lane]   = cand_id;
-                        draft_dist_probs[col_off + lane] = qp;
-                    }
-                    scores[lane] = e;
-                    __syncwarp();
-                    if (lane == 0) {
-                        const float u =
-                            sampling_uniform(cfg.seed, base_frontier + position + 1,
-                                             kDFlashSamplePurposeDraft, 0u) *
-                            zt;
-                        float acc   = 0.0F;
-                        int chosen  = 0;
-                        bool found  = false;
-                        for (int j = 0; j < k; ++j) {
-                            const float ej = scores[j];
-                            if (ej > 0.0F) {
-                                if (!found) { chosen = j; }
-                                acc += ej;
-                                if (!found && u < acc) {
-                                    chosen = j;
-                                    found  = true;
-                                    break;
+                    if (!isfinite(best_s)) {
+                        int fallback_tok = 0;
+                        if (lane == 0) {
+                            fallback_tok   = ids[col_off];
+                            drafts[column] = fallback_tok;
+                            previous       = fallback_tok;
+                            if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 0.0F; }
+                        }
+                        fallback_tok = __shfl_sync(0xffffffffu, fallback_tok, 0);
+                        if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                            draft_dist_ids[col_off + lane]   = cand_id;
+                            draft_dist_probs[col_off + lane] = 0.0F;
+                        }
+                        if (tree.q_ids != nullptr && tree.q_probs != nullptr &&
+                            tree.q_top_k > 0 && position < tree.max_nodes - 1 &&
+                            lane < tree.q_top_k) {
+                            const long long q_off =
+                                (static_cast<long long>(lane_index) * tree.max_nodes + position) *
+                                    tree.q_top_k +
+                                lane;
+                            tree.q_ids[q_off]   = (lane == 0) ? fallback_tok : -1;
+                            tree.q_probs[q_off] = (lane == 0) ? 1.0F : 0.0F;
+                        }
+                    } else if (cfg.top_k == 1) {
+                        const float e = (valid && s_val == best_s) ? 1.0F : 0.0F;
+                        scores[lane]  = e;
+                        __syncwarp();
+                        int chosen = 0;
+                        if (lane == 0) {
+                            int best_id = INT_MAX;
+                            for (int j = 0; j < k; ++j) {
+                                if (scores[j] > 0.0F) {
+                                    const int id = ids[col_off + j];
+                                    if (id < best_id) {
+                                        best_id = id;
+                                        chosen  = j;
+                                    }
                                 }
                             }
+                            const int token = ids[col_off + chosen];
+                            drafts[column]  = token;
+                            previous        = token;
+                            if (draft_chosen_prob != nullptr) { draft_chosen_prob[column] = 1.0F; }
                         }
-                        const int token = ids[col_off + chosen];
-                        drafts[column]  = token;
-                        previous        = token;
-                        if (draft_chosen_prob != nullptr) {
-                            const float ce = scores[chosen];
-                            draft_chosen_prob[column] = (zt > 0.0F) ? (ce / zt) : 1.0F;
+                        chosen = __shfl_sync(0xffffffffu, chosen, 0);
+                        if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                            draft_dist_ids[col_off + lane]   = cand_id;
+                            draft_dist_probs[col_off + lane] = (lane == chosen) ? 1.0F : 0.0F;
+                        }
+                        if (tree.q_ids != nullptr && tree.q_probs != nullptr &&
+                            tree.q_top_k > 0 && position < tree.max_nodes - 1 &&
+                            lane < tree.q_top_k) {
+                            const long long q_off =
+                                (static_cast<long long>(lane_index) * tree.max_nodes + position) *
+                                    tree.q_top_k +
+                                lane;
+                            tree.q_ids[q_off]   = (lane == 0) ? ids[col_off + chosen] : -1;
+                            tree.q_probs[q_off] = (lane == 0) ? 1.0F : 0.0F;
+                        }
+                    } else if (aligned_walk) {
+                        const float inv_target_t = 1.0F / cfg.temperature;
+                        const float inv_draw_t   = 1.0F / (cfg.temperature * draw_temp_scale);
+                        const float w_tgt =
+                            valid ? ((s_val == best_s) ? 1.0F : expf((s_val - best_s) * inv_target_t))
+                                  : 0.0F;
+                        const float e_drw =
+                            valid ? ((s_val == best_s) ? 1.0F : expf((s_val - best_s) * inv_draw_t))
+                                  : 0.0F;
+                        walk_s[lane]   = valid ? s_val : -CUDART_INF_F;
+                        walk_ids[lane] = valid ? cand_id : -1;
+                        walk_wt[lane]  = w_tgt;
+                        walk_ed[lane]  = e_drw;
+                        __syncwarp();
+                        int chosen_slot = 0;
+                        if (lane == 0) {
+                            int (&ord)[32] = sh_ord;
+                            int valid_cnt  = 0;
+                            for (int j = 0; j < k; ++j) {
+                                if (walk_ids[j] >= 0 && isfinite(walk_s[j])) { ord[valid_cnt++] = j; }
+                            }
+                            for (int a = 1; a < valid_cnt; ++a) {
+                                const int key_j = ord[a];
+                                const float ks  = walk_s[key_j];
+                                const int kid   = walk_ids[key_j];
+                                int b           = a - 1;
+                                while (b >= 0) {
+                                    const float bs = walk_s[ord[b]];
+                                    const int bid  = walk_ids[ord[b]];
+                                    if (ks > bs || (ks == bs && kid < bid)) {
+                                        ord[b + 1] = ord[b];
+                                        --b;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                ord[b + 1] = key_j;
+                            }
+                            const int eff_k =
+                                (cfg.top_k > 0 && cfg.top_k < valid_cnt) ? cfg.top_k : valid_cnt;
+                            const float minp_floor = (cfg.min_p > 0.0F) ? cfg.min_p : -1.0F;
+                            float sum_minp         = 0.0F;
+                            for (int r = 0; r < eff_k; ++r) {
+                                const float wt = walk_wt[ord[r]];
+                                if (r == 0 || minp_floor < 0.0F || wt >= minp_floor) {
+                                    sum_minp += wt;
+                                }
+                            }
+                            const bool top_p_active = (cfg.top_p > 0.0F && cfg.top_p < 1.0F);
+                            const float top_p_goal  = cfg.top_p * sum_minp;
+                            float cum               = 0.0F;
+                            int support             = 0;
+                            for (int r = 0; r < eff_k; ++r) {
+                                const float wt = walk_wt[ord[r]];
+                                if (r > 0 && minp_floor >= 0.0F && wt < minp_floor) { break; }
+                                cum += wt;
+                                support = r + 1;
+                                if (top_p_active && cum >= top_p_goal) { break; }
+                            }
+                            if (support < 1) { support = 1; }
+                            bool (&kept)[32] = sh_kept;
+                            for (int j = 0; j < k; ++j) { kept[j] = false; }
+                            float zt = 0.0F;
+                            for (int r = 0; r < support; ++r) {
+                                const int j = ord[r];
+                                kept[j]     = true;
+                                zt += walk_ed[j];
+                            }
+                            for (int j = 0; j < k; ++j) {
+                                if (!kept[j]) { walk_ed[j] = 0.0F; }
+                            }
+                            walk_zt = zt;
+                            const float u =
+                                sampling_uniform(cfg.seed, base_frontier + position + 1,
+                                                 kDFlashSamplePurposeDraft, 0u) *
+                                zt;
+                            float acc  = 0.0F;
+                            int chosen = ord[0];
+                            bool found = false;
+                            for (int r = 0; r < support; ++r) {
+                                const int j    = ord[r];
+                                const float ej = walk_ed[j];
+                                if (ej > 0.0F) {
+                                    if (!found) { chosen = j; }
+                                    acc += ej;
+                                    if (u < acc) {
+                                        chosen = j;
+                                        found  = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            chosen_slot     = chosen;
+                            const int token = ids[col_off + chosen];
+                            drafts[column]  = token;
+                            previous        = token;
+                            if (draft_chosen_prob != nullptr) {
+                                draft_chosen_prob[column] =
+                                    (zt > 0.0F) ? (walk_ed[chosen] / zt) : 1.0F;
+                            }
+                        }
+                        __syncwarp();
+                        chosen_slot        = __shfl_sync(0xffffffffu, chosen_slot, 0);
+                        const float zt_val = walk_zt;
+                        const float qp     = (zt_val > 0.0F)
+                                                 ? (walk_ed[lane] / zt_val)
+                                                 : ((lane == chosen_slot) ? 1.0F : 0.0F);
+                        if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                            draft_dist_ids[col_off + lane]   = cand_id;
+                            draft_dist_probs[col_off + lane] = qp;
+                        }
+                        if (tree.q_ids != nullptr && tree.q_probs != nullptr &&
+                            tree.q_top_k > 0 && position < tree.max_nodes - 1 &&
+                            lane < tree.q_top_k) {
+                            const long long q_off =
+                                (static_cast<long long>(lane_index) * tree.max_nodes + position) *
+                                    tree.q_top_k +
+                                lane;
+                            tree.q_ids[q_off]   = (qp > 0.0F) ? cand_id : -1;
+                            tree.q_probs[q_off] = qp;
+                        }
+                    } else {
+                        const float inv_t = 1.0F / (cfg.temperature * draw_temp_scale);
+                        const float e =
+                            valid ? ((s_val == best_s) ? 1.0F : expf((s_val - best_s) * inv_t)) : 0.0F;
+                        float zt = e;
+#pragma unroll
+                        for (int off = 16; off > 0; off >>= 1) {
+                            zt += __shfl_xor_sync(0xffffffffu, zt, off);
+                        }
+                        const float qp = (zt > 0.0F) ? (e / zt) : ((lane == 0) ? 1.0F : 0.0F);
+                        if (lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+                            draft_dist_ids[col_off + lane]   = cand_id;
+                            draft_dist_probs[col_off + lane] = qp;
+                        }
+                        if (tree.q_ids != nullptr && tree.q_probs != nullptr &&
+                            tree.q_top_k > 0 && position < tree.max_nodes - 1 &&
+                            lane < tree.q_top_k) {
+                            const long long q_off =
+                                (static_cast<long long>(lane_index) * tree.max_nodes + position) *
+                                    tree.q_top_k +
+                                lane;
+                            tree.q_ids[q_off]   = (qp > 0.0F) ? cand_id : -1;
+                            tree.q_probs[q_off] = qp;
+                        }
+                        scores[lane] = e;
+                        __syncwarp();
+                        if (lane == 0) {
+                            const float u =
+                                sampling_uniform(cfg.seed, base_frontier + position + 1,
+                                                 kDFlashSamplePurposeDraft, 0u) *
+                                zt;
+                            float acc  = 0.0F;
+                            int chosen = 0;
+                            bool found = false;
+                            for (int j = 0; j < k; ++j) {
+                                const float ej = scores[j];
+                                if (ej > 0.0F) {
+                                    if (!found) { chosen = j; }
+                                    acc += ej;
+                                    if (!found && u < acc) {
+                                        chosen = j;
+                                        found  = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            const int token = ids[col_off + chosen];
+                            drafts[column]  = token;
+                            previous        = token;
+                            if (draft_chosen_prob != nullptr) {
+                                const float ce = scores[chosen];
+                                draft_chosen_prob[column] = (zt > 0.0F) ? (ce / zt) : 1.0F;
+                            }
                         }
                     }
                 }
             }
+            if (position + 1 < positions) { __syncthreads(); }
         }
-        if (position + 1 < positions) { __syncthreads(); }
+        if (tree.verify_ids != nullptr) {
+            __syncthreads();
+            const int cap_m =
+                (tree.node_cap != nullptr)
+                    ? min(tree.max_nodes, max(2, tree.node_cap[lane_index]))
+                    : tree.max_nodes;
+            const int lin_w          = min(cap_m, positions + 1);
+            const long long tree_off = static_cast<long long>(lane_index) * tree.max_nodes;
+            for (int i = tid; i < tree.max_nodes; i += blockDim.x) {
+                if (i < lin_w) {
+                    tree.verify_ids[tree_off + i] =
+                        (i == 0) ? clamp(anchors[lane_index])
+                                 : drafts[lane_index * positions + (i - 1)];
+                    tree.parents[tree_off + i]        = static_cast<std::int8_t>(i - 1);
+                    tree.depths[tree_off + i]         = static_cast<std::int8_t>(i);
+                    tree.ancestor_masks[tree_off + i] = static_cast<std::uint16_t>((1U << (i + 1)) - 1U);
+                } else {
+                    tree.verify_ids[tree_off + i]     = 0;
+                    tree.parents[tree_off + i]        = -1;
+                    tree.depths[tree_off + i]         = 0;
+                    tree.ancestor_masks[tree_off + i] = 1U;
+                }
+            }
+            if (tid == 0) {
+                if (tree.active != nullptr) { tree.active[lane_index] = 0; }
+                if (tree.width_out != nullptr) { tree.width_out[lane_index] = lin_w; }
+                if (tree.policy_extents != nullptr) { tree.policy_extents[lane_index] = lin_w - 1; }
+                if (tree.policy_valid_cols != nullptr) { tree.policy_valid_cols[lane_index] = lin_w; }
+            }
+            if (tree.q_ids != nullptr && tree.q_probs != nullptr && tree.q_top_k > 0) {
+                const int qk          = tree.q_top_k;
+                const int clear_start = max(0, lin_w - 1);
+                const long long q_row = static_cast<long long>(lane_index) * tree.max_nodes * qk;
+                for (int u = clear_start; u < tree.max_nodes; ++u) {
+                    for (int j = tid; j < qk; j += blockDim.x) {
+                        tree.q_ids[q_row + static_cast<long long>(u) * qk + j]   = -1;
+                        tree.q_probs[q_row + static_cast<long long>(u) * qk + j] = 0.0F;
+                    }
+                }
+            }
+        }
+    } else {
+        // Branch B: Sequoia stochastic without-replacement DFS pre-order tree construction.
+        const float eff_temp =
+            (cfg.temperature > 0.0F)
+                ? (cfg.temperature * (draw_temp_scale > 0.0F ? draw_temp_scale : 1.0F))
+                : 1.0F;
+        const bool apply_target_filters = aligned_walk && (cfg.temperature > 0.0F);
+        const int cap_m =
+            (tree.node_cap != nullptr)
+                ? min(tree.max_nodes, max(2, tree.node_cap[lane_index]))
+                : tree.max_nodes;
+
+        for (int u = tid; u < kDFlashTreeMaxNodes * 32; u += blockDim.x) {
+            const int node = u >> 5;
+            const int j    = u & 31;
+            sh_node_q_ids[node][j]   = -1;
+            sh_node_q_probs[node][j] = 0.0F;
+        }
+        if (tid < kDFlashTreeMaxNodes) {
+            sh_node_q_cnt[tid] = 0;
+            sh_spine_conf[tid] = 0.0F;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            sh_tree_n       = 0;
+            sh_branch_carry = 0;
+            const auto push_node = [&](std::int32_t tok, std::int8_t par, std::int8_t dep) {
+                const int idx    = sh_tree_n++;
+                sh_tree_tok[idx] = tok;
+                sh_tree_par[idx] = par;
+                sh_tree_dep[idx] = dep;
+                sh_tree_msk[idx] =
+                    (par < 0) ? 1U : static_cast<std::uint16_t>(sh_tree_msk[par] | (1U << idx));
+                return idx;
+            };
+            push_node(clamp(anchors[lane_index]), -1, 0);
+
+            const long long col0_off = static_cast<long long>(lane_index * positions) * k;
+            float p0_conf            = 0.0F;
+            const int q0_supp        = dflash_build_aligned_q(
+                scores, ids + col0_off, k, cfg, eff_temp, apply_target_filters, sh_node_q_ids[0],
+                sh_node_q_probs[0], p0_conf, sh_ord);
+            sh_node_q_cnt[0] = static_cast<std::int8_t>(q0_supp);
+            sh_spine_conf[0] = p0_conf;
+
+            int want_b1 = 2;
+            if (positions <= 1) {
+                want_b1 = min(q0_supp, cap_m - 1);
+            } else if (cap_m > 5 && p0_conf < 0.55F) {
+                want_b1 = (cap_m >= 14) ? 4 : 3;
+            }
+            want_b1 = max(1, min(want_b1, min(q0_supp, cap_m - 1)));
+            sh_actual_b1 = dflash_sample_without_replacement(
+                sh_node_q_ids[0], sh_node_q_probs[0], q0_supp, want_b1, cfg.seed,
+                base_frontier + 1, 0u, sh_root_toks);
+
+            for (int b = 0; b < 4; ++b) { sh_sub_extra[b] = 0; }
+            if (positions >= 2) {
+                const int rem = max(0, cap_m - 1 - sh_actual_b1);
+                if (sh_actual_b1 == 4) {
+                    sh_sub_extra[1] = min(rem, 3);
+                    sh_sub_extra[2] = min(max(0, rem - sh_sub_extra[1]), 1);
+                    sh_sub_extra[3] = min(max(0, rem - sh_sub_extra[1] - sh_sub_extra[2]), 1);
+                    sh_sub_extra[0] =
+                        max(0, rem - sh_sub_extra[1] - sh_sub_extra[2] - sh_sub_extra[3]);
+                } else if (sh_actual_b1 == 3) {
+                    sh_sub_extra[1] = min(rem, (cap_m >= 11) ? 2 : ((cap_m >= 8) ? 1 : 0));
+                    sh_sub_extra[2] =
+                        min(max(0, rem - sh_sub_extra[1]), (cap_m >= 10) ? 1 : 0);
+                    sh_sub_extra[0] = max(0, rem - sh_sub_extra[1] - sh_sub_extra[2]);
+                } else if (sh_actual_b1 == 2) {
+                    sh_sub_extra[1] = min(rem, (cap_m >= 10) ? 2 : ((cap_m >= 8) ? 1 : 0));
+                    sh_sub_extra[0] = max(0, rem - sh_sub_extra[1]);
+                } else {
+                    sh_sub_extra[0] = rem;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int b = 0; b < sh_actual_b1; ++b) {
+            if (tid == 0) {
+                const int r_idx    = sh_tree_n++;
+                sh_tree_tok[r_idx] = sh_root_toks[b];
+                sh_tree_par[r_idx] = 0;
+                sh_tree_dep[r_idx] = 1;
+                sh_tree_msk[r_idx] = static_cast<std::uint16_t>(sh_tree_msk[0] | (1U << r_idx));
+                sh_branch_root_node = r_idx;
+                const int rem_roots = sh_actual_b1 - 1 - b;
+                const int room      = max(0, cap_m - sh_tree_n - rem_roots);
+                const int budget    = min(sh_sub_extra[b] + sh_branch_carry, room);
+                sh_eval_steps       = (positions >= 2 && budget > 0) ? 1 : 0;
+                sh_eval_before      = sh_root_toks[b];
+                sh_ch0_steps        = 0;
+                sh_ch1_steps        = 0;
+                sh_drawn2           = 0;
+                if (sh_eval_steps == 0) { sh_branch_carry = budget; }
+            }
+            __syncthreads();
+
+            if (sh_eval_steps != 0) {
+                const int col1           = lane_index * positions + 1;
+                const long long col1_off = static_cast<long long>(col1) * k;
+                dflash_walk_score_step(sh_eval_before, hidden + static_cast<long long>(col1) * dims,
+                                       predecessor, successor, ids + col1_off, values + col1_off,
+                                       k, dims, vocab, cache_lm, dvec, tid, warp, lane, lm_lo,
+                                       lm_hi, scores);
+                if (tid == 0) {
+                    const int r_node    = sh_branch_root_node;
+                    const int rem_roots = sh_actual_b1 - 1 - b;
+                    const int room      = max(0, cap_m - sh_tree_n - rem_roots);
+                    const int budget    = min(sh_sub_extra[b] + sh_branch_carry, room);
+                    float p_conf        = 0.0F;
+                    const int supp      = dflash_build_aligned_q(
+                        scores, ids + col1_off, k, cfg, eff_temp, apply_target_filters,
+                        sh_node_q_ids[r_node], sh_node_q_probs[r_node], p_conf, sh_ord);
+                    sh_node_q_cnt[r_node] = static_cast<std::int8_t>(supp);
+                    if (b == 0) { sh_spine_conf[1] = p_conf; }
+
+                    int want_deg2 = (b <= 1 && budget >= 3) ? 2 : 1;
+                    want_deg2     = max(1, min(want_deg2, min(budget, supp)));
+                    sh_drawn2     = dflash_sample_without_replacement(
+                        sh_node_q_ids[r_node], sh_node_q_probs[r_node], supp, want_deg2, cfg.seed,
+                        base_frontier + 2, static_cast<unsigned>(r_node) * 16u, sh_d2_toks);
+
+                    const int rem_b   = max(0, budget - sh_drawn2);
+                    const int ch1_len = (sh_drawn2 == 2 && rem_b >= 4 && positions >= 3) ? 1 : 0;
+                    const int ch0_len = min(max(0, positions - 2), rem_b - ch1_len);
+                    sh_ch0_steps      = ch0_len;
+                    sh_ch1_steps      = ch1_len;
+                    sh_branch_carry   = max(0, rem_b - ch0_len - ch1_len);
+
+                    const int ch0_idx    = sh_tree_n++;
+                    sh_tree_tok[ch0_idx] = sh_d2_toks[0];
+                    sh_tree_par[ch0_idx] = static_cast<std::int8_t>(r_node);
+                    sh_tree_dep[ch0_idx] = 2;
+                    sh_tree_msk[ch0_idx] =
+                        static_cast<std::uint16_t>(sh_tree_msk[r_node] | (1U << ch0_idx));
+                    sh_cur_node    = ch0_idx;
+                    sh_eval_before = sh_d2_toks[0];
+                }
+                __syncthreads();
+
+                for (int step = 0; step < sh_ch0_steps; ++step) {
+                    const int pos           = 2 + step;
+                    const int col           = lane_index * positions + pos;
+                    const long long col_off = static_cast<long long>(col) * k;
+                    dflash_walk_score_step(sh_eval_before, hidden + static_cast<long long>(col) * dims,
+                                           predecessor, successor, ids + col_off, values + col_off,
+                                           k, dims, vocab, cache_lm, dvec, tid, warp, lane, lm_lo,
+                                           lm_hi, scores);
+                    if (tid == 0) {
+                        const int par  = sh_cur_node;
+                        float p_conf   = 0.0F;
+                        const int supp = dflash_build_aligned_q(
+                            scores, ids + col_off, k, cfg, eff_temp, apply_target_filters,
+                            sh_node_q_ids[par], sh_node_q_probs[par], p_conf, sh_ord);
+                        sh_node_q_cnt[par] = static_cast<std::int8_t>(supp);
+                        if (b == 0 && pos < kDFlashTreeMaxNodes) { sh_spine_conf[pos] = p_conf; }
+                        std::int32_t next_tok = sh_node_q_ids[par][0];
+                        (void)dflash_sample_without_replacement(
+                            sh_node_q_ids[par], sh_node_q_probs[par], supp, 1, cfg.seed,
+                            base_frontier + pos + 1, static_cast<unsigned>(par) * 16u, &next_tok);
+                        const int child_idx    = sh_tree_n++;
+                        sh_tree_tok[child_idx] = next_tok;
+                        sh_tree_par[child_idx] = static_cast<std::int8_t>(par);
+                        sh_tree_dep[child_idx] = static_cast<std::int8_t>(pos + 1);
+                        sh_tree_msk[child_idx] =
+                            static_cast<std::uint16_t>(sh_tree_msk[par] | (1U << child_idx));
+                        sh_cur_node    = child_idx;
+                        sh_eval_before = next_tok;
+                    }
+                    __syncthreads();
+                }
+
+                if (sh_drawn2 == 2) {
+                    if (tid == 0) {
+                        const int r_node     = sh_branch_root_node;
+                        const int ch1_idx    = sh_tree_n++;
+                        sh_tree_tok[ch1_idx] = sh_d2_toks[1];
+                        sh_tree_par[ch1_idx] = static_cast<std::int8_t>(r_node);
+                        sh_tree_dep[ch1_idx] = 2;
+                        sh_tree_msk[ch1_idx] =
+                            static_cast<std::uint16_t>(sh_tree_msk[r_node] | (1U << ch1_idx));
+                        sh_cur_node    = ch1_idx;
+                        sh_eval_before = sh_d2_toks[1];
+                    }
+                    __syncthreads();
+
+                    for (int step = 0; step < sh_ch1_steps; ++step) {
+                        const int pos           = 2 + step;
+                        const int col           = lane_index * positions + pos;
+                        const long long col_off = static_cast<long long>(col) * k;
+                        dflash_walk_score_step(sh_eval_before,
+                                               hidden + static_cast<long long>(col) * dims,
+                                               predecessor, successor, ids + col_off,
+                                               values + col_off, k, dims, vocab, cache_lm, dvec,
+                                               tid, warp, lane, lm_lo, lm_hi, scores);
+                        if (tid == 0) {
+                            const int par  = sh_cur_node;
+                            float p_conf   = 0.0F;
+                            const int supp = dflash_build_aligned_q(
+                                scores, ids + col_off, k, cfg, eff_temp, apply_target_filters,
+                                sh_node_q_ids[par], sh_node_q_probs[par], p_conf, sh_ord);
+                            sh_node_q_cnt[par] = static_cast<std::int8_t>(supp);
+                            std::int32_t next_tok = sh_node_q_ids[par][0];
+                            (void)dflash_sample_without_replacement(
+                                sh_node_q_ids[par], sh_node_q_probs[par], supp, 1, cfg.seed,
+                                base_frontier + pos + 1, static_cast<unsigned>(par) * 16u, &next_tok);
+                            const int child_idx    = sh_tree_n++;
+                            sh_tree_tok[child_idx] = next_tok;
+                            sh_tree_par[child_idx] = static_cast<std::int8_t>(par);
+                            sh_tree_dep[child_idx] = static_cast<std::int8_t>(pos + 1);
+                            sh_tree_msk[child_idx] =
+                                static_cast<std::uint16_t>(sh_tree_msk[par] | (1U << child_idx));
+                            sh_cur_node    = child_idx;
+                            sh_eval_before = next_tok;
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
+        }
+
+        if (tid == 0) {
+            const int n  = sh_tree_n;
+            int branched = 0;
+            for (int i = 0; i < n; ++i) {
+                if (sh_tree_par[i] != i - 1) {
+                    branched = 1;
+                    break;
+                }
+            }
+            sh_tree_branched = branched;
+
+            int spine_toks[kDFlashTreeMaxNodes];
+            float spine_probs[kDFlashTreeMaxNodes];
+            for (int i = 0; i < kDFlashTreeMaxNodes; ++i) {
+                spine_toks[i]  = clamp(anchors[lane_index]);
+                spine_probs[i] = 1.0F;
+            }
+            int cur_u = 0;
+            for (int pos = 0; pos < positions; ++pos) {
+                int next_u = -1;
+                for (int v = cur_u + 1; v < n; ++v) {
+                    if (sh_tree_par[v] == cur_u) {
+                        next_u = v;
+                        break;
+                    }
+                }
+                if (next_u < 0) { break; }
+                const int tok   = sh_tree_tok[next_u];
+                spine_toks[pos] = tok;
+                float qp        = 0.0F;
+                for (int j = 0; j < sh_node_q_cnt[cur_u]; ++j) {
+                    if (sh_node_q_ids[cur_u][j] == tok) {
+                        qp = sh_node_q_probs[cur_u][j];
+                        break;
+                    }
+                }
+                spine_probs[pos] = qp;
+                cur_u            = next_u;
+            }
+            for (int pos = 0; pos < positions; ++pos) {
+                const int col = lane_index * positions + pos;
+                drafts[col]   = spine_toks[pos];
+                if (draft_chosen_prob != nullptr) { draft_chosen_prob[col] = spine_probs[pos]; }
+                if (draft_conf != nullptr) {
+                    draft_conf[col] = (pos < kDFlashTreeMaxNodes && sh_spine_conf[pos] > 0.0F)
+                                          ? sh_spine_conf[pos]
+                                          : sh_spine_conf[0];
+                }
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0 && lane < k && draft_dist_ids != nullptr && draft_dist_probs != nullptr) {
+            for (int position = 0; position < positions; ++position) {
+                const int column        = lane_index * positions + position;
+                const long long col_off = static_cast<long long>(column) * k;
+                draft_dist_ids[col_off + lane]   = ids[col_off + lane];
+                draft_dist_probs[col_off + lane] = 0.0F;
+            }
+        }
+        const int n              = sh_tree_n;
+        const long long tree_off = static_cast<long long>(lane_index) * tree.max_nodes;
+        for (int i = tid; i < tree.max_nodes; i += blockDim.x) {
+            if (i < n) {
+                tree.verify_ids[tree_off + i]     = sh_tree_tok[i];
+                tree.parents[tree_off + i]        = sh_tree_par[i];
+                tree.depths[tree_off + i]         = sh_tree_dep[i];
+                tree.ancestor_masks[tree_off + i] = sh_tree_msk[i];
+            } else {
+                tree.verify_ids[tree_off + i]     = 0;
+                tree.parents[tree_off + i]        = -1;
+                tree.depths[tree_off + i]         = 0;
+                tree.ancestor_masks[tree_off + i] = 1U;
+            }
+        }
+        if (tree.q_ids != nullptr && tree.q_probs != nullptr && tree.q_top_k > 0) {
+            const int qk          = tree.q_top_k;
+            const long long q_row = static_cast<long long>(lane_index) * tree.max_nodes * qk;
+            const int total_q     = tree.max_nodes * qk;
+            for (int idx = tid; idx < total_q; idx += blockDim.x) {
+                const int node = idx / qk;
+                const int j    = idx - node * qk;
+                if (node < n && j < k) {
+                    tree.q_ids[q_row + idx]   = sh_node_q_ids[node][j];
+                    tree.q_probs[q_row + idx] = sh_node_q_probs[node][j];
+                } else {
+                    tree.q_ids[q_row + idx]   = -1;
+                    tree.q_probs[q_row + idx] = 0.0F;
+                }
+            }
+        }
+        if (tid == 0) {
+            if (tree.active != nullptr) { tree.active[lane_index] = sh_tree_branched; }
+            if (tree.width_out != nullptr) { tree.width_out[lane_index] = n; }
+            if (tree.policy_extents != nullptr) { tree.policy_extents[lane_index] = n - 1; }
+            if (tree.policy_valid_cols != nullptr) { tree.policy_valid_cols[lane_index] = n; }
+        }
     }
     __threadfence();
     __syncthreads();
@@ -860,12 +1858,75 @@ struct alignas(16) MmaShared {
     } payload;
 };
 
+// Decodes packed E4M3 pairs to packed BF16x2 for mma_bf16 (E4M3FN max=448 fits cleanly in FP16/BF16).
+__device__ __forceinline__ unsigned fp8_pair_to_bf16x2(std::uint16_t packed) {
+    __nv_fp8x2_e4m3 fp8;
+    fp8.__x                = packed;
+    const __half2 h2       = static_cast<__half2>(fp8);
+    const __nv_bfloat162 b = __halves2bfloat162(__nv_bfloat16(__low2half(h2)),
+                                                __nv_bfloat16(__high2half(h2)));
+    return *reinterpret_cast<const unsigned*>(&b);
+}
+
+// Q4G64_F16S two's-complement nibble pair decode (matches q4_small_t_mma.cuh: low nibble even,
+// high nibble odd, xor-8 minus-8 -> int4 [-8, 7]) scaled into packed BF16x2 for mma_bf16.
+__device__ __forceinline__ unsigned q4_pair_to_bf16x2(std::uint8_t packed, float scale) {
+    const int q0 = (static_cast<int>(packed & 0x0FU) ^ 0x08) - 0x08;
+    const int q1 = (static_cast<int>(packed >> 4) ^ 0x08) - 0x08;
+    const __nv_bfloat162 p =
+        __floats2bfloat162_rn(static_cast<float>(q0) * scale, static_cast<float>(q1) * scale);
+    return *reinterpret_cast<const unsigned*>(&p);
+}
+
+// Quantizes `n_rows` sparse W8G32_F16S head rows indexed by `row_ids` into contiguous Q4G64_F16S.
+__global__ __launch_bounds__(128) void quantize_w8_rows_to_q4g64_kernel(
+    const std::int8_t* __restrict__ w8_codes, const __half* __restrict__ w8_scales,
+    const std::int32_t* __restrict__ row_ids, std::int32_t n_rows, std::int32_t padded_k,
+    std::uint8_t* __restrict__ q4_codes, __half* __restrict__ q4_scales) {
+    const int g64_count = padded_k >> 6;
+    const int w         = (static_cast<int>(blockIdx.x) * 4) + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    const int row       = w / g64_count;
+    if (row >= n_rows) { return; }
+    const int g64     = w - row * g64_count;
+    const int src_row = row_ids[row];
+    if (src_row < 0) {
+        if (lane == 0) { q4_scales[static_cast<std::int64_t>(row) * g64_count + g64] = __float2half(0.0F); }
+        q4_codes[static_cast<std::int64_t>(row) * (padded_k >> 1) + g64 * 32 + lane] = 0U;
+        return;
+    }
+    const int w8_g        = (g64 << 1) + (lane >> 4);
+    const float w8_sc     = __half2float(__ldg(&w8_scales[static_cast<std::int64_t>(src_row) * (padded_k >> 5) + w8_g]));
+    const std::int64_t k0 = static_cast<std::int64_t>(src_row) * padded_k + g64 * 64 + lane * 2;
+    const float v0        = detail::w8_a16_weight(w8_codes[k0], w8_sc);
+    const float v1        = detail::w8_a16_weight(w8_codes[k0 + 1], w8_sc);
+    float amax            = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, off));
+    }
+    const __half h_sc = __float2half(amax > 0.0F ? (amax / 7.0F) : 0.0F);
+    const float sc    = __half2float(h_sc);
+    int q0            = 0;
+    int q1            = 0;
+    if (sc > 0.0F) {
+        q0 = static_cast<int>(rintf(fminf(7.0F, fmaxf(-8.0F, v0 / sc))));
+        q1 = static_cast<int>(rintf(fminf(7.0F, fmaxf(-8.0F, v1 / sc))));
+    }
+    q4_codes[static_cast<std::int64_t>(row) * (padded_k >> 1) + g64 * 32 + lane] =
+        static_cast<std::uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+    if (lane == 0) { q4_scales[static_cast<std::int64_t>(row) * g64_count + g64] = h_sc; }
+}
+
 template <int TileColumns, int kBlockK, int MaxK>
 __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void dflash_head_topk_mma_kernel(
     const __nv_bfloat16* __restrict__ hidden, int first_col, int hidden_dim,
     const std::uint8_t* __restrict__ weight_codes, const __half* __restrict__ scales, int padded_k,
     const std::int32_t* __restrict__ row_ids, int valid_rows, int req_k,
-    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
+    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns,
+    bool head_is_q4 = false, const std::uint8_t* __restrict__ q4_base_codes = nullptr,
+    const __half* __restrict__ q4_base_scales = nullptr, int q4_base_rows = 0,
+    int q4_base_padded_k = 0, bool head_is_fp8 = false) {
     const int kKTiles                  = hidden_dim / kBlockK;
     constexpr int kBlockRows           = kRowsPerProducer;
     constexpr int kSortItems           = 2;
@@ -894,7 +1955,16 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
     const int b_row      = lane & 7;
     const int b_coloff   = ((lane >> 3) & 1) << 3;
     const int row_begin  = producer * kBlockRows;
-    const int n_scale_groups = padded_k >> 5;
+    const bool use_q4_base = !head_is_q4 && !head_is_fp8 && q4_base_codes != nullptr &&
+                             q4_base_scales != nullptr &&
+                             (row_begin + kBlockRows) <= q4_base_rows;
+    const bool cta_q4                 = head_is_q4 || use_q4_base;
+    const bool cta_fp8                = head_is_fp8 && !cta_q4;
+    const std::uint8_t* active_codes  = use_q4_base ? q4_base_codes : weight_codes;
+    const __half* active_scales       = use_q4_base ? q4_base_scales : scales;
+    const int active_padded_k         = use_q4_base ? q4_base_padded_k : padded_k;
+    const int active_code_stride      = cta_q4 ? (active_padded_k >> 1) : active_padded_k;
+    const int n_scale_groups          = cta_q4 ? (active_padded_k >> 6) : (active_padded_k >> 5);
 
     if (tid < kBlockRows) {
         shared.row_ids_cache[tid] = head_row(row_ids, row_begin + tid, valid_rows);
@@ -919,38 +1989,78 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
             }
         };
         const auto stage_codes = [&](int k_tile) {
-            const int k_begin     = k_tile * kBlockK;
-            constexpr int kChunks = kBlockRows * (kBlockK / 16);
-            for (int item = tid; item < kChunks; item += kThreads) {
-                const int local_row = item / (kBlockK / 16);
-                const int chunk     = item - local_row * (kBlockK / 16);
-                const int row       = max(shared.row_ids_cache[local_row], 0);
-                cp_async<16, Cache::cg>(&mainloop.codes[local_row][chunk * 16],
-                                        weight_codes + static_cast<std::int64_t>(row) * padded_k +
-                                            k_begin + chunk * 16);
+            const int k_begin = k_tile * kBlockK;
+            if (cta_q4) {
+                constexpr int kQ4Chunks = kBlockRows * (kBlockK / 32);
+                for (int item = tid; item < kQ4Chunks; item += kThreads) {
+                    const int local_row = item / (kBlockK / 32);
+                    const int chunk     = item - local_row * (kBlockK / 32);
+                    const int cache_row = shared.row_ids_cache[local_row];
+                    const int wrow      = use_q4_base ? (cache_row >= 0 ? (row_begin + local_row) : 0)
+                                                      : max(cache_row, 0);
+                    cp_async<16, Cache::cg>(
+                        &mainloop.codes[local_row][chunk * 16],
+                        active_codes + static_cast<std::int64_t>(wrow) * active_code_stride +
+                            (k_begin >> 1) + chunk * 16);
+                }
+            } else {
+                constexpr int kChunks = kBlockRows * (kBlockK / 16);
+                for (int item = tid; item < kChunks; item += kThreads) {
+                    const int local_row = item / (kBlockK / 16);
+                    const int chunk     = item - local_row * (kBlockK / 16);
+                    const int row       = max(shared.row_ids_cache[local_row], 0);
+                    cp_async<16, Cache::cg>(
+                        &mainloop.codes[local_row][chunk * 16],
+                        active_codes + static_cast<std::int64_t>(row) * active_code_stride +
+                            k_begin + chunk * 16);
+                }
             }
         };
         const auto decode_codes = [&](int k_tile) {
-            const int k_begin         = k_tile * kBlockK;
-            constexpr int kChunksRow  = kBlockK / 8;
+            const int k_begin        = k_tile * kBlockK;
+            constexpr int kChunksRow = kBlockK / 8;
             for (int item = tid; item < kBlockRows * kChunksRow; item += kThreads) {
                 const int local_row = item / kChunksRow;
                 const int chunk     = item - local_row * kChunksRow;
                 const int col       = chunk * 8;
                 const int row       = shared.row_ids_cache[local_row];
-                const uint2 packed  = *reinterpret_cast<const uint2*>(&mainloop.codes[local_row][col]);
+                const int wrow      = use_q4_base ? (row_begin + local_row) : row;
                 uint4 decoded{0U, 0U, 0U, 0U};
                 if (row >= 0) {
-                    const int g = (k_begin + col) >> 5;
-                    const float sc = __half2float(
-                        __ldg(&scales[static_cast<std::int64_t>(row) * n_scale_groups + g]));
-                    decoded.x = detail::w8_small_t_bf16_pair_from_s8(packed.x & 0xffffU, sc);
-                    decoded.y = detail::w8_small_t_bf16_pair_from_s8(packed.x >> 16, sc);
-                    decoded.z = detail::w8_small_t_bf16_pair_from_s8(packed.y & 0xffffU, sc);
-                    decoded.w = detail::w8_small_t_bf16_pair_from_s8(packed.y >> 16, sc);
+                    if (cta_q4) {
+                        const int g = (k_begin + col) >> 6;
+                        const float sc = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow) * n_scale_groups + g]));
+                        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
+                            &mainloop.codes[local_row][col >> 1]);
+                        decoded.x = q4_pair_to_bf16x2(static_cast<std::uint8_t>(packed & 0xffU), sc);
+                        decoded.y = q4_pair_to_bf16x2(
+                            static_cast<std::uint8_t>((packed >> 8) & 0xffU), sc);
+                        decoded.z = q4_pair_to_bf16x2(
+                            static_cast<std::uint8_t>((packed >> 16) & 0xffU), sc);
+                        decoded.w = q4_pair_to_bf16x2(
+                            static_cast<std::uint8_t>((packed >> 24) & 0xffU), sc);
+                    } else if (cta_fp8) {
+                        const uint2 packed =
+                            *reinterpret_cast<const uint2*>(&mainloop.codes[local_row][col]);
+                        decoded.x = fp8_pair_to_bf16x2(static_cast<std::uint16_t>(packed.x & 0xffffU));
+                        decoded.y = fp8_pair_to_bf16x2(static_cast<std::uint16_t>(packed.x >> 16));
+                        decoded.z = fp8_pair_to_bf16x2(static_cast<std::uint16_t>(packed.y & 0xffffU));
+                        decoded.w = fp8_pair_to_bf16x2(static_cast<std::uint16_t>(packed.y >> 16));
+                    } else {
+                        const uint2 packed =
+                            *reinterpret_cast<const uint2*>(&mainloop.codes[local_row][col]);
+                        const int g    = (k_begin + col) >> 5;
+                        const float sc = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(row) * n_scale_groups + g]));
+                        decoded.x = detail::w8_small_t_bf16_pair_from_s8(packed.x & 0xffffU, sc);
+                        decoded.y = detail::w8_small_t_bf16_pair_from_s8(packed.x >> 16, sc);
+                        decoded.z = detail::w8_small_t_bf16_pair_from_s8(packed.y & 0xffffU, sc);
+                        decoded.w = detail::w8_small_t_bf16_pair_from_s8(packed.y >> 16, sc);
+                    }
                 }
-                *reinterpret_cast<uint4*>(&mainloop.weights[local_row][swizzle_xor_64(local_row, col)]) =
-                    decoded;
+                *reinterpret_cast<uint4*>(
+                    &mainloop.weights[local_row][swizzle_xor_64(local_row, col)]) = decoded;
             }
         };
 
@@ -1021,13 +2131,22 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void d
         auto& scores         = shared.payload.reduction.scores;
         const int local_row0 = warp_row * 16 + gid;
         const int local_row1 = local_row0 + 8;
+        float fp8_sc0        = 1.0F;
+        float fp8_sc1        = 1.0F;
+        if (cta_fp8) {
+            const auto* fp8_scales = reinterpret_cast<const __nv_bfloat16*>(active_scales);
+            const int r0           = shared.row_ids_cache[local_row0];
+            const int r1           = shared.row_ids_cache[local_row1];
+            if (r0 >= 0) { fp8_sc0 = __bfloat162float(__ldg(&fp8_scales[r0])); }
+            if (r1 >= 0) { fp8_sc1 = __bfloat162float(__ldg(&fp8_scales[r1])); }
+        }
 #pragma unroll
         for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
             const int column0               = warp_col * kWarpColumns + token_mma * 8 + 2 * lid;
-            scores[column0][local_row0]     = accumulators[token_mma][0];
-            scores[column0][local_row1]     = accumulators[token_mma][2];
-            scores[column0 + 1][local_row0] = accumulators[token_mma][1];
-            scores[column0 + 1][local_row1] = accumulators[token_mma][3];
+            scores[column0][local_row0]     = accumulators[token_mma][0] * fp8_sc0;
+            scores[column0][local_row1]     = accumulators[token_mma][2] * fp8_sc1;
+            scores[column0 + 1][local_row0] = accumulators[token_mma][1] * fp8_sc0;
+            scores[column0 + 1][local_row1] = accumulators[token_mma][3] * fp8_sc1;
         }
     }
     __syncthreads();
@@ -1066,7 +2185,10 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
     const __nv_bfloat16* __restrict__ hidden, int first_col, int hidden_dim,
     const std::uint8_t* __restrict__ weight_codes, const __half* __restrict__ scales, int padded_k,
     const std::int32_t* __restrict__ row_ids, int valid_rows, int req_k,
-    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
+    std::uint64_t* __restrict__ partial_keys, int producer_groups, int columns,
+    bool head_is_q4 = false, const std::uint8_t* __restrict__ q4_base_codes = nullptr,
+    const __half* __restrict__ q4_base_scales = nullptr, int q4_base_rows = 0,
+    int q4_base_padded_k = 0, bool head_is_fp8 = false) {
     constexpr int kTileK           = kSlicedTileK;
     constexpr int kWarps           = kSlicedWarps;
     constexpr int kRows            = kSlicedTileRows;
@@ -1078,7 +2200,17 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
     constexpr int kCodeStages      = (Capacity <= 16 || MaxK <= 16) ? 2 : 1;
     constexpr int kActStages       = (Capacity <= 8 && kCodeStages == 2) ? 2 : 1;
     const int kGroups              = hidden_dim / kBlockK;
-    const int n_scale_groups       = padded_k >> 5;
+    const int block_row_begin      = static_cast<int>(blockIdx.x) * kSlicedRows;
+    const bool use_q4_base         = !head_is_q4 && !head_is_fp8 && q4_base_codes != nullptr &&
+                                     q4_base_scales != nullptr &&
+                                     (block_row_begin + kSlicedRows) <= q4_base_rows;
+    const bool cta_q4              = head_is_q4 || use_q4_base;
+    const bool cta_fp8             = head_is_fp8 && !cta_q4;
+    const std::uint8_t* active_codes = use_q4_base ? q4_base_codes : weight_codes;
+    const __half* active_scales      = use_q4_base ? q4_base_scales : scales;
+    const int active_padded_k        = use_q4_base ? q4_base_padded_k : padded_k;
+    const int active_code_stride     = cta_q4 ? (active_padded_k >> 1) : active_padded_k;
+    const int n_scale_groups         = cta_q4 ? (active_padded_k >> 6) : (active_padded_k >> 5);
     static_assert((Capacity % 8) == 0);
     using PairSort = cub::WarpMergeSort<std::uint64_t, MaxK <= 16 ? 1 : 2, 32>;
 
@@ -1132,13 +2264,26 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
 #pragma unroll
             for (int row_item = 0; row_item < kRowsPerLoader; ++row_item) {
                 const int local_row = warp * kRowsPerLoader + row_item;
-                const int row       = max(topk.row_ids_cache[local_row], 0);
-                for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
-                    const int swizzled_chunk = chunk ^ (local_row & 7);
-                    cp_async<16, Cache::cg>(
-                        &code_shared[stage][local_row][swizzled_chunk * 16],
-                        weight_codes + static_cast<std::int64_t>(row) * padded_k + group_k0 +
-                            chunk * 16);
+                const int cache_row = topk.row_ids_cache[local_row];
+                const int wrow      = use_q4_base ? (cache_row >= 0 ? (row_begin + local_row) : 0)
+                                                  : max(cache_row, 0);
+                if (cta_q4) {
+                    constexpr int kQ4Chunks = (kBlockK / 2) / 16;
+                    if (lane < kQ4Chunks) {
+                        const int swizzled_chunk = lane ^ (local_row & 7);
+                        cp_async<16, Cache::cg>(
+                            &code_shared[stage][local_row][swizzled_chunk * 16],
+                            active_codes + static_cast<std::int64_t>(wrow) * active_code_stride +
+                                (group_k0 >> 1) + lane * 16);
+                    }
+                } else {
+                    for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
+                        const int swizzled_chunk = chunk ^ (local_row & 7);
+                        cp_async<16, Cache::cg>(
+                            &code_shared[stage][local_row][swizzled_chunk * 16],
+                            active_codes + static_cast<std::int64_t>(wrow) * active_code_stride +
+                                group_k0 + chunk * 16);
+                    }
                 }
             }
         };
@@ -1163,7 +2308,10 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
 
         const int row_top       = topk.row_ids_cache[gid];
         const int row_bot       = topk.row_ids_cache[gid + 8];
-        const bool packed_scale = ((reinterpret_cast<std::uintptr_t>(scales) & 3U) == 0U) &&
+        const int wrow_top      = use_q4_base ? (row_begin + gid) : row_top;
+        const int wrow_bot      = use_q4_base ? (row_begin + gid + 8) : row_bot;
+        const bool packed_scale = !cta_q4 &&
+                                  ((reinterpret_cast<std::uintptr_t>(active_scales) & 3U) == 0U) &&
                                   ((n_scale_groups & 1) == 0);
 #pragma unroll 1
         for (int group_index = 0; group_index < kGroups; ++group_index) {
@@ -1175,53 +2323,97 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
                     cp_commit();
                 }
             }
-            const int g_base = (group_index * kBlockK + warp_k0) >> 5;
             float sc_top_0 = 0.0F, sc_top_1 = 0.0F;
             float sc_bot_0 = 0.0F, sc_bot_1 = 0.0F;
-            if (packed_scale) {
-                if (row_top >= 0) {
-                    const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
-                        &scales[static_cast<std::int64_t>(row_top) * n_scale_groups + g_base]));
-                    sc_top_0 = __half2float(__ushort_as_half(raw & 0xffffU));
-                    sc_top_1 = __half2float(__ushort_as_half(raw >> 16));
-                }
-                if (row_bot >= 0) {
-                    const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
-                        &scales[static_cast<std::int64_t>(row_bot) * n_scale_groups + g_base]));
-                    sc_bot_0 = __half2float(__ushort_as_half(raw & 0xffffU));
-                    sc_bot_1 = __half2float(__ushort_as_half(raw >> 16));
-                }
-            } else {
+            if (cta_q4) {
+                const int q4_g = (group_index * kBlockK + warp_k0) >> 6;
                 if (row_top >= 0) {
                     sc_top_0 = __half2float(__ldg(
-                        &scales[static_cast<std::int64_t>(row_top) * n_scale_groups + g_base]));
-                    sc_top_1 = __half2float(__ldg(&scales[static_cast<std::int64_t>(row_top) *
-                                                              n_scale_groups +
-                                                          g_base + 1]));
+                        &active_scales[static_cast<std::int64_t>(wrow_top) * n_scale_groups + q4_g]));
+                    sc_top_1 = sc_top_0;
                 }
                 if (row_bot >= 0) {
                     sc_bot_0 = __half2float(__ldg(
-                        &scales[static_cast<std::int64_t>(row_bot) * n_scale_groups + g_base]));
-                    sc_bot_1 = __half2float(__ldg(&scales[static_cast<std::int64_t>(row_bot) *
-                                                              n_scale_groups +
-                                                          g_base + 1]));
+                        &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups + q4_g]));
+                    sc_bot_1 = sc_bot_0;
+                }
+            } else if (!cta_fp8) {
+                const int g_base = (group_index * kBlockK + warp_k0) >> 5;
+                if (packed_scale) {
+                    if (row_top >= 0) {
+                        const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
+                            &active_scales[static_cast<std::int64_t>(wrow_top) * n_scale_groups +
+                                           g_base]));
+                        sc_top_0 = __half2float(__ushort_as_half(raw & 0xffffU));
+                        sc_top_1 = __half2float(__ushort_as_half(raw >> 16));
+                    }
+                    if (row_bot >= 0) {
+                        const std::uint32_t raw = __ldg(reinterpret_cast<const std::uint32_t*>(
+                            &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups +
+                                           g_base]));
+                        sc_bot_0 = __half2float(__ushort_as_half(raw & 0xffffU));
+                        sc_bot_1 = __half2float(__ushort_as_half(raw >> 16));
+                    }
+                } else {
+                    if (row_top >= 0) {
+                        sc_top_0 = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow_top) * n_scale_groups +
+                                           g_base]));
+                        sc_top_1 = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow_top) * n_scale_groups +
+                                           g_base + 1]));
+                    }
+                    if (row_bot >= 0) {
+                        sc_bot_0 = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups +
+                                           g_base]));
+                        sc_bot_1 = __half2float(__ldg(
+                            &active_scales[static_cast<std::int64_t>(wrow_bot) * n_scale_groups +
+                                           g_base + 1]));
+                    }
                 }
             }
 #pragma unroll
             for (int k_step = 0; k_step < kTileK / 16; ++k_step) {
-                const int code_col   = k_step * 16 + lid * 2;
-                const auto load_pair = [&](int local_row, int col) {
-                    const int chunk  = (warp_k0 + col) >> 4;
-                    const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
-                    return static_cast<unsigned>(
-                        *reinterpret_cast<const std::uint16_t*>(&code_shared[buf][local_row][offset]));
-                };
+                const int code_col = k_step * 16 + lid * 2;
                 const float sc_top = (k_step < 2) ? sc_top_0 : sc_top_1;
                 const float sc_bot = (k_step < 2) ? sc_bot_0 : sc_bot_1;
-                const unsigned a0  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col), sc_top);
-                const unsigned a1  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col), sc_bot);
-                const unsigned a2  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col + 8), sc_top);
-                const unsigned a3  = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col + 8), sc_bot);
+                unsigned a0, a1, a2, a3;
+                if (cta_q4) {
+                    const auto load_q4 = [&](int local_row, int col) {
+                        const int bidx   = (warp_k0 + col) >> 1;
+                        const int chunk  = bidx >> 4;
+                        const int offset = (chunk ^ (local_row & 7)) * 16 + (bidx & 15);
+                        return code_shared[buf][local_row][offset];
+                    };
+                    a0 = q4_pair_to_bf16x2(load_q4(gid, code_col), sc_top);
+                    a1 = q4_pair_to_bf16x2(load_q4(gid + 8, code_col), sc_bot);
+                    a2 = q4_pair_to_bf16x2(load_q4(gid, code_col + 8), sc_top);
+                    a3 = q4_pair_to_bf16x2(load_q4(gid + 8, code_col + 8), sc_bot);
+                } else if (cta_fp8) {
+                    const auto load_pair = [&](int local_row, int col) {
+                        const int chunk  = (warp_k0 + col) >> 4;
+                        const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
+                        return *reinterpret_cast<const std::uint16_t*>(
+                            &code_shared[buf][local_row][offset]);
+                    };
+                    a0 = fp8_pair_to_bf16x2(load_pair(gid, code_col));
+                    a1 = fp8_pair_to_bf16x2(load_pair(gid + 8, code_col));
+                    a2 = fp8_pair_to_bf16x2(load_pair(gid, code_col + 8));
+                    a3 = fp8_pair_to_bf16x2(load_pair(gid + 8, code_col + 8));
+                } else {
+                    const auto load_pair = [&](int local_row, int col) {
+                        const int chunk  = (warp_k0 + col) >> 4;
+                        const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
+                        return static_cast<unsigned>(*reinterpret_cast<const std::uint16_t*>(
+                            &code_shared[buf][local_row][offset]));
+                    };
+                    a0 = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col), sc_top);
+                    a1 = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col), sc_bot);
+                    a2 = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid, code_col + 8), sc_top);
+                    a3 = detail::w8_small_t_bf16_pair_from_s8(load_pair(gid + 8, code_col + 8),
+                                                              sc_bot);
+                }
 #pragma unroll
                 for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                     unsigned b0, b1;
@@ -1273,6 +2465,13 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
         }
         __syncthreads();
         if (warp == 0) {
+            float fp8_sc_top = 1.0F;
+            float fp8_sc_bot = 1.0F;
+            if (cta_fp8) {
+                const auto* fp8_scales = reinterpret_cast<const __nv_bfloat16*>(active_scales);
+                if (row_top >= 0) { fp8_sc_top = __bfloat162float(__ldg(&fp8_scales[row_top])); }
+                if (row_bot >= 0) { fp8_sc_bot = __bfloat162float(__ldg(&fp8_scales[row_bot])); }
+            }
 #pragma unroll
             for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                 float4 sum = make_float4(accumulators[token_mma][0], accumulators[token_mma][1],
@@ -1285,6 +2484,12 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void dflash_head_topk_sliced_
                     sum.y += value.y;
                     sum.z += value.z;
                     sum.w += value.w;
+                }
+                if (cta_fp8) {
+                    sum.x *= fp8_sc_top;
+                    sum.y *= fp8_sc_top;
+                    sum.z *= fp8_sc_bot;
+                    sum.w *= fp8_sc_bot;
                 }
                 const int column0 = token_mma * 8 + 2 * lid;
                 if (column0 < Capacity) {
@@ -1406,5 +2611,71 @@ __global__ __launch_bounds__(kMergeThreads, 2) void dflash_head_topk_final_kerne
 }
 
 } // namespace head_topk
+
+__device__ __forceinline__ int dflash_solo_policy_bin(float conf) {
+    static constexpr float kEdges[8] = {0.30F, 0.50F, 0.70F, 0.80F, 0.90F, 0.95F, 0.98F, 0.995F};
+    if (!isfinite(conf) || conf <= 0.0F) { return 0; }
+    for (int b = 0; b < 8; ++b) {
+        if (conf < kEdges[b]) { return b; }
+    }
+    return 8;
+}
+
+__global__ __launch_bounds__(1) void dflash_solo_policy_select_kernel(
+    const ops::detail::DFlashSoloPolicyParams* __restrict__ d_policy,
+    const float* __restrict__ d_conf, std::int32_t* __restrict__ d_proposal_extents,
+    std::int32_t* __restrict__ d_target_valid_columns, std::int32_t* __restrict__ d_chosen_t) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) { return; }
+    const ops::detail::DFlashSoloPolicyParams p = *d_policy;
+    const int k_cap =
+        p.orig_extent < 1 ? 1 : (p.orig_extent > p.k_max ? p.k_max : p.orig_extent);
+    int max_t = k_cap + 1;
+    if (max_t < 2) { max_t = 2; }
+    if (max_t > 16) { max_t = 16; }
+
+    double expected[17];
+    expected[1]    = 1.0;
+    double survive = 1.0;
+    for (int t = 2; t <= max_t; ++t) {
+        const float raw_c = (d_conf != nullptr) ? d_conf[t - 2] : 1.0F;
+        const float c     = isfinite(raw_c) ? fminf(1.0F, fmaxf(0.0F, raw_c)) : 0.0F;
+        const int b       = dflash_solo_policy_bin(c);
+        const float rate  = fminf(1.0F, fmaxf(0.0F, (p.c_ok[b] + 4.0F * c) / (p.c_n[b] + 4.0F)));
+        survive *= static_cast<double>(rate);
+        expected[t] = expected[t - 1] + survive;
+    }
+
+    int chosen_a      = 0;
+    double best_score = -1.0;
+    for (int a = 0; a < p.num_arms; ++a) {
+        const int ak = p.arm_k[a];
+        if (a > 0 && ak > k_cap) { continue; }
+        const int eff_k  = ak < k_cap ? (ak > 1 ? ak : 1) : k_cap;
+        const int t_a    = (eff_k + 1) <= max_t ? (eff_k + 1) : max_t;
+        const float cost = p.arm_cost_ms[a] > 0.0F ? p.arm_cost_ms[a] : 1.0F;
+        const double sc  = expected[t_a] / static_cast<double>(cost);
+        if (sc > best_score) {
+            best_score = sc;
+            chosen_a   = a;
+        }
+    }
+    if (p.force_arm >= 0 && p.force_arm < p.num_arms &&
+        (p.force_arm == 0 || p.arm_k[p.force_arm] <= k_cap)) {
+        chosen_a = p.force_arm;
+    }
+    const int chosen_k =
+        p.arm_k[chosen_a] < k_cap ? (p.arm_k[chosen_a] > 1 ? p.arm_k[chosen_a] : 1) : k_cap;
+    *d_proposal_extents     = chosen_k;
+    *d_target_valid_columns = chosen_k + 1;
+    *d_chosen_t             = chosen_k + 1;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    for (int a = 0; a < p.num_arms; ++a) {
+        if (p.cond_handles[a] != 0ULL) {
+            cudaGraphSetConditional((cudaGraphConditionalHandle)p.cond_handles[a],
+                                    (a == chosen_a) ? 1U : 0U);
+        }
+    }
+#endif
+}
 
 } // namespace sinfer::ops

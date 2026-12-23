@@ -124,7 +124,7 @@ struct ServeOptions {
     // lumenfold vendor patch (PATCHES.md #13): 2048 measured +16% prefill on
     // qwen3.5-0.8b (K=1024 tiles amortize) and neutral on qwen3.6-27b
     // (1832 vs 1834 tok/s) on RTX 5090.
-    std::uint32_t prefill_chunk            = 2048;
+    std::uint32_t prefill_chunk            = 4096;
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
     // --media-cache-mib. 0 leaves retained image reuse off.

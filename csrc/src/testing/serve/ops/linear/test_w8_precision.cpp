@@ -136,7 +136,8 @@ std::int64_t w4fp4_sf_atom_offset(int m, int kg, int kg_total) {
            ((m / 32) & 3) * 4 + (kg & 3);
 }
 
-int verify_w4fp4_u4_decode_precision() {
+int verify_w4fp4_u4_decode_precision(
+    std::vector<std::unique_ptr<DeviceBuffer>>& held_weights) {
     if (!fp4_tensor_cores(ops::detail::w8_device_compute_capability())) { return 0; }
     struct ScopedDerivedPlane {
         bool prev_en   = ops::detail::w8fp8_plane_enabled();
@@ -150,7 +151,6 @@ int verify_w4fp4_u4_decode_precision() {
     ops::detail::w8fp8_plane_set_enabled(true);
 
     int failures = 0;
-    std::vector<std::unique_ptr<DeviceBuffer>> held_weights;
     constexpr ReductionCriterion kW4A16Criterion{0.22, 1.0 / 256.0, 0.28};
     for (const auto& shape : {std::pair{2560, 2560}, std::pair{2560, 6144}, std::pair{2560, 9216},
                               std::pair{512, 2560}, std::pair{6144, 2560}}) {
@@ -187,7 +187,10 @@ int verify_w4fp4_u4_decode_precision() {
             d_y.fill(0x55);
             Tensor x(d_x.p, DType::BF16, {k, t});
             Tensor y(d_y.data(), DType::BF16, {n, t});
-            ops::linear(x, weight, y, nullptr);
+            const std::size_t ws_bytes = ops::linear_workspace_capacity_bytes(
+                weight.qtype, n, k, ops::LinearPolicy::AllowA8, t, t);
+            WorkspaceArena ws_u4(std::max<std::size_t>(ws_bytes, 256));
+            ops::linear(x, weight, y, ops::LinearPolicy::AllowA8, ws_u4, nullptr);
             cuda_synchronize();
 
             const std::string tag = "W4FP4 u4 N=" + std::to_string(n) + " K=" + std::to_string(k) +
@@ -325,6 +328,140 @@ int verify_w4fp4_act_quant_edge_cases() {
     return failures;
 }
 
+int verify_w4fp4_small_magnitude_and_a16_policy(
+    std::vector<std::unique_ptr<DeviceBuffer>>& held_weights) {
+    if (!fp4_tensor_cores(ops::detail::w8_device_compute_capability())) { return 0; }
+    struct ScopedDerivedPlane {
+        bool prev_en   = ops::detail::w8fp8_plane_enabled();
+        ops::detail::PrefillQuantMode prev_mode = ops::detail::w8_prefill_quant_mode();
+        ~ScopedDerivedPlane() {
+            ops::detail::w8_prefill_quant_set_mode(prev_mode);
+            ops::detail::w8fp8_plane_set_enabled(prev_en);
+        }
+    } guard;
+    ops::detail::w8_prefill_quant_set_mode(ops::detail::PrefillQuantMode::Fp4);
+    ops::detail::w8fp8_plane_set_enabled(true);
+
+    int failures = 0;
+
+    // Small realistic LLM weights with gmax in [0.001, 0.05] (blocks below 0.00586)
+    // must match between CUTLASS Prefill (AllowA8, T=64) and Decode (T=1, T=4).
+    constexpr std::int32_t kN = 2048;
+    constexpr std::int32_t kK = 2048;
+    auto packed = quantized_weight::make_patterned_weight(QType::W8G32_F16S, kN, kK, 707);
+    const std::int32_t groups = kK / 32;
+    for (int row = 0; row < kN; ++row) {
+        for (int g = 0; g < groups; ++g) {
+            const float target_gmax =
+                ((row + g) % 5 == 0) ? 0.0015f : (((row + g) % 5 == 1) ? 0.0048f : 0.045f);
+            const std::uint16_t sc = quantized_weight::detail::f32_to_f16(target_gmax / 100.0f);
+            quantized_weight::detail::store_u16_le(
+                packed.payload,
+                packed.scale_plane_offset + (static_cast<std::size_t>(row) * groups + g) * 2, sc);
+            for (int i = 0; i < 32; ++i) {
+                const int sgn = ((row + g + i) & 1) ? 1 : -1;
+                packed.payload[static_cast<std::size_t>(row) * kK + g * 32 + i] =
+                    static_cast<std::uint8_t>(static_cast<std::int8_t>(sgn * ((i % 7) * 10 + 40)));
+            }
+        }
+    }
+    held_weights.push_back(std::make_unique<DeviceBuffer>(to_device(packed.payload)));
+    const Weight small_weight = packed.device_weight(held_weights.back()->p);
+
+    const auto plane = ops::detail::w4fp4_plane_for(small_weight, nullptr);
+    cuda_synchronize();
+    if (plane.codes == nullptr || plane.sf_atom == nullptr || plane.row_scales == nullptr) {
+        std::cerr << "small-weight w4fp4 plane failed to derive\n";
+        return 1;
+    }
+    const auto sf_bytes   = static_cast<std::size_t>(kN) * (kK / 16);
+    const auto atom_bytes = ops::detail::w4fp4_sf_atom_bytes(kN, kK);
+    const auto host_sf    = from_device<std::uint8_t>(plane.sf, sf_bytes);
+    const auto host_atom  = from_device<std::uint8_t>(plane.sf_atom, atom_bytes);
+    for (int r = 0; r < kN; ++r) {
+        for (int g = 0; g < kK / 16; ++g) {
+            const std::uint8_t sb = host_sf[static_cast<std::size_t>(r) * (kK / 16) + g];
+            const std::uint8_t ab = host_atom[w4fp4_sf_atom_offset(r, g, kK / 16)];
+            if (sb == 0u || sb == 0x7Fu || ab == 0u || ab == 0x7Fu || sb != ab) {
+                std::cerr << "small-weight SF mismatch/zero/0x7F at r=" << r << " g=" << g
+                          << " sf=" << int(sb) << " atom=" << int(ab) << '\n';
+                return 1;
+            }
+        }
+    }
+
+    constexpr std::int32_t kPrefillT = 64;
+    std::vector<float> host_x(static_cast<std::size_t>(kK) * kPrefillT);
+    fill_uniform(host_x, 0x5151U, -0.5f, 0.5f);
+    round_to_bf16(host_x);
+    DeviceBuffer d_x = to_device_bf16(host_x);
+    GuardedDeviceBuffer d_y_pre(static_cast<std::size_t>(kN) * kPrefillT * sizeof(std::uint16_t));
+    GuardedDeviceBuffer d_y_dec(static_cast<std::size_t>(kN) * sizeof(std::uint16_t));
+
+    const std::size_t ws_bytes = ops::linear_workspace_capacity_bytes(
+        small_weight.qtype, kN, kK, ops::LinearPolicy::AllowA8, kPrefillT, kPrefillT);
+    WorkspaceArena ws(std::max<std::size_t>(ws_bytes, 256));
+    Tensor x_pre(d_x.p, DType::BF16, {kK, kPrefillT});
+    Tensor y_pre(d_y_pre.data(), DType::BF16, {kN, kPrefillT});
+    Tensor x_dec(d_x.p, DType::BF16, {kK, 1});
+    Tensor y_dec(d_y_dec.data(), DType::BF16, {kN, 1});
+    ops::linear(x_pre, small_weight, y_pre, ops::LinearPolicy::AllowA8, ws, nullptr);
+    ops::linear(x_dec, small_weight, y_dec, ops::LinearPolicy::AllowA8, ws, nullptr);
+    cuda_synchronize();
+
+    const auto out_pre = from_device_bf16(d_y_pre.data(), static_cast<std::size_t>(kN) * kPrefillT);
+    const auto out_dec = from_device_bf16(d_y_dec.data(), kN);
+    double max_abs_out = 0.0;
+    std::vector<double> pre_col0(kN), dec_col0(kN);
+    for (int r = 0; r < kN; ++r) {
+        pre_col0[r] = out_pre[r];
+        dec_col0[r] = out_dec[r];
+        max_abs_out = std::max(max_abs_out, std::fabs(pre_col0[r]));
+    }
+    if (!(max_abs_out > 0.05)) {
+        std::cerr << "small-weight W4FP4 prefill collapsed near zero: max=" << max_abs_out << '\n';
+        return 1;
+    }
+    failures += verify_reduction("W4FP4 small-weight prefill vs decode col0", pre_col0, dec_col0,
+                                 ReductionCriterion{0.20, 1.0 / 256.0, 0.25});
+
+    // LinearPolicy::A16Only on W4-eligible Qwen4 shape (9216 x 2048 at T=1, 4) must keep exact W8.
+    constexpr std::int32_t kA16N = 9216;
+    auto packed_a16 = quantized_weight::make_patterned_weight(
+        QType::W8G32_F16S, kA16N, kK, 818,
+        {quantized_weight::RowSplitScalePattern::Small,
+         quantized_weight::RowSplitCodePattern::Hashed});
+    held_weights.push_back(std::make_unique<DeviceBuffer>(to_device(packed_a16.payload)));
+    const Weight w_a16 = packed_a16.device_weight(held_weights.back()->p);
+    GuardedDeviceBuffer d_y_a16(static_cast<std::size_t>(kA16N) * 4 * sizeof(std::uint16_t));
+    const std::size_t ws_a16_bytes = ops::linear_workspace_capacity_bytes(
+        w_a16.qtype, kA16N, kK, ops::LinearPolicy::A16Only, 4, 4);
+    WorkspaceArena ws_a16(std::max<std::size_t>(ws_a16_bytes, 256));
+    for (const int t : {1, 4}) {
+        Tensor x_a(d_x.p, DType::BF16, {kK, t});
+        Tensor y_a(d_y_a16.data(), DType::BF16, {kA16N, t});
+        ops::linear(x_a, w_a16, y_a, ops::LinearPolicy::A16Only, ws_a16, nullptr);
+        cuda_synchronize();
+        const auto got_a = from_device_bf16(d_y_a16.data(), static_cast<std::size_t>(kA16N) * t);
+        std::vector<double> act_v, exp_v;
+        for (int r = 0; r < 64; ++r) {
+            const int row = (r * 137) % kA16N;
+            const auto row_w = quantized_weight::materialize_row_fp64(packed_a16, row);
+            for (int col = 0; col < t; ++col) {
+                double acc = 0.0;
+                for (int j = 0; j < kK; ++j) {
+                    acc += row_w[j] * static_cast<double>(host_x[static_cast<std::size_t>(col) * kK + j]);
+                }
+                act_v.push_back(got_a[static_cast<std::size_t>(col) * kA16N + row]);
+                exp_v.push_back(acc);
+            }
+        }
+        failures += verify_reduction(("A16Only enforced W8 T=" + std::to_string(t)).c_str(),
+                                     act_v, exp_v, ReductionCriterion{0.015, 0.0, 0.02});
+    }
+    return failures;
+}
+
 int main() {
     if (cuda_unavailable()) { return 77; }
     // Two nonzero activations remove reduction-order ambiguity. Their weights
@@ -332,7 +469,8 @@ int main() {
     // early scale rounding and missing per-weight rounding before the GEMM.
     std::vector<std::unique_ptr<DeviceBuffer>> weights;
     int failures = verify_batch_invariance() + verify_gdn_batch_invariance() +
-                   verify_w4fp4_u4_decode_precision() + verify_w4fp4_act_quant_edge_cases();
+                   verify_w4fp4_u4_decode_precision(weights) + verify_w4fp4_act_quant_edge_cases() +
+                   verify_w4fp4_small_magnitude_and_a16_policy(weights);
     ops::detail::marlin_set_fixed_m(64);
     for (const auto [n, k, padding] : {std::array{1024, 2560, 0}, std::array{768, 1152, 0},
                                       std::array{2048, 16384, 0}, std::array{5120, 10240, 0},
@@ -381,7 +519,10 @@ int main() {
             ops::detail::marlin_plane_set_enabled(marlin);
             for (const int t : {1, 4, 8, 16, 17, 32, 33, 38, 49, 64, 128, 129}) {
                 Tensor x(dx.p, DType::BF16, {k, t}), y(dy.p, DType::BF16, {n, t});
-                ops::linear(x, weight, y, nullptr);
+                const std::size_t ws_main_bytes = ops::linear_workspace_capacity_bytes(
+                    weight.qtype, n, k, ops::LinearPolicy::AllowA8, t, t);
+                WorkspaceArena ws_main(std::max<std::size_t>(ws_main_bytes, 256));
+                ops::linear(x, weight, y, ops::LinearPolicy::AllowA8, ws_main, nullptr);
                 cuda_synchronize();
                 const auto actual = from_device<std::uint16_t>(y.data, y.numel());
                 std::size_t mismatches = 0;

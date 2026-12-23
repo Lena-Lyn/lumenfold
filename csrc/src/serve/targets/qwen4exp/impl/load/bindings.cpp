@@ -1,4 +1,7 @@
 #include "targets/qwen4exp/impl/load/bindings.h"
+#include "api/ops/linear.h"
+#include "ops/hyper_connection/hc_fp8_mix.h"
+#include "ops/linear/fp8/w8_to_fp8_inplace.h"
 #include "ops/linear/ggml/ggml_dispatch.h"
 
 #include "artifact/reader.h"
@@ -854,6 +857,74 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     }
     if (plan.features.dflash()) {
         runtime.dflash = family::materialize_dflash(plan.dflash, backing, g);
+    }
+
+    if (ops::detail::inplace_fp8_enabled() && g.hidden == 2048) {
+        ops::detail::W8ToFp8InplaceConverter fp8_converter;
+        const auto try_convert = [&](Weight& w) {
+            if (ops::detail::can_convert_w8_to_fp8_inplace(w)) {
+                fp8_converter.convert(w, nullptr);
+            }
+        };
+        const auto convert_hc = [&](ops::HyperConnectionWeights& hc) {
+            if (!ops::detail::hc_fp8_enabled()) { return; }
+            try_convert(hc.down);
+            try_convert(hc.up);
+        };
+        for (auto& layer : runtime.full_layers) {
+            convert_hc(layer.projection.mix);
+            try_convert(layer.projection.query_key_gate_value);
+            try_convert(layer.output);
+            convert_hc(layer.post_mixer.mix);
+            try_convert(layer.post_mixer.op.shared_gate_up);
+            try_convert(layer.post_mixer.op.shared_down);
+        }
+        for (auto& layer : runtime.gdn_layers) {
+            convert_hc(layer.projection.mix);
+            try_convert(layer.projection.query_key_value_z);
+            try_convert(layer.output);
+            convert_hc(layer.post_mixer.mix);
+            try_convert(layer.post_mixer.op.shared_gate_up);
+            try_convert(layer.post_mixer.op.shared_down);
+        }
+        if (runtime.mtp_head.present) {
+            try_convert(runtime.mtp_head.input_projection);
+            convert_hc(runtime.mtp_head.head_mix);
+            convert_hc(runtime.mtp_block.projection.mix);
+            try_convert(runtime.mtp_block.projection.query_key_gate_value);
+            try_convert(runtime.mtp_block.output);
+            convert_hc(runtime.mtp_block.post_mixer.mix);
+            try_convert(runtime.mtp_block.post_mixer.op.shared_gate_up);
+            try_convert(runtime.mtp_block.post_mixer.op.shared_down);
+        }
+        convert_hc(runtime.output_mix);
+        if (runtime.output_head.qdata != runtime.token_embedding.qdata) {
+            try_convert(runtime.output_head);
+        }
+        if (runtime.optimized_proposal.has_value()) {
+            try_convert(runtime.optimized_proposal->head);
+        }
+        if (runtime.dflash.has_value()) {
+            auto& df = *runtime.dflash;
+            try_convert(df.feature_projection);
+            try_convert(df.selector_projection);
+            for (auto& layer : df.layers) {
+                try_convert(layer.query_key_value);
+                if (layer.query_key_value.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+                    layer.context_key = ops::weight_rows(
+                        layer.query_key_value, g.dflash.query_size(), g.dflash.kv_size());
+                    layer.context_value = ops::weight_rows(
+                        layer.query_key_value, g.dflash.query_size() + g.dflash.kv_size(),
+                        g.dflash.kv_size());
+                }
+                try_convert(layer.attention_output);
+                try_convert(layer.gate_up);
+                try_convert(layer.down);
+                try_convert(layer.attention_conv_projection);
+                try_convert(layer.mlp_conv_projection);
+            }
+        }
+        fp8_converter.finish(nullptr);
     }
 
     if (g.ple_ngram) {

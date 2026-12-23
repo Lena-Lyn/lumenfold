@@ -137,7 +137,8 @@ void gdn_mid_chain_inplace(const Tensor& qkv, const Tensor& conv_weight,
                            const Tensor& ssm_state_in, Tensor& ssm_state_out,
                            const Tensor& norm_weight, const Tensor& z, float rms_eps,
                            GatedRmsGate gate, const Tensor& valid_columns, Tensor& out,
-                           cudaStream_t stream);
+                           cudaStream_t stream, const Tensor& tree_parents = Tensor{},
+                           const Tensor& winning_leaf = Tensor{});
 
 /**
  * Snapshot form of gdn_mid_chain for B independent sequences of width W in [1, 16]:
@@ -151,7 +152,8 @@ void gdn_mid_chain_snapshot(const Tensor& qkv, const Tensor& conv_weight, Tensor
                             Tensor& ssm_states, const Tensor& norm_weight, const Tensor& z,
                             float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
                             const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
-                            Tensor& out, cudaStream_t stream);
+                            Tensor& out, cudaStream_t stream,
+                            const Tensor& tree_parents = Tensor{});
 
 /**
  * Replay-record form of gdn_mid_chain for speculative verify (B >= 1, W in [1, 16]).
@@ -165,6 +167,7 @@ void gdn_mid_chain_record(const Tensor& qkv, const Tensor& conv_weight, const Te
                           float rms_eps, GatedRmsGate gate, const Tensor& valid_columns,
                           const Tensor& initial_state_slots, Tensor& key_record,
                           Tensor& value_record, Tensor& gate_record,
-                          const GdnPendingFoldLayer& pending, Tensor& out, cudaStream_t stream);
+                          const GdnPendingFoldLayer& pending, Tensor& out, cudaStream_t stream,
+                          const Tensor& tree_parents = Tensor{});
 
 } // namespace sinfer::ops

@@ -1,19 +1,36 @@
 #include "api/ops/speculative_round.h"
+#include "api/ops/gated_delta_net.h"
+#include "api/ops/gqa_attention.h"
+#include "api/ops/sampling.h"
+#include "core/gdn_replay_records.h"
+#include "core/layout.h"
+#include "core/paged_kv_cache.h"
 #include "ops/common/sampling_workspace.h"
+#include "ops/nvfp4_device.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 using namespace sinfer;
 using namespace sinfer::test;
+
+namespace sinfer::ops::detail {
+void speculative_round_set_tier_hint(int tier) noexcept;
+int speculative_round_get_tier_hint() noexcept;
+} // namespace sinfer::ops::detail
 
 namespace {
 
@@ -651,6 +668,1604 @@ int remap_case(int token_count) {
     return failures;
 }
 
+constexpr ReductionCriterion kTreeGdnCriterion{
+    /*relative_l2*/ 1.5e-2,
+    /*gross_absolute*/ 2.5e-2,
+    /*gross_relative_to_max_reference*/ 1.5e-2,
+};
+
+constexpr ReductionCriterion kTreeAttnBf16Criterion{
+    /*relative_l2*/ 5.0e-3,
+    /*gross_absolute*/ 1.0e-2,
+    /*gross_relative_to_max_reference*/ 1.0e-2,
+};
+
+constexpr ReductionCriterion kTreeAttnQuantCriterion{
+    /*relative_l2*/ 5.0e-2,
+    /*gross_absolute*/ 3.5e-2,
+    /*gross_relative_to_max_reference*/ 3.5e-2,
+};
+
+constexpr ReductionCriterion kTreeAttnNvfp4Criterion{
+    /*relative_l2*/ 6.0e-2,
+    /*gross_absolute*/ 5.0e-2,
+    /*gross_relative_to_max_reference*/ 5.0e-2,
+};
+
+std::vector<int> extract_tree_path(const std::vector<std::int8_t>& parents, int node) {
+    std::vector<int> rev;
+    int cur = node;
+    while (cur >= 0) {
+        rev.push_back(cur);
+        cur = static_cast<int>(parents[static_cast<std::size_t>(cur)]);
+    }
+    std::reverse(rev.begin(), rev.end());
+    return rev;
+}
+
+std::vector<std::uint16_t> build_ancestor_masks(const std::vector<std::int8_t>& parents) {
+    const int n = static_cast<int>(parents.size());
+    std::vector<std::uint16_t> masks(static_cast<std::size_t>(n), 0u);
+    for (int i = 0; i < n; ++i) {
+        std::uint16_t mask = static_cast<std::uint16_t>(1u << i);
+        const int p        = static_cast<int>(parents[static_cast<std::size_t>(i)]);
+        if (p >= 0) { mask = static_cast<std::uint16_t>(mask | masks[static_cast<std::size_t>(p)]); }
+        masks[static_cast<std::size_t>(i)] = mask;
+    }
+    return masks;
+}
+
+int verify_coupled_tree_parity(const std::string& label, std::int32_t domain,
+                               std::int32_t physical_rows, const std::vector<std::int32_t>& ids,
+                               const std::vector<std::int8_t>& parents,
+                               const std::vector<std::int8_t>& depths, std::int32_t tree_count_val,
+                               std::int32_t initial_length,
+                               const std::vector<std::int32_t>& initial_counts,
+                               ops::SamplingConfig cfg,
+                               const std::vector<std::uint16_t>& logits_bits) {
+    const std::int32_t M = static_cast<std::int32_t>(ids.size());
+    cfg.speculative_coupled = 1;
+
+    DeviceBuffer d_ids       = to_device(ids);
+    DeviceBuffer d_parents   = to_device(parents);
+    DeviceBuffer d_depths    = to_device(depths);
+    DeviceBuffer d_count     = to_device<std::int32_t>({tree_count_val});
+    DeviceBuffer d_win_nodes = to_device(std::vector<std::int32_t>(M, -1));
+    DeviceBuffer d_win_leaf  = to_device<std::int32_t>({-1});
+
+    DeviceBuffer d_targets = to_device(std::vector<std::int32_t>(M, 0));
+    DeviceBuffer d_logits  = to_device(logits_bits);
+    DeviceBuffer d_extents = to_device<std::int32_t>({tree_count_val - 1});
+    DeviceBuffer d_lengths = to_device<std::int32_t>({initial_length});
+    DeviceBuffer d_anchors = to_device<std::int32_t>({ids[0]});
+    DeviceBuffer d_lic     = to_device(std::vector<std::int32_t>(M, -1));
+    DeviceBuffer d_lic_cnt = to_device<std::int32_t>({0});
+    DeviceBuffer d_acc     = to_device<std::int32_t>({-1});
+
+    DeviceBuffer d_tree_counts = to_device(initial_counts);
+    DeviceBuffer d_ref_counts  = to_device(initial_counts);
+    ops::SamplingConfig tree_cfg = cfg;
+    tree_cfg.token_counts        = initial_counts.empty()
+                                       ? nullptr
+                                       : static_cast<std::int32_t*>(d_tree_counts.p);
+    DeviceBuffer d_tree_cfg      = to_device<ops::SamplingConfig>({tree_cfg});
+
+    ops::SamplingConfig ref_cfg = cfg;
+    ref_cfg.speculative_coupled = 0;
+    ref_cfg.token_counts        = initial_counts.empty()
+                                      ? nullptr
+                                      : static_cast<std::int32_t*>(d_ref_counts.p);
+    DeviceBuffer d_ref_cfg      = to_device<ops::SamplingConfig>({ref_cfg});
+
+    ops::SpeculativeTreeSpec tree_spec;
+    tree_spec.tree_ids      = static_cast<const std::int32_t*>(d_ids.p);
+    tree_spec.tree_parents  = static_cast<const std::int8_t*>(d_parents.p);
+    tree_spec.tree_depths   = static_cast<const std::int8_t*>(d_depths.p);
+    tree_spec.tree_count    = static_cast<const std::int32_t*>(d_count.p);
+    tree_spec.max_nodes     = M;
+    tree_spec.winning_nodes = static_cast<std::int32_t*>(d_win_nodes.p);
+    tree_spec.winning_leaf  = static_cast<std::int32_t*>(d_win_leaf.p);
+
+    const std::size_t ws_bytes = ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+        domain, M - 1, M - 1, 1, 1, /*split_routes=*/true);
+    const std::size_t ref_ws_bytes = ops::sampling_workspace_capacity_bytes(domain, 1, 1);
+    WorkspaceArena workspace(std::max<std::size_t>({256, ws_bytes, ref_ws_bytes}));
+
+    Tensor t_targets(d_targets.p, DType::I32, {M, 1});
+    Tensor t_logits(d_logits.p, DType::BF16, {physical_rows, M, 1});
+    Tensor t_extents(d_extents.p, DType::I32, {1});
+    Tensor t_lengths(d_lengths.p, DType::I32, {1});
+    Tensor t_anchors(d_anchors.p, DType::I32, {1});
+    Tensor t_lic(d_lic.p, DType::I32, {M, 1});
+    Tensor t_lic_cnt(d_lic_cnt.p, DType::I32, {1});
+    Tensor t_acc(d_acc.p, DType::I32, {1});
+
+    ops::speculative_accept_tree_drafts(
+        tree_spec, t_targets, t_logits, t_extents, t_lengths, t_anchors, t_lic, t_lic_cnt, t_acc,
+        domain, static_cast<const ops::SamplingConfig*>(d_tree_cfg.p), workspace, nullptr);
+    cuda_synchronize();
+
+    const int accepted   = from_device<std::int32_t>(d_acc, 1)[0];
+    const int lic_count  = from_device<std::int32_t>(d_lic_cnt, 1)[0];
+    const int new_length = from_device<std::int32_t>(d_lengths, 1)[0];
+    const int anchor_out = from_device<std::int32_t>(d_anchors, 1)[0];
+    const int win_leaf   = from_device<std::int32_t>(d_win_leaf, 1)[0];
+    const auto win_nodes = from_device<std::int32_t>(d_win_nodes, M);
+    const auto licensed  = from_device<std::int32_t>(d_lic, M);
+
+    int failures = 0;
+    if (accepted < 0 || accepted >= tree_count_val || lic_count != accepted + 1 ||
+        new_length != initial_length + lic_count || win_nodes[0] != 0 ||
+        win_leaf != win_nodes[accepted] || anchor_out != licensed[accepted]) {
+        std::cerr << label << ": structural invariant failed acc=" << accepted
+                  << " lic=" << lic_count << " leaf=" << win_leaf << '\n';
+        return 1;
+    }
+
+    DeviceBuffer d_ref_out(sizeof(std::int32_t));
+    DeviceBuffer d_ref_pos(sizeof(std::int32_t));
+    for (int step = 0; step <= accepted; ++step) {
+        const int u = win_nodes[static_cast<std::size_t>(step)];
+        if (u < 0 || u >= tree_count_val) {
+            std::cerr << label << ": invalid winning node index " << u << '\n';
+            return 1;
+        }
+        if (step > 0 &&
+            (parents[static_cast<std::size_t>(u)] !=
+                 win_nodes[static_cast<std::size_t>(step - 1)] ||
+             ids[static_cast<std::size_t>(u)] != licensed[static_cast<std::size_t>(step - 1)])) {
+            std::cerr << label << ": broken tree parent/token link at step " << step << '\n';
+            return 1;
+        }
+        const std::int32_t lpos =
+            initial_length + static_cast<std::int32_t>(depths[static_cast<std::size_t>(u)]);
+        cuda_check(cudaMemcpy(d_ref_pos.p, &lpos, sizeof(std::int32_t), cudaMemcpyHostToDevice),
+                   "copy coupled ref pos");
+        const auto* col_ptr = static_cast<const std::uint16_t*>(d_logits.p) +
+                              static_cast<std::size_t>(u) * static_cast<std::size_t>(physical_rows);
+        Tensor col_logits(const_cast<std::uint16_t*>(col_ptr), DType::BF16, {physical_rows, 1});
+        Tensor ref_out(d_ref_out.p, DType::I32, {1});
+        Tensor ref_pos(d_ref_pos.p, DType::I32, {1});
+        ops::sample(col_logits, ref_out, domain,
+                    static_cast<const ops::SamplingConfig*>(d_ref_cfg.p), ref_pos,
+                    ops::kSamplePurposeDecode, workspace, nullptr);
+        cuda_synchronize();
+        const std::int32_t got_ref = from_device<std::int32_t>(d_ref_out, 1)[0];
+        if (got_ref != licensed[static_cast<std::size_t>(step)]) {
+            std::cerr << label << ": coupled parity mismatch at step=" << step << " node=" << u
+                      << " got_tree=" << licensed[static_cast<std::size_t>(step)]
+                      << " want_sample=" << got_ref << '\n';
+            ++failures;
+        }
+    }
+    if (!initial_counts.empty()) {
+        failures += verify_exact(
+            (label + " token_counts parity").c_str(),
+            from_device<std::int32_t>(d_tree_counts, initial_counts.size()),
+            from_device<std::int32_t>(d_ref_counts, initial_counts.size()));
+    }
+    return failures;
+}
+
+int tree_prepare_and_accept_cases() {
+    int failures = 0;
+
+    // 1. speculative_prepare_tree_positions
+    {
+        const std::vector<std::int8_t> depths{0, 1, 2, 3, 1, 2, 1, 2, 1, 2, 3, 4};
+        constexpr int M = 12;
+        DeviceBuffer d_depths    = to_device(depths);
+        DeviceBuffer d_base_c    = to_device<std::int32_t>({100});
+        DeviceBuffer d_base_r    = to_device<std::int32_t>({130});
+        GuardedDeviceBuffer d_cpos(M * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_rpos(M * sizeof(std::int32_t));
+        GuardedDeviceBuffer d_comp(M * sizeof(std::int32_t));
+
+        Tensor t_depths(d_depths.p, DType::I8, {M});
+        Tensor t_base_c(d_base_c.p, DType::I32, {1});
+        Tensor t_base_r(d_base_r.p, DType::I32, {1});
+        Tensor t_cpos(d_cpos.data(), DType::I32, {M, 1});
+        Tensor t_rpos(d_rpos.data(), DType::I32, {M, 1});
+        Tensor t_comp(d_comp.data(), DType::I32, {M, 1});
+
+        ops::speculative_prepare_tree_positions(t_depths, t_base_c, t_cpos, t_rpos, nullptr,
+                                                &t_base_r, &t_comp);
+        cuda_synchronize();
+
+        std::vector<std::int32_t> want_c(M), want_r(M), want_comp(M);
+        for (int i = 0; i < M; ++i) {
+            want_c[i]    = 100 + i;
+            want_r[i]    = 130 + depths[i];
+            want_comp[i] = 130 + i;
+        }
+        failures += verify_exact("tree_pos cache", read<std::int32_t>(d_cpos, M), want_c);
+        failures += verify_exact("tree_pos rope", read<std::int32_t>(d_rpos, M), want_r);
+        failures += verify_exact("tree_pos compact", read<std::int32_t>(d_comp, M), want_comp);
+        failures += d_cpos.verify_guards("tree_pos cache guards");
+        failures += d_rpos.verify_guards("tree_pos rope guards");
+        failures += d_comp.verify_guards("tree_pos compact guards");
+
+        ops::speculative_prepare_tree_positions(t_depths, t_base_c, t_cpos, t_rpos, nullptr);
+        cuda_synchronize();
+        for (int i = 0; i < M; ++i) { want_r[i] = 100 + depths[i]; }
+        failures += verify_exact("tree_pos rope default", read<std::int32_t>(d_rpos, M), want_r);
+    }
+
+    // 2. Multi-branch deterministic structural accept + dynamic tree_count clamp + TLS context
+    {
+        constexpr int M      = 10;
+        constexpr int domain = 256;
+        const std::vector<std::int32_t> ids{50, 10, 11, 12, 20, 21, 30, 31, 32, 33};
+        const std::vector<std::int8_t> parents{-1, 0, 1, 2, 0, 4, 0, 6, 7, 8};
+        const std::vector<std::int8_t> depths{0, 1, 2, 3, 1, 2, 1, 2, 3, 4};
+
+        auto run_struct = [&](const std::string& label, const std::vector<std::int32_t>& targets,
+                              int active_n, int want_acc,
+                              const std::vector<std::int32_t>& want_lic,
+                              const std::vector<std::int32_t>& want_win_prefix) {
+            DeviceBuffer d_ids       = to_device(ids);
+            DeviceBuffer d_parents   = to_device(parents);
+            DeviceBuffer d_depths    = to_device(depths);
+            DeviceBuffer d_cnt       = to_device<std::int32_t>({active_n});
+            DeviceBuffer d_win_nodes = to_device(std::vector<std::int32_t>(M, -1));
+            DeviceBuffer d_win_leaf  = to_device<std::int32_t>({-1});
+
+            std::vector<std::uint16_t> logits(static_cast<std::size_t>(domain) * M,
+                                              f32_to_bf16(-10.0F));
+            for (int c = 0; c < M; ++c) {
+                logits[static_cast<std::size_t>(c) * domain +
+                       static_cast<std::size_t>(targets[c])] = f32_to_bf16(20.0F);
+            }
+            DeviceBuffer d_targets = to_device(targets);
+            DeviceBuffer d_logits  = to_device(logits);
+            DeviceBuffer d_extents = to_device<std::int32_t>({M - 1});
+            DeviceBuffer d_lengths = to_device<std::int32_t>({500});
+            DeviceBuffer d_anchors = to_device<std::int32_t>({ids[0]});
+            DeviceBuffer d_lic     = to_device(std::vector<std::int32_t>(M, -1));
+            DeviceBuffer d_lic_cnt = to_device<std::int32_t>({0});
+            DeviceBuffer d_acc     = to_device<std::int32_t>({-1});
+            DeviceBuffer d_cfg     = to_device<ops::SamplingConfig>({ops::SamplingConfig{}});
+
+            ops::SpeculativeTreeSpec spec{
+                static_cast<const std::int32_t*>(d_ids.p),
+                static_cast<const std::int8_t*>(d_parents.p),
+                static_cast<const std::int8_t*>(d_depths.p),
+                static_cast<const std::int32_t*>(d_cnt.p),
+                M,
+                static_cast<std::int32_t*>(d_win_nodes.p),
+                static_cast<std::int32_t*>(d_win_leaf.p),
+            };
+            WorkspaceArena ws(std::max<std::size_t>(
+                256, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+                         domain, M - 1, M - 1, 1, 1, true)));
+            Tensor t_targets(d_targets.p, DType::I32, {M, 1});
+            Tensor t_logits(d_logits.p, DType::BF16, {domain, M, 1});
+            Tensor t_extents(d_extents.p, DType::I32, {1});
+            Tensor t_lengths(d_lengths.p, DType::I32, {1});
+            Tensor t_anchors(d_anchors.p, DType::I32, {1});
+            Tensor t_lic(d_lic.p, DType::I32, {M, 1});
+            Tensor t_lic_cnt(d_lic_cnt.p, DType::I32, {1});
+            Tensor t_acc(d_acc.p, DType::I32, {1});
+
+            ops::speculative_accept_tree_drafts(
+                spec, t_targets, t_logits, t_extents, t_lengths, t_anchors, t_lic, t_lic_cnt, t_acc,
+                domain, static_cast<const ops::SamplingConfig*>(d_cfg.p), ws, nullptr);
+            cuda_synchronize();
+
+            int f = 0;
+            f += verify_exact((label + " acc").c_str(), from_device<std::int32_t>(d_acc, 1),
+                              {want_acc});
+            f += verify_exact((label + " lic_cnt").c_str(), from_device<std::int32_t>(d_lic_cnt, 1),
+                              {want_acc + 1});
+            f += verify_exact((label + " length").c_str(), from_device<std::int32_t>(d_lengths, 1),
+                              {500 + want_acc + 1});
+            f += verify_exact((label + " anchor").c_str(), from_device<std::int32_t>(d_anchors, 1),
+                              {want_lic.back()});
+            f += verify_exact((label + " leaf").c_str(), from_device<std::int32_t>(d_win_leaf, 1),
+                              {want_win_prefix.back()});
+            auto got_lic = from_device<std::int32_t>(d_lic, want_lic.size());
+            f += verify_exact((label + " licensed").c_str(), got_lic, want_lic);
+            auto got_win = from_device<std::int32_t>(d_win_nodes, want_win_prefix.size());
+            f += verify_exact((label + " win_nodes").c_str(), got_win, want_win_prefix);
+
+            // Also verify ScopedSpeculativeTreeContext + speculative_select_accepted_hidden
+            constexpr int D = 64;
+            std::vector<std::uint16_t> h_hidden(static_cast<std::size_t>(D) * M);
+            for (int c = 0; c < M; ++c) {
+                for (int r = 0; r < D; ++r) {
+                    h_hidden[static_cast<std::size_t>(c) * D + r] =
+                        static_cast<std::uint16_t>(0x3c00u + c * 17 + r);
+                }
+            }
+            DeviceBuffer d_hidden = to_device(h_hidden);
+            DeviceBuffer d_sel_out(D * sizeof(std::uint16_t));
+            DeviceBuffer d_drafts = to_device(std::vector<std::int32_t>(ids.begin() + 1, ids.end()));
+            DeviceBuffer d_lengths2 = to_device<std::int32_t>({500});
+            DeviceBuffer d_anchors2 = to_device<std::int32_t>({ids[0]});
+            DeviceBuffer d_lic2     = to_device(std::vector<std::int32_t>(M, -1));
+            DeviceBuffer d_lic_cnt2 = to_device<std::int32_t>({0});
+            DeviceBuffer d_acc2     = to_device<std::int32_t>({-1});
+            DeviceBuffer d_win2     = to_device(std::vector<std::int32_t>(M, -1));
+            DeviceBuffer d_leaf2    = to_device<std::int32_t>({-1});
+            spec.winning_nodes      = static_cast<std::int32_t*>(d_win2.p);
+            spec.winning_leaf       = static_cast<std::int32_t*>(d_leaf2.p);
+
+            Tensor t_drafts(d_drafts.p, DType::I32, {M - 1, 1});
+            Tensor t_len2(d_lengths2.p, DType::I32, {1});
+            Tensor t_anc2(d_anchors2.p, DType::I32, {1});
+            Tensor t_lic2(d_lic2.p, DType::I32, {M, 1});
+            Tensor t_lc2(d_lic_cnt2.p, DType::I32, {1});
+            Tensor t_acc2(d_acc2.p, DType::I32, {1});
+            Tensor t_hid(d_hidden.p, DType::BF16, {D, M});
+            Tensor t_sel_out(d_sel_out.p, DType::BF16, {D, 1});
+            {
+                ops::ScopedSpeculativeTreeContext tls(&spec, d_hidden.p, d_acc2.p);
+                ops::speculative_accept_greedy_drafts(
+                    t_targets, t_logits, t_drafts, t_extents, t_len2, t_anc2, t_lic2, t_lc2,
+                    t_acc2, domain, static_cast<const ops::SamplingConfig*>(d_cfg.p), ws, nullptr);
+                ops::speculative_select_accepted_hidden(t_hid, t_acc2, t_sel_out, nullptr);
+            }
+            cuda_synchronize();
+            const int chosen_col = want_win_prefix.back();
+            std::vector<std::uint16_t> want_hid(
+                h_hidden.begin() + static_cast<std::ptrdiff_t>(chosen_col) * D,
+                h_hidden.begin() + static_cast<std::ptrdiff_t>(chosen_col + 1) * D);
+            f += verify_exact((label + " TLS leaf").c_str(), from_device<std::int32_t>(d_leaf2, 1),
+                              {chosen_col});
+            f += verify_exact((label + " TLS hidden").c_str(),
+                              from_device<std::uint16_t>(d_sel_out, D), want_hid);
+            return f;
+        };
+
+        failures += run_struct("tree spine accept", {10, 11, 12, 99, 0, 0, 0, 0, 0, 0}, M, 3,
+                               {10, 11, 12, 99}, {0, 1, 2, 3});
+        failures += run_struct("tree secondary branch", {20, 0, 0, 0, 21, 88, 0, 0, 0, 0}, M, 2,
+                               {20, 21, 88}, {0, 4, 5});
+        failures += run_struct("tree tertiary branch", {30, 0, 0, 0, 0, 0, 31, 32, 33, 77}, M, 4,
+                               {30, 31, 32, 33, 77}, {0, 6, 7, 8, 9});
+        failures += run_struct("tree root miss", {44, 11, 12, 99, 21, 88, 31, 32, 33, 77}, M, 0,
+                               {44}, {0});
+        // Clamped active count = 7 -> node 7 (matching 31->32) must NOT be entered.
+        failures += run_struct("tree dynamic node_cap", {30, 0, 0, 0, 0, 0, 31, 32, 33, 77}, 7, 1,
+                               {30, 31}, {0, 6});
+    }
+
+    // 3. Exact coupled stochastic sampling parity across untruncated, filtered & penalty configs
+    {
+        const std::vector<std::int8_t> parents{-1, 0, 1, 2, 0, 4, 5, 1, 7, 0, 9, 10};
+        const std::vector<std::int8_t> depths{0, 1, 2, 3, 1, 2, 3, 2, 3, 1, 2, 3};
+        constexpr int M = 12;
+
+        auto make_logits = [](int phys_rows, int dom, int cols,
+                              const std::vector<std::int32_t>& ids,
+                              const std::vector<std::int8_t>& p, std::uint32_t seed_val) {
+            std::vector<std::uint16_t> buf(static_cast<std::size_t>(phys_rows) * cols,
+                                           f32_to_bf16(-6.0F));
+            std::mt19937 rng(seed_val);
+            std::uniform_real_distribution<float> noise(-1.5F, 0.5F);
+            for (int c = 0; c < cols; ++c) {
+                const std::size_t base = static_cast<std::size_t>(c) * phys_rows;
+                for (int v = 0; v < dom; ++v) {
+                    buf[base + static_cast<std::size_t>(v)] = f32_to_bf16(noise(rng));
+                }
+                // Give children of node c elevated probability so both accept & branch switch trigger
+                for (int child = c + 1; child < cols; ++child) {
+                    if (p[child] == c) {
+                        buf[base + static_cast<std::size_t>(ids[child])] = f32_to_bf16(1.6F);
+                    }
+                }
+            }
+            return buf;
+        };
+
+        const std::vector<std::int32_t> tree_ids{5, 12, 12, 19, 25, 31, 42, 48, 53, 61, 67, 73};
+        for (const auto& [dom, phys] : std::vector<std::pair<int, int>>{{257, 257}, {32769, 32896}}) {
+            const auto logits_bits = make_logits(phys, dom, M, tree_ids, parents,
+                                                 static_cast<std::uint32_t>(dom + 77));
+            std::vector<std::int32_t> init_counts(dom, 0);
+            init_counts[12] = 1;
+            init_counts[31] = 2;
+
+            for (unsigned long long seed : {101ULL, 202ULL, 303ULL}) {
+                ops::SamplingConfig c_untrunc{};
+                c_untrunc.temperature = 1.0F;
+                c_untrunc.seed        = seed;
+                failures += verify_coupled_tree_parity(
+                    "coupled untrunc dom=" + std::to_string(dom) + " seed=" + std::to_string(seed),
+                    dom, phys, tree_ids, parents, depths, M, 128, {}, c_untrunc, logits_bits);
+            }
+
+            // Filtered top_k=0, top_p=0.95 & top_k=20, top_p=0.95, min_p=0.05 & path penalties
+            ops::SamplingConfig c_nuc{};
+            c_nuc.temperature = 1.0F;
+            c_nuc.top_p       = 0.95F;
+            c_nuc.seed        = 404ULL;
+            failures += verify_coupled_tree_parity(
+                "coupled nucleus dom=" + std::to_string(dom), dom, phys, tree_ids, parents,
+                depths, M - 1, 256, init_counts, c_nuc, logits_bits);
+
+            ops::SamplingConfig c_topk{};
+            c_topk.temperature        = 1.0F;
+            c_topk.top_k              = 20;
+            c_topk.top_p              = 0.95F;
+            c_topk.min_p              = 0.05F;
+            c_topk.presence_penalty   = 0.35F;
+            c_topk.frequency_penalty  = 0.25F;
+            c_topk.repetition_penalty = 1.25F;
+            c_topk.seed               = 505ULL;
+            failures += verify_coupled_tree_parity(
+                "coupled topk+penalties dom=" + std::to_string(dom), dom, phys, tree_ids, parents,
+                depths, M, 311, init_counts, c_topk, logits_bits);
+        }
+    }
+
+    return failures;
+}
+
+int gdn_tree_mid_chain_case() {
+    int failures = 0;
+    const std::vector<std::int8_t> parents{-1, 0, 1, 2, 0, 4, 5, 1, 7, 0, 9, 10};
+    constexpr int W            = 12;
+    constexpr int kHeadDim     = 128;
+    constexpr int kHqk         = 16;
+    constexpr int kHv          = 32;
+    constexpr int kChannels    = (2 * kHqk + kHv) * kHeadDim;
+    const float scale          = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
+    constexpr float kRmsEps    = 1e-6F;
+
+    auto gen_f32 = [](std::size_t n, float lo, float hi, std::uint32_t seed) {
+        std::vector<float> out(n);
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(lo, hi);
+        for (auto& x : out) { x = dist(rng); }
+        return out;
+    };
+    auto to_bf16_vec = [](const std::vector<float>& src) {
+        std::vector<std::uint16_t> dst(src.size());
+        for (std::size_t i = 0; i < src.size(); ++i) { dst[i] = f32_to_bf16(src[i]); }
+        return dst;
+    };
+
+    const auto conv_w_f  = gen_f32(static_cast<std::size_t>(kChannels) * 4, -0.05F, 0.05F, 3001U);
+    const auto norm_w_f  = gen_f32(kHeadDim, 0.5F, 1.5F, 3002U);
+    const auto init_c_f  = gen_f32(static_cast<std::size_t>(kChannels) * 3, -0.2F, 0.2F, 3003U);
+    const auto init_s_f  =
+        gen_f32(static_cast<std::size_t>(kHeadDim) * kHeadDim * kHv, -0.02F, 0.02F, 3004U);
+    const auto conv_w_b  = to_bf16_vec(conv_w_f);
+    const auto norm_w_b  = to_bf16_vec(norm_w_f);
+    const auto init_c_b  = to_bf16_vec(init_c_f);
+    const auto init_s_b  = to_bf16_vec(init_s_f);
+
+    DeviceBuffer d_conv_w = to_device(conv_w_b);
+    DeviceBuffer d_norm_w = to_device(norm_w_b);
+    Tensor t_conv_w(d_conv_w.p, DType::BF16, {kChannels, 4});
+    Tensor t_norm_w(d_norm_w.p, DType::BF16, {kHeadDim});
+
+    // Helper: run linear gdn_mid_chain_inplace along single ancestor path `path` of tree row `b`.
+    auto run_linear_oracle = [&](int batch_idx, int batch_total, const std::vector<int>& path,
+                                 const std::vector<std::uint16_t>& qkv_b,
+                                 const std::vector<float>& g_f, const std::vector<float>& beta_f,
+                                 const std::vector<std::uint16_t>& z_b, bool normalize_qk,
+                                 ops::GatedRmsGate gate, std::vector<std::uint16_t>& out_last_col,
+                                 std::vector<std::uint16_t>& out_conv,
+                                 std::vector<std::uint16_t>& out_ssm) {
+        const int L = static_cast<int>(path.size());
+        std::vector<std::uint16_t> p_qkv(static_cast<std::size_t>(kChannels) * L);
+        std::vector<float> p_g(static_cast<std::size_t>(kHv) * L);
+        std::vector<float> p_beta(static_cast<std::size_t>(kHv) * L);
+        std::vector<std::uint16_t> p_z(static_cast<std::size_t>(kHeadDim) * kHv * L);
+        (void)batch_total;
+        for (int j = 0; j < L; ++j) {
+            const int node = path[static_cast<std::size_t>(j)];
+            const std::size_t col_off = static_cast<std::size_t>(batch_idx) * W + node;
+            std::copy_n(qkv_b.data() + col_off * kChannels, kChannels,
+                        p_qkv.data() + static_cast<std::size_t>(j) * kChannels);
+            std::copy_n(g_f.data() + col_off * kHv, kHv,
+                        p_g.data() + static_cast<std::size_t>(j) * kHv);
+            std::copy_n(beta_f.data() + col_off * kHv, kHv,
+                        p_beta.data() + static_cast<std::size_t>(j) * kHv);
+            std::copy_n(z_b.data() + col_off * kHeadDim * kHv, kHeadDim * kHv,
+                        p_z.data() + static_cast<std::size_t>(j) * kHeadDim * kHv);
+        }
+        DeviceBuffer d_pqkv = to_device(p_qkv), d_pg = to_device(p_g), d_pbeta = to_device(p_beta),
+                     d_pz = to_device(p_z);
+        DeviceBuffer d_cs = to_device(init_c_b), d_ss = to_device(init_s_b);
+        DeviceBuffer d_pout(static_cast<std::size_t>(kHeadDim) * kHv * L * sizeof(std::uint16_t));
+        Tensor tp_qkv(d_pqkv.p, DType::BF16, {kChannels, L});
+        Tensor tp_g(d_pg.p, DType::FP32, {kHv, L});
+        Tensor tp_beta(d_pbeta.p, DType::FP32, {kHv, L});
+        Tensor tp_z(d_pz.p, DType::BF16, {kHeadDim, kHv, L});
+        Tensor tp_cs(d_cs.p, DType::BF16, {kChannels, 3});
+        Tensor tp_ss(d_ss.p, DType::BF16, {kHeadDim, kHeadDim, kHv});
+        Tensor tp_out(d_pout.p, DType::BF16, {kHeadDim, kHv, L});
+        ops::gdn_mid_chain_inplace(tp_qkv, t_conv_w, tp_cs, tp_cs, tp_g, tp_beta, scale,
+                                   normalize_qk, tp_ss, tp_ss, t_norm_w, tp_z, kRmsEps, gate,
+                                   Tensor{}, tp_out, nullptr);
+        cuda_synchronize();
+        const auto full_out = from_device<std::uint16_t>(d_pout, static_cast<std::size_t>(kHeadDim) * kHv * L);
+        out_last_col.assign(
+            full_out.begin() + static_cast<std::ptrdiff_t>(L - 1) * kHeadDim * kHv,
+            full_out.end());
+        out_conv = from_device<std::uint16_t>(d_cs, init_c_b.size());
+        out_ssm  = from_device<std::uint16_t>(d_ss, init_s_b.size());
+    };
+
+    // Subtest A: B=1 record + inplace (with secondary leaf=5 & tertiary leaf=8)
+    {
+        const auto qkv_b  = to_bf16_vec(gen_f32(static_cast<std::size_t>(kChannels) * W, -0.5F, 0.5F, 3101U));
+        const auto g_f    = gen_f32(static_cast<std::size_t>(kHv) * W, -0.08F, -0.005F, 3102U);
+        const auto beta_f = gen_f32(static_cast<std::size_t>(kHv) * W, 0.05F, 0.9F, 3103U);
+        const auto z_b    = to_bf16_vec(gen_f32(static_cast<std::size_t>(kHeadDim) * kHv * W, -0.8F, 0.8F, 3104U));
+
+        DeviceBuffer d_qkv = to_device(qkv_b), d_g = to_device(g_f), d_beta = to_device(beta_f),
+                     d_z = to_device(z_b), d_tp = to_device(parents);
+        Tensor t_qkv(d_qkv.p, DType::BF16, {kChannels, W, 1});
+        Tensor t_g(d_g.p, DType::FP32, {kHv, W, 1});
+        Tensor t_beta(d_beta.p, DType::FP32, {kHv, W, 1});
+        Tensor t_z(d_z.p, DType::BF16, {kHeadDim, kHv, W, 1});
+        Tensor t_tp(d_tp.p, DType::I8, {W, 1});
+
+        // 1. gdn_mid_chain_record (Silu, normalize_qk=true)
+        DeviceBuffer d_cs = to_device(init_c_b), d_ss = to_device(init_s_b);
+        DeviceBuffer d_init_slot = to_device<std::int32_t>({0});
+        DeviceBuffer d_kr(static_cast<std::size_t>(kHeadDim) * kHqk * W * sizeof(std::uint16_t));
+        DeviceBuffer d_vr(static_cast<std::size_t>(kHeadDim) * kHv * W * sizeof(std::uint16_t));
+        DeviceBuffer d_gr(static_cast<std::size_t>(2) * kHv * W * sizeof(float));
+        DeviceBuffer d_out(static_cast<std::size_t>(kHeadDim) * kHv * W * sizeof(std::uint16_t));
+        Tensor t_cs(d_cs.p, DType::BF16, {kChannels, 3, 1});
+        Tensor t_ss(d_ss.p, DType::BF16, {kHeadDim, kHeadDim, kHv, 1});
+        Tensor t_is(d_init_slot.p, DType::I32, {1});
+        Tensor t_kr(d_kr.p, DType::BF16, {kHeadDim, kHqk, W, 1});
+        Tensor t_vr(d_vr.p, DType::BF16, {kHeadDim, kHv, W, 1});
+        Tensor t_gr(d_gr.p, DType::FP32, {2, kHv, W, 1});
+        Tensor t_out(d_out.p, DType::BF16, {kHeadDim, kHv, W, 1});
+        ops::gdn_mid_chain_record(t_qkv, t_conv_w, t_cs, t_g, t_beta, scale, true, t_ss, t_norm_w,
+                                  t_z, kRmsEps, ops::GatedRmsGate::Silu, Tensor{}, t_is, t_kr,
+                                  t_vr, t_gr, {}, t_out, nullptr, t_tp);
+        cuda_synchronize();
+
+        const auto got_out = from_device<std::uint16_t>(d_out, static_cast<std::size_t>(kHeadDim) * kHv * W);
+        for (int node = 0; node < W; ++node) {
+            std::vector<std::uint16_t> oracle_col, oracle_c, oracle_s;
+            run_linear_oracle(0, 1, extract_tree_path(parents, node), qkv_b, g_f, beta_f, z_b,
+                              true, ops::GatedRmsGate::Silu, oracle_col, oracle_c, oracle_s);
+            std::vector<double> g_d(kHeadDim * kHv), w_d(kHeadDim * kHv);
+            for (int i = 0; i < kHeadDim * kHv; ++i) {
+                g_d[i] = bf16_to_f32(got_out[static_cast<std::size_t>(node) * kHeadDim * kHv + i]);
+                w_d[i] = bf16_to_f32(oracle_col[i]);
+            }
+            failures += verify_reduction(("gdn_record tree node=" + std::to_string(node)).c_str(),
+                                         g_d, w_d, kTreeGdnCriterion);
+        }
+
+        // 2. gdn_mid_chain_inplace with winning_leaf=5 and winning_leaf=8
+        for (int leaf : {5, 8}) {
+            DeviceBuffer d_cs_io = to_device(init_c_b), d_ss_io = to_device(init_s_b);
+            DeviceBuffer d_leaf = to_device<std::int32_t>({leaf});
+            Tensor t_csi(d_cs_io.p, DType::BF16, {kChannels, 3});
+            Tensor t_ssi(d_ss_io.p, DType::BF16, {kHeadDim, kHeadDim, kHv});
+            Tensor t_lf(d_leaf.p, DType::I32, {1});
+            ops::gdn_mid_chain_inplace(t_qkv, t_conv_w, t_csi, t_csi, t_g, t_beta, scale, true,
+                                       t_ssi, t_ssi, t_norm_w, t_z, kRmsEps,
+                                       ops::GatedRmsGate::Silu, Tensor{}, t_out, nullptr, t_tp,
+                                       t_lf);
+            cuda_synchronize();
+
+            std::vector<std::uint16_t> oracle_col, oracle_c, oracle_s;
+            run_linear_oracle(0, 1, extract_tree_path(parents, leaf), qkv_b, g_f, beta_f, z_b,
+                              true, ops::GatedRmsGate::Silu, oracle_col, oracle_c, oracle_s);
+            const auto got_c = from_device<std::uint16_t>(d_cs_io, init_c_b.size());
+            const auto got_s = from_device<std::uint16_t>(d_ss_io, init_s_b.size());
+            failures += verify_exact(("gdn_inplace leaf=" + std::to_string(leaf) + " conv").c_str(),
+                                     got_c, oracle_c);
+            std::vector<double> gs_d(got_s.size()), ws_d(oracle_s.size());
+            for (std::size_t i = 0; i < gs_d.size(); ++i) {
+                gs_d[i] = bf16_to_f32(got_s[i]);
+                ws_d[i] = bf16_to_f32(oracle_s[i]);
+            }
+            failures += verify_reduction(
+                ("gdn_inplace leaf=" + std::to_string(leaf) + " ssm").c_str(), gs_d, ws_d,
+                kTreeGdnCriterion);
+        }
+    }
+
+    // Subtest B: B=2 gdn_mid_chain_snapshot (Sigmoid, normalize_qk=false, valid_columns={12, 8})
+    {
+        constexpr int B = 2;
+        const std::vector<std::int32_t> valids{12, 8};
+        const int slots_total = 2 + B * W; // init slots {0, 1}, snap bases {2, 2 + W}
+        const auto qkv_b  = to_bf16_vec(gen_f32(static_cast<std::size_t>(kChannels) * W * B, -0.5F, 0.5F, 3201U));
+        const auto g_f    = gen_f32(static_cast<std::size_t>(kHv) * W * B, -0.08F, -0.005F, 3202U);
+        const auto beta_f = gen_f32(static_cast<std::size_t>(kHv) * W * B, 0.05F, 0.9F, 3203U);
+        const auto z_b    = to_bf16_vec(gen_f32(static_cast<std::size_t>(kHeadDim) * kHv * W * B, -0.8F, 0.8F, 3204U));
+
+        std::vector<std::uint16_t> h_cs(static_cast<std::size_t>(kChannels) * 3 * slots_total, 0);
+        std::vector<std::uint16_t> h_ss(
+            static_cast<std::size_t>(kHeadDim) * kHeadDim * kHv * slots_total, 0);
+        for (int b = 0; b < B; ++b) {
+            std::copy(init_c_b.begin(), init_c_b.end(),
+                      h_cs.begin() + static_cast<std::ptrdiff_t>(b) * init_c_b.size());
+            std::copy(init_s_b.begin(), init_s_b.end(),
+                      h_ss.begin() + static_cast<std::ptrdiff_t>(b) * init_s_b.size());
+        }
+
+        DeviceBuffer d_qkv = to_device(qkv_b), d_g = to_device(g_f), d_beta = to_device(beta_f),
+                     d_z = to_device(z_b), d_cs = to_device(h_cs), d_ss = to_device(h_ss);
+        DeviceBuffer d_valids = to_device(valids);
+        DeviceBuffer d_is     = to_device<std::int32_t>({0, 1});
+        DeviceBuffer d_sb     = to_device<std::int32_t>({2, 2 + W});
+        std::vector<std::int8_t> tp_batched;
+        tp_batched.insert(tp_batched.end(), parents.begin(), parents.end());
+        tp_batched.insert(tp_batched.end(), parents.begin(), parents.end());
+        DeviceBuffer d_tp = to_device(tp_batched);
+        DeviceBuffer d_out(static_cast<std::size_t>(kHeadDim) * kHv * W * B * sizeof(std::uint16_t));
+
+        Tensor t_qkv(d_qkv.p, DType::BF16, {kChannels, W, B});
+        Tensor t_g(d_g.p, DType::FP32, {kHv, W, B});
+        Tensor t_beta(d_beta.p, DType::FP32, {kHv, W, B});
+        Tensor t_z(d_z.p, DType::BF16, {kHeadDim, kHv, W, B});
+        Tensor t_cs(d_cs.p, DType::BF16, {kChannels, 3, slots_total});
+        Tensor t_ss(d_ss.p, DType::BF16, {kHeadDim, kHeadDim, kHv, slots_total});
+        Tensor t_valids(d_valids.p, DType::I32, {B});
+        Tensor t_is(d_is.p, DType::I32, {B});
+        Tensor t_sb(d_sb.p, DType::I32, {B});
+        Tensor t_tp(d_tp.p, DType::I8, {W, B});
+        Tensor t_out(d_out.p, DType::BF16, {kHeadDim, kHv, W, B});
+
+        ops::gdn_mid_chain_snapshot(t_qkv, t_conv_w, t_cs, t_g, t_beta, scale, false, t_ss,
+                                    t_norm_w, t_z, kRmsEps, ops::GatedRmsGate::Sigmoid, t_valids,
+                                    t_is, t_sb, t_out, nullptr, t_tp);
+        cuda_synchronize();
+
+        const auto got_out = from_device<std::uint16_t>(
+            d_out, static_cast<std::size_t>(kHeadDim) * kHv * W * B);
+        const auto got_cs = from_device<std::uint16_t>(d_cs, h_cs.size());
+        const auto got_ss = from_device<std::uint16_t>(d_ss, h_ss.size());
+        for (int b = 0; b < B; ++b) {
+            const int snap_base = 2 + b * W;
+            for (int node = 0; node < W; ++node) {
+                const std::size_t out_off =
+                    static_cast<std::size_t>(b * W + node) * kHeadDim * kHv;
+                if (node >= valids[b]) {
+                    std::vector<std::uint16_t> zeros(kHeadDim * kHv, 0);
+                    std::vector<std::uint16_t> tail(
+                        got_out.begin() + static_cast<std::ptrdiff_t>(out_off),
+                        got_out.begin() + static_cast<std::ptrdiff_t>(out_off + kHeadDim * kHv));
+                    failures += verify_exact("gdn_snap invalid tail zero", tail, zeros);
+                    continue;
+                }
+                std::vector<std::uint16_t> oracle_col, oracle_c, oracle_s;
+                run_linear_oracle(b, B, extract_tree_path(parents, node), qkv_b, g_f, beta_f, z_b,
+                                  false, ops::GatedRmsGate::Sigmoid, oracle_col, oracle_c,
+                                  oracle_s);
+                std::vector<double> g_d(kHeadDim * kHv), w_d(kHeadDim * kHv);
+                for (int i = 0; i < kHeadDim * kHv; ++i) {
+                    g_d[i] = bf16_to_f32(got_out[out_off + i]);
+                    w_d[i] = bf16_to_f32(oracle_col[i]);
+                }
+                failures += verify_reduction(
+                    ("gdn_snap b=" + std::to_string(b) + " node=" + std::to_string(node)).c_str(),
+                    g_d, w_d, kTreeGdnCriterion);
+
+                const int sslot = snap_base + node;
+                std::vector<std::uint16_t> got_c_slot(
+                    got_cs.begin() + static_cast<std::ptrdiff_t>(sslot) * init_c_b.size(),
+                    got_cs.begin() + static_cast<std::ptrdiff_t>(sslot + 1) * init_c_b.size());
+                failures += verify_exact("gdn_snap conv slot", got_c_slot, oracle_c);
+                std::vector<double> gs_d(init_s_b.size()), ws_d(init_s_b.size());
+                const std::size_t s_off = static_cast<std::size_t>(sslot) * init_s_b.size();
+                for (std::size_t i = 0; i < gs_d.size(); ++i) {
+                    gs_d[i] = bf16_to_f32(got_ss[s_off + i]);
+                    ws_d[i] = bf16_to_f32(oracle_s[i]);
+                }
+                failures += verify_reduction("gdn_snap ssm slot", gs_d, ws_d, kTreeGdnCriterion);
+            }
+        }
+    }
+    return failures;
+}
+
+int gqa_tree_attention_case() {
+    int failures = 0;
+    const std::vector<std::int8_t> parents{-1, 0, 1, 2, 0, 4, 5, 1, 7, 0, 9, 10};
+    const std::vector<std::int8_t> depths{0, 1, 2, 3, 1, 2, 3, 2, 3, 1, 2, 3};
+    const auto masks = build_ancestor_masks(parents);
+    constexpr int W            = 12;
+    constexpr int kHeadDim     = 256;
+    constexpr int kQHeads      = 16;
+    constexpr int kKvHeads     = 2;
+    constexpr int kHistory     = 130; // Unaligned across 64-tok page (128) AND 4-tok QSA block (128)
+    constexpr int kLogicalPages = 3;  // 192 slots
+    constexpr int kPhysicalPages = 5;
+    const float attn_scale     = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
+    const std::vector<std::int32_t> block_table{3, 1, 4};
+
+    auto make_bf16 = [](std::size_t n, float lo, float hi, std::uint32_t seed) {
+        std::vector<std::uint16_t> out(n);
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(lo, hi);
+        for (auto& x : out) { x = f32_to_bf16(dist(rng)); }
+        return out;
+    };
+
+    const auto h_q_hist = make_bf16(static_cast<std::size_t>(kHeadDim) * kQHeads * kHistory, -0.5F, 0.5F, 4001U);
+    const auto h_k_hist = make_bf16(static_cast<std::size_t>(kHeadDim) * kKvHeads * kHistory, -0.5F, 0.5F, 4002U);
+    const auto h_v_hist = make_bf16(static_cast<std::size_t>(kHeadDim) * kKvHeads * kHistory, -0.5F, 0.5F, 4003U);
+    const auto h_q_tree = make_bf16(static_cast<std::size_t>(kHeadDim) * kQHeads * W, -0.5F, 0.5F, 4004U);
+    const auto h_k_tree = make_bf16(static_cast<std::size_t>(kHeadDim) * kKvHeads * W, -0.5F, 0.5F, 4005U);
+    const auto h_v_tree = make_bf16(static_cast<std::size_t>(kHeadDim) * kKvHeads * W, -0.5F, 0.5F, 4006U);
+
+    auto run_dtype = [&](const char* label, DType cache_dtype, std::int32_t window,
+                         bool sparse_compact_qsa, bool test_cached_only) {
+        const bool is_nvfp4 = cache_dtype == DType::NVFP4;
+        const bool is_i8    = cache_dtype == DType::I8;
+        const std::int32_t code_dim =
+            is_nvfp4 ? kHeadDim / 2 : kHeadDim;
+        const std::int32_t scale_dim =
+            is_nvfp4 ? kHeadDim / 16 : (is_i8 ? kHeadDim / 64 : 0);
+        const DType scale_dtype = is_nvfp4 ? DType::FP8_E4M3FN : DType::FP16;
+        const std::int32_t qgroup = is_nvfp4 ? 16 : (is_i8 ? 64 : 0);
+
+        auto alloc_cache = [&](WorkspaceArena& a) {
+            PagedKVBatchLayerView cv;
+            cv.head_dim     = kHeadDim;
+            cv.num_kv_heads = kKvHeads;
+            cv.dtype        = cache_dtype;
+            cv.quant_group  = qgroup;
+            cv.k_pages = a.alloc(cache_dtype, {code_dim, kPagedKVPageSize, kKvHeads, kPhysicalPages});
+            cv.v_pages = a.alloc(cache_dtype, {code_dim, kPagedKVPageSize, kKvHeads, kPhysicalPages});
+            if (scale_dim > 0) {
+                cv.k_scale_pages =
+                    a.alloc(scale_dtype, {scale_dim, kPagedKVPageSize, kKvHeads, kPhysicalPages});
+                cv.v_scale_pages =
+                    a.alloc(scale_dtype, {scale_dim, kPagedKVPageSize, kKvHeads, kPhysicalPages});
+            }
+            cv.block_tables = a.alloc(DType::I32, {kLogicalPages, 1});
+            cuda_check(cudaMemcpy(cv.block_tables.data, block_table.data(),
+                                  block_table.size() * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice),
+                       "copy block table");
+            return cv;
+        };
+
+        const ops::GqaExecutionEnvelope env{1, static_cast<std::uint32_t>(kHistory + W), window};
+        const std::size_t ws_bytes = ops::gqa_attention_workspace_capacity_bytes(
+            kHeadDim, kQHeads, kKvHeads, cache_dtype, env, 1, 1, kHistory + W);
+        WorkspaceArena cache_arena(64ULL << 20);
+        WorkspaceArena scratch(std::max<std::size_t>(4096, ws_bytes));
+
+        DeviceBuffer d_qh = to_device(h_q_hist), d_kh = to_device(h_k_hist),
+                     d_vh = to_device(h_v_hist);
+        DeviceBuffer d_qt = to_device(h_q_tree), d_kt = to_device(h_k_tree),
+                     d_vt = to_device(h_v_tree);
+        std::vector<std::int32_t> h_pos_hist(kHistory);
+        std::iota(h_pos_hist.begin(), h_pos_hist.end(), 0);
+        std::vector<std::int32_t> h_pos_tree(W);
+        std::iota(h_pos_tree.begin(), h_pos_tree.end(), kHistory);
+        DeviceBuffer d_pos_h = to_device(h_pos_hist), d_pos_t = to_device(h_pos_tree);
+        DeviceBuffer d_row   = to_device<std::int32_t>({0});
+        DeviceBuffer d_masks = to_device(masks), d_depths = to_device(depths);
+
+        Tensor t_qh(d_qh.p, DType::BF16, {kHeadDim, kQHeads, kHistory, 1});
+        Tensor t_kh(d_kh.p, DType::BF16, {kHeadDim, kKvHeads, kHistory, 1});
+        Tensor t_vh(d_vh.p, DType::BF16, {kHeadDim, kKvHeads, kHistory, 1});
+        Tensor t_oh = cache_arena.alloc(DType::BF16, {kHeadDim, kQHeads, kHistory, 1});
+        Tensor t_ph(d_pos_h.p, DType::I32, {kHistory, 1});
+        Tensor t_r(d_row.p, DType::I32, {1});
+
+        PagedKVBatchLayerView cv_tree = alloc_cache(cache_arena);
+        ops::gqa_attention(t_qh, t_kh, t_vh, t_ph, Tensor{}, t_r, attn_scale, cv_tree, env, scratch,
+                           t_oh, nullptr);
+
+        // Save exact KV cache bytes right after history prefill so each linear branch oracle starts identically!
+        const std::size_t kv_bytes = cv_tree.k_pages.bytes();
+        const std::size_t sc_bytes = scale_dim > 0 ? cv_tree.k_scale_pages.bytes() : 0;
+        std::vector<std::uint8_t> snap_k(kv_bytes), snap_v(kv_bytes), snap_ks(sc_bytes),
+            snap_vs(sc_bytes);
+        cuda_synchronize();
+        cuda_check(cudaMemcpy(snap_k.data(), cv_tree.k_pages.data, kv_bytes, cudaMemcpyDeviceToHost),
+                   "snap k");
+        cuda_check(cudaMemcpy(snap_v.data(), cv_tree.v_pages.data, kv_bytes, cudaMemcpyDeviceToHost),
+                   "snap v");
+        if (sc_bytes > 0) {
+            cuda_check(cudaMemcpy(snap_ks.data(), cv_tree.k_scale_pages.data, sc_bytes,
+                                  cudaMemcpyDeviceToHost),
+                       "snap ks");
+            cuda_check(cudaMemcpy(snap_vs.data(), cv_tree.v_scale_pages.data, sc_bytes,
+                                  cudaMemcpyDeviceToHost),
+                       "snap vs");
+        }
+
+        // Compact QSA history blocks (covering blocks in 0 .. kHistory-1; block 32 = 128..131 overlaps!)
+        constexpr int kCompactStride = 516;
+        const std::vector<std::int32_t> qsa_hist_blocks{0, 1, 7, 15, 22, 31, 32};
+        std::vector<std::int32_t> h_sel_blocks(static_cast<std::size_t>(W) * kCompactStride, 0);
+        std::vector<std::int32_t> h_sel_counts(W, static_cast<std::int32_t>(qsa_hist_blocks.size()));
+        if (sparse_compact_qsa) {
+            for (int c = 0; c < W; ++c) {
+                std::copy(qsa_hist_blocks.begin(), qsa_hist_blocks.end(),
+                          h_sel_blocks.begin() + static_cast<std::ptrdiff_t>(c) * kCompactStride);
+            }
+        }
+        DeviceBuffer d_sb = to_device(h_sel_blocks), d_sc = to_device(h_sel_counts);
+
+        ops::GqaBlockMask tree_mask;
+        tree_mask.tree_ancestor_mask = static_cast<const std::uint16_t*>(d_masks.p);
+        tree_mask.tree_depths        = static_cast<const std::int8_t*>(d_depths.p);
+        tree_mask.tree_base_pos      = kHistory;
+        if (sparse_compact_qsa) {
+            tree_mask.block           = 4;
+            tree_mask.selected_blocks = static_cast<const std::int32_t*>(d_sb.p);
+            tree_mask.selected_counts = static_cast<const std::int32_t*>(d_sc.p);
+            tree_mask.selected_stride = kCompactStride;
+        }
+
+        Tensor t_qt(d_qt.p, DType::BF16, {kHeadDim, kQHeads, W, 1});
+        Tensor t_kt(d_kt.p, DType::BF16, {kHeadDim, kKvHeads, W, 1});
+        Tensor t_vt(d_vt.p, DType::BF16, {kHeadDim, kKvHeads, W, 1});
+        Tensor t_pt(d_pos_t.p, DType::I32, {W, 1});
+        Tensor t_ot = cache_arena.alloc(DType::BF16, {kHeadDim, kQHeads, W, 1});
+        ops::gqa_attention(t_qt, t_kt, t_vt, t_pt, Tensor{}, t_r, attn_scale, cv_tree, env, scratch,
+                           t_ot, nullptr, tree_mask);
+        cuda_synchronize();
+
+        Tensor t_ot_cached;
+        if (test_cached_only) {
+            t_ot_cached = cache_arena.alloc(DType::BF16, {kHeadDim, kQHeads, W});
+            PagedKVLayerView lv{
+                .k_pages       = cv_tree.k_pages,
+                .v_pages       = cv_tree.v_pages,
+                .k_scale_pages = cv_tree.k_scale_pages,
+                .v_scale_pages = cv_tree.v_scale_pages,
+                .indexer_pages = {},
+                .indexer_tail  = {},
+                .block_table   = cv_tree.block_tables.view({kLogicalPages}),
+                .head_dim      = kHeadDim,
+                .num_kv_heads  = kKvHeads,
+                .dtype         = cache_dtype,
+                .quant_group   = qgroup,
+            };
+            Tensor t_qt3 = t_qt.view({kHeadDim, kQHeads, W});
+            Tensor t_pt1 = t_pt.view({W});
+            ops::gqa_attention_cached(t_qt3, t_pt1, attn_scale, lv, env, scratch, t_ot_cached,
+                                      nullptr, tree_mask);
+            cuda_synchronize();
+        }
+
+        const auto got_tree = from_device<std::uint16_t>(
+            t_ot.data, static_cast<std::size_t>(kHeadDim) * kQHeads * W);
+        std::vector<std::uint16_t> got_cached;
+        if (test_cached_only) {
+            got_cached = from_device<std::uint16_t>(t_ot_cached.data, got_tree.size());
+        }
+
+        // Verify EVERY tree column against sequential linear gqa_attention along extract_tree_path(node)
+        const auto& crit = is_nvfp4 ? kTreeAttnNvfp4Criterion
+                                    : (cache_dtype == DType::BF16 ? kTreeAttnBf16Criterion
+                                                                  : kTreeAttnQuantCriterion);
+        PagedKVBatchLayerView cv_lin = alloc_cache(cache_arena);
+        for (int node = 0; node < W; ++node) {
+            const auto path = extract_tree_path(parents, node);
+            const int L     = static_cast<int>(path.size());
+            std::vector<std::uint16_t> lq(static_cast<std::size_t>(kHeadDim) * kQHeads * L);
+            std::vector<std::uint16_t> lk(static_cast<std::size_t>(kHeadDim) * kKvHeads * L);
+            std::vector<std::uint16_t> lv_vec(static_cast<std::size_t>(kHeadDim) * kKvHeads * L);
+            std::vector<std::int32_t> lpos(L);
+            for (int j = 0; j < L; ++j) {
+                const int nd = path[static_cast<std::size_t>(j)];
+                std::copy_n(h_q_tree.data() + static_cast<std::size_t>(nd) * kHeadDim * kQHeads,
+                            kHeadDim * kQHeads,
+                            lq.data() + static_cast<std::size_t>(j) * kHeadDim * kQHeads);
+                std::copy_n(h_k_tree.data() + static_cast<std::size_t>(nd) * kHeadDim * kKvHeads,
+                            kHeadDim * kKvHeads,
+                            lk.data() + static_cast<std::size_t>(j) * kHeadDim * kKvHeads);
+                std::copy_n(h_v_tree.data() + static_cast<std::size_t>(nd) * kHeadDim * kKvHeads,
+                            kHeadDim * kKvHeads,
+                            lv_vec.data() + static_cast<std::size_t>(j) * kHeadDim * kKvHeads);
+                lpos[j] = kHistory + j;
+            }
+            cuda_check(cudaMemcpy(cv_lin.k_pages.data, snap_k.data(), kv_bytes, cudaMemcpyHostToDevice),
+                       "restore lin k");
+            cuda_check(cudaMemcpy(cv_lin.v_pages.data, snap_v.data(), kv_bytes, cudaMemcpyHostToDevice),
+                       "restore lin v");
+            if (sc_bytes > 0) {
+                cuda_check(cudaMemcpy(cv_lin.k_scale_pages.data, snap_ks.data(), sc_bytes,
+                                      cudaMemcpyHostToDevice),
+                           "restore lin ks");
+                cuda_check(cudaMemcpy(cv_lin.v_scale_pages.data, snap_vs.data(), sc_bytes,
+                                      cudaMemcpyHostToDevice),
+                           "restore lin vs");
+            }
+            DeviceBuffer d_lq = to_device(lq), d_lk = to_device(lk), d_lv = to_device(lv_vec),
+                         d_lpos = to_device(lpos);
+            DeviceBuffer d_lo(static_cast<std::size_t>(kHeadDim) * kQHeads * L * sizeof(std::uint16_t));
+            Tensor t_lq(d_lq.p, DType::BF16, {kHeadDim, kQHeads, L, 1});
+            Tensor t_lk(d_lk.p, DType::BF16, {kHeadDim, kKvHeads, L, 1});
+            Tensor t_lv(d_lv.p, DType::BF16, {kHeadDim, kKvHeads, L, 1});
+            Tensor t_lp(d_lpos.p, DType::I32, {L, 1});
+            Tensor t_lo(d_lo.p, DType::BF16, {kHeadDim, kQHeads, L, 1});
+
+            ops::GqaBlockMask lin_mask;
+            DeviceBuffer d_lsb, d_lsc;
+            if (sparse_compact_qsa) {
+                std::vector<std::int32_t> lb(static_cast<std::size_t>(L) * kCompactStride, 0);
+                std::vector<std::int32_t> lc(L);
+                for (int j = 0; j < L; ++j) {
+                    std::set<int> blks(qsa_hist_blocks.begin(), qsa_hist_blocks.end());
+                    for (int t = 0; t <= j; ++t) { blks.insert((kHistory + t) / 4); }
+                    int k = 0;
+                    for (int blk : blks) {
+                        lb[static_cast<std::size_t>(j) * kCompactStride + k++] = blk;
+                    }
+                    lc[j] = k;
+                }
+                d_lsb = to_device(lb);
+                d_lsc = to_device(lc);
+                lin_mask.block           = 4;
+                lin_mask.selected_blocks = static_cast<const std::int32_t*>(d_lsb.p);
+                lin_mask.selected_counts = static_cast<const std::int32_t*>(d_lsc.p);
+                lin_mask.selected_stride = kCompactStride;
+            }
+            ops::gqa_attention(t_lq, t_lk, t_lv, t_lp, Tensor{}, t_r, attn_scale, cv_lin, env,
+                               scratch, t_lo, nullptr, lin_mask);
+            cuda_synchronize();
+
+            const auto lin_out = from_device<std::uint16_t>(
+                d_lo, static_cast<std::size_t>(kHeadDim) * kQHeads * L);
+            const std::size_t col_sz = static_cast<std::size_t>(kHeadDim) * kQHeads;
+            std::vector<double> g_d(col_sz), w_d(col_sz);
+            for (std::size_t i = 0; i < col_sz; ++i) {
+                g_d[i] = bf16_to_f32(got_tree[static_cast<std::size_t>(node) * col_sz + i]);
+                w_d[i] = bf16_to_f32(lin_out[static_cast<std::size_t>(L - 1) * col_sz + i]);
+            }
+            failures += verify_reduction(
+                (std::string(label) + " node=" + std::to_string(node)).c_str(), g_d, w_d, crit);
+            if (test_cached_only) {
+                std::vector<double> gc_d(col_sz);
+                for (std::size_t i = 0; i < col_sz; ++i) {
+                    gc_d[i] = bf16_to_f32(got_cached[static_cast<std::size_t>(node) * col_sz + i]);
+                }
+                failures += verify_reduction(
+                    (std::string(label) + " cached node=" + std::to_string(node)).c_str(), gc_d,
+                    w_d, crit);
+            }
+        }
+    };
+
+    run_dtype("gqa_tree BF16 full", DType::BF16, 0, false, true);
+    run_dtype("gqa_tree BF16 window=16", DType::BF16, 16, false, true);
+    run_dtype("gqa_tree FP8 full", DType::FP8_E4M3FN, 0, false, false);
+    run_dtype("gqa_tree I8 full", DType::I8, 0, false, false);
+    if (nvfp4_device("gqa_tree NVFP4")) {
+        run_dtype("gqa_tree NVFP4 dense", DType::NVFP4, 0, false, true);
+        run_dtype("gqa_tree NVFP4 compact QSA", DType::NVFP4, 0, true, false);
+    }
+    return failures;
+}
+
+int tree_compaction_case() {
+    int failures = 0;
+    constexpr int M               = 12;
+    constexpr int kBasePos        = 62; // Crosses 64-tok page boundary cleanly!
+    constexpr int kAccepted       = 3;
+    const std::vector<std::int32_t> h_winning{0, 3, 7, 8};
+    const std::vector<std::int32_t> h_block_table{2, 0}; // Logical pages {0, 1} -> phys {2, 0}
+
+    // 1. Two NVFP4 KV layers
+    constexpr int kKvLayers = 2, kKvHeads = 2, kHeadDim = 256, kPhysPages = 3;
+    constexpr int kCodeBytesPerCell  = kHeadDim / 2;
+    constexpr int kScaleBytesPerCell = kHeadDim / 16;
+    const std::size_t cell_total = static_cast<std::size_t>(kPhysPages) * kKvHeads * kPagedKVPageSize;
+    std::array<std::vector<std::uint8_t>, kKvLayers> h_k, h_v, h_ks, h_vs;
+    std::array<DeviceBuffer, kKvLayers> d_k, d_v, d_ks, d_vs;
+    DeviceBuffer d_bt = to_device(h_block_table);
+
+    auto cell_index = [&](int page, int head, int slot) -> std::size_t {
+        return (static_cast<std::size_t>(page) * kKvHeads + head) * kPagedKVPageSize + slot;
+    };
+    for (int l = 0; l < kKvLayers; ++l) {
+        h_k[l].resize(cell_total * kCodeBytesPerCell);
+        h_v[l].resize(cell_total * kCodeBytesPerCell);
+        h_ks[l].resize(cell_total * kScaleBytesPerCell);
+        h_vs[l].resize(cell_total * kScaleBytesPerCell);
+        for (int p = 0; p < kPhysPages; ++p) {
+            for (int h = 0; h < kKvHeads; ++h) {
+                for (int s = 0; s < kPagedKVPageSize; ++s) {
+                    const std::size_t ci = cell_index(p, h, s);
+                    for (int b = 0; b < kCodeBytesPerCell; ++b) {
+                        h_k[l][ci * kCodeBytesPerCell + b] =
+                            static_cast<std::uint8_t>((l * 73 + p * 37 + h * 19 + s * 7 + b) & 0xff);
+                        h_v[l][ci * kCodeBytesPerCell + b] =
+                            static_cast<std::uint8_t>((l * 41 + p * 29 + h * 13 + s * 11 + b) & 0xff);
+                    }
+                    for (int b = 0; b < kScaleBytesPerCell; ++b) {
+                        h_ks[l][ci * kScaleBytesPerCell + b] =
+                            static_cast<std::uint8_t>((0x30 + l * 17 + p * 7 + h * 5 + s + b) & 0xff);
+                        h_vs[l][ci * kScaleBytesPerCell + b] =
+                            static_cast<std::uint8_t>((0x50 + l * 19 + p * 11 + h * 3 + s + b) & 0xff);
+                    }
+                }
+            }
+        }
+        d_k[l]  = to_device(h_k[l]);
+        d_v[l]  = to_device(h_v[l]);
+        d_ks[l] = to_device(h_ks[l]);
+        d_vs[l] = to_device(h_vs[l]);
+    }
+
+    std::array<ops::SpeculativeTreeKvLayerCompaction, kKvLayers> kv_layers{};
+    for (int l = 0; l < kKvLayers; ++l) {
+        kv_layers[l] = {
+            .k_pages              = d_k[l].p,
+            .v_pages              = d_v[l].p,
+            .k_scales             = d_ks[l].p,
+            .v_scales             = d_vs[l].p,
+            .block_tables         = static_cast<const std::int32_t*>(d_bt.p),
+            .table_stride         = static_cast<std::int32_t>(h_block_table.size()),
+            .kv_heads             = kKvHeads,
+            .head_dim             = kHeadDim,
+            .code_bytes_per_cell  = kCodeBytesPerCell,
+            .scale_bytes_per_cell = kScaleBytesPerCell,
+        };
+    }
+
+    // 2. GDN 5-plane compaction
+    constexpr int kGdnLayers = 2;
+    constexpr std::size_t kConvColB = 64, kKeyColB = 128, kValColB = 256, kGateColB = 32, kBetaColB = 32;
+    constexpr std::size_t kSrcMult = M, kDstMult = 8; // Intentionally distinct strides!
+    auto fill_bytes = [](std::size_t n, std::uint8_t salt) {
+        std::vector<std::uint8_t> v(n);
+        for (std::size_t i = 0; i < n; ++i) { v[i] = static_cast<std::uint8_t>((i * 13 + salt) & 0xff); }
+        return v;
+    };
+    const auto h_src_conv = fill_bytes(kGdnLayers * kSrcMult * kConvColB, 11);
+    const auto h_src_key  = fill_bytes(kGdnLayers * kSrcMult * kKeyColB, 22);
+    const auto h_src_val  = fill_bytes(kGdnLayers * kSrcMult * kValColB, 33);
+    const auto h_src_gate = fill_bytes(kGdnLayers * kSrcMult * kGateColB, 44);
+    const auto h_src_beta = fill_bytes(kGdnLayers * kSrcMult * kBetaColB, 55);
+    DeviceBuffer d_src_conv = to_device(h_src_conv), d_dst_conv(kGdnLayers * kDstMult * kConvColB);
+    DeviceBuffer d_src_key  = to_device(h_src_key),  d_dst_key(kGdnLayers * kDstMult * kKeyColB);
+    DeviceBuffer d_src_val  = to_device(h_src_val),  d_dst_val(kGdnLayers * kDstMult * kValColB);
+    DeviceBuffer d_src_gate = to_device(h_src_gate), d_dst_gate(kGdnLayers * kDstMult * kGateColB);
+    DeviceBuffer d_src_beta = to_device(h_src_beta), d_dst_beta(kGdnLayers * kDstMult * kBetaColB);
+    ops::SpeculativeTreeGdnCompaction gdn_comp{
+        .src_conv = d_src_conv.p, .dst_conv = d_dst_conv.p,
+        .src_conv_layer_stride = kSrcMult * kConvColB, .dst_conv_layer_stride = kDstMult * kConvColB,
+        .conv_col_bytes = kConvColB,
+        .src_key = d_src_key.p, .dst_key = d_dst_key.p,
+        .src_key_layer_stride = kSrcMult * kKeyColB, .dst_key_layer_stride = kDstMult * kKeyColB,
+        .key_col_bytes = kKeyColB,
+        .src_value = d_src_val.p, .dst_value = d_dst_val.p,
+        .src_value_layer_stride = kSrcMult * kValColB, .dst_value_layer_stride = kDstMult * kValColB,
+        .value_col_bytes = kValColB,
+        .src_gate = d_src_gate.p, .dst_gate = d_dst_gate.p,
+        .src_gate_layer_stride = kSrcMult * kGateColB, .dst_gate_layer_stride = kDstMult * kGateColB,
+        .gate_col_bytes = kGateColB,
+        .src_beta = d_src_beta.p, .dst_beta = d_dst_beta.p,
+        .src_beta_layer_stride = kSrcMult * kBetaColB, .dst_beta_layer_stride = kDstMult * kBetaColB,
+        .beta_col_bytes = kBetaColB,
+        .layers = kGdnLayers,
+    };
+
+    // 3. DFlash features (lane 1 inside max_concurrency=2)
+    constexpr int kFeatRows = 128, kDstW = 16;
+    std::vector<std::uint16_t> h_src_feat(static_cast<std::size_t>(kFeatRows) * M);
+    for (std::size_t i = 0; i < h_src_feat.size(); ++i) {
+        h_src_feat[i] = static_cast<std::uint16_t>(0x3000u + (i & 0x7ffu));
+    }
+    DeviceBuffer d_src_feat = to_device(h_src_feat);
+    DeviceBuffer d_dst_feat =
+        to_device(std::vector<std::uint16_t>(static_cast<std::size_t>(kFeatRows) * kDstW * 2, 0xbeefu));
+    DeviceBuffer d_dst_lane = to_device<std::int32_t>({1});
+    ops::SpeculativeTreeDFlashFeatureCompaction dflash_comp{
+        .src_features = d_src_feat.p,
+        .dst_features = d_dst_feat.p,
+        .feature_rows = kFeatRows,
+        .src_width    = M,
+        .dst_width    = kDstW,
+        .dst_lane     = static_cast<const std::int32_t*>(d_dst_lane.p),
+    };
+
+    // 4. QSA raw keys [128, M, 2]
+    constexpr int kQsaDim = 128, kQsaLayers = 2;
+    std::vector<std::uint16_t> h_qsa(static_cast<std::size_t>(kQsaDim) * M * kQsaLayers);
+    for (std::size_t i = 0; i < h_qsa.size(); ++i) {
+        h_qsa[i] = static_cast<std::uint16_t>(0x4100u + (i & 0xfffu));
+    }
+    DeviceBuffer d_qsa = to_device(h_qsa);
+    ops::SpeculativeTreeQsaRawKeysCompaction qsa_comp{
+        .raw_keys     = d_qsa.p,
+        .qsa_head_dim = kQsaDim,
+        .width        = M,
+        .num_layers   = kQsaLayers,
+    };
+
+    // 5. Licensed tokens copy
+    std::vector<std::int32_t> h_src_lic(M);
+    for (int i = 0; i < M; ++i) { h_src_lic[i] = 900 + i; }
+    DeviceBuffer d_src_lic = to_device(h_src_lic);
+    DeviceBuffer d_dst_lic = to_device(std::vector<std::int32_t>(kDstW, -1));
+
+    DeviceBuffer d_win  = to_device(h_winning);
+    DeviceBuffer d_acc  = to_device<std::int32_t>({kAccepted});
+    DeviceBuffer d_base = to_device<std::int32_t>({kBasePos});
+    DeviceBuffer d_row  = to_device<std::int32_t>({0});
+
+    ops::speculative_compact_tree_state(
+        static_cast<const std::int32_t*>(d_win.p), static_cast<const std::int32_t*>(d_acc.p),
+        static_cast<const std::int32_t*>(d_base.p), static_cast<const std::int32_t*>(d_row.p),
+        kv_layers.data(), kKvLayers, &gdn_comp, &dflash_comp, &qsa_comp,
+        static_cast<const std::int32_t*>(d_src_lic.p), static_cast<std::int32_t*>(d_dst_lic.p),
+        kDstW, nullptr);
+    cuda_synchronize();
+
+    // Check KV compaction
+    for (int l = 0; l < kKvLayers; ++l) {
+        const auto gk  = from_device<std::uint8_t>(d_k[l], h_k[l].size());
+        const auto gv  = from_device<std::uint8_t>(d_v[l], h_v[l].size());
+        const auto gks = from_device<std::uint8_t>(d_ks[l], h_ks[l].size());
+        const auto gvs = from_device<std::uint8_t>(d_vs[l], h_vs[l].size());
+        auto wk = h_k[l], wv = h_v[l], wks = h_ks[l], wvs = h_vs[l];
+        for (int s = 1; s <= kAccepted; ++s) {
+            const int src_p = kBasePos + h_winning[s];
+            const int dst_p = kBasePos + s;
+            const int sp = h_block_table[src_p / kPagedKVPageSize];
+            const int dp = h_block_table[dst_p / kPagedKVPageSize];
+            for (int h = 0; h < kKvHeads; ++h) {
+                const std::size_t sc = cell_index(sp, h, src_p % kPagedKVPageSize);
+                const std::size_t dc = cell_index(dp, h, dst_p % kPagedKVPageSize);
+                std::copy_n(h_k[l].data() + sc * kCodeBytesPerCell, kCodeBytesPerCell,
+                            wk.data() + dc * kCodeBytesPerCell);
+                std::copy_n(h_v[l].data() + sc * kCodeBytesPerCell, kCodeBytesPerCell,
+                            wv.data() + dc * kCodeBytesPerCell);
+                std::copy_n(h_ks[l].data() + sc * kScaleBytesPerCell, kScaleBytesPerCell,
+                            wks.data() + dc * kScaleBytesPerCell);
+                std::copy_n(h_vs[l].data() + sc * kScaleBytesPerCell, kScaleBytesPerCell,
+                            wvs.data() + dc * kScaleBytesPerCell);
+            }
+        }
+        failures += verify_exact("compact kv k_pages", gk, wk);
+        failures += verify_exact("compact kv v_pages", gv, wv);
+        failures += verify_exact("compact kv k_scales", gks, wks);
+        failures += verify_exact("compact kv v_scales", gvs, wvs);
+    }
+
+    // Check GDN 5-plane compaction
+    auto check_gdn_plane = [&](const char* name, const DeviceBuffer& dst_buf,
+                               const std::vector<std::uint8_t>& src_host, std::size_t col_b) {
+        const auto got = from_device<std::uint8_t>(dst_buf, kGdnLayers * kDstMult * col_b);
+        for (int l = 0; l < kGdnLayers; ++l) {
+            for (int s = 0; s <= kAccepted; ++s) {
+                const std::size_t s_off =
+                    static_cast<std::size_t>(l) * kSrcMult * col_b +
+                    static_cast<std::size_t>(h_winning[s]) * col_b;
+                const std::size_t d_off =
+                    static_cast<std::size_t>(l) * kDstMult * col_b + static_cast<std::size_t>(s) * col_b;
+                std::vector<std::uint8_t> g_col(got.begin() + d_off, got.begin() + d_off + col_b);
+                std::vector<std::uint8_t> w_col(src_host.begin() + s_off,
+                                                src_host.begin() + s_off + col_b);
+                failures += verify_exact(name, g_col, w_col);
+            }
+        }
+    };
+    check_gdn_plane("compact gdn conv", d_dst_conv, h_src_conv, kConvColB);
+    check_gdn_plane("compact gdn key", d_dst_key, h_src_key, kKeyColB);
+    check_gdn_plane("compact gdn val", d_dst_val, h_src_val, kValColB);
+    check_gdn_plane("compact gdn gate", d_dst_gate, h_src_gate, kGateColB);
+    check_gdn_plane("compact gdn beta", d_dst_beta, h_src_beta, kBetaColB);
+
+    // Check DFlash lane-1 compaction + untouched lane 0
+    const auto got_feat =
+        from_device<std::uint16_t>(d_dst_feat, static_cast<std::size_t>(kFeatRows) * kDstW * 2);
+    failures += verify_exact("compact dflash lane0 untouched",
+                             std::vector<std::uint16_t>(got_feat.begin(),
+                                                        got_feat.begin() + kFeatRows * kDstW),
+                             std::vector<std::uint16_t>(kFeatRows * kDstW, 0xbeefu));
+    for (int s = 0; s <= kAccepted; ++s) {
+        const std::size_t d_off =
+            (static_cast<std::size_t>(kDstW) + static_cast<std::size_t>(s)) * kFeatRows;
+        const std::size_t s_off = static_cast<std::size_t>(h_winning[s]) * kFeatRows;
+        std::vector<std::uint16_t> g_col(got_feat.begin() + d_off, got_feat.begin() + d_off + kFeatRows);
+        std::vector<std::uint16_t> w_col(h_src_feat.begin() + s_off,
+                                         h_src_feat.begin() + s_off + kFeatRows);
+        failures += verify_exact("compact dflash feat", g_col, w_col);
+    }
+
+    // Check QSA raw keys compaction
+    const auto got_qsa = from_device<std::uint16_t>(d_qsa, h_qsa.size());
+    for (int l = 0; l < kQsaLayers; ++l) {
+        for (int s = 0; s <= kAccepted; ++s) {
+            const std::size_t d_off = (static_cast<std::size_t>(l) * M + s) * kQsaDim;
+            const std::size_t s_off = (static_cast<std::size_t>(l) * M + h_winning[s]) * kQsaDim;
+            std::vector<std::uint16_t> g_col(got_qsa.begin() + d_off, got_qsa.begin() + d_off + kQsaDim);
+            std::vector<std::uint16_t> w_col(h_qsa.begin() + s_off, h_qsa.begin() + s_off + kQsaDim);
+            failures += verify_exact("compact qsa raw keys", g_col, w_col);
+        }
+    }
+
+    // Check licensed tokens
+    failures += verify_exact("compact licensed tokens",
+                             from_device<std::int32_t>(d_dst_lic, kAccepted + 1),
+                             std::vector<std::int32_t>(h_src_lic.begin(),
+                                                       h_src_lic.begin() + kAccepted + 1));
+    return failures;
+}
+
+int tree_sequoia_exactness_case() {
+    int failures = 0;
+    constexpr int kM      = 8;
+    constexpr int kQTopK  = 8;
+    constexpr int kSeeds  = 40000;
+    constexpr int kLength = 100;
+    // Tree topology (DFS pre-order): 0 -> (1 -> (2 -> 3, 4), 5 -> 6, 7)
+    const std::vector<std::int8_t> parents{-1, 0, 1, 2, 1, 0, 5, 0};
+    const std::vector<std::int8_t> depths{0, 1, 2, 3, 2, 1, 2, 1};
+    const std::vector<std::int32_t> q_tokens{0, 2, 4, 6, 10, 11, 12, 13};
+    // Mismatched draft distribution q vs target p to stress both residual & outside draws.
+    const std::vector<float> q_probs_base{0.08F, 0.14F, 0.22F, 0.24F, 0.12F, 0.09F, 0.06F, 0.05F};
+    const std::vector<std::int32_t> p_tokens{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const std::vector<float> p_logits_top{2.4F, 2.0F, 1.7F, 1.3F, 0.9F, 0.5F, 0.1F, -0.3F, -0.8F, -1.2F};
+
+    auto make_logits_and_exact_p0 = [&](int phys_rows, int dom, const ops::SamplingConfig& cfg) {
+        std::vector<std::uint16_t> bits(static_cast<std::size_t>(phys_rows) * kM,
+                                        f32_to_bf16(-18.0F));
+        std::vector<double> exact_p0(static_cast<std::size_t>(dom), 0.0);
+        std::vector<std::pair<float, int>> items;
+        items.reserve(static_cast<std::size_t>(dom));
+        for (int v = 0; v < dom; ++v) {
+            float raw = -18.0F;
+            for (std::size_t j = 0; j < p_tokens.size(); ++j) {
+                if (v == p_tokens[j]) { raw = p_logits_top[j]; break; }
+            }
+            const std::uint16_t b16 = f32_to_bf16(raw);
+            for (int c = 0; c < kM; ++c) {
+                bits[static_cast<std::size_t>(c) * phys_rows + v] = b16;
+            }
+            items.emplace_back(bf16_to_f32(b16), v);
+        }
+        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) { return a.first > b.first; }
+            return a.second < b.second;
+        });
+        const float max_x    = items[0].first;
+        const int max_cand   = (cfg.top_k > 0 && cfg.top_k < dom) ? cfg.top_k : dom;
+        const float floor_v  = cfg.min_p > 0.0F ? max_x + cfg.temperature * std::log(cfg.min_p)
+                                                : -std::numeric_limits<float>::infinity();
+        std::vector<std::pair<int, double>> weights;
+        double sum_minp = 0.0;
+        for (int i = 0; i < max_cand; ++i) {
+            if (items[static_cast<std::size_t>(i)].first < floor_v) { break; }
+            const double w = std::exp(
+                (static_cast<double>(items[static_cast<std::size_t>(i)].first) - max_x) /
+                cfg.temperature);
+            weights.emplace_back(items[static_cast<std::size_t>(i)].second, w);
+            sum_minp += w;
+        }
+        double norm           = 0.0;
+        int support           = 0;
+        const double target_p = cfg.top_p * sum_minp;
+        for (std::size_t i = 0; i < weights.size(); ++i) {
+            norm += weights[i].second;
+            support = static_cast<int>(i) + 1;
+            if (cfg.top_p < 1.0F && norm >= target_p) { break; }
+        }
+        for (int i = 0; i < support; ++i) {
+            exact_p0[static_cast<std::size_t>(weights[static_cast<std::size_t>(i)].first)] =
+                weights[static_cast<std::size_t>(i)].second / norm;
+        }
+        return std::make_pair(bits, exact_p0);
+    };
+
+    auto sample_wo_replacement_3 = [&](std::mt19937_64& rng) {
+        std::array<float, kQTopK> w{};
+        for (int j = 0; j < kQTopK; ++j) { w[static_cast<std::size_t>(j)] = q_probs_base[j]; }
+        std::array<std::int32_t, 3> out{};
+        for (int m = 0; m < 3; ++m) {
+            double rem = 0.0;
+            for (int j = 0; j < kQTopK; ++j) { rem += w[static_cast<std::size_t>(j)]; }
+            std::uniform_real_distribution<double> udist(0.0, rem);
+            const double u = udist(rng);
+            double acc     = 0.0;
+            int pick       = 0;
+            for (int j = 0; j < kQTopK; ++j) {
+                if (w[static_cast<std::size_t>(j)] <= 0.0F) { continue; }
+                acc += w[static_cast<std::size_t>(j)];
+                pick = j;
+                if (u < acc) { break; }
+            }
+            out[static_cast<std::size_t>(m)] = q_tokens[static_cast<std::size_t>(pick)];
+            w[static_cast<std::size_t>(pick)] = 0.0F;
+        }
+        return out;
+    };
+
+    std::vector<std::int32_t> all_tree_ids(static_cast<std::size_t>(kSeeds) * kM, 0);
+    std::mt19937_64 tree_rng(20261215ULL);
+    for (int s = 0; s < kSeeds; ++s) {
+        const auto c_root = sample_wo_replacement_3(tree_rng);
+        const auto c_r0   = sample_wo_replacement_3(tree_rng);
+        const auto c_r1   = sample_wo_replacement_3(tree_rng);
+        std::int32_t* dst = &all_tree_ids[static_cast<std::size_t>(s) * kM];
+        dst[0] = 99;
+        dst[1] = c_root[0];
+        dst[2] = c_r0[0];
+        dst[3] = c_r1[0];
+        dst[4] = c_r0[1];
+        dst[5] = c_root[1];
+        dst[6] = c_r1[0];
+        dst[7] = c_root[2];
+    }
+
+    std::vector<std::int32_t> h_q_ids(static_cast<std::size_t>(kM) * kQTopK, -1);
+    std::vector<float> h_q_probs(static_cast<std::size_t>(kM) * kQTopK, 0.0F);
+    for (int u : {0, 1, 2, 5}) {
+        for (int j = 0; j < kQTopK; ++j) {
+            h_q_ids[static_cast<std::size_t>(u) * kQTopK + j]   = q_tokens[j];
+            h_q_probs[static_cast<std::size_t>(u) * kQTopK + j] = q_probs_base[j];
+        }
+    }
+
+    DeviceBuffer d_all_tids = to_device(all_tree_ids);
+    DeviceBuffer d_parents  = to_device(parents);
+    DeviceBuffer d_depths   = to_device(depths);
+    DeviceBuffer d_count    = to_device<std::int32_t>({kM});
+    DeviceBuffer d_extents  = to_device<std::int32_t>({kM - 1});
+    DeviceBuffer d_q_ids    = to_device(h_q_ids);
+    DeviceBuffer d_q_probs  = to_device(h_q_probs);
+    DeviceBuffer d_targets  = to_device(std::vector<std::int32_t>(kM, 0));
+
+    DeviceBuffer d_lens(static_cast<std::size_t>(kSeeds) * sizeof(std::int32_t));
+    DeviceBuffer d_ancs(static_cast<std::size_t>(kSeeds) * sizeof(std::int32_t));
+    DeviceBuffer d_lic(static_cast<std::size_t>(kSeeds) * kM * sizeof(std::int32_t));
+    DeviceBuffer d_lcnt(static_cast<std::size_t>(kSeeds) * sizeof(std::int32_t));
+    DeviceBuffer d_acc(static_cast<std::size_t>(kSeeds) * sizeof(std::int32_t));
+    DeviceBuffer d_win(static_cast<std::size_t>(kSeeds) * kM * sizeof(std::int32_t));
+    DeviceBuffer d_leaf(static_cast<std::size_t>(kSeeds) * sizeof(std::int32_t));
+
+    struct TierCase {
+        const char* name;
+        int domain;
+        int phys_rows;
+        int tier_hint;
+        int top_k;
+        float top_p;
+        float min_p;
+    };
+    const std::vector<TierCase> cases{
+        {"sequoia_domain257_topk20", 257, 257, 2, 20, 0.95F, 0.05F},
+        {"sequoia_domain257_topk0", 257, 257, 0, 0, 0.95F, 0.0F},
+        {"sequoia_domain32769_tier2_topk20", 32769, 32896, 2, 20, 0.95F, 0.05F},
+        {"sequoia_domain32769_tier0_histwide", 32769, 32896, 0, 0, 0.95F, 0.0F},
+        {"sequoia_domain32769_tier3_exactsplit", 32769, 32896, 3, 0, 1.0F, 0.0F},
+    };
+
+    const std::size_t ws_max = ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+        32769, kM - 1, kM - 1, 1, 1, /*split_routes=*/true);
+    WorkspaceArena workspace(std::max<std::size_t>(4096, ws_max));
+    const int prev_tier = ops::detail::speculative_round_get_tier_hint();
+
+    for (const auto& tc : cases) {
+        ops::SamplingConfig base_cfg{};
+        base_cfg.temperature = 1.0F;
+        base_cfg.top_k       = tc.top_k;
+        base_cfg.top_p       = tc.top_p;
+        base_cfg.min_p       = tc.min_p;
+
+        const auto [logits_bits, exact_p0] =
+            make_logits_and_exact_p0(tc.phys_rows, tc.domain, base_cfg);
+        DeviceBuffer d_logits = to_device(logits_bits);
+
+        std::vector<ops::SamplingConfig> cfgs(static_cast<std::size_t>(kSeeds), base_cfg);
+        for (int s = 0; s < kSeeds; ++s) {
+            cfgs[static_cast<std::size_t>(s)].seed = static_cast<unsigned long long>(s + 1);
+        }
+        DeviceBuffer d_cfgs = to_device(cfgs);
+        const std::vector<std::int32_t> init_lens(static_cast<std::size_t>(kSeeds), kLength);
+        const std::vector<std::int32_t> init_ancs(static_cast<std::size_t>(kSeeds), 99);
+        CUDA_CHECK(cudaMemcpy(d_lens.p, init_lens.data(), init_lens.size() * sizeof(std::int32_t),
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ancs.p, init_ancs.data(), init_ancs.size() * sizeof(std::int32_t),
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_lic.p, 0, static_cast<std::size_t>(kSeeds) * kM * sizeof(std::int32_t)));
+        CUDA_CHECK(cudaMemset(d_acc.p, 0, static_cast<std::size_t>(kSeeds) * sizeof(std::int32_t)));
+
+        Tensor t_targets(d_targets.p, DType::I32, {kM, 1});
+        Tensor t_logits(d_logits.p, DType::BF16, {tc.phys_rows, kM, 1});
+        Tensor t_extents(d_extents.p, DType::I32, {1});
+
+        ops::detail::speculative_round_set_tier_hint(tc.tier_hint);
+        for (int s = 0; s < kSeeds; ++s) {
+            ops::SpeculativeTreeSpec spec{};
+            spec.tree_ids      = static_cast<const std::int32_t*>(d_all_tids.p) + s * kM;
+            spec.tree_parents  = static_cast<const std::int8_t*>(d_parents.p);
+            spec.tree_depths   = static_cast<const std::int8_t*>(d_depths.p);
+            spec.tree_count    = static_cast<const std::int32_t*>(d_count.p);
+            spec.max_nodes     = kM;
+            spec.winning_nodes = static_cast<std::int32_t*>(d_win.p) + s * kM;
+            spec.winning_leaf  = static_cast<std::int32_t*>(d_leaf.p) + s;
+            spec.tree_q_ids    = static_cast<const std::int32_t*>(d_q_ids.p);
+            spec.tree_q_probs  = static_cast<const float*>(d_q_probs.p);
+            spec.tree_q_top_k  = kQTopK;
+
+            Tensor t_len(static_cast<std::int32_t*>(d_lens.p) + s, DType::I32, {1});
+            Tensor t_anc(static_cast<std::int32_t*>(d_ancs.p) + s, DType::I32, {1});
+            Tensor t_lic(static_cast<std::int32_t*>(d_lic.p) + s * kM, DType::I32, {kM, 1});
+            Tensor t_lc(static_cast<std::int32_t*>(d_lcnt.p) + s, DType::I32, {1});
+            Tensor t_acc(static_cast<std::int32_t*>(d_acc.p) + s, DType::I32, {1});
+            const auto* cfg_ptr = static_cast<const ops::SamplingConfig*>(d_cfgs.p) + s;
+            ops::speculative_accept_tree_drafts(spec, t_targets, t_logits, t_extents, t_len, t_anc,
+                                                t_lic, t_lc, t_acc, tc.domain, cfg_ptr, workspace,
+                                                nullptr);
+        }
+        cuda_synchronize();
+
+        const auto h_lic =
+            from_device<std::int32_t>(d_lic.p, static_cast<std::size_t>(kSeeds) * kM);
+        std::vector<double> emp(static_cast<std::size_t>(tc.domain), 0.0);
+        for (int s = 0; s < kSeeds; ++s) {
+            const int tok0 = h_lic[static_cast<std::size_t>(s) * kM];
+            if (tok0 >= 0 && tok0 < tc.domain) { emp[static_cast<std::size_t>(tok0)] += 1.0; }
+        }
+        double l1 = 0.0;
+        for (int v = 0; v < tc.domain; ++v) {
+            l1 += std::abs(emp[static_cast<std::size_t>(v)] / static_cast<double>(kSeeds) -
+                           exact_p0[static_cast<std::size_t>(v)]);
+        }
+        if (!(l1 < 0.015)) {
+            std::cerr << tc.name << " L1=" << l1 << " exceeds 0.015\n";
+            ++failures;
+        }
+    }
+
+    // 2. Verify E[accept_tree] > E[accept_linear] + 0.25 with aligned low-confidence p0 (~0.33).
+    {
+        constexpr int dom        = 32769;
+        constexpr int phys       = 32896;
+        constexpr int kLiftSeeds = 4000;
+        ops::SamplingConfig cfg{};
+        cfg.temperature = 1.0F;
+        cfg.top_k       = 20;
+        cfg.top_p       = 0.95F;
+        // Build logits where col 0 has diffuse uncertainty (`p_0` ~0.32 max) and col 1..7 have
+        // concentrated top-3 uncertainty (`p_c` ~{0.42, 0.28, 0.15}), while `q` covers top-3 well
+        // but misses top-1 ~50% per single draw so 3-branch Sequoia recovers strongly over linear.
+        auto [logits_lift, exact_p0] = make_logits_and_exact_p0(phys, dom, cfg);
+        (void)exact_p0;
+        const std::vector<float> col0_logits{2.8F, 2.55F, 2.25F, 1.25F, -18.0F, -18.0F, -18.0F, -18.0F};
+        const std::vector<float> colc_logits{3.0F, 2.55F, 2.10F, 1.40F, -18.0F, -18.0F, -18.0F, -18.0F};
+        for (int j = 0; j < kQTopK; ++j) {
+            logits_lift[p_tokens[j]] = f32_to_bf16(col0_logits[static_cast<std::size_t>(j)]);
+        }
+        for (int c = 1; c < kM; ++c) {
+            for (int j = 0; j < kQTopK; ++j) {
+                logits_lift[static_cast<std::size_t>(c) * phys + p_tokens[j]] =
+                    f32_to_bf16(colc_logits[static_cast<std::size_t>(j)]);
+            }
+        }
+        const std::vector<float> q_root{0.06F, 0.14F, 0.35F, 0.40F, 0.05F, 0.0F, 0.0F, 0.0F};
+        const std::vector<float> q_cont{0.10F, 0.20F, 0.35F, 0.30F, 0.05F, 0.0F, 0.0F, 0.0F};
+        std::vector<std::int32_t> q_ids_aligned(kQTopK, 0);
+        for (int j = 0; j < kQTopK; ++j) {
+            q_ids_aligned[static_cast<std::size_t>(j)] = p_tokens[static_cast<std::size_t>(j)];
+        }
+
+        auto sample_wo_p = [&](std::mt19937_64& rng, const std::vector<float>& q_src) {
+            std::array<float, kQTopK> w{};
+            for (int j = 0; j < kQTopK; ++j) { w[static_cast<std::size_t>(j)] = q_src[j]; }
+            std::array<std::int32_t, 3> out{};
+            for (int m = 0; m < 3; ++m) {
+                double rem = 0.0;
+                for (int j = 0; j < kQTopK; ++j) { rem += w[static_cast<std::size_t>(j)]; }
+                std::uniform_real_distribution<double> udist(0.0, rem);
+                const double u = udist(rng);
+                double acc     = 0.0;
+                int pick       = 0;
+                for (int j = 0; j < kQTopK; ++j) {
+                    if (w[static_cast<std::size_t>(j)] <= 0.0F) { continue; }
+                    acc += w[static_cast<std::size_t>(j)];
+                    pick = j;
+                    if (u < acc) { break; }
+                }
+                out[static_cast<std::size_t>(m)] = q_ids_aligned[static_cast<std::size_t>(pick)];
+                w[static_cast<std::size_t>(pick)] = 0.0F;
+            }
+            return out;
+        };
+
+        std::vector<std::int32_t> lift_tids(static_cast<std::size_t>(kLiftSeeds) * kM, 0);
+        std::vector<std::int32_t> lin_tids(static_cast<std::size_t>(kLiftSeeds) * kM, 0);
+        std::vector<std::int8_t> lin_pars{-1, 0, 1, 2, 3, 4, 5, 6};
+        std::vector<std::int8_t> lin_deps{0, 1, 2, 3, 4, 5, 6, 7};
+        std::mt19937_64 l_rng(7777ULL);
+        for (int s = 0; s < kLiftSeeds; ++s) {
+            const auto c_root = sample_wo_p(l_rng, q_root);
+            const auto c_r0   = sample_wo_p(l_rng, q_cont);
+            const auto c_r0_0 = sample_wo_p(l_rng, q_cont);
+            const auto c_r1   = sample_wo_p(l_rng, q_cont);
+            std::int32_t* td  = &lift_tids[static_cast<std::size_t>(s) * kM];
+            td[0] = 99; td[1] = c_root[0]; td[2] = c_r0[0]; td[3] = c_r0_0[0];
+            td[4] = c_r0[1]; td[5] = c_root[1]; td[6] = c_r1[0]; td[7] = c_root[2];
+
+            std::int32_t* ld = &lin_tids[static_cast<std::size_t>(s) * kM];
+            ld[0] = 99; ld[1] = c_root[0]; ld[2] = c_r0[0]; ld[3] = c_r0_0[0];
+            ld[4] = c_r0[1]; ld[5] = c_r1[0]; ld[6] = c_r0_0[1]; ld[7] = c_r1[1];
+        }
+
+        std::vector<std::int32_t> lq_ids(static_cast<std::size_t>(kM) * kQTopK, -1);
+        std::vector<float> lq_probs(static_cast<std::size_t>(kM) * kQTopK, 0.0F);
+        for (int u = 0; u < kM; ++u) {
+            const auto& q_src = (u == 0) ? q_root : q_cont;
+            for (int j = 0; j < kQTopK; ++j) {
+                lq_ids[static_cast<std::size_t>(u) * kQTopK + j]   = q_ids_aligned[j];
+                lq_probs[static_cast<std::size_t>(u) * kQTopK + j] = q_src[j];
+            }
+        }
+        DeviceBuffer dl_logits  = to_device(logits_lift);
+        DeviceBuffer dl_q_ids   = to_device(lq_ids);
+        DeviceBuffer dl_q_probs = to_device(lq_probs);
+        DeviceBuffer dl_tids    = to_device(lift_tids);
+        DeviceBuffer dl_ltids   = to_device(lin_tids);
+        DeviceBuffer dl_lpars   = to_device(lin_pars);
+        DeviceBuffer dl_ldeps   = to_device(lin_deps);
+
+        std::vector<ops::SamplingConfig> lcfgs(kLiftSeeds, cfg);
+        for (int s = 0; s < kLiftSeeds; ++s) { lcfgs[s].seed = static_cast<unsigned long long>(s + 1); }
+        DeviceBuffer dl_cfgs = to_device(lcfgs);
+
+        auto run_mean_acc = [&](const DeviceBuffer& tids_b, const DeviceBuffer& pars_b,
+                                const DeviceBuffer& deps_b) {
+            const std::vector<std::int32_t> init_lens(kLiftSeeds, kLength);
+            const std::vector<std::int32_t> init_ancs(kLiftSeeds, 99);
+            CUDA_CHECK(cudaMemcpy(d_lens.p, init_lens.data(), kLiftSeeds * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ancs.p, init_ancs.data(), kLiftSeeds * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice));
+            Tensor t_targets(d_targets.p, DType::I32, {kM, 1});
+            Tensor t_logits(dl_logits.p, DType::BF16, {phys, kM, 1});
+            Tensor t_extents(d_extents.p, DType::I32, {1});
+            ops::detail::speculative_round_set_tier_hint(2);
+            for (int s = 0; s < kLiftSeeds; ++s) {
+                ops::SpeculativeTreeSpec spec{};
+                spec.tree_ids      = static_cast<const std::int32_t*>(tids_b.p) + s * kM;
+                spec.tree_parents  = static_cast<const std::int8_t*>(pars_b.p);
+                spec.tree_depths   = static_cast<const std::int8_t*>(deps_b.p);
+                spec.tree_count    = static_cast<const std::int32_t*>(d_count.p);
+                spec.max_nodes     = kM;
+                spec.winning_nodes = static_cast<std::int32_t*>(d_win.p) + s * kM;
+                spec.winning_leaf  = static_cast<std::int32_t*>(d_leaf.p) + s;
+                spec.tree_q_ids    = static_cast<const std::int32_t*>(dl_q_ids.p);
+                spec.tree_q_probs  = static_cast<const float*>(dl_q_probs.p);
+                spec.tree_q_top_k  = kQTopK;
+
+                Tensor t_len(static_cast<std::int32_t*>(d_lens.p) + s, DType::I32, {1});
+                Tensor t_anc(static_cast<std::int32_t*>(d_ancs.p) + s, DType::I32, {1});
+                Tensor t_lic(static_cast<std::int32_t*>(d_lic.p) + s * kM, DType::I32, {kM, 1});
+                Tensor t_lc(static_cast<std::int32_t*>(d_lcnt.p) + s, DType::I32, {1});
+                Tensor t_acc(static_cast<std::int32_t*>(d_acc.p) + s, DType::I32, {1});
+                ops::speculative_accept_tree_drafts(
+                    spec, t_targets, t_logits, t_extents, t_len, t_anc, t_lic, t_lc, t_acc, dom,
+                    static_cast<const ops::SamplingConfig*>(dl_cfgs.p) + s, workspace, nullptr);
+            }
+            cuda_synchronize();
+            const auto h_acc = from_device<std::int32_t>(d_acc.p, kLiftSeeds);
+            double sum       = 0.0;
+            for (int a : h_acc) { sum += static_cast<double>(a); }
+            return sum / static_cast<double>(kLiftSeeds);
+        };
+
+        const double mean_tree   = run_mean_acc(dl_tids, d_parents, d_depths);
+        const double mean_linear = run_mean_acc(dl_ltids, dl_lpars, dl_ldeps);
+        if (!(mean_tree > mean_linear + 0.25)) {
+            std::cerr << "sequoia acceptance lift insufficient: tree=" << mean_tree
+                      << " linear=" << mean_linear << '\n';
+            ++failures;
+        }
+    }
+
+    ops::detail::speculative_round_set_tier_hint(prev_tier);
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -735,6 +2350,11 @@ int main() {
     failures += remap_case(1);
     failures += remap_case(15);
     failures += remap_case(120);
+    failures += tree_prepare_and_accept_cases();
+    failures += gdn_tree_mid_chain_case();
+    failures += gqa_tree_attention_case();
+    failures += tree_compaction_case();
+    failures += tree_sequoia_exactness_case();
 
     if (failures != 0) {
         std::cerr << "speculative_round failures=" << failures << '\n';

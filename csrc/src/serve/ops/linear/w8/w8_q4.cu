@@ -1,6 +1,6 @@
 // Adapted from invergent-ai/surogate (Apache-2.0):
 // 4-bit q4_tile copies of W8G32_F16S row-split weights for DFlash2 drafter widths (T <= 256,
-// opt-in via LUMENFOLD_DFLASH_Q4=1).
+// enabled by default; LUMENFOLD_DFLASH_Q4=0 disables).
 
 #include "ops/linear/w8/w8_q4.h"
 
@@ -109,7 +109,9 @@ __global__ void __launch_bounds__(128)
                       std::int32_t ebias, const __nv_bfloat16* __restrict__ x,
                       std::int32_t tokens, __nv_bfloat16* __restrict__ out0,
                       __nv_bfloat16* __restrict__ out1, __nv_bfloat16* __restrict__ out2,
-                      std::int32_t split1, std::int32_t split2, bool accumulate) {
+                      std::int32_t split1, std::int32_t split2, bool accumulate,
+                      const std::uint8_t* __restrict__ tiles1 = nullptr,
+                      std::int32_t ebias1                      = 0) {
     pdl::wait_for_dependencies();
     const int rb     = static_cast<int>(blockIdx.x);
     const int t_base = static_cast<int>(blockIdx.y) * (Groups * 8);
@@ -117,14 +119,17 @@ __global__ void __launch_bounds__(128)
         pdl::trigger_dependents();
         return;
     }
-    const int tid     = static_cast<int>(threadIdx.x);
-    const int warp    = tid >> 5;
-    const int lane    = tid & 31;
-    const int gid     = lane >> 2;
-    const int lid     = lane & 3;
-    const int k_tiles = k / 64;
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int warp      = tid >> 5;
+    const int lane      = tid & 31;
+    const int gid       = lane >> 2;
+    const int lid       = lane & 3;
+    const int k_tiles   = k / 64;
+    const bool use_alt  = (tiles1 != nullptr) && (rb * 16 >= split1);
+    const int alt_rb    = use_alt ? (rb - split1 / 16) : rb;
+    const int ebias_cur = use_alt ? ebias1 : ebias;
     const std::uint8_t* rb_tiles =
-        tiles + static_cast<std::int64_t>(rb) * k_tiles * q4::kTile;
+        (use_alt ? tiles1 : tiles) + static_cast<std::int64_t>(alt_rb) * k_tiles * q4::kTile;
 
     const unsigned* x_rows[Groups];
 #pragma unroll
@@ -154,8 +159,8 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const unsigned word = q4::word_of(codes, s);
-            const unsigned lo   = q4::scale_pair((slo >> (8 * s)) & 0xffU, ebias);
-            const unsigned hi   = q4::scale_pair((shi >> (8 * s)) & 0xffU, ebias);
+            const unsigned lo   = q4::scale_pair((slo >> (8 * s)) & 0xffU, ebias_cur);
+            const unsigned hi   = q4::scale_pair((shi >> (8 * s)) & 0xffU, ebias_cur);
             const unsigned a0   = q4::decode_pair(word, 0, lo);
             const unsigned a1   = q4::decode_pair(word, 1, hi);
             const unsigned a2   = q4::decode_pair(word, 2, lo);
@@ -417,13 +422,15 @@ void dispatch_q4_groups(std::int32_t tokens, Fn&& fn) {
 bool launch_gemm_groups(const Copy& c, const __nv_bfloat16* x, std::int32_t tokens,
                         __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
                         std::int32_t split1, std::int32_t split2, bool accumulate,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, const std::uint8_t* tiles1 = nullptr,
+                        std::int32_t ebias1 = 0) {
     if (tokens <= 0 || tokens > kW8Q4MaxTokens) { return false; }
     const unsigned blocks = static_cast<unsigned>(c.n / 16);
     dispatch_q4_groups(tokens, [&]<int Groups>(unsigned y_blocks) {
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(blocks, y_blocks), dim3(128), 0, stream}, w8_q4_gemm_kernel<Groups>, c.tiles, c.n,
-            c.k, c.ebias, x, tokens, out0, out1, out2, split1, split2, accumulate));
+            c.k, c.ebias, x, tokens, out0, out1, out2, split1, split2, accumulate, tiles1,
+            ebias1));
     });
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -580,12 +587,12 @@ bool w8_q4_pair_launch(const Tensor& x, const Weight& w0, const Weight& w1, Tens
                                   static_cast<__nv_bfloat16*>(out1.data), nullptr, c0.n,
                                   combined.n, false, stream);
     }
-    return launch_gemm_groups(c0, static_cast<const __nv_bfloat16*>(x.data), tokens,
-                              static_cast<__nv_bfloat16*>(out0.data), nullptr, nullptr, c0.n, c0.n,
-                              false, stream) &&
-           launch_gemm_groups(c1, static_cast<const __nv_bfloat16*>(x.data), tokens,
-                              static_cast<__nv_bfloat16*>(out1.data), nullptr, nullptr, c1.n, c1.n,
-                              false, stream);
+    Copy combined = c0;
+    combined.n    = c0.n + c1.n;
+    return launch_gemm_groups(combined, static_cast<const __nv_bfloat16*>(x.data), tokens,
+                              static_cast<__nv_bfloat16*>(out0.data),
+                              static_cast<__nv_bfloat16*>(out1.data), nullptr, c0.n, combined.n,
+                              false, stream, c1.tiles, c1.ebias);
 }
 
 bool w8_q4_swiglu_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {

@@ -15,7 +15,9 @@
 // evicted lane, fence_lane_copies). A restore's copies are waited for before the lane's next GPU
 // work, without a host synchronisation.
 #include "family/impl/runtime/target_support.h"
+#include "family/impl/frontend/digest.h"
 #include "family/impl/runtime/program.h"
+#include "family/impl/runtime/schedule.h"
 
 #include "api/ops/lora_store.h"
 #include "core/device_footprint.h"
@@ -43,6 +45,124 @@ enum Reason : int {
     kRestore     = ProgramImplCore::HostTier::kCopyRestore,
     kControlHost = ProgramImplCore::HostTier::kCopyControlHost,
 };
+
+inline void append_u32_le(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) { out.push_back(static_cast<std::uint8_t>(value >> (8 * i))); }
+}
+
+inline void append_u64_le(std::vector<std::uint8_t>& out, std::uint64_t value) {
+    for (int i = 0; i < 8; ++i) { out.push_back(static_cast<std::uint8_t>(value >> (8 * i))); }
+}
+
+/// Computes an optional per-range SHA-256 salt binding multimodal token types, 3D MRoPE positions,
+/// and overlapping VisionItem identities. Returns std::nullopt on pure-text ranges so text-only
+/// prefix keys stay bit-identical to pure-text sequences.
+[[nodiscard]] inline std::optional<kvkeys::Digest>
+multimodal_range_salt(const family::detail::ResidentPrefixIdentity& id,
+                      std::size_t begin, std::size_t end) {
+    if (id.text_only() || begin >= end || end > id.size()) { return std::nullopt; }
+    const auto& types = id.token_types();
+    const auto& pos   = id.positions();
+    const auto& items = id.vision_items();
+    bool dirty        = false;
+    for (std::size_t i = begin; i < end; ++i) {
+        if (types[i] != 0 ||
+            pos[0][i] != static_cast<std::int32_t>(i) ||
+            pos[1][i] != static_cast<std::int32_t>(i) ||
+            pos[2][i] != static_cast<std::int32_t>(i)) {
+            dirty = true;
+            break;
+        }
+    }
+    std::vector<const family::VisionItem*> overlapping;
+    for (const auto& item : items) {
+        if (item.token_spans.empty()) {
+            dirty = true;
+            overlapping.push_back(&item);
+            continue;
+        }
+        const std::size_t ibegin = item.token_spans.front().begin;
+        const std::size_t iend   = item.token_spans.back().begin + item.token_spans.back().count;
+        if (iend > begin && ibegin < end) {
+            dirty = true;
+            overlapping.push_back(&item);
+        }
+    }
+    if (!dirty) { return std::nullopt; }
+
+    std::vector<std::uint8_t> buf;
+    buf.reserve(16 + (end - begin) * 13ULL + overlapping.size() * 96ULL);
+    append_u64_le(buf, static_cast<std::uint64_t>(begin));
+    append_u64_le(buf, static_cast<std::uint64_t>(end));
+    buf.insert(buf.end(), types.begin() + static_cast<std::ptrdiff_t>(begin),
+               types.begin() + static_cast<std::ptrdiff_t>(end));
+    for (int axis = 0; axis < 3; ++axis) {
+        for (std::size_t i = begin; i < end; ++i) {
+            append_u32_le(buf, static_cast<std::uint32_t>(pos[axis][i]));
+        }
+    }
+    append_u64_le(buf, static_cast<std::uint64_t>(overlapping.size()));
+    for (const auto* item : overlapping) {
+        buf.push_back(static_cast<std::uint8_t>(item->modality));
+        append_u32_le(buf, static_cast<std::uint32_t>(item->grid.temporal));
+        append_u32_le(buf, static_cast<std::uint32_t>(item->grid.height));
+        append_u32_le(buf, static_cast<std::uint32_t>(item->grid.width));
+        append_u64_le(buf, static_cast<std::uint64_t>(item->patch_begin));
+        append_u64_le(buf, static_cast<std::uint64_t>(item->patch_count));
+        buf.insert(buf.end(), item->content_digest.begin(), item->content_digest.end());
+        append_u64_le(buf, static_cast<std::uint64_t>(item->timestamps.size()));
+        for (const double ts : item->timestamps) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &ts, sizeof(bits));
+            append_u64_le(buf, bits);
+        }
+        append_u64_le(buf, static_cast<std::uint64_t>(item->token_spans.size()));
+        for (const auto& sp : item->token_spans) {
+            append_u64_le(buf, static_cast<std::uint64_t>(sp.begin));
+            append_u64_le(buf, static_cast<std::uint64_t>(sp.count));
+        }
+    }
+    return family::frontend_internal::sha256(buf);
+}
+
+inline void trim_default_cuda_mem_pool(int device_id) noexcept {
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, device_id) == cudaSuccess && pool != nullptr) {
+        (void)cudaMemPoolTrimTo(pool, 0);
+    }
+    (void)cudaDeviceGraphMemTrim(device_id);
+}
+
+[[nodiscard]] inline std::size_t
+aligned_prefix_ranges_bytes(const std::vector<ElasticPrefixRange>& ranges,
+                            std::size_t granule_bytes) noexcept {
+    if (ranges.empty() || granule_bytes == 0) { return 0; }
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    spans.reserve(ranges.size());
+    for (const ElasticPrefixRange& r : ranges) {
+        if (r.byte_len == 0) { continue; }
+        const std::size_t begin_g = r.byte_offset / granule_bytes;
+        const std::size_t end_g =
+            (r.byte_offset + r.byte_len + granule_bytes - 1U) / granule_bytes;
+        spans.emplace_back(begin_g, end_g);
+    }
+    if (spans.empty()) { return 0; }
+    std::sort(spans.begin(), spans.end());
+    std::size_t granules  = 0;
+    std::size_t cur_begin = spans.front().first;
+    std::size_t cur_end   = spans.front().second;
+    for (std::size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].first <= cur_end) {
+            cur_end = std::max(cur_end, spans[i].second);
+        } else {
+            granules += (cur_end - cur_begin);
+            cur_begin = spans[i].first;
+            cur_end   = spans[i].second;
+        }
+    }
+    granules += (cur_end - cur_begin);
+    return granules * granule_bytes;
+}
 
 [[nodiscard]] inline std::int64_t control_epoch_ms_now() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -876,7 +996,7 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     if (!host_tier_state || !host_tier_state->pool) { return false; }
     auto& tier = *host_tier_state;
     if (seq_state.target_only || (!control_force && (!seq_state.retained || !seq_state.cacheable)) ||
-        seq_state.ledger.empty() || !seq_state.prefix_identity.text_only()) {
+        seq_state.ledger.empty()) {
         return false;
     }
     if (!adapter_kv_current(seq_state.prefix_identity)) { return false; }
@@ -920,7 +1040,16 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     }
     const auto root   = kvkeys::namespace_root(tier.model, adapter);
     const auto ledger = std::span<const std::int32_t>(seq_state.ledger);
-    const auto chain  = kvkeys::chunk_chain(root, ledger, frontier / kvtier::kChunkTokens);
+    const std::size_t chain_chunks = frontier / kvtier::kChunkTokens;
+    std::vector<std::optional<kvkeys::Digest>> chunk_salts;
+    if (!seq_state.prefix_identity.text_only()) {
+        chunk_salts.reserve(chain_chunks);
+        for (std::size_t c = 0; c < chain_chunks; ++c) {
+            chunk_salts.push_back(host_tier_detail::multimodal_range_salt(
+                seq_state.prefix_identity, c * kvtier::kChunkTokens, (c + 1) * kvtier::kChunkTokens));
+        }
+    }
+    const auto chain = kvkeys::chunk_chain(root, ledger, chain_chunks, chunk_salts);
 
     auto snapshot = std::make_unique<HostSnapshot>();
     snapshot->state_has_draft    = state_has_draft;
@@ -1003,9 +1132,11 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     const std::uint32_t tail_tokens_first = chunks * kvtier::kChunkTokens;
     {
         kvtier::ObjectRef ref;
-        ref.key = kvkeys::boundary_key(chunks ? chain[chunks - 1] : root,
-                                       ledger.subspan(tail_tokens_first, frontier - tail_tokens_first),
-                                       boundary_kind, frontier);
+        ref.key = kvkeys::boundary_key(
+            chunks ? chain[chunks - 1] : root,
+            ledger.subspan(tail_tokens_first, frontier - tail_tokens_first),
+            boundary_kind, frontier,
+            host_tier_detail::multimodal_range_salt(seq_state.prefix_identity, tail_tokens_first, frontier));
         ref.kind        = kvtier::Kind::Boundary;
         ref.first_token = tail_tokens_first;
         ref.tokens      = frontier - tail_tokens_first;
@@ -1015,10 +1146,12 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     if (checkpoint) {
         const std::uint32_t whole = checkpoint_frontier / kvtier::kChunkTokens;
         kvtier::ObjectRef ref;
-        ref.key = kvkeys::boundary_key(whole ? chain[whole - 1] : root,
-                                       ledger.subspan(whole * kvtier::kChunkTokens,
-                                                      checkpoint_frontier - whole * kvtier::kChunkTokens),
-                                       kvkeys::BoundaryKind::RewriteCheckpoint, checkpoint_frontier);
+        ref.key = kvkeys::boundary_key(
+            whole ? chain[whole - 1] : root,
+            ledger.subspan(whole * kvtier::kChunkTokens, checkpoint_frontier - whole * kvtier::kChunkTokens),
+            kvkeys::BoundaryKind::RewriteCheckpoint, checkpoint_frontier,
+            host_tier_detail::multimodal_range_salt(seq_state.prefix_identity,
+                                                    whole * kvtier::kChunkTokens, checkpoint_frontier));
         ref.kind        = kvtier::Kind::Boundary;
         ref.first_token = whole * kvtier::kChunkTokens;
         ref.tokens      = checkpoint_frontier - ref.first_token;
@@ -1421,6 +1554,143 @@ bool ProgramImplCore::has_pending_background_offload() const noexcept {
 }
 
 void ProgramImplCore::background_offload() noexcept {
+    {
+        const host_tier_detail::ScopedCudaDeviceNoThrow dev_scope(device.device);
+        if (in_flight_.rows == 0 && !mixed_in_flight_.valid) {
+            std::uint32_t active_lanes     = 0U;
+            bool any_vision_workspace_live = false;
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                const Lifecycle st = requests[lane].lifecycle;
+                if (st == Lifecycle::Prefilling || st == Lifecycle::Active ||
+                    st == Lifecycle::Pending) {
+                    ++active_lanes;
+                    if (requests[lane].prefill &&
+                        (requests[lane].prefill->vision ||
+                         requests[lane].prefill->media_workspace)) {
+                        any_vision_workspace_live = true;
+                    }
+                }
+            }
+            if (active_lanes <= 1U) {
+                const bool kv_empty = decoder->text_kv.pool().occupancy().pages_in_use == 0;
+                const std::uint32_t keep_rows =
+                    (active_lanes == 0U && kv_empty) ? 0U : std::min<std::uint32_t>(1U, batch_capacity);
+                const std::size_t dflash_mapped_commit =
+                    dflash ? schedule::dflash_commit_mapped_bytes(&*dflash) : 0ULL;
+                std::size_t dflash_single_row_aligned = 0ULL;
+                if (dflash && dflash_mapped_commit > 0ULL && keep_rows > 0U) {
+                    const auto& dcfg        = model.geometry.dflash;
+                    const std::size_t max_w = std::max<std::size_t>(
+                        1U,
+                        static_cast<std::size_t>(std::max(draft_window, active_dflash_window)) + 1U);
+                    const auto align256 = [](std::size_t bytes) noexcept {
+                        return (bytes + 255U) & ~std::size_t{255};
+                    };
+                    const std::size_t single_row_commit_bytes =
+                        align256(static_cast<std::size_t>(dcfg.feature_rows) * max_w *
+                                 sizeof(std::uint16_t)) +
+                        align256(max_w * sizeof(std::int32_t)) + 2U * align256(sizeof(std::int32_t)) +
+                        2U * align256(static_cast<std::size_t>(dcfg.hidden) * max_w *
+                                      sizeof(std::uint16_t)) +
+                        (1U + 2U * static_cast<std::size_t>(dcfg.layers)) *
+                            align256(static_cast<std::size_t>(dcfg.kv_size()) * max_w *
+                                     sizeof(std::uint16_t)) +
+                        65536U;
+                    constexpr std::size_t kDFlashGranule = 2ULL << 20;
+                    dflash_single_row_aligned =
+                        ((single_row_commit_bytes + kDFlashGranule - 1U) / kDFlashGranule) *
+                        kDFlashGranule;
+                }
+                const bool has_wide_replay =
+                    gdn_replay_pool_ && gdn_replay_pool_->mapped_bytes() > 0 &&
+                    (keep_rows == 0U || last_replay_rows_ > keep_rows);
+                const bool has_wide_round_prefix =
+                    round_prefix_pool_ && round_prefix_pool_->mapped_bytes() > 0 &&
+                    (keep_rows == 0U || last_replay_rows_ > keep_rows ||
+                     last_round_prefix_ranges_.size() > 1U);
+                const bool has_wide_dflash =
+                    dflash && dflash_mapped_commit > 0ULL &&
+                    (keep_rows == 0U || dflash_mapped_commit > dflash_single_row_aligned);
+                const bool has_wide_ws =
+                    workspace_prefix_pool_ && workspace_prefix_pool_->mapped_bytes() > 0 &&
+                    active_lanes == 0U && !any_vision_workspace_live && kv_empty;
+
+                if (has_wide_replay || has_wide_round_prefix || has_wide_dflash || has_wide_ws) {
+                    bool trimmed = false;
+                    if (gdn_replay_pool_ && gdn_replay_pool_->mapped_bytes() > 0) {
+                        bool shrunk_replay = false;
+                        for (std::uint32_t r = keep_rows; r < gdn_replay_pool_->slot_count(); ++r) {
+                            if (gdn_replay_pool_->has_slot(r)) {
+                                gdn_replay_pool_->release(r);
+                                shrunk_replay = true;
+                            }
+                        }
+                        if (shrunk_replay) {
+                            last_replay_rows_ = std::min(last_replay_rows_, keep_rows);
+                            trimmed           = true;
+                        }
+                    }
+                    if (round_prefix_pool_ && round_prefix_pool_->mapped_bytes() > 0) {
+                        const std::size_t before_bytes = round_prefix_pool_->mapped_bytes();
+                        if (keep_rows == 0U) {
+                            round_prefix_pool_->release_all();
+                            last_round_prefix_ranges_.clear();
+                            trimmed = true;
+                        } else if (last_replay_rows_ >= keep_rows && has_wide_round_prefix) {
+                            const std::uint32_t spec_w =
+                                speculative_backend == SpeculativeBackend::DFlash
+                                    ? (active_dflash_window > 0 ? active_dflash_window + 1U
+                                                                : draft_window + 1U)
+                                    : (draft_window + 1U);
+                            std::vector<ElasticPrefixRange> keep_ranges = round_prefix_ranges_for(
+                                io.ordinary ? keep_rows : 0U,
+                                io.mtp_decode ? keep_rows : 0U,
+                                io.dflash_decode ? keep_rows : 0U,
+                                spec_w,
+                                speculative_token_bitmask_in_prefix_ ? keep_rows : 0U,
+                                spec_w);
+                            const std::size_t target_bytes =
+                                host_tier_detail::aligned_prefix_ranges_bytes(
+                                    keep_ranges, round_prefix_pool_->granule_bytes());
+                            if (target_bytes < before_bytes) {
+                                round_prefix_pool_->shrink_to_ranges(keep_ranges);
+                                last_round_prefix_ranges_ = std::move(keep_ranges);
+                                trimmed                   = true;
+                            }
+                        }
+                    }
+                    if (has_wide_dflash) {
+                        schedule::release_dflash_commit_elastic_pool(&*dflash);
+                        trimmed = true;
+                    }
+                    if (has_wide_ws && workspace_prefix_pool_) {
+                        workspace_prefix_pool_->release_all();
+                        workspace_mapped_high_water_ = 0;
+                        trimmed                      = true;
+                    }
+                    if (trimmed) {
+                        try { flush_lane_slot_releases(); } catch (...) {}
+                        host_tier_detail::trim_default_cuda_mem_pool(device.device);
+                        ++elastic_release_epoch_;
+                    }
+                }
+                if (active_lanes == 0U && kv_empty && in_flight_.rows == 0 && !mixed_in_flight_.valid) {
+                    const std::uint32_t keep_b =
+                        std::min<std::uint32_t>(1U, eager_decode_graph_batch_limit_);
+                    const bool has_lazy_pf = prefill_graphs && prefill_graphs->lazy_graph_bytes() > 0;
+                    const bool has_wide_df = schedule::has_wide_dflash_graphs(device.device, keep_b);
+                    const bool has_wide_lazy = std::any_of(
+                        lazy_warmed_batches_.begin(), lazy_warmed_batches_.end(),
+                        [&](const LazyGraphWarmKey& k) noexcept { return k.batch_size > keep_b; });
+                    if (has_lazy_pf || has_wide_df || has_wide_lazy) {
+                        (void)reclaim_wide_graphs_and_excess_pools(keep_b, /*evict_prefill=*/true);
+                        try { flush_lane_slot_releases(); } catch (...) {}
+                        host_tier_detail::trim_default_cuda_mem_pool(device.device);
+                    }
+                }
+            }
+        }
+    }
     if (!host_tier_state || !host_tier_state->pool) { return; }
     auto& tier = *host_tier_state;
     try {
@@ -2345,9 +2615,9 @@ family::ControlProgramResult ProgramImplCore::control_park_lane(
     }
 
     SequenceState& seq = sequences[lane];
-    if (seq.target_only || !seq.prefix_identity.text_only() || seq.ledger.empty()) {
+    if (seq.target_only || seq.ledger.empty()) {
         return {409, false,
-                "session state cannot be parked (multimodal or target-only sequence)",
+                "session state cannot be parked (empty or target-only sequence)",
                 "session_not_parkable", {}};
     }
     if (control_needs_terminal_dflash_sync(lane)) {
@@ -3030,6 +3300,22 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
             }
         }
         kv_settle();
+        bool any_lane_active = (in_flight_.rows != 0 || mixed_in_flight_.valid);
+        if (!any_lane_active) {
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                const Lifecycle state = requests[lane].lifecycle;
+                if (state == Lifecycle::Prefilling || state == Lifecycle::Active ||
+                    state == Lifecycle::Pending) {
+                    any_lane_active = true;
+                    break;
+                }
+            }
+        }
+        if (!any_lane_active) {
+            reclaim_idle_transient_vram();
+            try { flush_lane_slot_releases(); } catch (...) {}
+            kv_settle();
+        }
         const auto occ_after = decoder->text_kv.pool().occupancy().pages_in_use;
         res.cleared_vram_pages =
             occ_before > occ_after ? static_cast<std::uint64_t>(occ_before - occ_after) : 0ULL;

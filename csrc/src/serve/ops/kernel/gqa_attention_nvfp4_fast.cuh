@@ -18,6 +18,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/kernel/fwht256.cuh"
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
 #include "ops/kernel/nvfp4_kv.h"
 #include "ops/kernel/paged_kv_address.cuh"
@@ -36,7 +37,7 @@ namespace sinfer::ops::detail {
 
 inline constexpr int kNvfp4CompactVerifyMaxWidth = 16;
 inline constexpr int kNvfp4CompactMaxItemsW8     = 4608; // 8 * 513 = 4,104 <= 4,608
-inline constexpr int kNvfp4CompactMaxItemsW16    = 8704; // 16 * 513 = 8,208 <= 8,704
+inline constexpr int kNvfp4CompactMaxItemsW16    = 8800; // covers 16 * 544 + 80 tree blocks
 inline constexpr int kNvfp4CompactPrefillUnion4   = 2064; // 4 * 516 (4B/blk -> 8,256 B)
 inline constexpr int kNvfp4CompactPrefillUnion8   = 4128; // 8 * 516
 
@@ -209,7 +210,7 @@ __device__ __forceinline__ void nvfp4_stage_kv_raw_tile(
 
 // Loads BF16 `Q` into FP16 swizzled SMEM with per-row power-of-two exponent scaling so |q*qup|<=256.
 // Writes `s_row_scale_log2[row] = scale * Log2E * 2^(qe - 8)`.
-template <int Br, int HeadDim, int Threads>
+template <int Br, int HeadDim, int Threads, bool ApplyFwht256 = false>
 __device__ __forceinline__ void nvfp4_stage_q_normalized_half(
     const __nv_bfloat16* __restrict__ q_gmem, int width, int q_heads, int head0, int GPack,
     int valid_tokens, int batch_row, int t0, int row_offset, int active_rows, float scale,
@@ -248,7 +249,17 @@ __device__ __forceinline__ void nvfp4_stage_q_normalized_half(
                 const float2 f2 = __bfloat1622float2(b2[i]);
                 vf[2 * i]       = f2.x;
                 vf[2 * i + 1]   = f2.y;
-                amax            = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+                if constexpr (!(ApplyFwht256 && HeadDim == 256)) {
+                    amax = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+                }
+            }
+        }
+        if constexpr (ApplyFwht256 && HeadDim == 256) {
+            // HeadDim == 256 gives kVecPerRow == 32 (one warp per row), so all 32 lanes participate.
+            fwht256_contig8(vf, lane, kFwht256NormScale);
+            if (valid_row) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(vf[i])); }
             }
         }
 #pragma unroll
@@ -273,6 +284,71 @@ __device__ __forceinline__ void nvfp4_stage_q_normalized_half(
                 store_vec(dst, zero_vec);
                 if (vec_col == 0) { s_row_scale_log2[lr] = 0.0f; }
             }
+        }
+    }
+}
+
+template <int Br, int Threads>
+__device__ __forceinline__ void nvfp4_stage_q_normalized_half_fwht256(
+    const __nv_bfloat16* __restrict__ q_gmem, int width, int q_heads, int head0, int GPack,
+    int valid_tokens, int batch_row, int t0, int row_offset, int active_rows, float scale,
+    __half* __restrict__ q_s, float* __restrict__ s_row_scale_log2, int tid) {
+    constexpr int HeadDim    = 256;
+    constexpr float kLog2E   = 1.4426950408889634074f;
+    constexpr int kVecPerRow = 32; // HeadDim / 8
+    const int warp           = tid >> 5;
+    const int lane           = tid & 31;
+    const int num_warps      = Threads >> 5;
+    const int d0             = lane * 8;
+    const int4 zero_vec      = make_int4(0, 0, 0, 0);
+
+    const std::int64_t q_batch_base =
+        (static_cast<std::int64_t>(batch_row) * width + t0) * q_heads * HeadDim;
+
+    for (int lr = warp; lr < Br; lr += num_warps) {
+        const bool in_bounds = lr < active_rows;
+        const int global_r   = row_offset + lr;
+        const int lt         = global_r / GPack;
+        const int lh         = global_r % GPack;
+        const bool valid_row = in_bounds && (lt < valid_tokens);
+        float vf[8]          = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (valid_row) {
+            const std::int64_t off =
+                q_batch_base +
+                (static_cast<std::int64_t>(lt) * q_heads + (head0 + lh)) * HeadDim + d0;
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(q_gmem + off));
+            const auto* b2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f2 = __bfloat1622float2(b2[i]);
+                vf[2 * i]       = f2.x;
+                vf[2 * i + 1]   = f2.y;
+            }
+        }
+        sinfer::ops::fwht256_contig8(vf, lane);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(vf[i])); }
+#pragma unroll
+        for (int off_x = kVecPerRow >> 1; off_x > 0; off_x >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off_x));
+        }
+        __half* dst = &q_s[lr * HeadDim + gqa_prefill_swz(lr, d0)];
+        if (valid_row) {
+            int qe = 0;
+            if (amax > 0.0f) { frexpf(amax, &qe); }
+            const float qup  = amax > 0.0f ? ldexpf(1.0f, 8 - qe) : 1.0f;
+            const float r_sc = amax > 0.0f ? scale * kLog2E * ldexpf(1.0f, qe - 8) : 0.0f;
+            __half2 h2[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                h2[i] = __floats2half2_rn(vf[2 * i] * qup, vf[2 * i + 1] * qup);
+            }
+            store_vec(dst, *reinterpret_cast<const uint4*>(h2));
+            if (lane == 0) { s_row_scale_log2[lr] = r_sc; }
+        } else {
+            store_vec(dst, zero_vec);
+            if (lane == 0) { s_row_scale_log2[lr] = 0.0f; }
         }
     }
 }
@@ -409,11 +485,10 @@ __device__ __forceinline__ int nvfp4_radix_union_smem(
         for (int base = 0; base < total_items; base += Threads) {
             const int idx         = base + tid;
             const bool valid      = idx < total_items;
-            const unsigned active = __ballot_sync(0xFFFFFFFFU, valid);
             const std::uint32_t d = valid ? ((src[idx] >> shift) & 15U) : 16U;
 #pragma unroll
             for (int b = 0; b < 16; ++b) {
-                const unsigned m = __ballot_sync(active, d == static_cast<std::uint32_t>(b));
+                const unsigned m = __ballot_sync(0xFFFFFFFFU, d == static_cast<std::uint32_t>(b));
                 if (lane == b) { s_warp_hist[warp * 16 + b] += __popc(m); }
             }
         }
@@ -445,13 +520,12 @@ __device__ __forceinline__ int nvfp4_radix_union_smem(
         for (int base = 0; base < total_items; base += Threads) {
             const int idx           = base + tid;
             const bool valid        = idx < total_items;
-            const unsigned active   = __ballot_sync(0xFFFFFFFFU, valid);
             const std::uint32_t val = valid ? src[idx] : 0U;
             const std::uint32_t d   = valid ? ((val >> shift) & 15U) : 16U;
             int out_pos             = -1;
 #pragma unroll
             for (int b = 0; b < 16; ++b) {
-                const unsigned m = __ballot_sync(active, d == static_cast<std::uint32_t>(b));
+                const unsigned m = __ballot_sync(0xFFFFFFFFU, d == static_cast<std::uint32_t>(b));
                 if (d == static_cast<std::uint32_t>(b)) {
                     out_pos = warp_off[b] + __popc(m & low_mask);
                 }
@@ -665,7 +739,10 @@ __global__ void __launch_bounds__(512)
                                int selected_stride, const std::int32_t* __restrict__ valid_columns,
                                int width, int batch, std::int32_t* __restrict__ out_union_blocks,
                                std::uint16_t* __restrict__ out_union_masks,
-                               std::int32_t* __restrict__ out_union_counts, int union_stride) {
+                               std::int32_t* __restrict__ out_union_counts, int union_stride,
+                               const std::int32_t* __restrict__ tree_positions = nullptr,
+                               std::int32_t tree_base_pos = -1,
+                               std::int32_t tree_block_size = 0) {
     constexpr int kThreads   = 512;
     constexpr int kWarps     = kThreads >> 5;
     constexpr bool kSlot8    = (MaxItems <= kNvfp4CompactMaxItemsW8);
@@ -684,6 +761,8 @@ __global__ void __launch_bounds__(512)
     __shared__ unsigned long long s_win_mask;
     __shared__ int s_max_blk;
     __shared__ int s_oob;
+    __shared__ int s_force_b0;
+    __shared__ int s_force_cnt;
 
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -691,21 +770,37 @@ __global__ void __launch_bounds__(512)
 
     const int valid_w = valid_columns != nullptr ? min(width, max(0, valid_columns[b])) : width;
     if (tid == 0) {
-        int total  = 0;
-        s_offs[0]  = 0;
-        s_win_mask = 0ULL;
-        s_max_blk  = 0;
-        s_oob      = 0;
+        int f_b0  = 0;
+        int f_cnt = 0;
+        if (tree_block_size > 0 && valid_w > 0) {
+            const int tb = tree_base_pos >= 0
+                               ? tree_base_pos
+                               : (tree_positions != nullptr ? tree_positions[b * width] : -1);
+            if (tb >= 0) {
+                f_b0        = tb / tree_block_size;
+                const int f_b1 = (tb + valid_w - 1) / tree_block_size;
+                f_cnt       = max(0, f_b1 - f_b0 + 1);
+            }
+        }
+        s_force_b0  = f_b0;
+        s_force_cnt = f_cnt;
+        int total   = 0;
+        s_offs[0]   = 0;
+        s_win_mask  = 0ULL;
+        s_max_blk   = 0;
+        s_oob       = 0;
         for (int w = 0; w < valid_w; ++w) {
             const int row = b * width + w;
             const int c   = min(selected_stride, max(0, selected_counts[row]));
-            total += c;
+            total += c + f_cnt;
             s_offs[w + 1] = total;
         }
     }
     __syncthreads();
 
-    const int total = valid_w > 0 ? s_offs[valid_w] : 0;
+    const int total   = valid_w > 0 ? s_offs[valid_w] : 0;
+    const int f_b0    = s_force_b0;
+    const int f_cnt   = s_force_cnt;
     if (total <= 0) {
         if (tid == 0) { out_union_counts[b] = 0; }
         return;
@@ -715,13 +810,14 @@ __global__ void __launch_bounds__(512)
     int my_max                = 0;
     int my_oob                = 0;
     for (int w = 0; w < valid_w; ++w) {
-        const int row = b * width + w;
-        const int off = s_offs[w];
-        const int c   = s_offs[w + 1] - off;
+        const int row   = b * width + w;
+        const int off   = s_offs[w];
+        const int row_n = s_offs[w + 1] - off;
+        const int c     = row_n - f_cnt;
         const std::int32_t* src_row =
             selected_blocks + static_cast<std::int64_t>(row) * selected_stride;
-        for (int i = tid; i < c; i += kThreads) {
-            const int blk = __ldg(src_row + i);
+        for (int i = tid; i < row_n; i += kThreads) {
+            const int blk = (i < c) ? __ldg(src_row + i) : (f_b0 + (i - c));
             if (blk < 0 || blk >= 64 * kWinBlocks) {
                 my_oob = 1;
             } else {
@@ -773,7 +869,7 @@ constexpr int nvfp4_compact_w1_smem_bytes(int group_size) {
            kTileKeys * static_cast<int>(sizeof(std::int64_t)) + 256;
 }
 
-template <int HeadDim>
+template <int HeadDim, bool PreRotatedQ = false>
 __global__ void __launch_bounds__(256)
     nvfp4_compact_decode_w1_kernel(const __nv_bfloat16* __restrict__ q,
                                    const std::int32_t* __restrict__ positions,
@@ -849,6 +945,17 @@ __global__ void __launch_bounds__(256)
         s_alpha[tid] = 1.0f;
     }
     __syncthreads();
+    if constexpr (HeadDim == 256 && !PreRotatedQ) {
+        for (int h = warp; h < G; h += kWarps) {
+            float reg[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { reg[j] = sq[h * 256 + lane + 32 * j]; }
+            fwht256_regs(reg, lane, kFwht256NormScale);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { sq[h * 256 + lane + 32 * j] = reg[j]; }
+        }
+        __syncthreads();
+    }
 
     const int table_row = table_rows != nullptr ? table_rows[b] : 0;
     const std::int32_t* block_table =
@@ -1047,8 +1154,38 @@ constexpr int nvfp4_compact_verify_smem_bytes() {
     constexpr int kSBytes = 2 * kBc * L::kScaleStride;
     constexpr int kMeta =
         Br * 4 + 2 * kBc * 4 + 2 * kBc * 2 + 16 + 2 * kBc * 8 +
-        2 * kNvfp4CompactVerifyMaxWidth * 4 + 64;
+        2 * kNvfp4CompactVerifyMaxWidth * 4 + 2 * kNvfp4CompactVerifyMaxWidth + 64;
     return kQBytes + kKBytes + kVBytes + kSBytes + kMeta;
+}
+
+__global__ void __launch_bounds__(256)
+    nvfp4_dense_union_kernel(const std::int32_t* __restrict__ positions,
+                             const std::int32_t* __restrict__ valid_columns, int width, int batch,
+                             int block_size, std::int32_t tree_base_pos,
+                             std::int32_t* __restrict__ out_union_blocks,
+                             std::uint16_t* __restrict__ out_union_masks,
+                             std::int32_t* __restrict__ out_union_counts, int union_stride) {
+    const int b   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (b >= batch) { return; }
+    const int valid_w = valid_columns != nullptr ? min(width, max(0, valid_columns[b])) : width;
+    if (valid_w <= 0) {
+        if (tid == 0) { out_union_counts[b] = 0; }
+        return;
+    }
+    int max_pos = positions[b * width + valid_w - 1];
+    const int resolved_base = tree_base_pos >= 0 ? tree_base_pos : positions[b * width];
+    if (resolved_base >= 0 && resolved_base + valid_w - 1 > max_pos) {
+        max_pos = resolved_base + valid_w - 1;
+    }
+    const int num_blks = max_pos >= 0 ? min(union_stride, (max_pos / block_size) + 1) : 0;
+    std::int32_t* dst_blks  = out_union_blocks + static_cast<std::int64_t>(b) * union_stride;
+    std::uint16_t* dst_msks = out_union_masks + static_cast<std::int64_t>(b) * union_stride;
+    for (int i = tid; i < num_blks; i += static_cast<int>(blockDim.x)) {
+        dst_blks[i] = i;
+        dst_msks[i] = 0xFFFFU;
+    }
+    if (tid == 0) { out_union_counts[b] = num_blks; }
 }
 
 template <int HeadDim, int Br>
@@ -1134,14 +1271,25 @@ __global__ void __launch_bounds__((Br / 16) * 32)
         ((reinterpret_cast<std::uintptr_t>(s_key_msk + 2 * kBc) + 7U) & ~std::uintptr_t{7}));
     std::int32_t* s_q_first = reinterpret_cast<std::int32_t*>(s_cell + 2 * kBc);
     std::int32_t* s_q_last  = s_q_first + kNvfp4CompactVerifyMaxWidth;
+    std::uint16_t* s_q_tree =
+        reinterpret_cast<std::uint16_t*>(s_q_last + kNvfp4CompactVerifyMaxWidth);
 
+    const bool has_tree = selection.has_tree_mask();
+    const int tree_base =
+        has_tree ? (selection.tree_base_pos >= 0 ? selection.tree_base_pos : positions[b * width])
+                 : 0;
     if (tid < valid_w) {
         const int q_abs = positions[b * width + tid];
-        s_q_first[tid]  = (q_abs >= 0 && sliding_window > 0) ? max(0, q_abs + 1 - sliding_window) : 0;
-        s_q_last[tid]   = q_abs >= 0 ? selection.last_key(q_abs) : -1;
+        const int q_log =
+            (has_tree && selection.tree_depths != nullptr && tree_base >= 0)
+                ? (tree_base + static_cast<int>(selection.tree_depths[tid]))
+                : q_abs;
+        s_q_first[tid] = (q_log >= 0 && sliding_window > 0) ? max(0, q_log + 1 - sliding_window) : 0;
+        s_q_last[tid]  = q_abs >= 0 ? selection.last_key(q_abs) : -1;
+        s_q_tree[tid]  = has_tree ? selection.tree_ancestor_mask[b * width + tid] : 0xFFFFU;
     }
 
-    nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads>(
+    nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads, (HeadDim == 256)>(
         q, width, q_heads, head0, G, valid_w, b, 0, row_offset, active_rows, scale, q_s,
         s_row_scale_log2, tid);
 
@@ -1234,6 +1382,8 @@ __global__ void __launch_bounds__((Br / 16) * 32)
         nvfp4_warp_qk_f16<HeadDim, kQKNt, 0>(q_lane_base, q_as, q_r, k_codes_s, k_scales_s, lane,
                                              score);
 
+        const std::uint16_t tm0 = (has_tree && w0 >= 0 && w0 < valid_w) ? s_q_tree[w0] : 0xFFFFU;
+        const std::uint16_t tm1 = (has_tree && w1 >= 0 && w1 < valid_w) ? s_q_tree[w1] : 0xFFFFU;
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
 #pragma unroll
         for (int nt = 0; nt < kQKNt; ++nt) {
@@ -1244,13 +1394,17 @@ __global__ void __launch_bounds__((Br / 16) * 32)
             const std::uint16_t km0 = cur_msk[c0];
             const std::uint16_t km1 = cur_msk[c1];
             const bool v00 =
-                (c0 < tk) && (w0 >= 0) && (((km0 >> w0) & 1U) != 0U) && p0 >= qf0 && p0 <= ql0;
+                (c0 < tk) && (w0 >= 0) && (((km0 >> w0) & 1U) != 0U) && p0 >= qf0 && p0 <= ql0 &&
+                selection.tree_allows(p0, tree_base, valid_w, tm0);
             const bool v01 =
-                (c1 < tk) && (w0 >= 0) && (((km1 >> w0) & 1U) != 0U) && p1 >= qf0 && p1 <= ql0;
+                (c1 < tk) && (w0 >= 0) && (((km1 >> w0) & 1U) != 0U) && p1 >= qf0 && p1 <= ql0 &&
+                selection.tree_allows(p1, tree_base, valid_w, tm0);
             const bool v10 =
-                (c0 < tk) && (w1 >= 0) && (((km0 >> w1) & 1U) != 0U) && p0 >= qf1 && p0 <= ql1;
+                (c0 < tk) && (w1 >= 0) && (((km0 >> w1) & 1U) != 0U) && p0 >= qf1 && p0 <= ql1 &&
+                selection.tree_allows(p0, tree_base, valid_w, tm1);
             const bool v11 =
-                (c1 < tk) && (w1 >= 0) && (((km1 >> w1) & 1U) != 0U) && p1 >= qf1 && p1 <= ql1;
+                (c1 < tk) && (w1 >= 0) && (((km1 >> w1) & 1U) != 0U) && p1 >= qf1 && p1 <= ql1 &&
+                selection.tree_allows(p1, tree_base, valid_w, tm1);
             score[nt][0] = v00 ? (score[nt][0] * qsc0) : -CUDART_INF_F;
             score[nt][1] = v01 ? (score[nt][1] * qsc0) : -CUDART_INF_F;
             score[nt][2] = v10 ? (score[nt][2] * qsc1) : -CUDART_INF_F;
@@ -1381,13 +1535,46 @@ __global__ void __launch_bounds__((Br / 16) * 32)
 // ============================================================================
 // Unified split merge kernel for W=1..16 (nat-log `partial_m` + `partial_l`).
 // ============================================================================
+// All-8-warp 256-point FWHT for merge CTAs (`blockDim.x == 256`).
+// All 8 warps compute their 5 lane-bit stages concurrently with full-warp masks, sync once
+// through `s_row[256]`, then each lane evaluates its target warp's 8-element radix tree with
+// bank-conflict-free loads and zero local indexing.
+// ============================================================================
+__device__ __forceinline__ float fwht256_cta_allwarps(float val, float* s_row, int tid,
+                                                        float scale = kFwht256NormScale) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    s_row[tid]     = sinfer::ops::fwht256_lane_bits(val, lane, scale);
+    __syncthreads();
+
+    const float x0 = s_row[0 * 32 + lane];
+    const float x1 = s_row[1 * 32 + lane];
+    const float x2 = s_row[2 * 32 + lane];
+    const float x3 = s_row[3 * 32 + lane];
+    const float x4 = s_row[4 * 32 + lane];
+    const float x5 = s_row[5 * 32 + lane];
+    const float x6 = s_row[6 * 32 + lane];
+    const float x7 = s_row[7 * 32 + lane];
+    const float s0 = (warp & 1) ? -1.0f : 1.0f;
+    const float s1 = (warp & 2) ? -1.0f : 1.0f;
+    const float s2 = (warp & 4) ? -1.0f : 1.0f;
+    const float a0 = x0 + s0 * x1;
+    const float a1 = x2 + s0 * x3;
+    const float a2 = x4 + s0 * x5;
+    const float a3 = x6 + s0 * x7;
+    const float b0 = a0 + s1 * a1;
+    const float b1 = a2 + s1 * a3;
+    return b0 + s2 * b1;
+}
+
 template <int HeadDim>
 __global__ void __launch_bounds__(HeadDim)
     nvfp4_compact_merge_kernel(const float* __restrict__ partial_acc,
                                const float* __restrict__ partial_m,
                                const float* __restrict__ partial_l,
                                const std::int32_t* __restrict__ valid_columns, int q_heads,
-                               int width, int batch, int splits, __nv_bfloat16* __restrict__ out) {
+                               int width, int batch, int splits, __nv_bfloat16* __restrict__ out,
+                               const __nv_bfloat16* __restrict__ gate = nullptr) {
     const int q_head = static_cast<int>(blockIdx.x);
     const int tok    = static_cast<int>(blockIdx.y);
     const int b      = static_cast<int>(blockIdx.z);
@@ -1409,6 +1596,7 @@ __global__ void __launch_bounds__(HeadDim)
         __shared__ float s_w[kFastSplits];
         __shared__ float s_warp[kWarps];
         __shared__ float s_scalar[2]; // [0]=m_max, [1]=inv_l
+        __shared__ float s_fwht[HeadDim == 256 ? 256 : 1];
         const int lane = d & 31;
         const int warp = d >> 5;
 
@@ -1464,10 +1652,19 @@ __global__ void __launch_bounds__(HeadDim)
             const float w = s_w[s];
             if (w != 0.0f) { acc = fmaf(partial_acc[(slot_base + s) * HeadDim + d], w, acc); }
         }
-        out[out_idx] = __float2bfloat16(acc * inv_l);
+        float out_val = acc * inv_l;
+        if constexpr (HeadDim == 256) {
+            out_val = fwht256_cta_allwarps(out_val, s_fwht, d, kFwht256NormScale);
+        }
+        if (gate != nullptr) {
+            const float g = __bfloat162float(__ldg(gate + out_idx));
+            out_val *= 1.0f / (1.0f + expf(-g));
+        }
+        out[out_idx] = __float2bfloat16(out_val);
         return;
     }
 
+    __shared__ float s_fwht_slow[HeadDim == 256 ? 256 : 1];
     float m_max = -CUDART_INF_F;
     for (int s = 0; s < splits; ++s) { m_max = fmaxf(m_max, partial_m[slot_base + s]); }
     if (m_max <= -CUDART_INF_F) {
@@ -1485,7 +1682,15 @@ __global__ void __launch_bounds__(HeadDim)
         l_sum         = fmaf(partial_l[slot], w, l_sum);
         acc           = fmaf(partial_acc[slot * HeadDim + d], w, acc);
     }
-    out[out_idx] = __float2bfloat16(l_sum > 0.0f ? (acc / l_sum) : 0.0f);
+    float out_val = l_sum > 0.0f ? (acc / l_sum) : 0.0f;
+    if constexpr (HeadDim == 256) {
+        out_val = fwht256_cta_allwarps(out_val, s_fwht_slow, d, kFwht256NormScale);
+    }
+    if (gate != nullptr) {
+        const float g = __bfloat162float(__ldg(gate + out_idx));
+        out_val *= 1.0f / (1.0f + expf(-g));
+    }
+    out[out_idx] = __float2bfloat16(out_val);
 }
 
 // ============================================================================
@@ -1527,8 +1732,11 @@ constexpr int nvfp4_compact_prefill_smem_bytes() {
     constexpr int kBitmapTail =
         (MaxUnion + kBmpWords + kWarps + 8 + BrTok + 4) *
         static_cast<int>(sizeof(std::uint32_t));
-    constexpr int kPhase1Max = kSortTail > kBitmapTail ? kSortTail : kBitmapTail;
-    return kUnionBytes + (kSteadyTail > kPhase1Max ? kSteadyTail : kPhase1Max);
+    constexpr int kPhase1Max    = kSortTail > kBitmapTail ? kSortTail : kBitmapTail;
+    constexpr int kUnionAndWork = kUnionBytes + (kSteadyTail > kPhase1Max ? kSteadyTail : kPhase1Max);
+    constexpr int kFwhtOutBytes =
+        (HeadDim == 256) ? (Br * 260 * static_cast<int>(sizeof(float))) : 0;
+    return kUnionAndWork > kFwhtOutBytes ? kUnionAndWork : kFwhtOutBytes;
 }
 
 template <int HeadDim, int GPack, int BrTok, int MaxUnion>
@@ -1729,9 +1937,15 @@ __global__ void __launch_bounds__((BrTok * GPack / 16) * 64)
     }
 
     const int active_rows = tile_tok * GPack;
-    nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads>(
-        q, width, q_heads, head0, GPack, valid_tokens, b, t0, 0, active_rows, scale, q_s,
-        s_alpha, tid);
+    if constexpr (HeadDim == 256) {
+        nvfp4_stage_q_normalized_half_fwht256<Br, kThreads>(
+            q, width, q_heads, head0, GPack, valid_tokens, b, t0, 0, active_rows, scale, q_s,
+            s_alpha, tid);
+    } else {
+        nvfp4_stage_q_normalized_half<Br, HeadDim, kThreads>(
+            q, width, q_heads, head0, GPack, valid_tokens, b, t0, 0, active_rows, scale, q_s,
+            s_alpha, tid);
+    }
 
     const int table_row = table_rows != nullptr ? table_rows[b] : 0;
     const std::int32_t* block_table =
@@ -1965,24 +2179,65 @@ __global__ void __launch_bounds__((BrTok * GPack / 16) * 64)
     const int d_off    = w_half * (HeadDim / 2);
     const int lh0      = lr0 % GPack;
     const int lh1      = lr1 % GPack;
+    if constexpr (HeadDim == 256) {
+        __syncthreads();
+        constexpr int kOStride = 260;
+        float* o_smem          = reinterpret_cast<float*>(prefill_smem);
 #pragma unroll
-    for (int n = 0; n < kPVNtWarp; ++n) {
-        const int d0 = d_off + n * 8 + 2 * lid;
-        if (lt0 < tile_tok) {
-            const std::int64_t out_off =
-                ((static_cast<std::int64_t>(b) * width + (t0 + lt0)) * q_heads + (head0 + lh0)) *
-                    HeadDim +
-                d0;
-            *reinterpret_cast<unsigned*>(out + out_off) =
-                pack_bf16x2(acc[n][0] * inv_l0, acc[n][1] * inv_l0);
+        for (int n = 0; n < kPVNtWarp; ++n) {
+            const int d0 = d_off + n * 8 + 2 * lid;
+            if (lt0 < tile_tok) {
+                *reinterpret_cast<float2*>(&o_smem[lr0 * kOStride + d0]) =
+                    make_float2(acc[n][0] * inv_l0, acc[n][1] * inv_l0);
+            }
+            if (lt1 < tile_tok) {
+                *reinterpret_cast<float2*>(&o_smem[lr1 * kOStride + d0]) =
+                    make_float2(acc[n][2] * inv_l1, acc[n][3] * inv_l1);
+            }
         }
-        if (lt1 < tile_tok) {
+        __syncthreads();
+        for (int r = warp; r < active_rows; r += kWarps) {
+            float reg[8];
+            *reinterpret_cast<float4*>(&reg[0]) =
+                *reinterpret_cast<const float4*>(&o_smem[r * kOStride + lane * 8]);
+            *reinterpret_cast<float4*>(&reg[4]) =
+                *reinterpret_cast<const float4*>(&o_smem[r * kOStride + lane * 8 + 4]);
+            sinfer::ops::fwht256_contig8(reg, lane);
+            unsigned packed[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                packed[j] = pack_bf16x2(reg[2 * j], reg[2 * j + 1]);
+            }
+            const int lt = r / GPack;
+            const int lh = r % GPack;
             const std::int64_t out_off =
-                ((static_cast<std::int64_t>(b) * width + (t0 + lt1)) * q_heads + (head0 + lh1)) *
+                ((static_cast<std::int64_t>(b) * width + (t0 + lt)) * q_heads + (head0 + lh)) *
                     HeadDim +
-                d0;
-            *reinterpret_cast<unsigned*>(out + out_off) =
-                pack_bf16x2(acc[n][2] * inv_l1, acc[n][3] * inv_l1);
+                lane * 8;
+            store_vec(out + out_off, *reinterpret_cast<const uint4*>(packed));
+        }
+    } else {
+#pragma unroll
+        for (int n = 0; n < kPVNtWarp; ++n) {
+            const int d0 = d_off + n * 8 + 2 * lid;
+            if (lt0 < tile_tok) {
+                const std::int64_t out_off =
+                    ((static_cast<std::int64_t>(b) * width + (t0 + lt0)) * q_heads +
+                     (head0 + lh0)) *
+                        HeadDim +
+                    d0;
+                *reinterpret_cast<unsigned*>(out + out_off) =
+                    pack_bf16x2(acc[n][0] * inv_l0, acc[n][1] * inv_l0);
+            }
+            if (lt1 < tile_tok) {
+                const std::int64_t out_off =
+                    ((static_cast<std::int64_t>(b) * width + (t0 + lt1)) * q_heads +
+                     (head0 + lh1)) *
+                        HeadDim +
+                    d0;
+                *reinterpret_cast<unsigned*>(out + out_off) =
+                    pack_bf16x2(acc[n][2] * inv_l1, acc[n][3] * inv_l1);
+            }
         }
     }
     zero_tail(t0 + tile_tok, min(t0 + BrTok, width));
@@ -2077,8 +2332,13 @@ __global__ void __launch_bounds__(128, 2)
     std::int64_t* s_wcell = reinterpret_cast<std::int64_t*>(
         ((reinterpret_cast<std::uintptr_t>(s_lw + kWarps * 16) + 7U) & ~std::uintptr_t{7}));
 
-    nvfp4_stage_q_normalized_half<16, HeadDim, kThreads>(
-        q, width, q_heads, head0, G, 1, b, t, 0, G, scale, q_s, s_row_scale_log2, tid);
+    if constexpr (HeadDim == 256) {
+        nvfp4_stage_q_normalized_half_fwht256<16, kThreads>(
+            q, width, q_heads, head0, G, 1, b, t, 0, G, scale, q_s, s_row_scale_log2, tid);
+    } else {
+        nvfp4_stage_q_normalized_half<16, HeadDim, kThreads>(
+            q, width, q_heads, head0, G, 1, b, t, 0, G, scale, q_s, s_row_scale_log2, tid);
+    }
     __syncthreads();
 
     const int table_row = table_rows != nullptr ? table_rows[b] : 0;
@@ -2087,8 +2347,20 @@ __global__ void __launch_bounds__(128, 2)
     const std::int32_t* sel_row =
         selected_blocks +
         (static_cast<std::int64_t>(b) * width + t) * static_cast<std::int64_t>(selected_stride);
-    const int first_key = sliding_window > 0 ? max(0, q_abs + 1 - sliding_window) : 0;
+    const bool has_tree = selection.has_tree_mask();
+    const int tree_base =
+        has_tree
+            ? (selection.tree_base_pos >= 0 ? selection.tree_base_pos
+                                            : positions[static_cast<std::int64_t>(b) * width])
+            : 0;
+    const int q_log =
+        (has_tree && selection.tree_depths != nullptr && tree_base >= 0)
+            ? (tree_base + static_cast<int>(selection.tree_depths[t]))
+            : q_abs;
+    const int first_key = sliding_window > 0 ? max(0, q_log + 1 - sliding_window) : 0;
     const int last_key  = selection.last_key(q_abs);
+    const std::uint16_t q_tree_mask =
+        has_tree ? selection.tree_ancestor_mask[static_cast<std::int64_t>(b) * width + t] : 0xFFFFU;
 
     const int gid      = lane >> 2;
     const int lid      = lane & 3;
@@ -2130,7 +2402,8 @@ __global__ void __launch_bounds__(128, 2)
             if (gk < n_keys) {
                 const int blk_id  = __ldg(sel_row + (gk / block_size));
                 const int abs_pos = blk_id * block_size + (gk % block_size);
-                if (blk_id >= 0 && abs_pos >= first_key && abs_pos <= last_key) {
+                if (blk_id >= 0 && abs_pos >= first_key && abs_pos <= last_key &&
+                    selection.tree_allows(abs_pos, tree_base, valid_w, q_tree_mask)) {
                     const int page = paged_kv_physical_page(block_table, abs_pos);
                     out_cell = (static_cast<std::int64_t>(page) * kv_heads + kv_head) *
                                    kPagedKVPageSize +
@@ -2301,40 +2574,113 @@ __global__ void __launch_bounds__(128, 2)
     }
 
     float* mrg = reinterpret_cast<float*>(stage_raw);
+    if constexpr (HeadDim == 256) {
+        static_assert(kPasses == 4 && kPD == 64);
+        float* o_smem_lo = reinterpret_cast<float*>(warp_smem);
+        float* o_smem_hi = o_smem_lo + kMaxG * 128;
+        float2 p2_reg[4]{};
+        float2 p3_reg[4]{};
+        const int pairs_total = G * (kPD / 2);
 #pragma unroll
-    for (int pass = 0; pass < kPasses; ++pass) {
-        __syncthreads();
+        for (int pass = 0; pass < kPasses; ++pass) {
+            __syncthreads();
 #pragma unroll
-        for (int s = 0; s < kPD / 8; ++s) {
-            const int nt = pass * (kPD / 8) + s;
-            const int dl = s * 8 + 2 * lid;
-            if (lr0 < G) {
-                *reinterpret_cast<float2*>(mrg + (warp * G + lr0) * kOStride + dl) =
-                    make_float2(acc[nt][0] * f0, acc[nt][1] * f0);
+            for (int s = 0; s < kPD / 8; ++s) {
+                const int nt = pass * (kPD / 8) + s;
+                const int dl = s * 8 + 2 * lid;
+                if (lr0 < G) {
+                    *reinterpret_cast<float2*>(mrg + (warp * G + lr0) * kOStride + dl) =
+                        make_float2(acc[nt][0] * f0, acc[nt][1] * f0);
+                }
+                if (lr1 < G) {
+                    *reinterpret_cast<float2*>(mrg + (warp * G + lr1) * kOStride + dl) =
+                        make_float2(acc[nt][2] * f1, acc[nt][3] * f1);
+                }
             }
-            if (lr1 < G) {
-                *reinterpret_cast<float2*>(mrg + (warp * G + lr1) * kOStride + dl) =
-                    make_float2(acc[nt][2] * f1, acc[nt][3] * f1);
+            __syncthreads();
+            for (int i = tid, idx = 0; i < pairs_total; i += kThreads, ++idx) {
+                const int r     = i / (kPD / 2);
+                const int dl    = (i - r * (kPD / 2)) * 2;
+                const float inv = s_row_scale_log2[r];
+                float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w) {
+                    const float2 v =
+                        *reinterpret_cast<const float2*>(mrg + (w * G + r) * kOStride + dl);
+                    s0 += v.x;
+                    s1 += v.y;
+                }
+                const float2 scaled = make_float2(s0 * inv, s1 * inv);
+                if (pass < 2) {
+                    *reinterpret_cast<float2*>(&o_smem_lo[r * 128 + pass * 64 + dl]) = scaled;
+                } else if (pass == 2) {
+                    p2_reg[idx] = scaled;
+                } else {
+                    p3_reg[idx] = scaled;
+                }
             }
         }
         __syncthreads();
-        const int pairs_total = G * (kPD / 2);
-        for (int i = tid; i < pairs_total; i += kThreads) {
-            const int r     = i / (kPD / 2);
-            const int dl    = (i - r * (kPD / 2)) * 2;
-            const float inv = s_row_scale_log2[r];
-            float s0 = 0.0f, s1 = 0.0f;
+        for (int i = tid, idx = 0; i < pairs_total; i += kThreads, ++idx) {
+            const int r  = i / (kPD / 2);
+            const int dl = (i - r * (kPD / 2)) * 2;
+            *reinterpret_cast<float2*>(&o_smem_hi[r * 128 + dl])      = p2_reg[idx];
+            *reinterpret_cast<float2*>(&o_smem_hi[r * 128 + 64 + dl]) = p3_reg[idx];
+        }
+        __syncthreads();
+        for (int r = warp; r < G; r += kWarps) {
+            float reg[8];
+            const float* src_row = (lane < 16) ? &o_smem_lo[r * 128 + lane * 8]
+                                               : &o_smem_hi[r * 128 + (lane - 16) * 8];
+            *reinterpret_cast<float4*>(&reg[0]) = *reinterpret_cast<const float4*>(src_row);
+            *reinterpret_cast<float4*>(&reg[4]) = *reinterpret_cast<const float4*>(src_row + 4);
+            sinfer::ops::fwht256_contig8(reg, lane);
+            unsigned packed[4];
 #pragma unroll
-            for (int w = 0; w < kWarps; ++w) {
-                const float2 v =
-                    *reinterpret_cast<const float2*>(mrg + (w * G + r) * kOStride + dl);
-                s0 += v.x;
-                s1 += v.y;
+            for (int j = 0; j < 4; ++j) {
+                packed[j] = pack_bf16x2(reg[2 * j], reg[2 * j + 1]);
             }
             const std::int64_t out_off =
                 ((static_cast<std::int64_t>(b) * width + t) * q_heads + (head0 + r)) * HeadDim +
-                (pass * kPD + dl);
-            *reinterpret_cast<unsigned*>(out + out_off) = pack_bf16x2(s0 * inv, s1 * inv);
+                lane * 8;
+            store_vec(out + out_off, *reinterpret_cast<const uint4*>(packed));
+        }
+    } else {
+#pragma unroll
+        for (int pass = 0; pass < kPasses; ++pass) {
+            __syncthreads();
+#pragma unroll
+            for (int s = 0; s < kPD / 8; ++s) {
+                const int nt = pass * (kPD / 8) + s;
+                const int dl = s * 8 + 2 * lid;
+                if (lr0 < G) {
+                    *reinterpret_cast<float2*>(mrg + (warp * G + lr0) * kOStride + dl) =
+                        make_float2(acc[nt][0] * f0, acc[nt][1] * f0);
+                }
+                if (lr1 < G) {
+                    *reinterpret_cast<float2*>(mrg + (warp * G + lr1) * kOStride + dl) =
+                        make_float2(acc[nt][2] * f1, acc[nt][3] * f1);
+                }
+            }
+            __syncthreads();
+            const int pairs_total = G * (kPD / 2);
+            for (int i = tid; i < pairs_total; i += kThreads) {
+                const int r     = i / (kPD / 2);
+                const int dl    = (i - r * (kPD / 2)) * 2;
+                const float inv = s_row_scale_log2[r];
+                float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w) {
+                    const float2 v =
+                        *reinterpret_cast<const float2*>(mrg + (w * G + r) * kOStride + dl);
+                    s0 += v.x;
+                    s1 += v.y;
+                }
+                const std::int64_t out_off =
+                    ((static_cast<std::int64_t>(b) * width + t) * q_heads + (head0 + r)) * HeadDim +
+                    (pass * kPD + dl);
+                *reinterpret_cast<unsigned*>(out + out_off) = pack_bf16x2(s0 * inv, s1 * inv);
+            }
         }
     }
 }

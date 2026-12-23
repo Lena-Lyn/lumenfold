@@ -431,7 +431,7 @@ void launch_gdn_control_gating_typed(const Tensor& x, const Weight& ab_weight, c
             const dim3 grid(static_cast<unsigned>(2 * heads),
                             static_cast<unsigned>(div_up(tokens, Chunk)));
             const dim3 block(256);
-            if (tokens > 1 && tokens <= 64) {
+            if (tokens >= 1 && tokens <= 64) {
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid, block, 0, stream}, gdn_control_gating_decode_kernel<IsW8, Chunk, true>,
                     x_ptr, w_data, w_scales, a_log_ptr, bias_ptr, g_ptr, beta_ptr, heads, k,

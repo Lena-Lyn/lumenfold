@@ -7,6 +7,7 @@
 #include "ops/common/warp.cuh"
 #include "ops/linear/fp8/fp8_a8_schedule.cuh"
 #include "ops/linear/fp8/fp8_config.h"
+#include "ops/linear/fp8/fp8_launch.h"
 #include "ops/linear/fp8/fp8_output.cuh"
 
 #include <cuda_bf16.h>
@@ -175,11 +176,23 @@ void launch_fp8_a8_quantize(const Tensor& x, const Weight& weight, Fp8A8Workspac
         throw std::invalid_argument("fp8 A8 requires caller workspace");
     }
     switch (weight.k) {
+    case Fp8Activation512Geometry::kInputRows:
+        launch_quantize_exact<Fp8Activation512Geometry>(x, workspace, stream);
+        return;
+    case Fp8Activation2048Geometry::kInputRows:
+        launch_quantize_exact<Fp8Activation2048Geometry>(x, workspace, stream);
+        return;
+    case Fp8Activation4096Geometry::kInputRows:
+        launch_quantize_exact<Fp8Activation4096Geometry>(x, workspace, stream);
+        return;
     case Fp8Activation5120Geometry::kInputRows:
         launch_quantize_exact<Fp8Activation5120Geometry>(x, workspace, stream);
         return;
     case Fp8Activation6144Geometry::kInputRows:
         launch_quantize_exact<Fp8Activation6144Geometry>(x, workspace, stream);
+        return;
+    case Fp8Activation10240Geometry::kInputRows:
+        launch_quantize_exact<Fp8Activation10240Geometry>(x, workspace, stream);
         return;
     case Fp8Activation17408Geometry::kInputRows:
         launch_quantize_exact<Fp8Activation17408Geometry>(x, workspace, stream);
@@ -205,6 +218,10 @@ void launch_fp8_a8(const Tensor& x, const Weight& weight, Tensor& out, Fp8A8Work
         fp8_cublaslt_finish(workspace.staging, static_cast<const __nv_bfloat16*>(weight.scales), 0,
                             weight.n, workspace.scales, tokens,
                             static_cast<__nv_bfloat16*>(out.data), weight.n, false, stream);
+        return;
+    }
+    if (is_fp8_qwen4_problem(weight.n, weight.k)) {
+        launch_fp8_qwen4_a8(weight, out, workspace, tokens, stream);
         return;
     }
     if (!is_fp8_registered_problem(weight.n, weight.k)) {

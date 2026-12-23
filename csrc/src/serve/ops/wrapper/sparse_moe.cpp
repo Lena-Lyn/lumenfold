@@ -1,3 +1,4 @@
+#include "api/ops/linear.h"
 #include "api/ops/lora_store.h"
 #include "api/ops/linear_swiglu.h"
 #include "api/ops/silu_mul.h"
@@ -13,6 +14,7 @@
 #include "ops/sparse_moe/fp8_sm90/fp8_moe_sm90.h"
 #include "ops/sparse_moe/marlin/sparse_moe_nvfp4.h"
 #include "ops/sparse_moe/trtllm/trtllm_moe.h"
+#include "ops/sparse_moe/tma_w4a16/nvfp4_tma_prefill_moe.h"
 #include "ops/sparse_moe/tma_w4a16/tma_w4a16_moe.h"
 #include "ops/linear/marlin/marlin_nvfp4.h"
 
@@ -131,6 +133,10 @@ QuantGeometry quant_geometry(QType qtype) {
         // Sixteen values per group, two per code byte, one e4m3 scale byte, and the dense
         // block-scale tiling rather than row-split.
         return {16, 8, 0, 1, QuantLayout::BlockScaleK16M128x4, DType::FP8_E4M3FN};
+    case QType::FP8_E4M3FN_ROW_BF16S:
+        // One E4M3 code per element and one BF16 scale per row (`group_size == k`, validated against
+        // fp8_format.cpp geometry inside require_quantized).
+        return {0, 1, 0, 2, QuantLayout::RowScale, DType::BF16};
     default:
         break;
     }
@@ -149,6 +155,27 @@ void require_quantized(const Weight& weight, std::int32_t n, std::int32_t k, con
                        std::vector<AddressRange>& ranges) {
     require_matrix_metadata(weight, n, k, name);
     const QuantGeometry geometry = quant_geometry(weight.qtype);
+    if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+        const std::size_t code_bytes         = static_cast<std::size_t>(n) * k;
+        const std::size_t scale_plane_offset = round_up(code_bytes, std::size_t(256));
+        const std::size_t scale_bytes        = static_cast<std::size_t>(n) * sizeof(std::uint16_t);
+        const std::size_t required_payload   = scale_plane_offset + scale_bytes;
+        const std::int64_t scale_stride      = static_cast<std::int64_t>(n) * 2;
+        if (weight.layout != geometry.layout || weight.scale_dtype != geometry.scale_dtype ||
+            weight.group_size != static_cast<std::uint32_t>(k) || weight.group != k ||
+            weight.scale_ne[0] != n || weight.scale_ne[1] != 1 || weight.scale_ne[2] != 1 ||
+            weight.scale_ne[3] != 1 || weight.scale_nb[0] != 2 ||
+            weight.scale_nb[1] != scale_stride || weight.scale_nb[2] != scale_stride ||
+            weight.scale_nb[3] != scale_stride || weight.qdata == nullptr ||
+            weight.scales == nullptr || weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
+            weight.payload_bytes < required_payload || !aligned_to(weight.qdata, 16) ||
+            !aligned_to(weight.scales, 16)) {
+            throw std::invalid_argument(std::string("sparse_moe: invalid FP8 row-scaled ") + name);
+        }
+        ranges.push_back(address_range(weight.qdata, code_bytes, std::string(name) + " code"));
+        ranges.push_back(address_range(weight.scales, scale_bytes, std::string(name) + " scales"));
+        return;
+    }
     // The planes are sized and addressed by what the layout *stores*, which is the padded width
     // where the layout pads. Sizing them from `k` would under-count the payload -- so the
     // capacity check would pass on a truncated buffer -- and would hand the overlap check a
@@ -341,13 +368,15 @@ void validate_weights(const SparseMoeWeights& weights, const SparseMoeGeometry& 
     }
     if (geometry.has_shared()) {
         const auto supported_native_shared = [](QType qtype) noexcept {
-            return detail::ggml::is_ggml_qtype(qtype) || qtype == QType::W8G32_F16S;
+            return detail::ggml::is_ggml_qtype(qtype) || qtype == QType::W8G32_F16S ||
+                   qtype == QType::FP8_E4M3FN_ROW_BF16S;
         };
         if (detail::native_shared(weights) &&
             (!supported_native_shared(weights.shared_gate_up.qtype) ||
              !supported_native_shared(weights.shared_down.qtype) ||
              geometry.activation != GatedActivation::Silu || geometry.swiglu_limit != 0)) {
-            throw std::invalid_argument("sparse_moe: shared weights require paired W8 or GGML SwiGLU projections");
+            throw std::invalid_argument(
+                "sparse_moe: shared weights require paired W8, FP8, or GGML SwiGLU projections");
         }
     } else if (weights.shared_gate_up.qdata != nullptr || weights.shared_down.qdata != nullptr) {
         // A routed-only geometry with shared weights attached is a caller that thinks this
@@ -459,17 +488,38 @@ bool prefill_a16_forced() noexcept {
 LinearPolicy native_shared_policy(QType weight_qtype, SparseMoeRouting routing,
                                   std::int32_t tokens) noexcept {
     if (routing == SparseMoeRouting::WidthInvariant || tokens < 32 ||
-        weight_qtype != QType::W8G32_F16S || prefill_a16_forced()) {
+        (weight_qtype != QType::W8G32_F16S && weight_qtype != QType::FP8_E4M3FN_ROW_BF16S) ||
+        prefill_a16_forced()) {
         return LinearPolicy::A16Only;
     }
     return LinearPolicy::AllowA8;
+}
+
+std::size_t fp8_shared_capacity(const SparseMoeGeometry& geometry, int first, int last) {
+    if (!geometry.has_shared() || geometry.hidden % 32 != 0 ||
+        geometry.shared_intermediate % 32 != 0 || geometry.shared_rows() % 16 != 0) {
+        return 0;
+    }
+    const auto plane = [last](int rows) {
+        return round_up(static_cast<std::size_t>(rows) * static_cast<std::size_t>(last) * 2,
+                        std::size_t(256));
+    };
+    const std::size_t fp8_gate = linear_workspace_capacity_bytes(
+        QType::FP8_E4M3FN_ROW_BF16S, geometry.shared_rows(), geometry.hidden,
+        LinearPolicy::AllowA8, first, last);
+    const std::size_t fp8_down = linear_workspace_capacity_bytes(
+        QType::FP8_E4M3FN_ROW_BF16S, geometry.hidden, geometry.shared_intermediate,
+        LinearPolicy::AllowA8, first, last);
+    return plane(geometry.hidden) + plane(geometry.shared_intermediate) +
+           plane(geometry.shared_rows()) +
+           round_up(std::max(fp8_gate, fp8_down), std::size_t(256));
 }
 
 std::size_t native_shared_capacity(const SparseMoeGeometry& geometry, int first, int last) {
     if (!geometry.has_shared()) { return 0; }
     const auto plane = [last](int rows) { return round_up(std::size_t(rows) * last * 2, std::size_t(256)); };
     // The single-format GGML SwiGLU query also covers mixed gate/up segments; also cover
-    // AllowA8 W8G32 native shared prefill (W8A8 / W4Fp4) when K is a whole W8 group.
+    // AllowA8 W8G32 and in-place FP8_E4M3FN_ROW_BF16S native shared prefill.
     std::size_t gate = linear_swiglu_workspace_capacity_bytes(
         QType::Q8_0, geometry.shared_rows(), geometry.hidden, first, last);
     std::size_t down = linear_workspace_capacity_bytes(
@@ -485,7 +535,10 @@ std::size_t native_shared_capacity(const SparseMoeGeometry& geometry, int first,
             QType::W8G32_F16S, geometry.hidden, geometry.shared_intermediate,
             LinearPolicy::AllowA8, first, last));
     }
-    return plane(geometry.hidden) + plane(geometry.shared_intermediate) + std::max(gate, down);
+    const std::size_t ggml_w8_cap =
+        plane(geometry.hidden) + plane(geometry.shared_intermediate) +
+        round_up(std::max(gate, down), std::size_t(256));
+    return std::max(ggml_w8_cap, fp8_shared_capacity(geometry, first, last));
 }
 
 bool tma_w4a16_enabled() noexcept {
@@ -601,6 +654,11 @@ void sparse_moe_prepare(const SparseMoeWeights& weights, std::int32_t max_tokens
     }
     std::vector<AddressRange> ranges;
     validate_weights(weights, geometry, ranges);
+    if (detail::nvfp4_tma_prefill_moe::supports(geometry, weights.routed_gate_up.qtype,
+                                                weights.routed_down.qtype,
+                                                /*width_invariant=*/false)) {
+        return;
+    }
     detail::trtllm_moe::Nvfp4RoutedExperts experts;
     experts.gate_up_codes        = weights.routed_gate_up.qdata;
     experts.gate_up_block_scales = weights.routed_gate_up.scales;
@@ -737,28 +795,53 @@ std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeGeometry& geometr
             detail::sparse_moe_prefill_routing_admitted_pair(routed_gate_up, routed_down);
         // Adapted rounds execute their columns concurrently in one set of launches; a wide one runs
         // the expert-major kernels in slices of at most kSparseMoeAdapterSlice.
-        std::size_t required = detail::sparse_moe_decode_workspace_bytes(geometry, max_tokens);
+        std::size_t decode_req = detail::sparse_moe_decode_workspace_bytes(geometry, max_tokens);
         if (max_tokens >= detail::kSparseMoeAdapterGroupedMin) {
-            required = std::max(required, detail::sparse_moe_decode_workspace_bytes(
-                                              geometry, std::min(max_tokens, detail::kSparseMoeAdapterSlice),
-                                              true));
+            decode_req = std::max(
+                decode_req, detail::sparse_moe_decode_workspace_bytes(
+                                geometry, std::min(max_tokens, detail::kSparseMoeAdapterSlice),
+                                true));
         }
         const bool use_tma =
             nvfp4_profile && tma_w4a16_enabled() &&
             detail::sparse_moe_tma_w4a16_supported(geometry, routed_gate_up, routed_down);
+        const std::int32_t prefill_interval_first =
+            width_invariant ? min_tokens : std::max(min_tokens, prefill_first);
+        const bool use_tma_prefill =
+            detail::nvfp4_tma_prefill_moe::supports(geometry, routed_gate_up, routed_down,
+                                                    width_invariant);
+        const bool allocate_w8_shared_planes =
+            nvfp4_profile && geometry.has_shared() &&
+            (concurrent_shared_enabled() || use_tma || use_tma_prefill);
+        const auto shared_for = [&](std::int32_t first_t, std::int32_t last_t) -> std::size_t {
+            if (native_shared) { return native_shared_capacity(geometry, first_t, last_t); }
+            if (nvfp4_profile && geometry.has_shared()) {
+                return std::max(
+                    allocate_w8_shared_planes ? shared_plane_capacity(geometry, last_t)
+                                              : std::size_t(0),
+                    fp8_shared_capacity(geometry, first_t, last_t));
+            }
+            return 0;
+        };
+
+        // Sum routed + shared capacity per token-width regime before taking the max so crossing
+        // from a larger small-T workspace to a leaner prefill workspace keeps `interval == witness`.
+        std::size_t total = decode_req + shared_for(min_tokens, max_tokens);
+        const std::int32_t small_band_last = std::min(max_tokens, prefill_first - 1);
         if (use_tma) {
-            const std::int32_t tma_last = std::min(max_tokens, prefill_first - 1);
-            if (min_tokens <= tma_last) {
-                required = std::max(required,
-                                    detail::sparse_moe_tma_w4a16_workspace_bytes(geometry, tma_last));
+            if (min_tokens <= small_band_last) {
+                total = std::max(
+                    total, detail::sparse_moe_tma_w4a16_workspace_bytes(geometry, small_band_last) +
+                               shared_for(min_tokens, small_band_last));
             }
         } else {
             const std::int32_t small_first = std::max(min_tokens, detail::kSparseMoeSmallTMin);
             const std::int32_t small_last =
                 std::min({max_tokens, detail::kSparseMoeSmallTMax, prefill_first - 1});
             if (small_first <= small_last) {
-                required =
-                    std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, small_last));
+                total = std::max(
+                    total, detail::sparse_moe_small_t_workspace_bytes(geometry, small_last) +
+                               shared_for(small_first, small_last));
             }
             if (nvfp4_profile && small_last >= detail::kSparseMoeSmallTMin) {
                 // Between the small-T bound and the runner's first width, an NVFP4 round still walks the
@@ -766,26 +849,24 @@ std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeGeometry& geometr
                 // requirement.
                 const std::int32_t slice =
                     small_t_widest_slice(std::max(min_tokens, detail::kSparseMoeSmallTMin),
-                                         std::min(max_tokens, prefill_first - 1));
-                required = std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, slice));
+                                         small_band_last);
+                total = std::max(
+                    total, detail::sparse_moe_small_t_workspace_bytes(geometry, slice) +
+                               shared_for(std::max(min_tokens, detail::kSparseMoeSmallTMin),
+                                          small_band_last));
             }
         }
-        const std::int32_t prefill_interval_first =
-            width_invariant ? min_tokens : std::max(min_tokens, prefill_first);
         if (prefill_interval_first <= max_tokens) {
-            required = std::max(required,
-                                detail::sparse_moe_prefill_workspace_bytes(
-                                    geometry, max_tokens, nvfp4_profile,
-                                    detail::sparse_moe_routed_int8_profile(routed_gate_up, routed_down),
-                                    fp8_profile));
+            const std::size_t prefill_req =
+                use_tma_prefill
+                    ? detail::nvfp4_tma_prefill_moe::workspace_bytes(geometry, max_tokens)
+                    : detail::sparse_moe_prefill_workspace_bytes(
+                          geometry, max_tokens, nvfp4_profile,
+                          detail::sparse_moe_routed_int8_profile(routed_gate_up, routed_down),
+                          fp8_profile);
+            total = std::max(total, prefill_req + shared_for(prefill_interval_first, max_tokens));
         }
-        const bool allocate_w8_shared_planes =
-            nvfp4_profile && geometry.has_shared() && (concurrent_shared_enabled() || use_tma);
-        const std::size_t shared_bytes =
-            native_shared ? native_shared_capacity(geometry, min_tokens, max_tokens)
-                          : (allocate_w8_shared_planes ? shared_plane_capacity(geometry, max_tokens)
-                                                       : 0);
-        return required + shared_bytes;
+        return total;
     };
     // --moe-route marlin rewrites an NVFP4 checkpoint's routed experts into that profile at load,
     // after the plan has read their stored format: hold either (the draft head keeps its own).
@@ -991,6 +1072,9 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                                   : nvfp4_routed
                                   ? tokens >= trtllm_min_tokens()
                                   : detail::sparse_moe_uses_prefill(tokens, gate_up, down));
+    const bool use_tma_prefill =
+        use_prefill &&
+        detail::nvfp4_tma_prefill_moe::supports(geometry, gate_up, down, width_invariant);
     const bool use_tma_w4a16 =
         !adapters && nvfp4_routed && !use_prefill && tma_w4a16_enabled() &&
         detail::sparse_moe_tma_w4a16_supported(geometry, gate_up, down);
@@ -1010,6 +1094,11 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
     if (use_tma_w4a16) {
         const std::int32_t tma_slice = std::min(resolve_tokens, detail::kSparseMoeTmaW4A16SliceMax);
         required = detail::sparse_moe_tma_w4a16_workspace_bytes(geometry, std::min(tokens, tma_slice));
+    } else if (use_tma_prefill) {
+        const std::int32_t tma_prefill_slice =
+            std::min(resolve_tokens, detail::nvfp4_tma_prefill_moe::kMaxSliceTokens);
+        required = detail::nvfp4_tma_prefill_moe::workspace_bytes(
+            geometry, std::min(tokens, tma_prefill_slice));
     } else if (use_prefill) {
         required = detail::resolve_sparse_moe_prefill_plan(geometry, tokens, gate_up, down,
                                                            width_invariant)
@@ -1027,7 +1116,8 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
     const bool native_shared = detail::native_shared(weights);
     const bool w8_shared_external =
         !native_shared && !adapters && !width_invariant && nvfp4_routed &&
-        geometry.has_shared() && (concurrent_shared_enabled() || use_tma_w4a16);
+        geometry.has_shared() &&
+        (concurrent_shared_enabled() || use_tma_w4a16 || use_tma_prefill);
     if (native_shared) {
         required += native_shared_capacity(geometry, tokens, tokens);
     } else if (w8_shared_external) {
@@ -1043,16 +1133,18 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
     auto scope = workspace.scope();
     detail::PreparedSparseMoeWeights prepared(weights);
     SharedForkJoinGuard shared_guard;
-    const bool t1_fused_shared =
-        w8_shared_external && use_tma_w4a16 && tokens == 1 && round_hook == nullptr &&
+    const bool tma_fused_shared =
+        w8_shared_external && use_tma_w4a16 && tokens == 1 &&
+        tokens <= detail::kSparseMoeTmaW4A16SliceMax && round_hook == nullptr &&
+        (geometry.hidden % 32) == 0 && (geometry.shared_intermediate % 16) == 0 &&
         weights.shared_gate_up.qtype == QType::W8G32_F16S &&
         weights.shared_down.qtype == QType::W8G32_F16S &&
         geometry.shared_intermediate < geometry.hidden && t1_fused_enabled();
-    if (t1_fused_shared) {
-        // Stash the 1-token shared activation (`ne[0] == shared_intermediate != hidden`) so the
-        // T=1 TMA-W4A16 pipeline fuses shared GateUp into the router kernel and shared Down into
-        // the combine kernel with zero side-stream fork/join events or shared_output HBM trip.
-        prepared.shared_output = workspace.alloc(DType::BF16, {geometry.shared_intermediate, 1});
+    if (tma_fused_shared) {
+        // Stash the shared activation (`ne[0] == shared_intermediate != hidden`) so the T=1
+        // TMA-W4A16 pipeline fuses shared GateUp into the router kernel and shared Down into the
+        // combine kernel with zero side-stream fork/join events or shared_output HBM trip.
+        prepared.shared_output = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
     } else if (w8_shared_external) {
         prepared.shared_output = workspace.alloc(DType::BF16, {geometry.hidden, tokens});
         Tensor activation      = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
@@ -1072,28 +1164,94 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         shared_guard.record_join();
     } else if (native_shared) {
         prepared.shared_output = workspace.alloc(DType::BF16, {geometry.hidden, tokens});
-        auto shared_scope = workspace.scope();
-        Tensor activation = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
-        if (routing == SparseMoeRouting::WidthInvariant) {
-            // Keep the shared path's rounding boundary fixed for packed prefill
-            // rounds too, including a final round containing just one token.
-            auto gate_scope = workspace.scope();
-            Tensor gate = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
-            Tensor up = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
-            linear_projections(x, {
-                {weights.shared_gate_up, gate, LinearPolicy::A16Only, 0},
-                {weights.shared_gate_up, up, LinearPolicy::A16Only, geometry.shared_intermediate},
-            }, &workspace, stream);
-            silu_mul(gate, up, activation, stream);
-        } else {
+        Tensor activation      = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
+        const bool fp8_shared =
+            weights.shared_gate_up.qtype == QType::FP8_E4M3FN_ROW_BF16S ||
+            weights.shared_down.qtype == QType::FP8_E4M3FN_ROW_BF16S;
+        if (fp8_shared) {
+            const bool can_overlap_shared =
+                (tokens >= 2) && concurrent_shared_enabled() && !adapters && !width_invariant &&
+                (use_tma_w4a16 || use_tma_prefill || use_prefill || use_small_t);
+            cudaStream_t shared_stream = stream;
+            if (can_overlap_shared) {
+                const SharedSideStreamState side = shared_side_stream_for_current_device(stream);
+                if (side.stream != nullptr) {
+                    shared_guard.fork(stream, side);
+                    shared_stream = shared_guard.side_stream;
+                }
+            }
             const LinearPolicy gate_policy =
                 native_shared_policy(weights.shared_gate_up.qtype, routing, tokens);
-            linear_swiglu(x, weights.shared_gate_up, activation, gate_policy, workspace, stream);
+            const LinearPolicy down_policy =
+                native_shared_policy(weights.shared_down.qtype, routing, tokens);
+
+            auto run_shared_fp8 = [&](WorkspaceArena& shared_ws, cudaStream_t exec_stream) {
+                if (weights.shared_gate_up.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+                    Tensor gate_up_buf =
+                        workspace.alloc(DType::BF16, {geometry.shared_rows(), tokens});
+                    linear(x, weights.shared_gate_up, gate_up_buf, gate_policy, shared_ws,
+                           exec_stream);
+                    silu_mul(gate_up_buf.slice(0, 0, geometry.shared_intermediate),
+                             gate_up_buf.slice(0, geometry.shared_intermediate,
+                                               geometry.shared_intermediate),
+                             activation, geometry.swiglu_limit, exec_stream);
+                } else {
+                    linear_swiglu(x, weights.shared_gate_up, activation, gate_policy, shared_ws,
+                                  exec_stream);
+                }
+                linear(activation, weights.shared_down, prepared.shared_output, down_policy,
+                       shared_ws, exec_stream);
+            };
+
+            if (shared_guard.forked) {
+                const std::size_t gate_ws =
+                    weights.shared_gate_up.qtype == QType::FP8_E4M3FN_ROW_BF16S
+                        ? linear_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16S,
+                                                          geometry.shared_rows(), geometry.hidden,
+                                                          gate_policy, tokens, tokens)
+                    : weights.shared_gate_up.qtype == QType::W8G32_F16S
+                        ? linear_swiglu_workspace_capacity_bytes(
+                              QType::W8G32_F16S, geometry.shared_rows(), geometry.hidden,
+                              gate_policy, tokens, tokens)
+                        : linear_swiglu_workspace_capacity_bytes(
+                              weights.shared_gate_up.qtype, geometry.shared_rows(), geometry.hidden,
+                              tokens, tokens);
+                const std::size_t down_ws = linear_workspace_capacity_bytes(
+                    weights.shared_down.qtype, geometry.hidden, geometry.shared_intermediate,
+                    down_policy, tokens, tokens);
+                const std::size_t scratch_bytes = std::max(gate_ws, down_ws);
+                DeviceSpan scratch_span =
+                    scratch_bytes > 0 ? workspace.alloc_bytes(scratch_bytes) : DeviceSpan{};
+                WorkspaceArena shared_ws(scratch_span);
+                run_shared_fp8(shared_ws, shared_stream);
+                shared_guard.record_join();
+            } else {
+                auto shared_scope = workspace.scope();
+                run_shared_fp8(workspace, stream);
+            }
+        } else {
+            auto shared_scope = workspace.scope();
+            if (routing == SparseMoeRouting::WidthInvariant) {
+                // Keep the shared path's rounding boundary fixed for packed prefill
+                // rounds too, including a final round containing just one token.
+                auto gate_scope = workspace.scope();
+                Tensor gate     = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
+                Tensor up       = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
+                linear_projections(x, {
+                    {weights.shared_gate_up, gate, LinearPolicy::A16Only, 0},
+                    {weights.shared_gate_up, up, LinearPolicy::A16Only, geometry.shared_intermediate},
+                }, &workspace, stream);
+                silu_mul(gate, up, activation, stream);
+            } else {
+                const LinearPolicy gate_policy =
+                    native_shared_policy(weights.shared_gate_up.qtype, routing, tokens);
+                linear_swiglu(x, weights.shared_gate_up, activation, gate_policy, workspace, stream);
+            }
+            const LinearPolicy down_policy =
+                native_shared_policy(weights.shared_down.qtype, routing, tokens);
+            linear(activation, weights.shared_down, prepared.shared_output, down_policy,
+                   workspace, stream);
         }
-        const LinearPolicy down_policy =
-            native_shared_policy(weights.shared_down.qtype, routing, tokens);
-        linear(activation, weights.shared_down, prepared.shared_output, down_policy,
-               workspace, stream);
     }
     detail::SparseMoeSharedJoin shared_join = shared_guard.join_handle();
     const detail::SparseMoeSharedJoin* shared_join_ptr =
@@ -1114,6 +1272,29 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                 Tensor destination_slice  = destination.slice(1, offset, slice);
                 const SparseMoeRoundHook slice_hook = shifted(hook, offset);
                 detail::sparse_moe_tma_w4a16_launch(
+                    geometry, x_slice, router_slice, prepared.slice(offset, slice),
+                    destination_slice, workspace, stream,
+                    round_hook != nullptr ? &slice_hook : nullptr, epilogue,
+                    offset == 0 ? shared_join_ptr : nullptr);
+            }
+        }
+        return;
+    }
+    if (use_tma_prefill) {
+        const std::int32_t tma_prefill_slice =
+            std::min(resolve_tokens, detail::nvfp4_tma_prefill_moe::kMaxSliceTokens);
+        if (tokens <= tma_prefill_slice) {
+            detail::nvfp4_tma_prefill_moe::launch(geometry, x, router_x, prepared, destination,
+                                                  workspace, stream, round_hook, epilogue,
+                                                  shared_join_ptr);
+        } else {
+            for (std::int32_t offset = 0; offset < tokens; offset += tma_prefill_slice) {
+                const std::int32_t slice = std::min(tma_prefill_slice, tokens - offset);
+                const Tensor x_slice      = x.slice(1, offset, slice);
+                const Tensor router_slice = router_x.slice(1, offset, slice);
+                Tensor destination_slice  = destination.slice(1, offset, slice);
+                const SparseMoeRoundHook slice_hook = shifted(hook, offset);
+                detail::nvfp4_tma_prefill_moe::launch(
                     geometry, x_slice, router_slice, prepared.slice(offset, slice),
                     destination_slice, workspace, stream,
                     round_hook != nullptr ? &slice_hook : nullptr, epilogue,

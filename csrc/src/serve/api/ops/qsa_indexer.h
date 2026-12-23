@@ -91,6 +91,13 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
                         cudaStream_t stream, const Tensor& rope_positions = {},
                         const Tensor& valid_columns = {});
 
+/// Fuses indexer query RMSNorm and RoPE (1D or 3D MRoPE, optionally with YaRN) into one
+/// kernel launch, reading contiguous or strided `[tokens, 3]` position tensors directly.
+/// Safe to execute in-place (`queries.data == out.data`).
+void qsa_query_norm_rope(const Tensor& queries, const Tensor& query_norm,
+                         const Tensor& rope_positions, const QsaIndexerGeometry& geometry,
+                         Tensor& out, cudaStream_t stream);
+
 /// Selects the visible blocks of every query row and writes its bitmask.
 ///   q          BF16 [head_dim, heads, rows]  normalised and roped indexer queries
 ///   positions  I32  [rows]                   absolute position of each query

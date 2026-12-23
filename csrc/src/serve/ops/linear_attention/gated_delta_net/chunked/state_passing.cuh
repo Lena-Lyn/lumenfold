@@ -1,8 +1,15 @@
 #pragma once
 
 #include "core/pdl.cuh"
+#include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/kernel/func_attribute.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/common.cuh"
+
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <string_view>
 
 // Stage 3: chunk-sequential state passing.
 //
@@ -14,13 +21,33 @@
 namespace sinfer::ops::detail::gated_delta_net::chunked::state_passing {
 
 using sinfer::ops::mma_tf32_bits;
+using sinfer::ops::bf16x2_bits_to_float2;
 using sinfer::ops::ldmatrix_x2;
 using sinfer::ops::ldmatrix_x2_t;
+using sinfer::ops::ldmatrix_x4;
+using sinfer::ops::ldmatrix_x4_t;
+using sinfer::ops::mma_bf16;
+using sinfer::ops::pack_bf16x2;
 using sinfer::ops::smem_addr;
 using sinfer::ops::exp2_approx;
 
 static_assert(kChunkSize == 64, "stage_state_passing: kChunkSize must be 64");
 static_assert(kStateDim == 128);
+constexpr int BF16_MMA_K = 16;
+
+// Runtime toggle LUMENFOLD_GDN_BF16_MMA=1 (default ON) vs =0 (legacy TF32 MMA fallback).
+__device__ __constant__ int g_bf16_mma_enabled = 1;
+
+inline bool bf16_mma_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("LUMENFOLD_GDN_BF16_MMA");
+        if (text == nullptr || *text == '\0') { return true; }
+        const std::string_view value(text);
+        return !(value == "0" || value == "false" || value == "FALSE" || value == "off" ||
+                 value == "OFF");
+    }();
+    return enabled;
+}
 
 template <int NStrip>
 struct kernel_dims;
@@ -131,6 +158,7 @@ struct Bf16KView {
     __nv_bfloat16* __restrict__ base;
 
     __device__ __forceinline__ int physical_row(int logical_row) const {
+        if (g_bf16_mma_enabled != 0) { return logical_row; }
         const int row8 = logical_row & 7;
         return (logical_row & ~7) + ((row8 & 3) << 1) + (row8 >> 2);
     }
@@ -148,6 +176,12 @@ struct Bf16KView {
         return &base[row * kStateDim + swizzled_col(row, col)];
     }
 };
+
+__device__ __forceinline__ void split_bf16x2(float f0, float f1, unsigned& hi, unsigned& lo) {
+    hi             = pack_bf16x2(f0, f1);
+    const float2 h = bf16x2_bits_to_float2(hi);
+    lo             = pack_bf16x2(f0 - h.x, f1 - h.y);
+}
 
 template <int THREADS>
 __device__ __forceinline__ void issue_load_k_bf16(Bf16KView view,
@@ -256,6 +290,7 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
     const int d_off         = strip_idx * N_STRIP_PER_BLOCK;
     const int warp_d_global = d_off + warp_d_local;
     const std::int64_t H_v  = qk_map.H_v;
+    const bool use_bf16     = (g_bf16_mma_enabled != 0);
 
     // === Phase 0: load state_in (AR-transposed) -> per-warp h_frag ===
     pdl::wait_for_dependencies();
@@ -331,7 +366,7 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
 
         {
             SnapView snap        = snap_views[s_idx];
-            const int k_phys_in8 = ((lane_g & 3) << 1) | (lane_g >> 2);
+            const int k_phys_in8 = use_bf16 ? lane_g : (((lane_g & 3) << 1) | (lane_g >> 2));
 #pragma unroll
             for (int m = 0; m < M_TILES_H_PW; ++m) {
                 const int k_p0    = m * MMA_M + k_phys_in8;
@@ -365,7 +400,7 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
 
             // Coop uint4 gmem write of h_chunk for this snap block.
             // No sync above: snap was populated by the Phase A unified-scatter
-            // in BF16 {0,4,1,5,2,6,3,7} order, and snap[sit] is read-only.
+            // and snap[sit] is read-only.
             {
                 constexpr int K_VEC_PER_D = SNAP_K_ROWS / 8;
                 constexpr int N_VEC_SNAP  = SNAP_BF16 / 8;
@@ -374,15 +409,19 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
                     (reinterpret_cast<std::uintptr_t>(&h_chunk[hc_base + k_row_off]) & 15u) == 0u;
 #pragma unroll
                 for (int v = tid; v < N_VEC_SNAP; v += THREADS_K) {
-                    const int d_local  = v / K_VEC_PER_D;
-                    const int kvec     = v - d_local * K_VEC_PER_D;
-                    const int k_off    = kvec * 8;
-                    const uint4 phys   = snap.vec8_at(d_local, k_off);
+                    const int d_local = v / K_VEC_PER_D;
+                    const int kvec    = v - d_local * K_VEC_PER_D;
+                    const int k_off   = kvec * 8;
+                    const uint4 phys  = snap.vec8_at(d_local, k_off);
                     uint4 logical;
-                    logical.x          = __byte_perm(phys.x, phys.y, 0x5410u);
-                    logical.y          = __byte_perm(phys.z, phys.w, 0x5410u);
-                    logical.z          = __byte_perm(phys.x, phys.y, 0x7632u);
-                    logical.w          = __byte_perm(phys.z, phys.w, 0x7632u);
+                    if (use_bf16) {
+                        logical = phys;
+                    } else {
+                        logical.x = __byte_perm(phys.x, phys.y, 0x5410u);
+                        logical.y = __byte_perm(phys.z, phys.w, 0x5410u);
+                        logical.z = __byte_perm(phys.x, phys.y, 0x7632u);
+                        logical.w = __byte_perm(phys.z, phys.w, 0x7632u);
+                    }
                     const int d_global = d_off + d_local;
                     __nv_bfloat16* out =
                         &h_chunk[hc_base + (int64_t)d_global * kStateDim + k_row_off + k_off];
@@ -397,42 +436,67 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
                 }
             }
 
-            // Both W and SnapView store BF16 in {0,4,1,5,2,6,3,7} order;
-            // ldmatrix.x2 on SnapView loads two consecutive k-tiles at once
-            // (matrix 0 = kt, matrix 1 = kt + 1), halving ldmatrix issue count.
-            static_assert(K_TILES_PER_SNAP_ITER % 2 == 0,
-                          "paired ldmatrix_x2 requires an even K_TILES_PER_SNAP_ITER");
-            const int lane_in_8   = lane & 7;
-            const int matrix_half = (lane >> 3) & 1;
+            if (use_bf16) {
+                constexpr int K16_PER_SNAP_ITER = SNAP_K_ROWS / BF16_MMA_K;
+                const int lane_in_8             = lane & 7;
+                const int matrix_half           = (lane >> 3) & 1;
+                const int a_mat                 = lane >> 3;
+                const int a_row_off             = lane_in_8 + ((a_mat & 1) << 3);
+                const int a_col_off             = (a_mat >> 1) << 3;
 #pragma unroll
-            for (int kt_pair = 0; kt_pair < K_TILES_PER_SNAP_ITER; kt_pair += 2) {
-                const int b_row       = warp_d_local + lane_in_8;
-                const int b_col       = kt_pair * MMA_K + matrix_half * MMA_K;
-                const unsigned b_addr = smem_addr(&snap.at(b_row, b_col));
-                unsigned b_packed0, b_packed1;
-                ldmatrix_x2(b_packed0, b_packed1, b_addr);
-
-#pragma unroll
-                for (int kt_sub = 0; kt_sub < 2; ++kt_sub) {
-                    const int kt        = kt_pair + kt_sub;
-                    const int W_k_local = k_row_off + kt * MMA_K;
-                    unsigned ub0, ub1;
-                    unpack_bf16x2_to_fp32_bits(kt_sub == 0 ? b_packed0 : b_packed1, ub0, ub1);
-
+                for (int k16 = 0; k16 < K16_PER_SNAP_ITER; ++k16) {
+                    const int k_loc = k16 * BF16_MMA_K;
+                    unsigned b0, b1;
+                    ldmatrix_x2(b0, b1,
+                                smem_addr(&snap.at(warp_d_local + lane_in_8,
+                                                   k_loc + matrix_half * 8)));
 #pragma unroll
                     for (int m_mm1 = 0; m_mm1 < M_TILES_MM1_PW; ++m_mm1) {
-                        const int row_base    = s_idx * BT_PER_WARP + m_mm1 * MMA_M;
-                        const int a_row       = row_base + matrix_half * 8 + lane_in_8;
-                        const unsigned a_addr = smem_addr(W_view.ptr(a_row, W_k_local));
-                        unsigned packed0, packed1;
-                        ldmatrix_x2(packed0, packed1, a_addr);
-                        unsigned ua0, ua1, ua2, ua3;
-                        unpack_bf16x2_to_fp32_bits(packed0, ua0, ua2);
-                        unpack_bf16x2_to_fp32_bits(packed1, ua1, ua3);
+                        const int row_base = s_idx * BT_PER_WARP + m_mm1 * MMA_M;
+                        unsigned a0, a1, a2, a3;
+                        ldmatrix_x4(a0, a1, a2, a3,
+                                    smem_addr(W_view.ptr(row_base + a_row_off,
+                                                         k_row_off + k_loc + a_col_off)));
+                        mma_bf16(vnew_frag[m_mm1][0], vnew_frag[m_mm1][1], vnew_frag[m_mm1][2],
+                                 vnew_frag[m_mm1][3], a0, a1, a2, a3, b0, b1);
+                    }
+                }
+            } else {
+                // Legacy TF32 path gated behind LUMENFOLD_GDN_BF16_MMA=0.
+                static_assert(K_TILES_PER_SNAP_ITER % 2 == 0,
+                              "paired ldmatrix_x2 requires an even K_TILES_PER_SNAP_ITER");
+                const int lane_in_8   = lane & 7;
+                const int matrix_half = (lane >> 3) & 1;
+#pragma unroll
+                for (int kt_pair = 0; kt_pair < K_TILES_PER_SNAP_ITER; kt_pair += 2) {
+                    const int b_row       = warp_d_local + lane_in_8;
+                    const int b_col       = kt_pair * MMA_K + matrix_half * MMA_K;
+                    const unsigned b_addr = smem_addr(&snap.at(b_row, b_col));
+                    unsigned b_packed0, b_packed1;
+                    ldmatrix_x2(b_packed0, b_packed1, b_addr);
 
-                        mma_tf32_bits(vnew_frag[m_mm1][0], vnew_frag[m_mm1][1],
-                                      vnew_frag[m_mm1][2], vnew_frag[m_mm1][3], ua0, ua1, ua2, ua3,
-                                      ub0, ub1);
+#pragma unroll
+                    for (int kt_sub = 0; kt_sub < 2; ++kt_sub) {
+                        const int kt        = kt_pair + kt_sub;
+                        const int W_k_local = k_row_off + kt * MMA_K;
+                        unsigned ub0, ub1;
+                        unpack_bf16x2_to_fp32_bits(kt_sub == 0 ? b_packed0 : b_packed1, ub0, ub1);
+
+#pragma unroll
+                        for (int m_mm1 = 0; m_mm1 < M_TILES_MM1_PW; ++m_mm1) {
+                            const int row_base    = s_idx * BT_PER_WARP + m_mm1 * MMA_M;
+                            const int a_row       = row_base + matrix_half * 8 + lane_in_8;
+                            const unsigned a_addr = smem_addr(W_view.ptr(a_row, W_k_local));
+                            unsigned packed0, packed1;
+                            ldmatrix_x2(packed0, packed1, a_addr);
+                            unsigned ua0, ua1, ua2, ua3;
+                            unpack_bf16x2_to_fp32_bits(packed0, ua0, ua2);
+                            unpack_bf16x2_to_fp32_bits(packed1, ua1, ua3);
+
+                            mma_tf32_bits(vnew_frag[m_mm1][0], vnew_frag[m_mm1][1],
+                                          vnew_frag[m_mm1][2], vnew_frag[m_mm1][3], ua0, ua1, ua2,
+                                          ua3, ub0, ub1);
+                        }
                     }
                 }
             }
@@ -502,29 +566,61 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         __syncthreads();
 
         // === Phase E: matmul2 over the full chunk of k ===
+        if (use_bf16) {
+            constexpr int K16_MM2 = BT / BF16_MMA_K;
+            const int col_g       = warp_d_local + lane_g;
+            const int row_base    = lane_t << 1;
+            const int a_mat       = lane >> 3;
+            const int a_rin       = lane & 7;
+            const int a_row_off   = ((a_mat >> 1) << 3) + a_rin;
+            const int a_col_off   = (a_mat & 1) << 3;
 #pragma unroll
-        for (int kt = 0; kt < K_TILES_MM2; ++kt) {
-            const int k_off_local = kt * MMA_K;
+            for (int k16 = 0; k16 < K16_MM2; ++k16) {
+                const int t_off = k16 * BF16_MMA_K;
+                unsigned b0_hi, b0_lo, b1_hi, b1_lo;
+                split_bf16x2(vd_view.at(t_off + row_base, col_g),
+                             vd_view.at(t_off + row_base + 1, col_g), b0_hi, b0_lo);
+                split_bf16x2(vd_view.at(t_off + row_base + 8, col_g),
+                             vd_view.at(t_off + row_base + 9, col_g), b1_hi, b1_lo);
+#pragma unroll
+                for (int m = 0; m < M_TILES_H_PW; ++m) {
+                    const int col_a_base = s_idx * S_PER_WARP + m * MMA_M;
+                    unsigned a0, a1, a2, a3;
+                    ldmatrix_x4_t(a0, a1, a2, a3,
+                                  smem_addr(k_view.physical_ptr(t_off + a_row_off,
+                                                                col_a_base + a_col_off)));
+                    mma_bf16(h_frag[m][0], h_frag[m][1], h_frag[m][2], h_frag[m][3], a0, a1, a2, a3,
+                             b0_hi, b1_hi);
+                    mma_bf16(h_frag[m][0], h_frag[m][1], h_frag[m][2], h_frag[m][3], a0, a1, a2, a3,
+                             b0_lo, b1_lo);
+                }
+            }
+        } else {
+            // Legacy TF32 path gated behind LUMENFOLD_GDN_BF16_MMA=0.
+#pragma unroll
+            for (int kt = 0; kt < K_TILES_MM2; ++kt) {
+                const int k_off_local = kt * MMA_K;
 
-            const int row_t0 = k_off_local + lane_t;
-            const int row_t1 = row_t0 + 4;
-            const int col_g  = warp_d_local + lane_g;
-            const float b0   = vd_view.at(row_t0, col_g);
-            const float b1   = vd_view.at(row_t1, col_g);
+                const int row_t0 = k_off_local + lane_t;
+                const int row_t1 = row_t0 + 4;
+                const int col_g  = warp_d_local + lane_g;
+                const float b0   = vd_view.at(row_t0, col_g);
+                const float b1   = vd_view.at(row_t1, col_g);
 
 #pragma unroll
-            for (int m = 0; m < M_TILES_H_PW; ++m) {
-                const int col_a_base = s_idx * S_PER_WARP + m * MMA_M;
-                const int a_row      = k_off_local + (lane & 7);
-                const int a_col      = col_a_base + ((lane >> 3) & 1) * 8;
-                unsigned packed0, packed1;
-                ldmatrix_x2_t(packed0, packed1, smem_addr(k_view.physical_ptr(a_row, a_col)));
-                unsigned ua0, ua1, ua2, ua3;
-                unpack_bf16x2_to_fp32_bits(packed0, ua0, ua2);
-                unpack_bf16x2_to_fp32_bits(packed1, ua1, ua3);
+                for (int m = 0; m < M_TILES_H_PW; ++m) {
+                    const int col_a_base = s_idx * S_PER_WARP + m * MMA_M;
+                    const int a_row      = k_off_local + (lane & 7);
+                    const int a_col      = col_a_base + ((lane >> 3) & 1) * 8;
+                    unsigned packed0, packed1;
+                    ldmatrix_x2_t(packed0, packed1, smem_addr(k_view.physical_ptr(a_row, a_col)));
+                    unsigned ua0, ua1, ua2, ua3;
+                    unpack_bf16x2_to_fp32_bits(packed0, ua0, ua2);
+                    unpack_bf16x2_to_fp32_bits(packed1, ua1, ua3);
 
-                mma_tf32_bits(h_frag[m][0], h_frag[m][1], h_frag[m][2], h_frag[m][3], ua0, ua1, ua2,
-                              ua3, __float_as_uint(b0), __float_as_uint(b1));
+                    mma_tf32_bits(h_frag[m][0], h_frag[m][1], h_frag[m][2], h_frag[m][3], ua0, ua1,
+                                  ua2, ua3, __float_as_uint(b0), __float_as_uint(b1));
+                }
             }
         }
 
@@ -579,3 +675,35 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
 }
 
 } // namespace sinfer::ops::detail::gated_delta_net::chunked::state_passing
+
+namespace sinfer::ops::detail::gated_delta_net::chunked {
+
+using sinfer::ops::set_func_attribute_per_device;
+
+inline cudaError_t set_func_attribute_per_device(
+    void (*kernel)(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*,
+                   const __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, head_map,
+                   int),
+    cudaFuncAttribute attribute, int value) {
+    if (!state_passing::bf16_mma_enabled()) {
+        static std::mutex mutex;
+        static std::set<int> synced_devices;
+        int device               = 0;
+        const cudaError_t dev_er = cudaGetDevice(&device);
+        if (dev_er != cudaSuccess) { return dev_er; }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (synced_devices.count(device) == 0) {
+            const int zero             = 0;
+            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+            cudaThreadExchangeStreamCaptureMode(&mode);
+            const cudaError_t err =
+                cudaMemcpyToSymbol(state_passing::g_bf16_mma_enabled, &zero, sizeof(zero));
+            cudaThreadExchangeStreamCaptureMode(&mode);
+            if (err != cudaSuccess) { return err; }
+            synced_devices.insert(device);
+        }
+    }
+    return sinfer::ops::set_func_attribute_per_device(kernel, attribute, value);
+}
+
+} // namespace sinfer::ops::detail::gated_delta_net::chunked

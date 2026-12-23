@@ -221,6 +221,61 @@ int check_shared_prefix(cudaStream_t stream) {
     return failures;
 }
 
+int check_shared_prefix_eviction_and_deep_chain(cudaStream_t stream) {
+    int failures = 0;
+    {
+        auto plan = plan_paged_cache(32, 32, 4, {{sinfer::DType::I8, 64, 2}},
+                                     sinfer::PagedKVPlaneOrder::PageMajor);
+        sinfer::DeviceArena arena(plan.bytes);
+        sinfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
+        auto running = pool.reserve(24);
+        running.materialize_pages(20, stream);
+        const std::vector<std::int32_t> pages(running.page_ids().begin(), running.page_ids().end());
+        std::vector<std::shared_ptr<const sinfer::PagedKVAllocation>> chain;
+        for (std::uint32_t p = 2; p <= 19; ++p) {
+            chain.push_back(pool.share_prefix(running, p));
+        }
+        failures += expect_size(chain.back()->owned_entitlement(), 1, "chained leaf owns only final delta page");
+        failures += expect_size(running.borrowed_pages(), 19, "running sequence borrows entire shared chain");
+        auto fork = pool.fork_prefix(chain.back(), 19U * sinfer::kPagedKVPageSize, 20, stream);
+        running = {};
+        failures += expect_size(pool.occupancy().pages_in_use, 19, "shared chain pins 19 pages after lane drop");
+        for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
+            chain[i].reset();
+        }
+        failures += expect_size(pool.occupancy().pages_in_use, 19, "retiring intermediate shared handles preserves pages");
+        if (!std::equal(fork.page_ids().begin(), fork.page_ids().begin() + 19, pages.begin())) {
+            failures += fail("fork keeps identical page ids after intermediate ancestor drop");
+        }
+        chain.clear();
+        failures += expect_size(pool.occupancy().pages_in_use, 19, "fork alone keeps chain pages alive");
+        fork = {};
+        failures += expect_size(pool.occupancy().pages_in_use, 0, "releasing fork iteratively frees chained pages");
+        failures += expect_size(pool.occupancy().entitled_pages, 0, "releasing fork iteratively frees entitlement");
+    }
+    {
+        auto plan = plan_paged_cache(512, 512, 2, {{sinfer::DType::I8, 64, 2}},
+                                     sinfer::PagedKVPlaneOrder::PageMajor);
+        sinfer::DeviceArena arena(plan.bytes);
+        sinfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
+        auto running = pool.reserve(512);
+        running.materialize_pages(505, stream);
+        std::vector<std::shared_ptr<const sinfer::PagedKVAllocation>> shares;
+        shares.reserve(500);
+        for (std::uint32_t p = 2; p <= 501; ++p) {
+            shares.push_back(pool.share_prefix(running, p));
+        }
+        running = {};
+        for (std::size_t i = 0; i + 1 < shares.size(); ++i) {
+            shares[i].reset();
+        }
+        shares.clear();
+        failures += expect_size(pool.occupancy().pages_in_use, 0, "deep 500-node prefix chain iteratively releases pages");
+        failures += expect_size(pool.occupancy().entitled_pages, 0, "deep 500-node prefix chain iteratively releases entitlement");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -240,6 +295,7 @@ int main() {
     failures += check_prefix_forks(sinfer::PagedKVPlaneOrder::PageMajor, ctx.stream);
     failures += check_prefix_forks(sinfer::PagedKVPlaneOrder::HeadMajor, ctx.stream);
     failures += check_shared_prefix(ctx.stream);
+    failures += check_shared_prefix_eviction_and_deep_chain(ctx.stream);
 
     auto paged_plan = plan_paged_cache(10, 10, 2,
                                        {{sinfer::DType::I8, 64, 2},

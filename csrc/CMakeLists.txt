@@ -631,7 +631,10 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/linear/fp8/fp8_generic.cu
   ${SERVE_ROOT}/ops/linear/fp8/fp8_small_t.cu
   ${SERVE_ROOT}/ops/linear/fp8/fp8_a16_mma.cu
+  ${SERVE_ROOT}/ops/linear/fp8/fp8_a16_mma_qwen4.cu
   ${SERVE_ROOT}/ops/linear/fp8/fp8_a8.cu
+  ${SERVE_ROOT}/ops/linear/fp8/fp8_a8_qwen4.cu
+  ${SERVE_ROOT}/ops/linear/fp8/w8_to_fp8_inplace.cu
   ${SERVE_ROOT}/ops/linear/fp8/fp8_dispatch.cpp
   ${SERVE_ROOT}/ops/linear/fp8_block/fp8_block.cu
   ${SERVE_ROOT}/ops/linear/fp8/fp8_cublaslt.cpp
@@ -731,6 +734,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/sparse_moe/small_t/sparse_moe_small_t_kernels.cu
   ${SERVE_ROOT}/ops/sparse_moe/small_t/sparse_moe_small_t_plan.cpp
   ${SERVE_ROOT}/ops/sparse_moe/tma_w4a16/tma_w4a16_moe.cu
+  ${SERVE_ROOT}/ops/sparse_moe/tma_w4a16/nvfp4_tma_prefill_moe.cu
   # Inkling-2-Mini's mixture (api/ops/inkling_moe.h).
   ${SERVE_ROOT}/ops/sparse_moe/inkling/inkling_moe_kernels.cu
   ${SERVE_ROOT}/ops/sparse_moe/inkling/inkling_nvfp4_gemm.cu
@@ -740,6 +744,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/linear/mxfp8/mxfp8.cu
   ${SERVE_ROOT}/ops/linear/mxfp8/mxfp8_cublaslt.cpp
   ${SERVE_ROOT}/ops/hyper_connection/hyper_connection.cu
+  ${SERVE_ROOT}/ops/hyper_connection/hc_fp8_mix.cu
   ${SERVE_ROOT}/ops/hyper_connection/manifold.cu
   ${SERVE_ROOT}/ops/ngram_ple/ngram_ple.cu
   ${SERVE_ROOT}/ops/qsa_indexer/qsa_indexer.cu

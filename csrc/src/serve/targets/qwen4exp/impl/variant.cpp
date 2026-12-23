@@ -23,6 +23,7 @@
 #include "core/device.h"
 #include "core/engine_context.h"
 #include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/fp8/w8_to_fp8_inplace.h"
 #include "ops/linear/w8a8/w4fp4_plane.h"
 
 #include <algorithm>
@@ -93,6 +94,7 @@ namespace {
     case QType::W8G32_F16S:
         return w8_policy(phase);
     case QType::FP8_E4M3FN_ROW_BF16S:
+        return prefill_a16_forced() ? ops::LinearPolicy::A16Only : ops::LinearPolicy::AllowA8;
     case QType::FP8_E4M3FN_BLK128_F32S:
     case QType::FP8_E4M3FN_ROW_F32S:
         return phase == family::TextPhase::Prefill ? ops::LinearPolicy::AllowA8
@@ -105,11 +107,17 @@ namespace {
 }
 
 template <class Fn>
-std::size_t w8_safe_capacity(QType format, family::TextPhase phase, Fn&& fn) {
+std::size_t w8_safe_capacity(QType format, family::TextPhase phase, bool check_fp8, Fn&& fn) {
     const ops::LinearPolicy runtime = linear_policy(format, phase);
-    std::size_t bytes               = fn(runtime);
-    if (format == QType::W8G32_F16S && runtime != ops::LinearPolicy::AllowA8) {
-        bytes = std::max(bytes, fn(ops::LinearPolicy::AllowA8));
+    std::size_t bytes               = fn(format, runtime);
+    if (format == QType::W8G32_F16S) {
+        if (runtime != ops::LinearPolicy::AllowA8) {
+            bytes = std::max(bytes, fn(format, ops::LinearPolicy::AllowA8));
+        }
+        if (check_fp8 && ops::detail::inplace_fp8_enabled()) {
+            bytes = std::max(bytes, fn(QType::FP8_E4M3FN_ROW_BF16S, ops::LinearPolicy::A16Only));
+            bytes = std::max(bytes, fn(QType::FP8_E4M3FN_ROW_BF16S, ops::LinearPolicy::AllowA8));
+        }
     }
     return bytes;
 }
@@ -350,8 +358,9 @@ std::size_t projection_capacity(const family::TextGeometry& g, const std::string
                                 std::int32_t last) {
     const auto& matrix = family::require_linear_storage(g, name);
     std::size_t peak = family::matrix_workspace(g, name, [&](QType format, int rows, int columns) {
-        return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
-            return ops::linear_workspace_capacity_bytes(format, rows, columns, policy, first, last);
+        const bool check_fp8 = g.hidden == 2048;
+        return w8_safe_capacity(format, phase, check_fp8, [&](QType qtype, ops::LinearPolicy policy) {
+            return ops::linear_workspace_capacity_bytes(qtype, rows, columns, policy, first, last);
         });
     });
     // GGUF's GDN output columns are un-tiled by permuting the input on device.
@@ -1086,12 +1095,12 @@ void Variant::gdn_norm_control_projection(const Tensor& residual, const Tensor&,
     if (!family::lora_bound(weights.a_b_projection, family::kGdnAPort) &&
         !family::lora_bound(weights.a_b_projection, family::kGdnBPort) &&
         !ops::lora_active() && residual_dump().dir.empty()) {
-        // BF16_CTRL uses the hand-tuned split-K Tensor Core MMA `gdn_gating_proj` dispatch;
-        // W8G32_F16S uses the fused W8 `gdn_control_gating` kernel (LUMENFOLD_GDN_CTRL_FUSED=1
-        // forces the fused kernel for BF16_CTRL).
+        // BF16_CTRL uses the fused `gdn_control_gating` kernel by default for decode/verify
+        // (`hidden.ne[1] <= 127`) to eliminate 30 tiny launches per layer; `LUMENFOLD_GDN_CTRL_FUSED=0`
+        // restores the unfused split-K `gdn_gating_proj` dispatch.
         static const bool force_fused_ctrl = [] {
             const char* raw = std::getenv("LUMENFOLD_GDN_CTRL_FUSED");
-            return raw != nullptr && std::atoi(raw) == 1;
+            return raw == nullptr || *raw == '\0' || std::atoi(raw) != 0;
         }();
         if (weights.a_b_projection.qtype == QType::W8G32_F16S ||
             (force_fused_ctrl && hidden.ne[1] <= 127)) {
@@ -1177,10 +1186,14 @@ std::size_t Variant::attention_projection_workspace_capacity_bytes(const family:
     const auto cap = [&](const std::string& prefix) {
         return family::matrix_workspace(
             g, prefix + "attention/query_key_gate_value", [&](QType format, int rows, int columns) {
-                return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
-                    return ops::attn_input_proj_workspace_capacity_bytes(format, rows, columns,
-                                                                         policy, first, last);
-                });
+                const bool check_fp8 = g.hidden == 2048 &&
+                                       ((rows == 9216 && columns == 2048) ||
+                                        (rows == 14336 && columns == 5120));
+                return w8_safe_capacity(
+                    format, phase, check_fp8, [&](QType qtype, ops::LinearPolicy policy) {
+                        return ops::attn_input_proj_workspace_capacity_bytes(qtype, rows, columns,
+                                                                             policy, first, last);
+                    });
             });
     };
     std::size_t peak = family::text_layers_workspace(g, family::WorkspaceLayers::Attention, cap);
@@ -1206,10 +1219,14 @@ std::size_t Variant::gdn_input_projection_workspace_capacity_bytes(const family:
         g, family::WorkspaceLayers::Linear, [&](const std::string& prefix) {
             return family::matrix_workspace(
                 g, prefix + "gdn/query_key_value_z", [&](QType format, int rows, int columns) {
-                    return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
-                        return ops::gdn_input_proj_workspace_capacity_bytes(format, rows, columns,
-                                                                            policy, first, last);
-                    });
+                    const bool check_fp8 = g.hidden == 2048 &&
+                                           ((rows == 12288 && columns == 2048) ||
+                                            (rows == 16384 && columns == 5120));
+                    return w8_safe_capacity(
+                        format, phase, check_fp8, [&](QType qtype, ops::LinearPolicy policy) {
+                            return ops::gdn_input_proj_workspace_capacity_bytes(qtype, rows, columns,
+                                                                                policy, first, last);
+                        });
                 });
         });
     if (residual_dump().dir.empty()) { return fused_peak; }
@@ -1231,10 +1248,14 @@ std::size_t Variant::gdn_input_projection_snapshot_workspace_capacity_bytes(cons
             g, family::WorkspaceLayers::Linear, [&](const std::string& prefix) {
                 return family::matrix_workspace(
                     g, prefix + "gdn/query_key_value_z", [&](QType format, int rows, int columns) {
-                        return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
-                            return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                                format, rows, columns, policy, batch_size, min_width, max_width);
-                        });
+                        const bool check_fp8 = g.hidden == 2048 &&
+                                               ((rows == 12288 && columns == 2048) ||
+                                                (rows == 16384 && columns == 5120));
+                        return w8_safe_capacity(
+                            format, phase, check_fp8, [&](QType qtype, ops::LinearPolicy policy) {
+                                return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                                    qtype, rows, columns, policy, batch_size, min_width, max_width);
+                            });
                     });
             });
         peak = std::max(peak, fused);
@@ -1255,11 +1276,15 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(
             g, family::WorkspaceLayers::Linear, [&](const std::string& prefix) {
                 return family::matrix_workspace(
                     g, prefix + "gdn/query_key_value_z", [&](QType format, int rows, int columns) {
-                        return w8_safe_capacity(format, phase, [&](ops::LinearPolicy policy) {
-                            return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                                format, rows, columns, policy, batch, rec_first, rec_last,
-                                /*strided_conv_record=*/true);
-                        });
+                        const bool check_fp8 = g.hidden == 2048 &&
+                                               ((rows == 12288 && columns == 2048) ||
+                                                (rows == 16384 && columns == 5120));
+                        return w8_safe_capacity(
+                            format, phase, check_fp8, [&](QType qtype, ops::LinearPolicy policy) {
+                                return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                                    qtype, rows, columns, policy, batch, rec_first, rec_last,
+                                    /*strided_conv_record=*/true);
+                            });
                     });
             });
         peak = std::max(peak, fused);
@@ -1292,16 +1317,35 @@ std::size_t Variant::post_mixer_workspace_capacity_bytes(const family::TextGeome
     const auto capacity = [&](const std::string& prefix) {
         const auto& gate = family::require_linear_storage(g, prefix + "mlp/routed_gate_up");
         const auto& down = family::require_linear_storage(g, prefix + "mlp/routed_down");
-        const bool native_shared =
+        const bool on_disk_native_shared =
             family::require_linear_storage(g, prefix + "mlp/shared_gate_up").formats.front() != QType::W8G32_F16S ||
             family::require_linear_storage(g, prefix + "mlp/shared_down").formats.front() != QType::W8G32_F16S;
-        const auto bytes = [&](QType a, QType b) {
+        const auto bytes = [&](QType a, QType b, bool native_shared) {
             return ops::sparse_moe_workspace_capacity_bytes(geometry, a, b, first, last,
                                                            family::moe_routing(phase), native_shared);
         };
         // Offloaded experts may use the W8 slot pool; device-resident ones keep their formats.
-        return std::max(bytes(gate.formats.front(), down.formats.front()),
-                        bytes(QType::W8G32_F16S, QType::W8G32_F16S));
+        std::size_t out = std::max(bytes(gate.formats.front(), down.formats.front(), on_disk_native_shared),
+                                   bytes(QType::W8G32_F16S, QType::W8G32_F16S, on_disk_native_shared));
+        if (g.hidden == 2048 && ops::detail::inplace_fp8_enabled() && !on_disk_native_shared) {
+            std::size_t fp8_shared_extra = 0;
+            if (g.shared_intermediate > 0 && (g.hidden % 32) == 0 &&
+                (g.shared_intermediate % 32) == 0) {
+                fp8_shared_extra =
+                    plane_bytes(2 * g.shared_intermediate, last, DType::BF16) +
+                    std::max(ops::linear_workspace_capacity_bytes(
+                                 QType::FP8_E4M3FN_ROW_BF16S, 2 * g.shared_intermediate, g.hidden,
+                                 ops::LinearPolicy::AllowA8, first, last),
+                             ops::linear_workspace_capacity_bytes(
+                                 QType::FP8_E4M3FN_ROW_BF16S, g.hidden, g.shared_intermediate,
+                                 ops::LinearPolicy::AllowA8, first, last));
+            }
+            out = std::max(out, bytes(gate.formats.front(), down.formats.front(), true) +
+                                    fp8_shared_extra);
+            out = std::max(out, bytes(QType::W8G32_F16S, QType::W8G32_F16S, true) +
+                                    fp8_shared_extra);
+        }
+        return out;
     };
     auto peak = family::text_layers_workspace(g, family::WorkspaceLayers::All, capacity);
     if (g.mtp_layers) { peak = std::max(peak, capacity("mtp/layer/")); }

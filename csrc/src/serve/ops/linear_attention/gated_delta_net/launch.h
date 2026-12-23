@@ -78,7 +78,7 @@ void launch_replay_fold_pending(const GdnReplayRecords& records,
                                 const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
                                 cudaStream_t stream);
 
-bool chunked_fused_enabled(std::int32_t value_heads);
+bool chunked_fused_enabled(std::int32_t value_heads, std::int32_t tokens = 0);
 void chunked_fused_set_forced(int mode) noexcept;
 
 std::size_t chunked_workspace_bytes(std::int32_t value_heads, std::int32_t tokens);

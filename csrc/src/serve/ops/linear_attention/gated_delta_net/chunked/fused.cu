@@ -1,4 +1,5 @@
 #include "core/pdl.cuh"
+#include "ops/kernel/func_attribute.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/fused.cuh"
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 
@@ -16,7 +17,7 @@ cudaError_t launch_fused(const fused_config& cfg) {
     SINFER_GATED_DELTA_NET_PROPAGATE(v.check_grid(cfg.H_v, fused::kStripes));
 
     constexpr int smem_bytes = fused::smem_layout::bytes;
-    SINFER_GATED_DELTA_NET_PROPAGATE(cudaFuncSetAttribute(
+    SINFER_GATED_DELTA_NET_PROPAGATE(set_func_attribute_per_device(
         fused::fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
     const std::int32_t num_chunks = (cfg.L + BT - 1) / BT;
     return pdl::launch_dependent(
