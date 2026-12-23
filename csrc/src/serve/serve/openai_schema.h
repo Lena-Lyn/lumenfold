@@ -146,6 +146,9 @@ std::string make_model_object(const std::string& model_id, std::int64_t created,
 // Error object body.
 std::string make_error_body(const ApiError& error);
 
+// Shared validation for JSON session_id and X-Session-Id header.
+std::string validate_session_id(std::string_view raw, const char* param = "session_id");
+
 // Identifiers / timestamps.
 std::string new_chat_completion_id();
 std::int64_t unix_time_now();

@@ -10,7 +10,7 @@ namespace sinfer::ops::detail {
 bool bf16_sliced_k_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_BF16_SLICED_K");
-        return !(raw != nullptr && raw[0] == 0 && raw[1] == 0);
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
     }();
     return enabled;
 }

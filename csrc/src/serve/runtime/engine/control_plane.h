@@ -84,6 +84,11 @@ struct TelemetrySnapshot {
     bool max_num_seqs_auto = false;
     std::uint32_t virtual_slot_capacity = 0;
     std::uint64_t mapped_slot_vram_bytes = 0;
+    std::uint64_t idle_mapped_kv_bytes = 0;
+    std::uint64_t uncommitted_mapped_kv_bytes = 0;
+    bool device_free_attributed = false;
+    std::uint64_t prefill_graph_refusals = 0;
+    std::uint64_t prefill_graph_capture_failures = 0;
 };
 
 struct PrefixCacheClearResult {

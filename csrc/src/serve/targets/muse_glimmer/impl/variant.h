@@ -1,5 +1,8 @@
 #pragma once
+#include "api/ops/qk_norm_rope.h"
 #include "targets/gemma3/impl/variant.h"
+
+#include <array>
 
 namespace sinfer::targets::muse_glimmer::detail {
 struct Variant : gemma3_270m::detail::Variant {
@@ -27,6 +30,16 @@ struct Variant : gemma3_270m::detail::Variant {
                                      Tensor& gate, Tensor& key, Tensor& value,
                                      family::TextPhase phase, WorkspaceArena& workspace,
                                      cudaStream_t stream);
+    /// Fused qkvg Split-K TMA GEMM (partials-only via `nvfp4_fused_projection_weight` +
+    /// `launch_nvfp4_window_fused_split_partials`) + single-kernel reduce_ks_split + Q/K RMSNorm
+    /// (+ optional RoPE when `rotary_dim > 0`) + direct V/Gate BF16 split across all 52 layers
+    /// (39 sliding RoPE + 13 full NoPE). Controlled by `LUMENFOLD_FUSED_QKVG_ROPE` (default ON).
+    [[nodiscard]] static bool attention_projection_fused_qk_norm_rope(
+        const Tensor& hidden, const FullAttentionProjectionWeights& weights, const Tensor* q_norm,
+        const Tensor* k_norm, const Tensor* rope_positions, std::int32_t rotary_dim,
+        std::int32_t active_pairs, float theta, const std::array<int, 3>& sections,
+        const ops::RopeYarn* yarn, float rms_eps, bool owns_kv, Tensor& query_out, Tensor& gate_out,
+        Tensor& key_out, Tensor& value_out, cudaStream_t stream);
     static void attention_output_projection(const Tensor& attention, const Weight& weight,
                                             const FullAttentionProjectionWeights& weights,
                                             Tensor& residual, family::TextPhase phase,

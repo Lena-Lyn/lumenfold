@@ -158,6 +158,7 @@ private:
         OwnerId owner = kNoOwner;
         std::vector<ObjectId> objects;
         std::uint64_t last_use = 0;
+        std::uint64_t hits     = 0;
         std::uint32_t leases   = 0;
         bool pinned            = false;
         bool alive             = true;

@@ -12,6 +12,144 @@ using sinfer::family::AdaptiveDFlash;
 using sinfer::family::SoloDraftPolicy;
 using sinfer::family::dflash_draft_windows;
 
+
+void solo_route_policy_6arm_case() {
+    using sinfer::family::SoloRouteArm;
+    using sinfer::family::SoloRoutePolicy;
+
+    static_assert(SoloRoutePolicy::kArms == 6);
+    static_assert(SoloRoutePolicy::kMinDwellRounds == 8);
+    static_assert(SoloRoutePolicy::kMinWarmSamples == 3);
+
+    const std::uint32_t mask6 =
+        SoloRoutePolicy::arm_bit(SoloRouteArm::SoloCond) |
+        SoloRoutePolicy::arm_bit(SoloRouteArm::TreeModeA) |
+        SoloRoutePolicy::arm_bit(SoloRouteArm::TreeSequoia) |
+        SoloRoutePolicy::arm_bit(SoloRouteArm::TreeModeA8) |
+        SoloRoutePolicy::arm_bit(SoloRouteArm::TreeModeA32) |
+        SoloRoutePolicy::arm_bit(SoloRouteArm::TreeSequoia32);
+    const std::uint32_t mask4 =
+        SoloRoutePolicy::arm_bit(SoloRouteArm::SoloCond) |
+        SoloRoutePolicy::arm_bit(SoloRouteArm::TreeModeA) |
+        SoloRoutePolicy::arm_bit(SoloRouteArm::TreeSequoia) |
+        SoloRoutePolicy::arm_bit(SoloRouteArm::TreeModeA8);
+
+    // 1. High-T daily chat (<48K): starts on TreeModeA32, explores TreeModeA/TreeSequoia32 at dwell >= 8, settles on TreeSequoia32 when fastest
+    {
+        SoloRoutePolicy pol;
+        const std::size_t band   = SoloRoutePolicy::ctx_band(4096U);
+        const std::size_t sclass = SoloRoutePolicy::sampling_class(1.0F, 0);
+        assert(sclass == 2);
+
+        auto util_reward = [&](SoloRouteArm a) -> std::pair<std::int32_t, double> {
+            switch (a) {
+            case SoloRouteArm::TreeModeA32:   return {3, 4.0}; // 1.00 tok/ms
+            case SoloRouteArm::TreeModeA:     return {2, 2.8}; // 1.07 tok/ms
+            case SoloRouteArm::TreeSequoia32: return {4, 3.2}; // 1.56 tok/ms (clear winner)
+            case SoloRouteArm::TreeSequoia:   return {2, 2.6}; // 1.15 tok/ms
+            case SoloRouteArm::TreeModeA8:    return {1, 2.5}; // 0.80 tok/ms
+            case SoloRouteArm::SoloCond:      return {1, 3.5}; // 0.57 tok/ms
+            }
+            return {1, 5.0};
+        };
+
+        bool saw_modea32   = false;
+        bool saw_modea16   = false;
+        bool saw_seq32     = false;
+        int first_probe_r  = -1;
+        SoloRouteArm final_arm = SoloRouteArm::SoloCond;
+
+        for (int r = 0; r < 90; ++r) {
+            const SoloRouteArm a = pol.select(band, sclass, mask6, true, true, 4096U);
+            if (r == 0) { assert(a == SoloRouteArm::TreeModeA32); }
+            if (a == SoloRouteArm::TreeModeA32) { saw_modea32 = true; }
+            if (a == SoloRouteArm::TreeModeA) {
+                saw_modea16 = true;
+                if (first_probe_r < 0) { first_probe_r = r; }
+            }
+            if (a == SoloRouteArm::TreeSequoia32) {
+                saw_seq32 = true;
+                if (first_probe_r < 0) { first_probe_r = r; }
+            }
+            const auto [acc, ms] = util_reward(a);
+            pol.observe(band, sclass, a, acc, ms, true);
+            final_arm = a;
+        }
+        assert(saw_modea32 && saw_modea16 && saw_seq32);
+        assert(first_probe_r >= 8 && first_probe_r <= 10); // Early probe at dwell >= 8
+        assert(final_arm == SoloRouteArm::TreeSequoia32);
+
+        // New sequence inherits warm band winner immediately!
+        const SoloRouteArm next_seq = pol.select(band, sclass, mask6, true, true, 4096U);
+        assert(next_seq == SoloRouteArm::TreeSequoia32);
+    }
+
+    // 2. High-T daily chat (<48K) where TreeModeA32 is fastest: explores rivals and stays/reverts to TreeModeA32
+    {
+        SoloRoutePolicy pol;
+        const std::size_t band   = SoloRoutePolicy::ctx_band(8192U);
+        const std::size_t sclass = 2;
+        for (int r = 0; r < 90; ++r) {
+            const SoloRouteArm a = pol.select(band, sclass, mask6, true, true, 8192U);
+            std::int32_t acc = 2;
+            double ms        = 3.0;
+            if (a == SoloRouteArm::TreeModeA32) { acc = 5; ms = 3.0; }       // 2.00 tok/ms winner
+            else if (a == SoloRouteArm::TreeModeA) { acc = 3; ms = 2.8; }    // 1.43 tok/ms
+            else if (a == SoloRouteArm::TreeSequoia32) { acc = 3; ms = 3.6; } // 1.11 tok/ms
+            pol.observe(band, sclass, a, acc, ms, true);
+        }
+        assert(pol.select(band, sclass, mask6, false, true, 8192U) == SoloRouteArm::TreeModeA32);
+    }
+
+    // 3. Long-context >=48K dense global-KV: prose stays on TreeModeA8 without probing M=32;
+    //    high-TPR code (tpr >= 4.0 on M=16) unlocks TreeModeA and TreeModeA32.
+    {
+        SoloRoutePolicy prose_pol;
+        const std::size_t band = SoloRoutePolicy::ctx_band(50000U);
+        bool prose_tried_m32   = false;
+        for (int r = 0; r < 40; ++r) {
+            const SoloRouteArm a = prose_pol.select(band, 1, mask6, true, true, 50000U);
+            if (r == 0) { assert(a == SoloRouteArm::TreeModeA8); }
+            if (a == SoloRouteArm::TreeModeA32 || a == SoloRouteArm::TreeSequoia32) {
+                prose_tried_m32 = true;
+            }
+            const double p_ms = (a == SoloRouteArm::TreeModeA8) ? 4.0 : 5.0;
+            prose_pol.observe(band, 1, a, 1, p_ms, true); // tpr = 2.0 < 2.75; M=8 faster
+        }
+        assert(!prose_tried_m32);
+        assert(prose_pol.select(band, 1, mask6, false, true, 50000U) == SoloRouteArm::TreeModeA8);
+
+        SoloRoutePolicy code_pol;
+        bool code_tried_m16 = false;
+        bool code_tried_m32 = false;
+        for (int r = 0; r < 60; ++r) {
+            const SoloRouteArm a = code_pol.select(band, 1, mask6, true, true, 50000U);
+            if (a == SoloRouteArm::TreeModeA) { code_tried_m16 = true; }
+            if (a == SoloRouteArm::TreeModeA32) { code_tried_m32 = true; }
+            const std::int32_t acc = (a == SoloRouteArm::TreeModeA32) ? 6 : 4;
+            const double ms        = (a == SoloRouteArm::TreeModeA32) ? 4.2 : 5.0;
+            code_pol.observe(band, 1, a, acc, ms, true);
+        }
+        assert(code_tried_m16 && code_tried_m32);
+        assert(code_pol.select(band, 1, mask6, false, true, 50000U) == SoloRouteArm::TreeModeA32);
+    }
+
+    // 4. Legacy 4-arm mask compatibility & needs_timing bounds
+    {
+        SoloRoutePolicy pol;
+        const std::size_t band = SoloRoutePolicy::ctx_band(4096U);
+        for (int r = 0; r < 40; ++r) {
+            const SoloRouteArm a = pol.select(band, 2, mask4, true, true, 4096U);
+            assert(static_cast<std::uint32_t>(a) < 4U);
+            assert(pol.needs_timing(band, 2, SoloRouteArm::SoloCond, false));
+            pol.observe(band, 2, a, 2, 3.0, true);
+        }
+        pol.clear_sequence();
+        assert(pol.needs_timing(band, 2, SoloRouteArm::TreeModeA, true));
+    }
+    std::cout << "SoloRoutePolicy 6-arm tests: PASS\n";
+}
+
 int main() {
     assert((dflash_draft_windows(15, true) == std::vector<std::uint32_t>{0, 1, 2, 3, 7, 15}));
     assert((dflash_draft_windows(7, true) == std::vector<std::uint32_t>{0, 1, 2, 3, 7}));
@@ -510,5 +648,6 @@ int main() {
             }
         }
     }
+    solo_route_policy_6arm_case();
     return 0;
 }

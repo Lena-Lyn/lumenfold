@@ -43,7 +43,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -61,6 +63,105 @@ inline bool admit_trace_enabled() {
     static const bool enabled = std::getenv("LUMENFOLD_ADMIT_TRACE") != nullptr;
     return enabled;
 }
+inline void disarm_dflash_doorbell_if_needed(
+    const std::optional<family::DFlashDecodeState>& frame,
+    const char* reason = "frame") noexcept {
+    if (frame) { schedule::dflash_disarm_doorbell_for_frame(*frame, reason); }
+}
+
+inline bool window_prepare_needs_stream(const PagedKVAllocation& alloc, const PagedKVPool& pool,
+                                        std::uint32_t first, std::uint32_t end,
+                                        std::span<const std::uint32_t> pins) noexcept {
+    const std::uint32_t window = pool.window_tokens();
+    if (window == 0U || alloc.bound_row() < 0) { return false; }
+    const std::uint32_t limit =
+        pool.logical_page_capacity() * static_cast<std::uint32_t>(kPagedKVPageSize);
+    const std::uint32_t clamped_end    = std::min(end, limit);
+    const std::uint32_t committed_last = KvWindowPages::pages_for(first);
+    const std::uint32_t keep_first     = KvWindowPages::keep_first_page(first, window);
+    const std::uint64_t reach          = std::min<std::uint64_t>(
+        std::max(clamped_end, first),
+        static_cast<std::uint64_t>(first) + pool.window_forward_tokens());
+    const std::uint32_t map_last = std::max(KvWindowPages::pages_for(reach), committed_last);
+    const auto slots             = alloc.window_slots();
+    const auto is_pinned         = [&](std::uint32_t logical) noexcept -> bool {
+        for (const std::uint32_t pin : pins) {
+            const auto [p_first, p_last] = KvWindowPages::pin_pages(pin, window);
+            if (logical >= p_first && logical < p_last) { return true; }
+        }
+        return false;
+    };
+    for (const KvWindowSlot& s : slots) {
+        if (s.logical < keep_first && !is_pinned(s.logical)) { return true; }
+    }
+    const auto is_live = [&](std::uint32_t logical) noexcept -> bool {
+        const auto it = std::lower_bound(
+            slots.begin(), slots.end(), logical,
+            [](const KvWindowSlot& slot, std::uint32_t v) noexcept { return slot.logical < v; });
+        return it != slots.end() && it->logical == logical;
+    };
+    for (std::uint32_t page = std::max(keep_first, committed_last); page < map_last; ++page) {
+        if (!is_live(page)) { return true; }
+    }
+    return false;
+}
+
+inline bool trim_allocation_needs_stream(const PagedKVAllocation& alloc, bool has_window,
+                                         std::uint32_t tokens) noexcept {
+    const std::uint32_t pages = KvWindowPages::pages_for(tokens);
+    if (pages < alloc.mapped_page_count()) { return true; }
+    if (has_window) {
+        for (const KvWindowSlot& s : alloc.window_slots()) {
+            if (s.logical >= pages) { return true; }
+        }
+    }
+    return false;
+}
+
+inline bool window_compact_may_move(const PagedKVPool& pool,
+                                    const std::vector<SequenceState>& sequences) noexcept {
+    if (!pool.window_elastic()) { return false; }
+    static const bool shuffle = [] {
+        const char* raw = std::getenv("LUMENFOLD_KV_WINDOW_SHUFFLE");
+        return raw != nullptr && std::strcmp(raw, "1") == 0;
+    }();
+    if (shuffle) { return true; }
+    const PagedKVWindowOccupancy wocc = pool.window_occupancy();
+    const std::uint32_t granule       = wocc.granule_pages;
+    if (granule == 0U) { return false; }
+    // Mirror PagedKVPool::compact_window_class exactly: count distinct granules holding LIVE
+    // window pages (NOT mapped_granules, which includes pre-mapped floor reserve granules!).
+    std::vector<std::int32_t> used;
+    used.reserve(static_cast<std::size_t>(wocc.lane_in_use) + 1U);
+    used.push_back(pool.window_sentinel_page());
+    std::uint32_t seq_live_pages = 0U;
+    for (const SequenceState& seq : sequences) {
+        if (!seq.kv) { continue; }
+        for (const KvWindowSlot& s : seq.kv->text.window_slots()) {
+            used.push_back(s.physical);
+            ++seq_live_pages;
+        }
+    }
+    // If any holder outside `sequences` owns live lane pages, disarm conservatively.
+    if (seq_live_pages != wocc.lane_in_use) { return true; }
+    std::sort(used.begin(), used.end());
+    std::uint32_t granules = 0U;
+    for (std::size_t i = 0; i < used.size(); ++i) {
+        if (i == 0 || static_cast<std::uint32_t>(used[i]) / granule !=
+                          static_cast<std::uint32_t>(used[i - 1]) / granule) {
+            ++granules;
+        }
+    }
+    const auto in_use = static_cast<std::uint32_t>(used.size());
+    static const std::uint32_t slack = [] {
+        const char* raw = std::getenv("LUMENFOLD_KV_WINDOW_COMPACT_SLACK");
+        return raw != nullptr && *raw != '\0'
+                   ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10))
+                   : 1U;
+    }();
+    return granules > (in_use + granule - 1U) / granule + slack;
+}
+
 inline void admit_trace_step(const char* step, std::uint32_t lane,
                              std::chrono::steady_clock::time_point since) {
     if (!admit_trace_enabled()) { return; }
@@ -720,6 +821,10 @@ void ProgramImplCore::reclaim_graph_memory_under_pressure() noexcept {
     (void)reclaim_wide_graphs_and_excess_pools(keep_batch);
     release_prefill_scratch_if_idle();
     reclaim_kv_reserves_for(*decoder);
+    if (shared_prefix_storage) {
+        shared_prefix_storage->trim_free();
+        if (shared_prefixes.empty()) { shared_prefix_storage.reset(); }
+    }
     const std::size_t target_headroom = std::max<std::size_t>(
         required_admission_headroom_bytes(std::max<std::uint32_t>(1U, count_held_slot_lanes()),
                                           /*include_round_buffers=*/false),
@@ -952,6 +1057,13 @@ bool ProgramImplCore::evict_oldest_retained_lane() noexcept {
     bool best_holds_state         = false;
     std::int32_t best_priority    = 0;
     std::int64_t best_last_active = 0;
+    double best_value             = 0.0;
+    std::int64_t max_active       = 0;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (has_evictable_retained_lane(lane)) {
+            max_active = std::max(max_active, sequences[lane].last_active_ms);
+        }
+    }
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         if (!has_evictable_retained_lane(lane)) { continue; }
         const Lifecycle st = requests[lane].lifecycle;
@@ -962,14 +1074,24 @@ bool ProgramImplCore::evict_oldest_retained_lane() noexcept {
             LinearStateSlots::current_state_slot(lane, max_concurrency));
         const std::int32_t prio = sequences[lane].session_priority;
         const std::int64_t ts   = sequences[lane].last_active_ms;
+        // Weight retained lanes by recompute cost (frontier length) over staleness so long
+        // reusable contexts resist eviction against short one-shot prompts at similar recency.
+        const double recompute_cost =
+            std::max(1.0, std::log2(2.0 + static_cast<double>(sequences[lane].execution_frontier)));
+        const double age_ms = std::max(1.0, static_cast<double>(max_active - ts + 1));
+        const double value  = recompute_cost / age_ms;
         if (!best_lane ||
             (holds_state != best_holds_state
                  ? holds_state
-                 : (prio != best_priority ? prio < best_priority : ts < best_last_active))) {
+                 : (prio != best_priority
+                        ? prio < best_priority
+                        : (std::fabs(value - best_value) > 1e-12 ? value < best_value
+                                                                 : ts < best_last_active)))) {
             best_lane        = lane;
             best_holds_state = holds_state;
             best_priority    = prio;
             best_last_active = ts;
+            best_value       = value;
         }
     }
     if (!best_lane) { return false; }
@@ -1420,7 +1542,10 @@ void ProgramImplCore::reclaim_idle_transient_vram() noexcept {
     try { device.synchronize(); } catch (...) {}
     flush_deferred_anonymous_lanes(/*wait_for_copies=*/true);
     release_transient_elastic_pools_if_idle(/*release_empty_lanes=*/true);
-    if (shared_prefixes.empty()) { shared_prefix_storage.reset(); }
+    if (shared_prefix_storage) {
+        shared_prefix_storage->trim_free();
+        if (shared_prefixes.empty()) { shared_prefix_storage.reset(); }
+    }
     if (decoder->text_kv.pool().occupancy().pages_in_use == 0) {
         reclaim_kv_reserves_for(*decoder);
     }
@@ -2067,9 +2192,29 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     if ((speculative_backend == SpeculativeBackend::None || speculative_backend == SpeculativeBackend::Mtp ||
          (speculative_backend == SpeculativeBackend::DFlash && dflash && !dflash->full)) &&
         !pipeline_stage() && !ops::batch_invariant()) {
+        const std::uint32_t default_slots =
+            std::max<std::uint32_t>(128U, max_concurrency * 2U);
         const char* raw = std::getenv("LUMENFOLD_SHARED_PREFIX_SLOTS");
-        shared_prefix_slots = raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 16U;
-        shared_prefix_page_budget = std::max<std::uint32_t>(1U, decoder->text_kv.pool().capacity_pages() / 2);
+        if (raw == nullptr || *raw == '\0') {
+            shared_prefix_slots = default_slots;
+        } else {
+            errno                   = 0;
+            char* end               = nullptr;
+            const unsigned long val = std::strtoul(raw, &end, 10);
+            if (end == raw || *end != '\0' || errno == ERANGE ||
+                val > std::numeric_limits<std::uint32_t>::max()) {
+                std::fprintf(stderr,
+                             "shared-prefix: invalid LUMENFOLD_SHARED_PREFIX_SLOTS='%s'; using default %u\n",
+                             raw, default_slots);
+                shared_prefix_slots = default_slots;
+            } else {
+                shared_prefix_slots = static_cast<std::uint32_t>(val);
+            }
+        }
+        const std::uint32_t cap_pages = decoder->text_kv.pool().capacity_pages();
+        const std::uint32_t active_reserve =
+            std::min<std::uint32_t>(cap_pages / 8U, std::max<std::uint32_t>(1U, max_concurrency));
+        shared_prefix_page_budget = std::max<std::uint32_t>(1U, cap_pages > active_reserve ? cap_pages - active_reserve : cap_pages);
     }
     configure_host_tier(plan.prefix_cache_host_bytes, plan.weights_identity,
                         plan.prefix_cache_disk_bytes, plan.prefix_cache_disk_dir);
@@ -2086,6 +2231,9 @@ bool ProgramImplCore::base_round_for(std::span<const std::uint32_t> lanes,
 }
 
 ProgramImplCore::~ProgramImplCore() noexcept {
+    if (io.dflash_decode) {
+        schedule::dflash_disarm_doorbell_for_frame(*io.dflash_decode);
+    }
     if (device.stream != nullptr) { (void)cudaStreamSynchronize(device.stream); }
     if (dflash_egress_dev_epoch_ != nullptr) {
         (void)cudaFree(dflash_egress_dev_epoch_);
@@ -2345,6 +2493,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     }
     // This request is about to rewrite the lane's pages and state; a host-tier copy of what they
     // held (just taken, or a background one) runs first.
+    disarm_dflash_doorbell_if_needed(io.dflash_decode, "admit");
     fence_lane_copies(lane);
     const auto restore_started = std::chrono::steady_clock::now();
     if (request_plan.device_prefix) { restore_gpu_prefix(sequence, request_plan); }
@@ -2935,6 +3084,26 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
         }
     }
     const auto tail_started = Clock::now();
+    bool any_terminal_dflash_append = false;
+    if (speculative_backend == SpeculativeBackend::DFlash) {
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            if (!cancelled[row] && terminal[row]) {
+                any_terminal_dflash_append = true;
+                break;
+            }
+        }
+    }
+    const bool resolve_enqueues_stream =
+        (anything_now && static_cast<bool>(replay_records)) || anything_later ||
+        (defer && deferred_fold_counts_dirty) || (io.visit_records_old != nullptr) ||
+        (anything_to_fold && !decoder->ple.empty() && decoder->ple.spec.snapshot_width > 0) ||
+        (needs_hidden_correction && stage_holds_head()) || any_terminal_dflash_append;
+    if (resolve_enqueues_stream) {
+        // Must disarm a persistent While doorbell BEFORE enqueuing any work onto device.stream,
+        // otherwise those kernels/copies queue behind the While loop instead of running before the
+        // next doorbell ring.
+        disarm_dflash_doorbell_if_needed(io.dflash_decode, "resolve");
+    }
     try {
         if (anything_now && replay_records) {
             ops::gdn_replay_fold(*replay_records, decoder->linear_attention.all_layers_view(),
@@ -3041,14 +3210,21 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
         // Only sync on active DFlash rounds when a host-staged buffer (dflash_host_ingress or
         // hidden_selectors) was touched or immediate fold ran; steady-state stash/PLE snapshot
         // commits stay stream-ordered before the next round launch on device.stream.
+        const bool did_immediate_fold =
+            (anything_now && static_cast<bool>(replay_records)) ||
+            (io.visit_records_old != nullptr);
         const bool need_resolve_sync =
             needs_hidden_correction || appended_dflash_context ||
-            (speculative_backend == SpeculativeBackend::DFlash ? anything_now : anything_to_fold);
+            (speculative_backend == SpeculativeBackend::DFlash ? did_immediate_fold : anything_to_fold);
         if (need_resolve_sync) {
+            if (speculative_backend == SpeculativeBackend::DFlash && io.dflash_decode) {
+                schedule::dflash_disarm_doorbell_for_frame(*io.dflash_decode);
+            }
             device.synchronize();
         }
         work.reset();
     } catch (...) {
+        disarm_dflash_doorbell_if_needed(io.dflash_decode);
         try {
             device.synchronize();
         } catch (...) {}
@@ -3191,20 +3367,34 @@ void ProgramImplCore::evict_archived_prefixes() noexcept {
                 return false;
             }
             if (value.tier) {
-                if (host_tier_state && host_tier_state->disk_store &&
-                    !value.tier->disk_objects.empty()) {
-                    for (const auto& obj : value.tier->disk_objects) {
-                        evicted_disk_keys.push_back(obj.key);
-                    }
+                const bool keep_disk = !pipeline_stage() && host_tier_state &&
+                                       host_tier_state->disk_store &&
+                                       !value.tier->disk_objects.empty();
+                bool all_on_disk = false;
+                if (keep_disk) {
+                    std::vector<std::uint8_t> present(value.tier->disk_objects.size(), 0);
+                    host_tier_state->disk_store->contains(value.tier->disk_objects, present);
+                    all_on_disk = std::all_of(present.begin(), present.end(),
+                                              [](std::uint8_t p) { return p != 0; });
                 }
                 if (value.tier->pool) {
-                    const auto old_entry      = value.tier->entry;
+                    const auto old_entry        = value.tier->entry;
                     value.tier->resident_in_ram = false;
                     value.tier->entry           = 0;
                     value.tier->chunk_objects.clear();
                     value.tier->boundary   = 0;
                     value.tier->checkpoint = 0;
                     if (old_entry != 0) { value.tier->pool->drop_entry(old_entry); }
+                }
+                if (all_on_disk) {
+                    // Pressure eviction frees VRAM/RAM without wiping persisted NVMe cache.
+                    return false;
+                }
+                if (host_tier_state && host_tier_state->disk_store &&
+                    !value.tier->disk_objects.empty()) {
+                    for (const auto& obj : value.tier->disk_objects) {
+                        evicted_disk_keys.push_back(obj.key);
+                    }
                 }
             }
             return true;
@@ -3730,6 +3920,7 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
 void ProgramImplCore::flush_deferred_fold_counts() {
     const auto& fold_records = dflash_record_storage ? dflash_record_storage : replay_records;
     if (!deferred_fold_counts_dirty || !fold_records || !fold_records->defers_fold()) { return; }
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
     // Pageable source: the copy is staged before this returns, so the counts can change after.
     CUDA_CHECK(cudaMemcpyAsync(fold_records->pending_columns.data, deferred_fold_columns.data(),
                                deferred_fold_columns.size() * sizeof(std::int32_t),
@@ -3749,6 +3940,7 @@ void ProgramImplCore::settle_deferred_folds(std::span<const std::uint32_t> lanes
         }
     }
     if (rows.empty()) { return; }
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
     for (std::size_t first = 0; first < rows.size(); first += kMaximumBatchColumns) {
         const std::size_t count = std::min<std::size_t>(kMaximumBatchColumns, rows.size() - first);
         ops::gdn_replay_fold_pending(*fold_records, decoder->linear_attention.all_layers_view(),
@@ -3837,6 +4029,7 @@ void ProgramImplCore::bind_sequence_kv(SequenceState& sequence) {
         (sequence.kv->backend && sequence.kv->backend->bound_row() >= 0)) {
         throw std::logic_error("KV allocation bundle is unavailable or already bound");
     }
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
     const std::int32_t row = static_cast<std::int32_t>(sequence.lane);
     sequence.kv->text.bind_row(row, device.stream);
     try {
@@ -3878,7 +4071,26 @@ void ProgramImplCore::materialize_sequence_kv(SequenceState& sequence, std::uint
     if (backend_tokens != 0 && !sequence.kv->backend) {
         throw std::logic_error("backend KV materialization requested without an allocation");
     }
-    if (main_tokens > sequence.kv->text.mapped_token_capacity()) {
+    const bool need_text_mat = main_tokens > sequence.kv->text.mapped_token_capacity();
+    const bool need_backend_mat =
+        backend_tokens != 0 && backend_tokens > sequence.kv->backend->mapped_token_capacity();
+    bool need_window_mat = false;
+    if (window_paging()) {
+        const std::uint32_t w_first = std::min(sequence.text_kv_valid, main_tokens);
+        const bool w_running        = requests[sequence.lane].lifecycle != Lifecycle::Empty;
+        need_window_mat             = window_prepare_needs_stream(
+            sequence.kv->text, decoder->text_kv.pool(), w_first,
+            w_running ? main_tokens : w_first, window_pins(sequence));
+    }
+    if (need_text_mat || need_backend_mat || need_window_mat) {
+        // Block-table H2D updates (full KV, DFlash KV, or SWA window KV) enqueue on device.stream
+        // and MUST execute before the next decode round; disarm any running persistent While
+        // doorbell first (keeping its compiled graph cached for ~30us re-launch).
+        disarm_dflash_doorbell_if_needed(io.dflash_decode,
+                                         need_text_mat ? "mat_text"
+                                                       : (need_backend_mat ? "mat_backend" : "mat_window"));
+    }
+    if (need_text_mat) {
         // Before materializing a large prompt's KV pages (e.g. 500K-1M), proactively release
         // idle wide-batch graphs and excess pools if the incoming KV growth would dip near
         // headroom. Keeping this before `materialize_tokens()` prevents transient headroom dips
@@ -3921,7 +4133,7 @@ void ProgramImplCore::materialize_sequence_kv(SequenceState& sequence, std::uint
         }
         sequence.kv->text.materialize_tokens(main_tokens, device.stream);
     }
-    if (backend_tokens != 0 && backend_tokens > sequence.kv->backend->mapped_token_capacity()) {
+    if (need_backend_mat) {
         sequence.kv->backend->materialize_tokens(backend_tokens, device.stream);
     }
     if (window_paging()) { prepare_window_kv(sequence, main_tokens); }
@@ -3948,6 +4160,11 @@ void ProgramImplCore::trim_sequence_kv(SequenceState& sequence, std::uint32_t ma
     if (speculative_backend == SpeculativeBackend::DFlash && dflash && !dflash->full) { backend_tokens = 0; }
     if (backend_tokens != 0 && !sequence.kv->backend) {
         throw std::logic_error("backend KV trim requested without an allocation");
+    }
+    if (trim_allocation_needs_stream(sequence.kv->text, window_paging(), main_tokens) ||
+        (sequence.kv->backend &&
+         trim_allocation_needs_stream(*sequence.kv->backend, false, backend_tokens))) {
+        disarm_dflash_doorbell_if_needed(io.dflash_decode, "trim_kv");
     }
     sequence.kv->text.trim_tokens(main_tokens, device.stream);
     if (sequence.kv->backend) { sequence.kv->backend->trim_tokens(backend_tokens, device.stream); }
@@ -4849,7 +5066,8 @@ void ProgramImplCore::prepare_graphs() {
     const std::size_t counted   = prepared.bytes + kv_shrink;
     const std::size_t excluded  = plane_bytes + kv_growth;
     const std::size_t consumed  = counted > excluded ? counted - excluded : 0;
-    graph_observed_bytes = consumed;
+    graph_observed_bytes           = prepared.attributed ? consumed : 0;
+    graph_unattributed_delta_bytes = prepared.attributed ? 0 : consumed;
     trace_memory_phase("decode graphs captured");
     if (consumed > graph_allowance_bytes) {
         // Refuse only on a figure that is this engine's own. Unattributed, the
@@ -4862,7 +5080,8 @@ void ProgramImplCore::prepare_graphs() {
             std::fprintf(stderr,
                          "CUDA Graph preparation: device free fell by %zu bytes against a planned "
                          "allowance of %zu, but this figure counts every process on the device "
-                         "(%s), so it is reported rather than enforced.\n",
+                         "(%s), so it is recorded as unattributed_device_delta_bytes rather than "
+                         "graph_observed_bytes and is reported rather than enforced.\n",
                          consumed, graph_allowance_bytes, device_footprint_attribution_note());
             std::fflush(stderr);
         } else {
@@ -4888,9 +5107,19 @@ void ProgramImplCore::prepare_graphs() {
         // hold (0 captures none after startup).
         const std::size_t lazy_graph_budget = [] {
             const char* raw = std::getenv("LUMENFOLD_PREFILL_GRAPH_BUDGET_MIB");
-            if (raw == nullptr || *raw == '\0') { return PrefillGraphFamily::kDefaultLazyBudgetBytes; }
-            const long mib = std::strtol(raw, nullptr, 10);
-            return static_cast<std::size_t>(mib > 0 ? mib : 0) << 20;
+            if (raw == nullptr || *raw == '\0') {
+                return PrefillGraphFamily::kDynamicLazyBudgetBytes;
+            }
+            errno               = 0;
+            char* end           = nullptr;
+            const long long mib = std::strtoll(raw, &end, 10);
+            if (end == raw || *end != '\0' || errno == ERANGE || mib < 0 ||
+                static_cast<unsigned long long>(mib) >
+                    (std::numeric_limits<std::size_t>::max() >> 20)) {
+                throw std::invalid_argument(
+                    std::string("invalid LUMENFOLD_PREFILL_GRAPH_BUDGET_MIB: ") + raw);
+            }
+            return static_cast<std::size_t>(mib) << 20;
         }();
         prefill_graphs.emplace(device, std::min(prefill_chunk, capacity), capacity,
                                LinearStateSlots::prefill_scratch_state_slot(max_concurrency),
@@ -5453,6 +5682,7 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
     }
     // DSpark on a pipeline: only the stage with the head holds the drafter (and its context); the others skip it.
     if (family::dspark_drafter<Variant>(cfg) && pipeline_stage() && !stage_holds_head()) { return; }
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
 
     std::uint32_t minimum_count = draft_window + 1U;
     std::uint32_t maximum_count = 0;
@@ -5562,6 +5792,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                                         .prefix_reuse_path    = reported_reuse(staged)};
     std::uint32_t processed_prompt_tokens = 0;
     const auto started                    = Clock::now();
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
     try {
         const std::uint32_t qos_cap = runtime::ScopedQosPrefillCap::current();
         if (staged.vision && staged.cursor < staged.prompt_tokens) {
@@ -5999,6 +6230,7 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
     if (lanes.empty() || lanes.size() > batch_capacity || budgets.size() != lanes.size()) {
         throw std::invalid_argument("ordinary batch membership is invalid");
     }
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
 
     std::uint32_t maximum_frontier = 0;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -6414,6 +6646,7 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
         mixed_in_flight_.id = handle.id;
         return handle;
     }
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
     // Under the draft head the decode lanes verify their drafts in the round that carries the
     // prompts: launch_mtp_round runs its verify forward as this mixed round (it comes back
     // here with the verify frame), so a prompt arriving costs the running lanes no drafts.
@@ -7409,6 +7642,7 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
     if (lanes.empty() || lanes.size() > batch_capacity || budgets.size() != lanes.size()) {
         throw std::invalid_argument("MTP batch membership is invalid");
     }
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
     if (in_flight_.id != 0 && in_flight_.rows != 0) {
         // The ordinary round tolerates a stale record because its consume clears nothing;
         // here a launch over an unconsumed round would hand two rounds one egress.
@@ -8273,6 +8507,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
     } catch (...) {
         in_flight_.rows = 0;
         in_flight_.id   = 0;
+        disarm_dflash_doorbell_if_needed(io.dflash_decode);
         try { device.synchronize(); } catch (...) {}
         if (dflash_egress_epoch_host_ != nullptr) {
             dflash_egress_epoch_expected_ =
@@ -8313,6 +8548,7 @@ std::span<const std::byte> ProgramImplCore::prepare_pipeline_drafts(std::span<co
     bind_dflash_window(window);
     const std::uint32_t width      = active_dflash_window + 1U;
     std::uint32_t maximum_frontier = 0;
+    disarm_dflash_doorbell_if_needed(io.dflash_decode);
     try {
     const std::uint32_t rows_u32 = static_cast<std::uint32_t>(lanes.size());
     if (!ensure_replay_rows(rows_u32) ||
@@ -8416,6 +8652,7 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_dflash_round(runtime::Ro
                 if ((++spins & 1023U) == 0U) {
                     const auto now = Clock::now();
                     if (now >= fallback_at) {
+                        disarm_dflash_doorbell_if_needed(io.dflash_decode);
                         device.synchronize();
                         dflash_egress_epoch_expected_ =
                             __atomic_load_n(dflash_egress_epoch_host_, __ATOMIC_ACQUIRE);
@@ -8528,6 +8765,7 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_dflash_round(runtime::Ro
                                                         lanes.size()),
             .row_stride = width};
     } catch (...) {
+        disarm_dflash_doorbell_if_needed(io.dflash_decode);
         try {
             device.synchronize();
         } catch (...) {}
@@ -8585,11 +8823,29 @@ bool ProgramImplCore::can_acquire_rewrite_checkpoint(std::uint32_t lane) const n
 bool ProgramImplCore::acquire_rewrite_checkpoint(SequenceState& sequence) {
     if (decoder->try_acquire_checkpoint(sequence.lane)) { return true; }
     SequenceState* oldest = nullptr;
+    double best_score     = 0.0;
+    std::uint64_t max_use = 0;
+    for (const auto& candidate : sequences) {
+        if (candidate.lane != sequence.lane && candidate.retained &&
+            decoder->has_checkpoint(candidate.lane)) {
+            max_use = std::max(max_use, checkpoint_last_use[candidate.lane]);
+        }
+    }
     for (auto& candidate : sequences) {
         if (candidate.lane == sequence.lane || !candidate.retained ||
             !decoder->has_checkpoint(candidate.lane)) { continue; }
-        if (!oldest || checkpoint_last_use[candidate.lane] < checkpoint_last_use[oldest->lane]) {
-            oldest = &candidate;
+        const double recompute_cost = std::max(
+            1.0, std::log2(2.0 + static_cast<double>(candidate.rewrite_checkpoint.frontier)));
+        const double age =
+            static_cast<double>(max_use >= checkpoint_last_use[candidate.lane]
+                                    ? (max_use - checkpoint_last_use[candidate.lane] + 1)
+                                    : 1);
+        const double score = recompute_cost / age;
+        if (!oldest || score < best_score - 1e-12 ||
+            (std::fabs(score - best_score) <= 1e-12 &&
+             checkpoint_last_use[candidate.lane] < checkpoint_last_use[oldest->lane])) {
+            oldest     = &candidate;
+            best_score = score;
         }
     }
     if (!oldest) { return false; } // All snapshot pages belong to active requests.
@@ -8697,9 +8953,11 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
         (round_prefix_pool_ ? round_prefix_pool_->peak_bytes() : 0);
     // A classifier's snapshots and admitted requests share one state arena.
     auto add_state = [&](const GpuPrefixStorage* storage) {
-        out.sequence.capacity_bytes += storage->memory.capacity();
-        out.sequence.used_bytes += storage->memory.capacity();
-        out.sequence.peak_used_bytes += storage->memory.capacity();
+        if (!storage) { return; }
+        const std::size_t allocated = storage->allocated_bytes();
+        out.sequence.capacity_bytes += allocated;
+        out.sequence.used_bytes += allocated;
+        out.sequence.peak_used_bytes += allocated;
     };
     for (auto it = gpu_prefixes.begin(); it != gpu_prefixes.end(); ++it) {
         const auto* storage = it->second->storage.get();
@@ -8724,8 +8982,9 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     out.workspace.used_bytes += candidate_readout_storage.capacity();
     out.workspace.peak_used_bytes += candidate_readout_storage.capacity();
     out.workspace_logical_peak_bytes = workspace_logical_peak_bytes;
-    out.cuda_graph_allowance_bytes   = graph_allowance_bytes;
-    out.cuda_graph_observed_bytes    = graph_observed_bytes;
+    out.cuda_graph_allowance_bytes          = graph_allowance_bytes;
+    out.cuda_graph_observed_bytes           = graph_observed_bytes;
+    out.cuda_graph_unattributed_delta_bytes = graph_unattributed_delta_bytes;
     out.kv_payload_bytes             = kv_payload_bytes;
 
     out.conversation_checkpoints      = decoder->checkpoint_capacity();
@@ -8744,10 +9003,14 @@ bool ProgramImplCore::kv_service_pressure() noexcept {
     // M3-C: an elastic window class flushes too, and compacts at this round boundary.
     if (ElasticKvRegion* region = decoder->text_kv.pool().window_elastic_region()) {
         region->flush_reserve_release();
+        if (window_compact_may_move(decoder->text_kv.pool(), sequences)) {
+            disarm_dflash_doorbell_if_needed(io.dflash_decode, "kv_compact");
+        }
         compact_window_kv();
     }
     const bool under_pressure = kv_under_pressure();
     if (under_pressure) {
+        if (io.dflash_decode) { schedule::dflash_disarm_doorbell_for_frame(*io.dflash_decode); }
         reclaim_graph_memory_under_pressure();
     } else if (!proactive_wide_trim_done_) {
         if (ElasticKvRegion* region = decoder->text_kv.pool().elastic_region();
@@ -8768,6 +9031,7 @@ bool ProgramImplCore::kv_service_pressure() noexcept {
                 }
                 const std::uint32_t keep_batch =
                     std::max<std::uint32_t>(eager_decode_graph_batch_limit_, active_lanes);
+                if (io.dflash_decode) { schedule::dflash_disarm_doorbell_for_frame(*io.dflash_decode); }
                 (void)reclaim_wide_graphs_and_excess_pools(
                     keep_batch, /*evict_prefill=*/!any_prefilling);
                 if (keep_batch <= eager_decode_graph_batch_limit_) {
@@ -8786,6 +9050,9 @@ void ProgramImplCore::kv_round_boundary() noexcept {
     if (decoder->mtp_kv) { decoder->mtp_kv->pool().flush_reserve_release(); }
     if (ElasticKvRegion* region = decoder->text_kv.pool().window_elastic_region()) {
         region->flush_reserve_release();
+        if (window_compact_may_move(decoder->text_kv.pool(), sequences)) {
+            disarm_dflash_doorbell_if_needed(io.dflash_decode, "kv_compact");
+        }
         compact_window_kv();
     }
 }

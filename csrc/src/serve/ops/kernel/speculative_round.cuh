@@ -434,12 +434,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_exact_max_kernel(
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (threadIdx.x == 0) {
+                const std::int32_t* row_tree_ids    = tree_ids + static_cast<std::size_t>(row) * width;
+                const std::int8_t* row_tree_parents = tree_parents + static_cast<std::size_t>(row) * width;
                 std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
                 while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
-                    rev[len++] = tree_ids[cur];
-                    const int p = static_cast<int>(tree_parents[cur]);
+                    rev[len++] = row_tree_ids[cur];
+                    const int p = static_cast<int>(row_tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
                     cur = p;
                 }
@@ -675,12 +677,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_coupled_partial_ker
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
+                const std::int32_t* row_tree_ids    = tree_ids + static_cast<std::size_t>(row) * width;
+                const std::int8_t* row_tree_parents = tree_parents + static_cast<std::size_t>(row) * width;
                 std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
                 while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
-                    rev[len++] = tree_ids[cur];
-                    const int p = static_cast<int>(tree_parents[cur]);
+                    rev[len++] = row_tree_ids[cur];
+                    const int p = static_cast<int>(row_tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
                     cur = p;
                 }
@@ -692,7 +696,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_coupled_partial_ker
         const SamplingConfig cfg    = configs[row];
         const std::int32_t* overlay = (tree_ids != nullptr && tree_parents != nullptr) ? sh_tree_ov : (drafts + row * k);
         const int overlay_len       = (tree_ids != nullptr && tree_parents != nullptr) ? sh_tree_ov_len : col;
-        const int depth_pos         = tree_depths != nullptr ? static_cast<int>(tree_depths[col]) : col;
+        const int depth_pos         = tree_depths != nullptr
+                                          ? static_cast<int>(tree_depths[static_cast<std::size_t>(row) * width + col])
+                                          : col;
         const LogitT* column = logits + (static_cast<std::int64_t>(row) * width + col) * physical_rows;
         const float inv_temp = 1.0f / cfg.temperature;
         const SampleKey key  = sample_key(cfg, lengths[row] + depth_pos, kSamplePurposeDecode);
@@ -988,12 +994,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         const int tid                         = static_cast<int>(threadIdx.x);
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
+                const std::int32_t* row_tree_ids    = tree_ids + static_cast<std::size_t>(row) * cols;
+                const std::int8_t* row_tree_parents = tree_parents + static_cast<std::size_t>(row) * cols;
                 std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
                 while (cur > 0 && cur < cols && len < kSpeculativeTreeMaxNodes) {
-                    rev[len++] = tree_ids[cur];
-                    const int p = static_cast<int>(tree_parents[cur]);
+                    rev[len++] = row_tree_ids[cur];
+                    const int p = static_cast<int>(row_tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
                     cur = p;
                 }
@@ -1796,12 +1804,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_max_kernel
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
+                const std::int32_t* row_tree_ids    = tree_ids + static_cast<std::size_t>(row) * width;
+                const std::int8_t* row_tree_parents = tree_parents + static_cast<std::size_t>(row) * width;
                 std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
                 while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
-                    rev[len++] = tree_ids[cur];
-                    const int p = static_cast<int>(tree_parents[cur]);
+                    rev[len++] = row_tree_ids[cur];
+                    const int p = static_cast<int>(row_tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
                     cur = p;
                 }
@@ -1859,12 +1869,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_hist_kerne
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
+                const std::int32_t* row_tree_ids    = tree_ids + static_cast<std::size_t>(row) * width;
+                const std::int8_t* row_tree_parents = tree_parents + static_cast<std::size_t>(row) * width;
                 std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
                 while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
-                    rev[len++] = tree_ids[cur];
-                    const int p = static_cast<int>(tree_parents[cur]);
+                    rev[len++] = row_tree_ids[cur];
+                    const int p = static_cast<int>(row_tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
                     cur = p;
                 }
@@ -2016,12 +2028,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_filtered_gather_ker
     sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
         if (tree_ids != nullptr && tree_parents != nullptr) {
             if (tid == 0) {
+                const std::int32_t* row_tree_ids    = tree_ids + static_cast<std::size_t>(row) * width;
+                const std::int8_t* row_tree_parents = tree_parents + static_cast<std::size_t>(row) * width;
                 std::int32_t rev[kSpeculativeTreeMaxNodes];
                 int len = 0;
                 int cur = col;
                 while (cur > 0 && cur < width && len < kSpeculativeTreeMaxNodes) {
-                    rev[len++] = tree_ids[cur];
-                    const int p = static_cast<int>(tree_parents[cur]);
+                    rev[len++] = row_tree_ids[cur];
+                    const int p = static_cast<int>(row_tree_parents[cur]);
                     if (p < 0 || p >= cur) { break; }
                     cur = p;
                 }
@@ -2460,9 +2474,9 @@ __global__ void proposal_remap_token_ids_kernel(std::int32_t* proposal_tokens,
 
 __device__ __forceinline__ int speculative_tree_active_nodes(const std::int32_t* tree_count,
                                                              const std::int32_t* current_extents,
-                                                             int max_nodes) {
-    int n = tree_count != nullptr ? tree_count[0]
-                                  : ((current_extents != nullptr ? current_extents[0] : (max_nodes - 1)) + 1);
+                                                             int max_nodes, int row = 0) {
+    int n = tree_count != nullptr ? tree_count[row]
+                                  : ((current_extents != nullptr ? current_extents[row] : (max_nodes - 1)) + 1);
     if (n < 1) { n = 1; }
     if (n > max_nodes) { n = max_nodes; }
     return n;
@@ -2492,21 +2506,26 @@ __global__ void speculative_prepare_tree_positions_kernel(
     std::int32_t* __restrict__ cache_positions, std::int32_t* __restrict__ rope_positions,
     std::int32_t* __restrict__ compact_rope_positions, int max_nodes,
     const std::int32_t* __restrict__ tree_count = nullptr,
-    std::int32_t* __restrict__ dflash_rope_positions = nullptr) {
-    const int i = static_cast<int>(threadIdx.x);
+    std::int32_t* __restrict__ dflash_rope_positions = nullptr,
+    int depth_stride = 0, int tc_stride = 1) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int i   = static_cast<int>(threadIdx.x);
     if (i >= max_nodes) { return; }
     const int active_n =
-        (tree_count != nullptr) ? max(1, min(max_nodes, tree_count[0])) : max_nodes;
-    const int base_c = base_positions[0];
-    const int base_r = base_rope_positions != nullptr ? base_rope_positions[0] : base_c;
+        (tree_count != nullptr) ? max(1, min(max_nodes, tree_count[row * tc_stride])) : max_nodes;
+    const int base_c = base_positions[row];
+    const int base_r = base_rope_positions != nullptr ? base_rope_positions[row] : base_c;
+    const std::int8_t* row_depths =
+        (tree_depths != nullptr) ? (tree_depths + static_cast<std::size_t>(row) * depth_stride) : nullptr;
     const int depth_i =
-        (tree_depths != nullptr)
-            ? (i < active_n ? static_cast<int>(tree_depths[i]) : 0)
+        (row_depths != nullptr)
+            ? (i < active_n ? static_cast<int>(row_depths[i]) : 0)
             : min(i, active_n - 1);
-    cache_positions[i] = base_c + min(i, active_n - 1);
-    rope_positions[i]  = base_r + depth_i;
-    if (compact_rope_positions != nullptr) { compact_rope_positions[i] = base_r + i; }
-    if (dflash_rope_positions != nullptr) { dflash_rope_positions[i] = base_c + depth_i; }
+    const std::size_t off = static_cast<std::size_t>(row) * max_nodes + i;
+    cache_positions[off]  = base_c + min(i, active_n - 1);
+    rope_positions[off]   = base_r + depth_i;
+    if (compact_rope_positions != nullptr) { compact_rope_positions[off] = base_r + i; }
+    if (dflash_rope_positions != nullptr) { dflash_rope_positions[off] = base_c + depth_i; }
 }
 
 template <typename LogitT>
@@ -2516,14 +2535,16 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_greedy_node_ke
     const std::int8_t* __restrict__ tree_depths, const std::int32_t* __restrict__ tree_count,
     const std::int32_t* __restrict__ current_extents, const SamplingConfig* configs, int domain,
     int physical_rows, int max_nodes, std::int32_t* __restrict__ node_targets) {
-    const SamplingConfig cfg = configs[0];
+    const int col            = static_cast<int>(blockIdx.x);
+    const int row            = static_cast<int>(blockIdx.y);
+    const SamplingConfig cfg = configs[row];
     if (cfg.temperature > 0.0f) { return; }
-    const int col      = static_cast<int>(blockIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
     if (col >= active_n) { return; }
+    const std::size_t node_off = static_cast<std::size_t>(row) * max_nodes + col;
     if (!speculative_has_penalties(cfg) && cfg.logit_bias == nullptr && cfg.token_bitmask == nullptr &&
         cfg.suppressed_count == 0 && target_tokens != nullptr) {
-        if (threadIdx.x == 0) { node_targets[col] = target_tokens[col]; }
+        if (threadIdx.x == 0) { node_targets[node_off] = target_tokens[node_off]; }
         return;
     }
     __shared__ std::int32_t sh_ov[kSpeculativeTreeMaxNodes];
@@ -2531,11 +2552,15 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_greedy_node_ke
     __shared__ unsigned long long warp_keys[kSamplerBlock / 32];
     if (threadIdx.x == 0) {
         int dummy_d = 0;
-        speculative_tree_path_overlay(tree_ids, tree_parents, tree_depths, col, max_nodes, sh_ov,
-                                      sh_ov_len, dummy_d);
+        const std::size_t r_off = static_cast<std::size_t>(row) * max_nodes;
+        speculative_tree_path_overlay(
+            tree_ids + r_off, tree_parents + r_off,
+            tree_depths != nullptr ? (tree_depths + r_off) : nullptr, col, max_nodes, sh_ov,
+            sh_ov_len, dummy_d);
     }
     __syncthreads();
-    const LogitT* column    = logits + static_cast<std::int64_t>(col) * physical_rows;
+    const LogitT* column =
+        logits + (static_cast<std::int64_t>(row) * max_nodes + col) * physical_rows;
     unsigned long long best = 0ull;
     for (int v = static_cast<int>(threadIdx.x); v < domain; v += blockDim.x) {
         const float x =
@@ -2545,7 +2570,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_greedy_node_ke
     }
     best = sampling_block_max_key(best, warp_keys);
     if (threadIdx.x == 0) {
-        node_targets[col] = best != 0ull ? sampling_key_index(best) : 0;
+        node_targets[node_off] = best != 0ull ? sampling_key_index(best) : 0;
     }
 }
 
@@ -2553,14 +2578,15 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_coupled_finali
     const std::int32_t* __restrict__ tree_count, const std::int32_t* __restrict__ current_extents,
     const SamplingConfig* configs, int max_nodes, unsigned long long* partials,
     std::size_t row_stride, int chunks, std::int32_t* __restrict__ node_targets) {
-    const SamplingConfig cfg = configs[0];
+    const int col            = static_cast<int>(blockIdx.x);
+    const int row            = static_cast<int>(blockIdx.y);
+    const SamplingConfig cfg = configs[row];
     if (!sampling_untruncated(cfg)) { return; }
-    const int col      = static_cast<int>(blockIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
     if (col >= active_n) { return; }
     const int tid                 = static_cast<int>(threadIdx.x);
-    const unsigned long long* zs  = speculative_exact_slot(partials, row_stride, 0, 1, max_nodes, col, chunks);
-    const unsigned long long* ids = speculative_exact_slot(partials, row_stride, 0, 2, max_nodes, col, chunks);
+    const unsigned long long* zs  = speculative_exact_slot(partials, row_stride, row, 1, max_nodes, col, chunks);
+    const unsigned long long* ids = speculative_exact_slot(partials, row_stride, row, 2, max_nodes, col, chunks);
     __shared__ float red_val[kSamplerBlock];
     __shared__ int red_idx[kSamplerBlock];
     float best = -CUDART_INF_F;
@@ -2584,38 +2610,46 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_coupled_finali
         }
         __syncthreads();
     }
-    if (tid == 0) { node_targets[col] = red_idx[0] == INT_MAX ? 0 : red_idx[0]; }
+    if (tid == 0) {
+        node_targets[static_cast<std::size_t>(row) * max_nodes + col] =
+            red_idx[0] == INT_MAX ? 0 : red_idx[0];
+    }
 }
 
 __launch_bounds__(32) __global__ void speculative_tree_draw_topk_nodes_kernel(
     const std::int8_t* __restrict__ tree_parents, const std::int8_t* __restrict__ tree_depths,
     const std::int32_t* __restrict__ tree_count, const std::int32_t* __restrict__ current_extents,
     const std::int32_t* __restrict__ lengths, const SamplingConfig* configs, int token_domain,
-    int max_nodes, SamplingWorkspace workspace, std::int32_t* __restrict__ node_targets) {
+    int max_nodes, SamplingWorkspace workspace, std::size_t workspace_row_stride,
+    std::int32_t* __restrict__ node_targets) {
     if (threadIdx.x != 0) { return; }
-    const SamplingConfig cfg = configs[0];
+    const int col            = static_cast<int>(blockIdx.x);
+    const int row            = static_cast<int>(blockIdx.y);
+    const SamplingConfig cfg = configs[row];
     if (!(cfg.temperature > 0.0f) || sampling_wide(cfg) || token_domain <= kSamplerTileItems) {
         return;
     }
-    const int col      = static_cast<int>(blockIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
     if (col >= active_n) { return; }
+    const std::size_t r_off = static_cast<std::size_t>(row) * max_nodes;
     int depth = 0;
     if (tree_depths != nullptr) {
-        depth = static_cast<int>(tree_depths[col]);
+        depth = static_cast<int>(tree_depths[r_off + col]);
     } else if (tree_parents != nullptr) {
+        const std::int8_t* row_parents = tree_parents + r_off;
         int cur = col;
         while (cur > 0 && cur < max_nodes && depth < kSpeculativeTreeMaxNodes) {
             ++depth;
-            cur = static_cast<int>(tree_parents[cur]);
+            cur = static_cast<int>(row_parents[cur]);
         }
     }
-    const SampleKey key     = sample_key(cfg, lengths[0] + depth, kSamplePurposeDecode);
+    workspace               = speculative_workspace_row(workspace, workspace_row_stride, row);
+    const SampleKey key     = sample_key(cfg, lengths[row] + depth, kSamplePurposeDecode);
     const float u           = sampling_uniform(cfg.seed, key.position, key.purpose, 0u);
     const int n             = workspace.dist_support[col];
     const int* dist_idx     = workspace.dist_idx + sampling_dist_offset(col, 0);
     const float* dist_prob  = workspace.dist_prob + sampling_dist_offset(col, 0);
-    node_targets[col]       = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
+    node_targets[r_off + col] = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
 }
 
 template <typename LogitT, typename FilteredShared>
@@ -2841,12 +2875,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_filtered_draw_
     const std::int32_t* __restrict__ lengths, const SamplingConfig* configs, int domain,
     int physical_rows, int max_nodes, unsigned char* hist_base, std::size_t col_bytes,
     std::int32_t* __restrict__ node_targets) {
-    const SamplingConfig cfg = configs[0];
+    const int col            = static_cast<int>(blockIdx.x);
+    const int row            = static_cast<int>(blockIdx.y);
+    const SamplingConfig cfg = configs[row];
     if (!sampling_filtered_wide(cfg)) { return; }
-    const int col      = static_cast<int>(blockIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
     if (col >= active_n) { return; }
     const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t r_off = static_cast<std::size_t>(row) * max_nodes;
 
     __shared__ union {
         typename SamplingGroupSort::TempStorage sort;
@@ -2870,21 +2906,24 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_filtered_draw_
     __shared__ double sh_acc_sum;
 
     if (tid == 0) {
-        speculative_tree_path_overlay(tree_ids, tree_parents, tree_depths, col, max_nodes, sh_ov,
-                                      sh_ov_len, sh_depth);
+        speculative_tree_path_overlay(
+            tree_ids + r_off, tree_parents + r_off,
+            tree_depths != nullptr ? (tree_depths + r_off) : nullptr, col, max_nodes, sh_ov,
+            sh_ov_len, sh_depth);
     }
     __syncthreads();
 
     const SpecFilteredColHeader* hdr =
-        speculative_filtered_col_ptr(hist_base, col_bytes, 0, max_nodes, col);
+        speculative_filtered_col_ptr(hist_base, col_bytes, row, max_nodes, col);
     if (hdr->empty_col != 0) {
-        if (tid == 0) { node_targets[col] = 0; }
+        if (tid == 0) { node_targets[r_off + col] = 0; }
         return;
     }
-    const SampleKey key   = sample_key(cfg, lengths[0] + sh_depth, kSamplePurposeDecode);
-    const int position    = key.position;
-    const int purpose     = key.purpose;
-    const LogitT* column  = logits + static_cast<std::int64_t>(col) * physical_rows;
+    const SampleKey key  = sample_key(cfg, lengths[row] + sh_depth, kSamplePurposeDecode);
+    const int position   = key.position;
+    const int purpose    = key.purpose;
+    const LogitT* column =
+        logits + (static_cast<std::int64_t>(row) * max_nodes + col) * physical_rows;
     const float top       = hdr->top;
     const float floor_val = hdr->floor_val;
 
@@ -2908,8 +2947,8 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_filtered_draw_
         }
         best = sampling_block_max_key(best, sh_warp_keys);
         if (tid == 0) {
-            node_targets[col] = best != 0ull ? sampling_key_index(best)
-                                             : sampling_key_index(sh.cand_keys[0]);
+            node_targets[r_off + col] = best != 0ull ? sampling_key_index(best)
+                                                     : sampling_key_index(sh.cand_keys[0]);
         }
         return;
     }
@@ -2925,7 +2964,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_filtered_draw_
         if (draw > best) { best = draw; }
     }
     best = sampling_block_max_key(best, sh_warp_keys);
-    if (tid == 0) { node_targets[col] = best != 0ull ? sampling_key_index(best) : 0; }
+    if (tid == 0) { node_targets[r_off + col] = best != 0ull ? sampling_key_index(best) : 0; }
 }
 
 template <typename LogitT>
@@ -2936,7 +2975,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_small_or_local
     const std::int32_t* __restrict__ lengths, const SamplingConfig* configs, int domain,
     int physical_rows, int max_nodes, bool handle_untruncated, bool handle_small_topk,
     bool handle_local_wide, std::int32_t* __restrict__ node_targets) {
-    const SamplingConfig cfg = configs[0];
+    const int col            = static_cast<int>(blockIdx.x);
+    const int row            = static_cast<int>(blockIdx.y);
+    const SamplingConfig cfg = configs[row];
     if (!(cfg.temperature > 0.0f)) { return; }
     const bool is_untrunc = sampling_untruncated(cfg);
     const bool is_wide    = sampling_wide(cfg);
@@ -2945,10 +2986,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_small_or_local
         (!is_wide && handle_small_topk) ||
         (is_wide && !is_untrunc && handle_local_wide);
     if (!take) { return; }
-    const int col      = static_cast<int>(blockIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
     if (col >= active_n) { return; }
     const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t r_off = static_cast<std::size_t>(row) * max_nodes;
 
     __shared__ std::int32_t sh_ov[kSpeculativeTreeMaxNodes];
     __shared__ int sh_ov_len;
@@ -2966,20 +3007,23 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_small_or_local
     } scratch;
 
     if (tid == 0) {
-        speculative_tree_path_overlay(tree_ids, tree_parents, tree_depths, col, max_nodes, sh_ov,
-                                      sh_ov_len, sh_depth);
+        speculative_tree_path_overlay(
+            tree_ids + r_off, tree_parents + r_off,
+            tree_depths != nullptr ? (tree_depths + r_off) : nullptr, col, max_nodes, sh_ov,
+            sh_ov_len, sh_depth);
     }
     __syncthreads();
 
-    const SampleKey key  = sample_key(cfg, lengths[0] + sh_depth, kSamplePurposeDecode);
-    const LogitT* column = logits + static_cast<std::int64_t>(col) * physical_rows;
+    const SampleKey key  = sample_key(cfg, lengths[row] + sh_depth, kSamplePurposeDecode);
+    const LogitT* column =
+        logits + (static_cast<std::int64_t>(row) * max_nodes + col) * physical_rows;
     if (is_untrunc) {
         const ExactSample res = sampling_untruncated_exact(
             column, domain, cfg, key.position, key.purpose, scratch.untruncated, -1, -1, sh_ov,
             sh_ov_len);
         if (tid == 0) {
-            node_targets[col] = (res.token == INT_MAX || res.token < 0 || res.token >= domain) ? 0
-                                                                                              : res.token;
+            node_targets[r_off + col] =
+                (res.token == INT_MAX || res.token < 0 || res.token >= domain) ? 0 : res.token;
         }
         return;
     }
@@ -2992,8 +3036,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_small_or_local
                                                 cand_idx, prob, &n_support, sh_ov, sh_ov_len);
         }
         if (tid == 0) {
-            const float u     = sampling_uniform(cfg.seed, key.position, key.purpose, 0u);
-            node_targets[col] = sampling_pick_from_support(cand_idx, prob, n_support, -1, u);
+            const float u = sampling_uniform(cfg.seed, key.position, key.purpose, 0u);
+            node_targets[r_off + col] =
+                sampling_pick_from_support(cand_idx, prob, n_support, -1, u);
         }
         return;
     }
@@ -3003,8 +3048,8 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_small_or_local
         const ExactSample res = sampling_sorted(keys, domain, cfg, key.position, key.purpose,
                                                 scratch.filtered, 0ull, -1);
         if (tid == 0) {
-            node_targets[col] = (res.token == INT_MAX || res.token < 0 || res.token >= domain) ? 0
-                                                                                              : res.token;
+            node_targets[r_off + col] =
+                (res.token == INT_MAX || res.token < 0 || res.token >= domain) ? 0 : res.token;
         }
         return;
     }
@@ -3016,7 +3061,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_small_or_local
     }
     const float top = exact_max(local_top, scratch.untruncated);
     if (!isfinite(top)) {
-        if (tid == 0) { node_targets[col] = 0; }
+        if (tid == 0) { node_targets[r_off + col] = 0; }
         return;
     }
     const float floor_val = cfg.min_p > 0.0f ? top + cfg.temperature * logf(cfg.min_p) : -CUDART_INF_F;
@@ -3040,7 +3085,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_small_or_local
     }
     __shared__ unsigned long long warp_keys[kSamplerBlock / 32];
     best = sampling_block_max_key(best, warp_keys);
-    if (tid == 0) { node_targets[col] = best != 0ull ? sampling_key_index(best) : 0; }
+    if (tid == 0) { node_targets[r_off + col] = best != 0ull ? sampling_key_index(best) : 0; }
 }
 
 __launch_bounds__(32) __global__ void speculative_tree_walk_kernel(
@@ -3052,43 +3097,49 @@ __launch_bounds__(32) __global__ void speculative_tree_walk_kernel(
     std::int32_t* __restrict__ winning_leaf, const SamplingConfig* configs, int domain,
     int max_nodes) {
     if (threadIdx.x != 0) { return; }
-    const SamplingConfig cfg = configs[0];
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int row                   = static_cast<int>(blockIdx.x);
+    const SamplingConfig cfg        = configs[row];
+    const int active_n              = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
+    const std::size_t r_off         = static_cast<std::size_t>(row) * max_nodes;
+    const std::int32_t* row_ids     = tree_ids + r_off;
+    const std::int8_t* row_parents  = tree_parents + r_off;
+    std::int32_t* row_lic           = licensed_tokens + r_off;
+    std::int32_t* row_win           = winning_nodes + r_off;
 
     std::int32_t targets[kSpeculativeTreeMaxNodes];
-    for (int i = 0; i < active_n; ++i) { targets[i] = licensed_tokens[i]; }
+    for (int i = 0; i < active_n; ++i) { targets[i] = row_lic[i]; }
 
     int u              = 0;
     int a              = 0;
-    winning_nodes[0]   = 0;
+    row_win[0]         = 0;
     std::int32_t tstar = targets[0];
     while (true) {
         int next_v = -1;
         for (int v = u + 1; v < active_n; ++v) {
-            if (static_cast<int>(tree_parents[v]) == u && tree_ids[v] == tstar) {
+            if (static_cast<int>(row_parents[v]) == u && row_ids[v] == tstar) {
                 next_v = v;
                 break;
             }
         }
         if (next_v < 0 || a + 1 >= active_n) { break; }
-        licensed_tokens[a] = tstar;
+        row_lic[a] = tstar;
         ++a;
-        winning_nodes[a] = next_v;
-        u                = next_v;
-        tstar            = targets[u];
+        row_win[a] = next_v;
+        u          = next_v;
+        tstar      = targets[u];
     }
-    licensed_tokens[a] = tstar;
-    for (int i = a + 1; i < max_nodes; ++i) { licensed_tokens[i] = 0; }
-    const int produced = a + 1;
-    licensed_counts[0] = produced;
-    accepted[0]        = a;
-    anchors[0]         = tstar;
-    winning_leaf[0]    = u;
-    lengths[0] += produced;
+    row_lic[a] = tstar;
+    for (int i = a + 1; i < max_nodes; ++i) { row_lic[i] = 0; }
+    const int produced   = a + 1;
+    licensed_counts[row] = produced;
+    accepted[row]        = a;
+    anchors[row]         = tstar;
+    winning_leaf[row]    = u;
+    lengths[row] += produced;
     if (cfg.token_counts != nullptr &&
         (cfg.temperature > 0.0f || speculative_has_penalties(cfg))) {
         for (int i = 0; i < produced; ++i) {
-            const int tok = licensed_tokens[i];
+            const int tok = row_lic[i];
             if (tok >= 0 && tok < domain) { atomicAdd(&cfg.token_counts[tok], 1); }
         }
     }
@@ -3136,21 +3187,25 @@ __global__ void speculative_compact_kv_layers_kernel(
     const std::int32_t* __restrict__ accepted_drafts,
     const std::int32_t* __restrict__ base_positions,
     const std::int32_t* __restrict__ kv_table_row,
-    SpeculativeTreeKvPack pack) {
+    SpeculativeTreeKvPack pack,
+    int max_nodes) {
     const int layer_idx = static_cast<int>(blockIdx.x);
     const int kv_head   = static_cast<int>(blockIdx.y);
+    const int lane_idx  = static_cast<int>(blockIdx.z);
     if (layer_idx >= pack.count) { return; }
     const SpeculativeTreeKvLayerCompaction layer = pack.layers[layer_idx];
     if (kv_head >= layer.kv_heads) { return; }
-    const int a        = max(0, accepted_drafts[0]);
-    const int base_pos = base_positions[0];
-    const int row      = kv_table_row != nullptr ? kv_table_row[0] : 0;
+    const std::size_t r_off = static_cast<std::size_t>(lane_idx) * max_nodes;
+    const std::int32_t* row_win = winning_nodes + r_off;
+    const int a        = max(0, accepted_drafts[lane_idx]);
+    const int base_pos = base_positions[r_off];
+    const int row      = kv_table_row != nullptr ? kv_table_row[lane_idx] : lane_idx;
     const std::int32_t* bt =
         layer.block_tables + static_cast<std::int64_t>(row) * layer.table_stride;
     const int tid = static_cast<int>(threadIdx.x);
 
     for (int step = 1; step <= a; ++step) {
-        const int src_slot = winning_nodes[step];
+        const int src_slot = row_win[step];
         if (src_slot == step) { continue; }
         const int src_pos  = base_pos + src_slot;
         const int dst_pos  = base_pos + step;
@@ -3189,9 +3244,11 @@ __global__ void speculative_compact_kv_layers_kernel(
 __global__ void speculative_compact_gdn_records_kernel(
     const std::int32_t* __restrict__ winning_nodes,
     const std::int32_t* __restrict__ accepted_drafts,
-    SpeculativeTreeGdnCompaction gdn) {
+    SpeculativeTreeGdnCompaction gdn,
+    int max_nodes) {
     const int layer = static_cast<int>(blockIdx.x);
     const int plane = static_cast<int>(blockIdx.y);
+    const int row   = static_cast<int>(blockIdx.z);
     if (layer >= gdn.layers) { return; }
 
     const void* src_base          = nullptr;
@@ -3232,16 +3289,24 @@ __global__ void speculative_compact_gdn_records_kernel(
     }
     if (src_base == nullptr || dst_base == nullptr || col_bytes == 0) { return; }
 
-    const int a   = max(0, accepted_drafts[0]);
-    const int tid = static_cast<int>(threadIdx.x);
+    const std::int32_t* row_win =
+        winning_nodes + static_cast<std::size_t>(row) * static_cast<std::size_t>(max_nodes);
+    const int a     = max(0, accepted_drafts[row]);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int src_w = gdn.src_width > 0 ? gdn.src_width : max_nodes;
+    const int dst_w = gdn.dst_width > 0 ? gdn.dst_width : src_w;
     const auto* src_layer =
-        static_cast<const std::uint8_t*>(src_base) + static_cast<std::size_t>(layer) * src_layer_stride;
+        static_cast<const std::uint8_t*>(src_base) +
+        static_cast<std::size_t>(layer) * src_layer_stride +
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(src_w) * col_bytes;
     auto* dst_layer =
-        static_cast<std::uint8_t*>(dst_base) + static_cast<std::size_t>(layer) * dst_layer_stride;
+        static_cast<std::uint8_t*>(dst_base) +
+        static_cast<std::size_t>(layer) * dst_layer_stride +
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(dst_w) * col_bytes;
     const bool in_place = (src_layer == dst_layer);
 
     for (int step = 0; step <= a; ++step) {
-        const int src_slot = winning_nodes[step];
+        const int src_slot = row_win[step];
         if (in_place && src_slot == step) { continue; }
         speculative_copy_bytes_block(dst_layer + static_cast<std::size_t>(step) * col_bytes,
                                      src_layer + static_cast<std::size_t>(src_slot) * col_bytes,
@@ -3257,26 +3322,33 @@ __global__ void speculative_compact_dflash_and_extras_kernel(
     SpeculativeTreeQsaRawKeysCompaction qsa,
     const std::int32_t* __restrict__ src_licensed_tokens,
     std::int32_t* __restrict__ dst_licensed_tokens,
-    std::int32_t dst_licensed_width) {
+    std::int32_t dst_licensed_width,
+    int max_nodes) {
     const int kind = static_cast<int>(blockIdx.x);
-    const int a    = max(0, accepted_drafts[0]);
+    const int row  = static_cast<int>(blockIdx.y);
+    const int a    = max(0, accepted_drafts[row]);
     const int tid  = static_cast<int>(threadIdx.x);
+    const std::int32_t* row_win =
+        winning_nodes + static_cast<std::size_t>(row) * static_cast<std::size_t>(max_nodes);
 
     if (kind == 0) {
         if (dflash.src_features == nullptr || dflash.dst_features == nullptr ||
             dflash.feature_rows <= 0) {
             return;
         }
-        const int lane = dflash.dst_lane != nullptr ? max(0, dflash.dst_lane[0]) : 0;
+        const int lane  = dflash.dst_lane != nullptr ? max(0, dflash.dst_lane[row]) : row;
+        const int src_w = dflash.src_width > 0 ? dflash.src_width : max_nodes;
         const std::size_t col_bytes =
             static_cast<std::size_t>(dflash.feature_rows) * sizeof(__nv_bfloat16);
-        const auto* src_base = static_cast<const std::uint8_t*>(dflash.src_features);
+        const auto* src_base = static_cast<const std::uint8_t*>(dflash.src_features) +
+                               static_cast<std::size_t>(row) * static_cast<std::size_t>(src_w) *
+                                   col_bytes;
         auto* dst_base = static_cast<std::uint8_t*>(dflash.dst_features) +
                          static_cast<std::size_t>(lane) * static_cast<std::size_t>(dflash.dst_width) *
                              col_bytes;
         const bool in_place = (src_base == dst_base);
         for (int step = 0; step <= a; ++step) {
-            const int src_slot = winning_nodes[step];
+            const int src_slot = row_win[step];
             if (in_place && src_slot == step) { continue; }
             speculative_copy_bytes_block(dst_base + static_cast<std::size_t>(step) * col_bytes,
                                          src_base + static_cast<std::size_t>(src_slot) * col_bytes,
@@ -3289,13 +3361,17 @@ __global__ void speculative_compact_dflash_and_extras_kernel(
     if (kind == 1) {
         if (tid == 0 && src_licensed_tokens != nullptr && dst_licensed_tokens != nullptr &&
             dst_licensed_width > 0) {
+            const std::int32_t* src_row =
+                src_licensed_tokens +
+                static_cast<std::size_t>(row) * static_cast<std::size_t>(max_nodes);
+            std::int32_t* dst_row =
+                dst_licensed_tokens +
+                static_cast<std::size_t>(row) * static_cast<std::size_t>(dst_licensed_width);
             const int prod = min(a + 1, dst_licensed_width);
-            if (src_licensed_tokens != dst_licensed_tokens) {
-                for (int i = 0; i < prod; ++i) {
-                    dst_licensed_tokens[i] = src_licensed_tokens[i];
-                }
+            if (src_row != dst_row) {
+                for (int i = 0; i < prod; ++i) { dst_row[i] = src_row[i]; }
             }
-            for (int i = prod; i < dst_licensed_width; ++i) { dst_licensed_tokens[i] = 0; }
+            for (int i = prod; i < dst_licensed_width; ++i) { dst_row[i] = 0; }
         }
         return;
     }
@@ -3307,11 +3383,17 @@ __global__ void speculative_compact_dflash_and_extras_kernel(
     }
     const std::size_t col_bytes =
         static_cast<std::size_t>(qsa.qsa_head_dim) * sizeof(__nv_bfloat16);
+    const std::size_t layer_cols =
+        qsa.layer_stride_cols > 0 ? qsa.layer_stride_cols : static_cast<std::size_t>(qsa.width);
+    const std::size_t batch_cols =
+        qsa.batch_stride_cols > 0 ? qsa.batch_stride_cols
+                                  : layer_cols * static_cast<std::size_t>(qsa.num_layers);
     auto* layer_ptr = static_cast<std::uint8_t*>(qsa.raw_keys) +
-                      static_cast<std::size_t>(qsa_layer) * static_cast<std::size_t>(qsa.width) *
+                      (static_cast<std::size_t>(row) * batch_cols +
+                       static_cast<std::size_t>(qsa_layer) * layer_cols) *
                           col_bytes;
     for (int step = 1; step <= a; ++step) {
-        const int src_slot = winning_nodes[step];
+        const int src_slot = row_win[step];
         if (src_slot == step) { continue; }
         speculative_copy_bytes_block(layer_ptr + static_cast<std::size_t>(step) * col_bytes,
                                      layer_ptr + static_cast<std::size_t>(src_slot) * col_bytes,
@@ -3570,20 +3652,32 @@ __launch_bounds__(32) __global__ void speculative_tree_sequoia_walk_topk_kernel(
     std::int32_t* __restrict__ licensed_tokens, std::int32_t* __restrict__ licensed_counts,
     std::int32_t* __restrict__ accepted, std::int32_t* __restrict__ winning_nodes,
     std::int32_t* __restrict__ winning_leaf, const SamplingConfig* configs, int domain,
-    int max_nodes, SamplingWorkspace workspace) {
+    int max_nodes, SamplingWorkspace workspace, std::size_t workspace_row_stride = 0) {
     if (threadIdx.x != 0) { return; }
-    const SamplingConfig cfg = configs[0];
+    const int row            = static_cast<int>(blockIdx.x);
+    const SamplingConfig cfg = configs[row];
     if (!(cfg.temperature > 0.0f) || sampling_wide(cfg) || domain <= kSamplerTileItems) {
         return;
     }
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
-    const int base_len = lengths[0];
+    workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
+    const std::size_t r_off       = static_cast<std::size_t>(row) * max_nodes;
+    const std::size_t q_off       = r_off * static_cast<std::size_t>(tree_q_top_k);
+    const std::int32_t* row_ids   = tree_ids + r_off;
+    const std::int8_t* row_pars   = tree_parents + r_off;
+    const std::int8_t* row_deps   = tree_depths != nullptr ? (tree_depths + r_off) : nullptr;
+    const std::int32_t* row_q_ids = tree_q_ids + q_off;
+    const float* row_q_probs      = tree_q_probs + q_off;
+    std::int32_t* row_lic         = licensed_tokens + r_off;
+    std::int32_t* row_win         = winning_nodes + r_off;
+
+    const int base_len = lengths[row];
     int u              = 0;
     int a              = 0;
-    winning_nodes[0]   = 0;
+    row_win[0]         = 0;
 
     while (true) {
-        const int depth        = tree_depths != nullptr ? static_cast<int>(tree_depths[u]) : a;
+        const int depth        = row_deps != nullptr ? static_cast<int>(row_deps[u]) : a;
         const int pos          = base_len + depth + 1;
         const int n            = workspace.dist_support[u];
         const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(u, 0);
@@ -3591,17 +3685,17 @@ __launch_bounds__(32) __global__ void speculative_tree_sequoia_walk_topk_kernel(
         int next_u             = -1;
         int tstar              = 0;
         speculative_sequoia_walk_from_dist(
-            tree_ids, tree_parents, active_n, tree_q_ids, tree_q_probs, tree_q_top_k, domain, u,
-            pos, cfg, dist_idx, dist_prob, n, next_u, tstar);
+            row_ids, row_pars, active_n, row_q_ids, row_q_probs, tree_q_top_k, domain, u, pos, cfg,
+            dist_idx, dist_prob, n, next_u, tstar);
         if (next_u >= 0 && a + 1 < active_n) {
-            licensed_tokens[a] = tstar;
+            row_lic[a] = tstar;
             ++a;
-            winning_nodes[a] = next_u;
-            u                = next_u;
+            row_win[a] = next_u;
+            u          = next_u;
         } else {
-            speculative_sequoia_commit(u, a, tstar, winning_nodes, licensed_tokens, licensed_counts,
-                                       accepted, anchors, winning_leaf, lengths, cfg, domain,
-                                       max_nodes);
+            speculative_sequoia_commit(u, a, tstar, row_win, row_lic, licensed_counts + row,
+                                       accepted + row, anchors + row, winning_leaf + row,
+                                       lengths + row, cfg, domain, max_nodes);
             break;
         }
     }
@@ -3619,10 +3713,20 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_f
     std::int32_t* __restrict__ winning_nodes, std::int32_t* __restrict__ winning_leaf,
     const SamplingConfig* configs, int domain, int physical_rows, int max_nodes,
     unsigned char* hist_base, std::size_t col_bytes) {
-    const SamplingConfig cfg = configs[0];
+    const int row            = static_cast<int>(blockIdx.x);
+    const SamplingConfig cfg = configs[row];
     if (!sampling_filtered_wide(cfg)) { return; }
     const int tid      = static_cast<int>(threadIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
+    const std::size_t r_off       = static_cast<std::size_t>(row) * max_nodes;
+    const std::size_t q_off       = r_off * static_cast<std::size_t>(tree_q_top_k);
+    const std::int32_t* row_ids   = tree_ids + r_off;
+    const std::int8_t* row_pars   = tree_parents + r_off;
+    const std::int8_t* row_deps   = tree_depths != nullptr ? (tree_depths + r_off) : nullptr;
+    const std::int32_t* row_q_ids = tree_q_ids + q_off;
+    const float* row_q_probs      = tree_q_probs + q_off;
+    std::int32_t* row_lic         = licensed_tokens + r_off;
+    std::int32_t* row_win         = winning_nodes + r_off;
 
     __shared__ union {
         typename SamplingGroupSort::TempStorage sort;
@@ -3657,17 +3761,17 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_f
     __shared__ int sh_pos;
 
     if (tid == 0) {
-        sh_cur_u         = 0;
-        sh_cur_a         = 0;
-        winning_nodes[0] = 0;
+        sh_cur_u   = 0;
+        sh_cur_a   = 0;
+        row_win[0] = 0;
     }
     __syncthreads();
 
-    const int base_len = lengths[0];
+    const int base_len = lengths[row];
     while (true) {
         const int u = sh_cur_u;
         if (tid == 0) {
-            speculative_tree_path_overlay(tree_ids, tree_parents, tree_depths, u, max_nodes, sh_ov,
+            speculative_tree_path_overlay(row_ids, row_pars, row_deps, u, max_nodes, sh_ov,
                                           sh_ov_len, sh_depth);
             sh_pos          = base_len + sh_depth + 1;
             sh_next_u       = -1;
@@ -3679,17 +3783,18 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_f
         __syncthreads();
 
         const SpecFilteredColHeader* hdr =
-            speculative_filtered_col_ptr(hist_base, col_bytes, 0, max_nodes, u);
+            speculative_filtered_col_ptr(hist_base, col_bytes, row, max_nodes, u);
         if (hdr->empty_col != 0) {
             if (tid == 0) {
-                speculative_sequoia_commit(u, sh_cur_a, 0, winning_nodes, licensed_tokens,
-                                           licensed_counts, accepted, anchors, winning_leaf,
-                                           lengths, cfg, domain, max_nodes);
+                speculative_sequoia_commit(u, sh_cur_a, 0, row_win, row_lic, licensed_counts + row,
+                                           accepted + row, anchors + row, winning_leaf + row,
+                                           lengths + row, cfg, domain, max_nodes);
             }
             return;
         }
 
-        const LogitT* column       = logits + static_cast<std::int64_t>(u) * physical_rows;
+        const LogitT* column =
+            logits + (static_cast<std::int64_t>(row) * max_nodes + u) * physical_rows;
         const float top            = hdr->top;
         const float floor_val      = hdr->floor_val;
         bool use_fallback          = false;
@@ -3702,12 +3807,12 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_f
         if (tid == 0) {
             int b = 0;
             for (int v = u + 1; v < active_n; ++v) {
-                if (static_cast<int>(tree_parents[v]) == u) { ++b; }
+                if (static_cast<int>(row_pars[v]) == u) { ++b; }
             }
             if (b > 0) {
                 const int n_q = speculative_sequoia_load_unique_q(
-                    tree_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
-                    tree_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k,
+                    row_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
+                    row_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k,
                     domain, sh_u_ids, sh_u_probs);
                 sh_n_q            = n_q;
                 sh_purpose        = kSamplePurposeSpeculativeCorrection;
@@ -3728,15 +3833,15 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_f
                 double m_out = fmax(0.0, 1.0 - s_in);
                 int dummy_b  = 0;
                 const int nxt = speculative_sequoia_run_children(
-                    tree_ids, tree_parents, active_n, u, sh_pos, cfg, sh_u_ids, sh_u_probs, n_q,
+                    row_ids, row_pars, active_n, u, sh_pos, cfg, sh_u_ids, sh_u_probs, n_q,
                     sh_p_q, m_out, dummy_b);
                 if (nxt >= 0 && sh_cur_a + 1 < active_n) {
-                    const int accepted_tok     = tree_ids[nxt];
-                    licensed_tokens[sh_cur_a]  = accepted_tok;
+                    const int accepted_tok = row_ids[nxt];
+                    row_lic[sh_cur_a]      = accepted_tok;
                     ++sh_cur_a;
-                    winning_nodes[sh_cur_a] = nxt;
-                    sh_cur_u                = nxt;
-                    sh_next_u               = nxt;
+                    row_win[sh_cur_a] = nxt;
+                    sh_cur_u          = nxt;
+                    sh_next_u         = nxt;
                 } else {
                     double m_in = 0.0;
                     for (int j = 0; j < n_q; ++j) { m_in += sh_p_q[j]; }
@@ -3807,9 +3912,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_f
             }
         }
         if (tid == 0) {
-            speculative_sequoia_commit(u, sh_cur_a, sh_terminal_tok, winning_nodes, licensed_tokens,
-                                       licensed_counts, accepted, anchors, winning_leaf, lengths,
-                                       cfg, domain, max_nodes);
+            speculative_sequoia_commit(u, sh_cur_a, sh_terminal_tok, row_win, row_lic,
+                                       licensed_counts + row, accepted + row, anchors + row,
+                                       winning_leaf + row, lengths + row, cfg, domain, max_nodes);
         }
         return;
     }
@@ -3823,7 +3928,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_untrun
     const float* __restrict__ tree_q_probs, int tree_q_top_k,
     const std::int32_t* __restrict__ extents, const std::int32_t* __restrict__ lengths,
     const SamplingConfig* configs, int domain, int physical_rows, int k,
-    unsigned long long* partials, std::size_t row_stride, int chunks) {
+    unsigned long long* partials, std::size_t row_stride, int chunks, int batch = 1) {
     __shared__ SamplingRowAdmission rows;
     __shared__ ExactSamplingScratch scratch;
     __shared__ std::int32_t sh_tree_ov[kSpeculativeTreeMaxNodes];
@@ -3832,23 +3937,25 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_untrun
     __shared__ int sh_has_child;
     __shared__ int sh_q_ids[32];
     __shared__ unsigned int sh_q_bloom[8];
-    const int width    = k + 1;
-    const int tid      = static_cast<int>(threadIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, extents, width);
-    const auto take    = [&](int row) {
-        (void)row;
-        return sampling_untruncated(configs[0]);
-    };
-    sampling_for_each_unit(rows, 1, width, chunks, extents, take, [&](int row, int col, int chunk) {
-        (void)row;
+    const int width = k + 1;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const auto take = [&](int row) { return sampling_untruncated(configs[row]); };
+    sampling_for_each_unit(rows, batch, width, chunks, extents, take, [&](int row, int col, int chunk) {
+        const int active_n = speculative_tree_active_nodes(tree_count, extents, width, row);
         if (col >= active_n) { return; }
+        const std::size_t r_off       = static_cast<std::size_t>(row) * width;
+        const std::int32_t* row_ids   = tree_ids + r_off;
+        const std::int8_t* row_pars   = tree_parents + r_off;
+        const std::int8_t* row_deps   = tree_depths != nullptr ? (tree_depths + r_off) : nullptr;
+        const std::int32_t* row_q_ids = tree_q_ids + r_off * static_cast<std::size_t>(tree_q_top_k);
+        const float* row_q_probs      = tree_q_probs + r_off * static_cast<std::size_t>(tree_q_top_k);
         if (tid < 8) { sh_q_bloom[tid] = 0u; }
         if (tid == 0) {
-            speculative_tree_path_overlay(tree_ids, tree_parents, tree_depths, col, width,
-                                          sh_tree_ov, sh_tree_ov_len, sh_depth);
+            speculative_tree_path_overlay(row_ids, row_pars, row_deps, col, width, sh_tree_ov,
+                                          sh_tree_ov_len, sh_depth);
             int hc = 0;
             for (int v = col + 1; v < active_n; ++v) {
-                if (static_cast<int>(tree_parents[v]) == col) {
+                if (static_cast<int>(row_pars[v]) == col) {
                     hc = 1;
                     break;
                 }
@@ -3858,24 +3965,25 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_untrun
         __syncthreads();
         if (sh_has_child != 0 && tid < tree_q_top_k && tid < 32) {
             const std::size_t q_off = static_cast<std::size_t>(col) * tree_q_top_k + tid;
-            const int id            = tree_q_ids[q_off];
-            const float qp          = tree_q_probs[q_off];
+            const int id            = row_q_ids[q_off];
+            const float qp          = row_q_probs[q_off];
             const bool valid        = id >= 0 && id < domain && qp > 0.0f && isfinite(qp);
             sh_q_ids[tid]           = valid ? id : -1;
             if (valid) { atomicOr(&sh_q_bloom[(id >> 5) & 7], 1u << (id & 31)); }
         }
         __syncthreads();
 
-        const SamplingConfig cfg = configs[0];
-        const LogitT* column     = logits + static_cast<std::int64_t>(col) * physical_rows;
-        const float top          = speculative_exact_column_max(
-            speculative_exact_slot(partials, row_stride, 0, 0, width, col, chunks), chunks,
+        const SamplingConfig cfg = configs[row];
+        const LogitT* column =
+            logits + (static_cast<std::int64_t>(row) * width + col) * physical_rows;
+        const float top = speculative_exact_column_max(
+            speculative_exact_slot(partials, row_stride, row, 0, width, col, chunks), chunks,
             scratch);
         const float floor =
             cfg.min_p > 0.0f ? top + cfg.temperature * logf(cfg.min_p) : -CUDART_INF_F;
         const int purpose  = sh_has_child != 0 ? kSamplePurposeSpeculativeCorrection
                                                : kSamplePurposeSpeculativeBonus;
-        const int position = lengths[0] + sh_depth + 1;
+        const int position = lengths[row] + sh_depth + 1;
         const int begin    = chunk * kSamplerFullVocabChunkItems;
         const int end      = min(domain, begin + kSamplerFullVocabChunkItems);
         double total            = 0.0;
@@ -3906,9 +4014,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_untrun
         total = exact_sum(total, scratch);
         best  = sampling_block_max_key(best, scratch.keys);
         if (tid == 0) {
-            speculative_exact_slot(partials, row_stride, 0, 1, width, col, chunks)[chunk] =
+            speculative_exact_slot(partials, row_stride, row, 1, width, col, chunks)[chunk] =
                 static_cast<unsigned long long>(__double_as_longlong(total));
-            speculative_exact_slot(partials, row_stride, 0, 2, width, col, chunks)[chunk] = best;
+            speculative_exact_slot(partials, row_stride, row, 2, width, col, chunks)[chunk] = best;
         }
         __syncthreads();
     });
@@ -3926,10 +4034,20 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_u
     std::int32_t* __restrict__ winning_nodes, std::int32_t* __restrict__ winning_leaf,
     const SamplingConfig* configs, int domain, int physical_rows, int max_nodes,
     unsigned long long* partials, std::size_t row_stride, int chunks) {
-    const SamplingConfig cfg = configs[0];
+    const int row            = static_cast<int>(blockIdx.x);
+    const SamplingConfig cfg = configs[row];
     if (!sampling_untruncated(cfg)) { return; }
     const int tid      = static_cast<int>(threadIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
+    const std::size_t r_off       = static_cast<std::size_t>(row) * max_nodes;
+    const std::size_t q_off       = r_off * static_cast<std::size_t>(tree_q_top_k);
+    const std::int32_t* row_ids   = tree_ids + r_off;
+    const std::int8_t* row_pars   = tree_parents + r_off;
+    const std::int8_t* row_deps   = tree_depths != nullptr ? (tree_depths + r_off) : nullptr;
+    const std::int32_t* row_q_ids = tree_q_ids + q_off;
+    const float* row_q_probs      = tree_q_probs + q_off;
+    std::int32_t* row_lic         = licensed_tokens + r_off;
+    std::int32_t* row_win         = winning_nodes + r_off;
 
     __shared__ ExactSamplingScratch scratch;
     __shared__ std::int32_t sh_ov[kSpeculativeTreeMaxNodes];
@@ -3940,28 +4058,28 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_u
     __shared__ int sh_next_u;
 
     if (tid == 0) {
-        sh_cur_u         = 0;
-        sh_cur_a         = 0;
-        winning_nodes[0] = 0;
+        sh_cur_u   = 0;
+        sh_cur_a   = 0;
+        row_win[0] = 0;
     }
     __syncthreads();
 
-    const int base_len = lengths[0];
+    const int base_len = lengths[row];
     while (true) {
         const int u = sh_cur_u;
         if (tid == 0) {
-            speculative_tree_path_overlay(tree_ids, tree_parents, tree_depths, u, max_nodes, sh_ov,
+            speculative_tree_path_overlay(row_ids, row_pars, row_deps, u, max_nodes, sh_ov,
                                           sh_ov_len, sh_depth);
             sh_next_u = -1;
         }
         __syncthreads();
 
         const unsigned long long* sums =
-            speculative_exact_slot(partials, row_stride, 0, 1, max_nodes, u, chunks);
+            speculative_exact_slot(partials, row_stride, row, 1, max_nodes, u, chunks);
         const unsigned long long* keys =
-            speculative_exact_slot(partials, row_stride, 0, 2, max_nodes, u, chunks);
+            speculative_exact_slot(partials, row_stride, row, 2, max_nodes, u, chunks);
         const float top = speculative_exact_column_max(
-            speculative_exact_slot(partials, row_stride, 0, 0, max_nodes, u, chunks), chunks,
+            speculative_exact_slot(partials, row_stride, row, 0, max_nodes, u, chunks), chunks,
             scratch);
         double s             = 0.0;
         unsigned long long b = 0ull;
@@ -3973,15 +4091,16 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_u
         const unsigned long long best = sampling_block_max_key(b, scratch.keys);
 
         if (tid == 0) {
-            const int pos        = base_len + sh_depth + 1;
-            const LogitT* column = logits + static_cast<std::int64_t>(u) * physical_rows;
+            const int pos = base_len + sh_depth + 1;
+            const LogitT* column =
+                logits + (static_cast<std::int64_t>(row) * max_nodes + u) * physical_rows;
             const float floor =
                 cfg.min_p > 0.0f ? top + cfg.temperature * logf(cfg.min_p) : -CUDART_INF_F;
             std::int32_t u_ids[32];
             double u_probs[32];
             const int n_q = speculative_sequoia_load_unique_q(
-                tree_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
-                tree_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k, domain,
+                row_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
+                row_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k, domain,
                 u_ids, u_probs);
             double p_q[32];
             double s_in = 0.0;
@@ -3999,14 +4118,13 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_u
             double m_out = fmax(0.0, 1.0 - s_in);
             int num_c    = 0;
             const int nxt = speculative_sequoia_run_children(
-                tree_ids, tree_parents, active_n, u, pos, cfg, u_ids, u_probs, n_q, p_q, m_out,
-                num_c);
+                row_ids, row_pars, active_n, u, pos, cfg, u_ids, u_probs, n_q, p_q, m_out, num_c);
             if (nxt >= 0 && sh_cur_a + 1 < active_n) {
-                licensed_tokens[sh_cur_a] = tree_ids[nxt];
+                row_lic[sh_cur_a] = row_ids[nxt];
                 ++sh_cur_a;
-                winning_nodes[sh_cur_a] = nxt;
-                sh_cur_u                = nxt;
-                sh_next_u               = nxt;
+                row_win[sh_cur_a] = nxt;
+                sh_cur_u          = nxt;
+                sh_next_u         = nxt;
             } else {
                 int tstar = 0;
                 if (num_c == 0 || n_q == 0) {
@@ -4025,9 +4143,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_u
                         tstar = sampling_key_index(best);
                     }
                 }
-                speculative_sequoia_commit(u, sh_cur_a, tstar, winning_nodes, licensed_tokens,
-                                           licensed_counts, accepted, anchors, winning_leaf,
-                                           lengths, cfg, domain, max_nodes);
+                speculative_sequoia_commit(u, sh_cur_a, tstar, row_win, row_lic,
+                                           licensed_counts + row, accepted + row, anchors + row,
+                                           winning_leaf + row, lengths + row, cfg, domain,
+                                           max_nodes);
             }
         }
         __syncthreads();
@@ -4046,19 +4165,31 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
     std::int32_t* __restrict__ licensed_counts, std::int32_t* __restrict__ accepted,
     std::int32_t* __restrict__ winning_nodes, std::int32_t* __restrict__ winning_leaf,
     const SamplingConfig* configs, int domain, int physical_rows, int max_nodes,
-    bool handle_untruncated, bool handle_small_topk, bool handle_local_wide) {
-    const SamplingConfig cfg = configs[0];
-    if (!(cfg.temperature > 0.0f)) { return; }
-    const bool is_untrunc = sampling_untruncated(cfg);
-    const bool is_wide    = sampling_wide(cfg);
+    bool handle_untruncated, bool handle_small_topk, bool handle_local_wide,
+    bool handle_greedy = true) {
+    const int row            = static_cast<int>(blockIdx.x);
+    const SamplingConfig cfg = configs[row];
+    const bool is_greedy     = !(cfg.temperature > 0.0f);
+    const bool is_untrunc    = !is_greedy && sampling_untruncated(cfg);
+    const bool is_wide       = !is_greedy && sampling_wide(cfg);
     const bool take =
+        (is_greedy && handle_greedy) ||
         (is_untrunc && handle_untruncated) ||
-        (!is_wide && handle_small_topk) ||
+        (!is_greedy && !is_wide && handle_small_topk) ||
         (is_wide && !is_untrunc && handle_local_wide);
     if (!take) { return; }
 
     const int tid      = static_cast<int>(threadIdx.x);
-    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes);
+    const int active_n = speculative_tree_active_nodes(tree_count, current_extents, max_nodes, row);
+    const std::size_t r_off       = static_cast<std::size_t>(row) * max_nodes;
+    const std::size_t q_off       = r_off * static_cast<std::size_t>(tree_q_top_k);
+    const std::int32_t* row_ids   = tree_ids + r_off;
+    const std::int8_t* row_pars   = tree_parents + r_off;
+    const std::int8_t* row_deps   = tree_depths != nullptr ? (tree_depths + r_off) : nullptr;
+    const std::int32_t* row_q_ids = tree_q_ids + q_off;
+    const float* row_q_probs      = tree_q_probs + q_off;
+    std::int32_t* row_lic         = licensed_tokens + r_off;
+    std::int32_t* row_win         = winning_nodes + r_off;
 
     __shared__ union {
         ExactSamplingScratch untruncated;
@@ -4095,17 +4226,17 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
     __shared__ double sh_acc_sum;
 
     if (tid == 0) {
-        sh_cur_u         = 0;
-        sh_cur_a         = 0;
-        winning_nodes[0] = 0;
+        sh_cur_u   = 0;
+        sh_cur_a   = 0;
+        row_win[0] = 0;
     }
     __syncthreads();
 
-    const int base_len = lengths[0];
+    const int base_len = lengths[row];
     while (true) {
         const int u = sh_cur_u;
         if (tid == 0) {
-            speculative_tree_path_overlay(tree_ids, tree_parents, tree_depths, u, max_nodes, sh_ov,
+            speculative_tree_path_overlay(row_ids, row_pars, row_deps, u, max_nodes, sh_ov,
                                           sh_ov_len, sh_depth);
             sh_pos          = base_len + sh_depth + 1;
             sh_next_u       = -1;
@@ -4116,7 +4247,44 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
         }
         __syncthreads();
 
-        const LogitT* column = logits + static_cast<std::int64_t>(u) * physical_rows;
+        const LogitT* column =
+            logits + (static_cast<std::int64_t>(row) * max_nodes + u) * physical_rows;
+
+        if (is_greedy) {
+            unsigned long long best = 0ull;
+            for (int v = tid; v < domain; v += blockDim.x) {
+                const float x =
+                    sampling_adjusted_logit(logit_value(column[v]), v, cfg, sh_ov, sh_ov_len);
+                const unsigned long long ky = isfinite(x) ? sampling_sort_key(x, v) : 0ull;
+                if (ky > best) { best = ky; }
+            }
+            best = sampling_block_max_key(best, sh_warp_keys);
+            if (tid == 0) {
+                const int tok = best != 0ull ? sampling_key_index(best) : 0;
+                int nxt       = -1;
+                for (int v = u + 1; v < active_n; ++v) {
+                    if (static_cast<int>(row_pars[v]) == u && row_ids[v] == tok) {
+                        nxt = v;
+                        break;
+                    }
+                }
+                if (nxt >= 0 && sh_cur_a + 1 < active_n) {
+                    row_lic[sh_cur_a] = tok;
+                    ++sh_cur_a;
+                    row_win[sh_cur_a] = nxt;
+                    sh_cur_u          = nxt;
+                    sh_next_u         = nxt;
+                } else {
+                    speculative_sequoia_commit(u, sh_cur_a, tok, row_win, row_lic,
+                                               licensed_counts + row, accepted + row, anchors + row,
+                                               winning_leaf + row, lengths + row, cfg, domain,
+                                               max_nodes);
+                }
+            }
+            __syncthreads();
+            if (sh_next_u < 0) { return; }
+            continue;
+        }
 
         if (!is_wide) {
             if (domain <= kSamplerTileItems) {
@@ -4130,18 +4298,19 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
                 int nxt = -1;
                 int tok = 0;
                 speculative_sequoia_walk_from_dist(
-                    tree_ids, tree_parents, active_n, tree_q_ids, tree_q_probs, tree_q_top_k,
-                    domain, u, sh_pos, cfg, cand_idx, prob, n_support, nxt, tok);
+                    row_ids, row_pars, active_n, row_q_ids, row_q_probs, tree_q_top_k, domain, u,
+                    sh_pos, cfg, cand_idx, prob, n_support, nxt, tok);
                 if (nxt >= 0 && sh_cur_a + 1 < active_n) {
-                    licensed_tokens[sh_cur_a] = tok;
+                    row_lic[sh_cur_a] = tok;
                     ++sh_cur_a;
-                    winning_nodes[sh_cur_a] = nxt;
-                    sh_cur_u                = nxt;
-                    sh_next_u               = nxt;
+                    row_win[sh_cur_a] = nxt;
+                    sh_cur_u          = nxt;
+                    sh_next_u         = nxt;
                 } else {
-                    speculative_sequoia_commit(u, sh_cur_a, tok, winning_nodes, licensed_tokens,
-                                               licensed_counts, accepted, anchors, winning_leaf,
-                                               lengths, cfg, domain, max_nodes);
+                    speculative_sequoia_commit(u, sh_cur_a, tok, row_win, row_lic,
+                                               licensed_counts + row, accepted + row, anchors + row,
+                                               winning_leaf + row, lengths + row, cfg, domain,
+                                               max_nodes);
                 }
             }
             __syncthreads();
@@ -4158,9 +4327,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
             const float top = exact_max(m_loc, sh.untruncated);
             if (!isfinite(top)) {
                 if (tid == 0) {
-                    speculative_sequoia_commit(u, sh_cur_a, 0, winning_nodes, licensed_tokens,
-                                               licensed_counts, accepted, anchors, winning_leaf,
-                                               lengths, cfg, domain, max_nodes);
+                    speculative_sequoia_commit(u, sh_cur_a, 0, row_win, row_lic,
+                                               licensed_counts + row, accepted + row, anchors + row,
+                                               winning_leaf + row, lengths + row, cfg, domain,
+                                               max_nodes);
                 }
                 return;
             }
@@ -4178,12 +4348,12 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
             if (tid == 0) {
                 int b = 0;
                 for (int v = u + 1; v < active_n; ++v) {
-                    if (static_cast<int>(tree_parents[v]) == u) { ++b; }
+                    if (static_cast<int>(row_pars[v]) == u) { ++b; }
                 }
                 if (b > 0) {
                     const int n_q = speculative_sequoia_load_unique_q(
-                        tree_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
-                        tree_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k,
+                        row_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
+                        row_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k,
                         domain, sh_u_ids, sh_u_probs);
                     sh_n_q     = n_q;
                     sh_purpose = kSamplePurposeSpeculativeCorrection;
@@ -4202,14 +4372,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
                     double m_out = fmax(0.0, 1.0 - s_in);
                     int dummy_b  = 0;
                     const int nxt = speculative_sequoia_run_children(
-                        tree_ids, tree_parents, active_n, u, sh_pos, cfg, sh_u_ids, sh_u_probs,
+                        row_ids, row_pars, active_n, u, sh_pos, cfg, sh_u_ids, sh_u_probs,
                         n_q, sh_p_q, m_out, dummy_b);
                     if (nxt >= 0 && sh_cur_a + 1 < active_n) {
-                        licensed_tokens[sh_cur_a] = tree_ids[nxt];
+                        row_lic[sh_cur_a] = row_ids[nxt];
                         ++sh_cur_a;
-                        winning_nodes[sh_cur_a] = nxt;
-                        sh_cur_u                = nxt;
-                        sh_next_u               = nxt;
+                        row_win[sh_cur_a] = nxt;
+                        sh_cur_u          = nxt;
+                        sh_next_u         = nxt;
                     } else {
                         double m_in = 0.0;
                         for (int j = 0; j < n_q; ++j) { m_in += sh_p_q[j]; }
@@ -4263,9 +4433,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
                 }
             }
             if (tid == 0) {
-                speculative_sequoia_commit(u, sh_cur_a, sh_terminal_tok, winning_nodes,
-                                           licensed_tokens, licensed_counts, accepted, anchors,
-                                           winning_leaf, lengths, cfg, domain, max_nodes);
+                speculative_sequoia_commit(u, sh_cur_a, sh_terminal_tok, row_win, row_lic,
+                                           licensed_counts + row, accepted + row, anchors + row,
+                                           winning_leaf + row, lengths + row, cfg, domain,
+                                           max_nodes);
             }
             return;
         }
@@ -4276,9 +4447,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
                 sampling_sort_local(column, domain, cfg, sh.filtered, sh_ov, sh_ov_len);
             if (!sorted[0]) {
                 if (tid == 0) {
-                    speculative_sequoia_commit(u, sh_cur_a, 0, winning_nodes, licensed_tokens,
-                                               licensed_counts, accepted, anchors, winning_leaf,
-                                               lengths, cfg, domain, max_nodes);
+                    speculative_sequoia_commit(u, sh_cur_a, 0, row_win, row_lic,
+                                               licensed_counts + row, accepted + row, anchors + row,
+                                               winning_leaf + row, lengths + row, cfg, domain,
+                                               max_nodes);
                 }
                 return;
             }
@@ -4339,12 +4511,12 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
             if (tid == 0) {
                 int b = 0;
                 for (int v = u + 1; v < active_n; ++v) {
-                    if (static_cast<int>(tree_parents[v]) == u) { ++b; }
+                    if (static_cast<int>(row_pars[v]) == u) { ++b; }
                 }
                 if (b > 0) {
                     const int n_q = speculative_sequoia_load_unique_q(
-                        tree_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
-                        tree_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k,
+                        row_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
+                        row_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k,
                         domain, sh_u_ids, sh_u_probs);
                     sh_n_q     = n_q;
                     sh_purpose = kSamplePurposeSpeculativeCorrection;
@@ -4364,14 +4536,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
                     double m_out = fmax(0.0, 1.0 - s_in);
                     int dummy_b  = 0;
                     const int nxt = speculative_sequoia_run_children(
-                        tree_ids, tree_parents, active_n, u, sh_pos, cfg, sh_u_ids, sh_u_probs,
+                        row_ids, row_pars, active_n, u, sh_pos, cfg, sh_u_ids, sh_u_probs,
                         n_q, sh_p_q, m_out, dummy_b);
                     if (nxt >= 0 && sh_cur_a + 1 < active_n) {
-                        licensed_tokens[sh_cur_a] = tree_ids[nxt];
+                        row_lic[sh_cur_a] = row_ids[nxt];
                         ++sh_cur_a;
-                        winning_nodes[sh_cur_a] = nxt;
-                        sh_cur_u                = nxt;
-                        sh_next_u               = nxt;
+                        row_win[sh_cur_a] = nxt;
+                        sh_cur_u          = nxt;
+                        sh_next_u         = nxt;
                     } else {
                         double m_in = 0.0;
                         for (int j = 0; j < n_q; ++j) { m_in += sh_p_q[j]; }
@@ -4426,9 +4598,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
                 }
             }
             if (tid == 0) {
-                speculative_sequoia_commit(u, sh_cur_a, sh_terminal_tok, winning_nodes,
-                                           licensed_tokens, licensed_counts, accepted, anchors,
-                                           winning_leaf, lengths, cfg, domain, max_nodes);
+                speculative_sequoia_commit(u, sh_cur_a, sh_terminal_tok, row_win, row_lic,
+                                           licensed_counts + row, accepted + row, anchors + row,
+                                           winning_leaf + row, lengths + row, cfg, domain,
+                                           max_nodes);
             }
             return;
         }
@@ -4442,9 +4615,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
         const float top = exact_max(m_loc, sh.untruncated);
         if (!isfinite(top)) {
             if (tid == 0) {
-                speculative_sequoia_commit(u, sh_cur_a, 0, winning_nodes, licensed_tokens,
-                                           licensed_counts, accepted, anchors, winning_leaf,
-                                           lengths, cfg, domain, max_nodes);
+                speculative_sequoia_commit(u, sh_cur_a, 0, row_win, row_lic, licensed_counts + row,
+                                           accepted + row, anchors + row, winning_leaf + row,
+                                           lengths + row, cfg, domain, max_nodes);
             }
             return;
         }
@@ -4586,12 +4759,12 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
         if (tid == 0) {
             int b = 0;
             for (int v = u + 1; v < active_n; ++v) {
-                if (static_cast<int>(tree_parents[v]) == u) { ++b; }
+                if (static_cast<int>(row_pars[v]) == u) { ++b; }
             }
             if (b > 0) {
                 const int n_q = speculative_sequoia_load_unique_q(
-                    tree_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
-                    tree_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k,
+                    row_q_ids + static_cast<std::size_t>(u) * tree_q_top_k,
+                    row_q_probs + static_cast<std::size_t>(u) * tree_q_top_k, tree_q_top_k,
                     domain, sh_u_ids, sh_u_probs);
                 sh_n_q     = n_q;
                 sh_purpose = kSamplePurposeSpeculativeCorrection;
@@ -4611,14 +4784,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
                 double m_out = fmax(0.0, 1.0 - s_in);
                 int dummy_b  = 0;
                 const int nxt = speculative_sequoia_run_children(
-                    tree_ids, tree_parents, active_n, u, sh_pos, cfg, sh_u_ids, sh_u_probs, n_q,
+                    row_ids, row_pars, active_n, u, sh_pos, cfg, sh_u_ids, sh_u_probs, n_q,
                     sh_p_q, m_out, dummy_b);
                 if (nxt >= 0 && sh_cur_a + 1 < active_n) {
-                    licensed_tokens[sh_cur_a] = tree_ids[nxt];
+                    row_lic[sh_cur_a] = row_ids[nxt];
                     ++sh_cur_a;
-                    winning_nodes[sh_cur_a] = nxt;
-                    sh_cur_u                = nxt;
-                    sh_next_u               = nxt;
+                    row_win[sh_cur_a] = nxt;
+                    sh_cur_u          = nxt;
+                    sh_next_u         = nxt;
                 } else {
                     double m_in = 0.0;
                     for (int j = 0; j < n_q; ++j) { m_in += sh_p_q[j]; }
@@ -4673,9 +4846,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sequoia_walk_l
             }
         }
         if (tid == 0) {
-            speculative_sequoia_commit(u, sh_cur_a, sh_terminal_tok, winning_nodes, licensed_tokens,
-                                       licensed_counts, accepted, anchors, winning_leaf, lengths,
-                                       cfg, domain, max_nodes);
+            speculative_sequoia_commit(u, sh_cur_a, sh_terminal_tok, row_win, row_lic,
+                                       licensed_counts + row, accepted + row, anchors + row,
+                                       winning_leaf + row, lengths + row, cfg, domain, max_nodes);
         }
         return;
     }

@@ -61,4 +61,70 @@ struct QkNormRope {
  */
 [[nodiscard]] bool qk_norm_rope(const QkNormRope& args, cudaStream_t stream);
 
+/// Runtime toggle for fused qkvg Split-K partial reduction + Q/K RMSNorm/RoPE + V/Gate split
+/// (`LUMENFOLD_FUSED_QKVG_ROPE`, default ON; set to "0" to fall back to separate ops).
+[[nodiscard]] bool fused_qkvg_rope_enabled() noexcept;
+
+/// One layer's fused NVFP4 Split-K partial reduction (`[ks, T, total_rows]` FP32 * `alpha`)
+/// + per-head Q/K RMSNorm (+ optional RoPE when `rotary_dim > 0`) + direct V/Gate BF16 split.
+/// Eliminates `nvfp4_window_reduce_ks_kernel` and intermediate Q/K/V/Gate BF16 round-trips
+/// across all target attention layers (including NoPE layers where `rotary_dim == 0`).
+struct QkNormRopeFromPartials {
+    /// Contiguous FP32 Split-K partials `[ks, T, total_rows]`, 16-byte aligned.
+    const float* partials    = nullptr;
+    float alpha              = 1.0F;
+    std::int32_t ks          = 0;
+    std::int32_t total_rows  = 0;
+
+    /// Row offsets of Q, K, V, Gate inside `[0, total_rows)` (multiples of 4; 0 if unused).
+    std::int32_t q_offset    = 0;
+    std::int32_t k_offset    = 0;
+    std::int32_t v_offset    = 0;
+    std::int32_t gate_offset = 0;
+
+    /// Required Q output BF16 `[head_dim, q_heads, T]` and gain BF16 `[head_dim]`.
+    const Tensor* q_norm     = nullptr;
+    Tensor* q_out            = nullptr;
+
+    /// Optional K output BF16 `[head_dim, k_heads, T]` and gain BF16 `[head_dim]` (null if shared KV).
+    const Tensor* k_norm     = nullptr;
+    Tensor* k_out            = nullptr;
+    std::int32_t k_heads     = 0;
+
+    /// Optional V output BF16 `[v_rows, T]` (or `[head_dim, kv_heads, T]`) written directly from partials.
+    Tensor* v_out            = nullptr;
+    /// Optional Gate output BF16 `[gate_rows, T]` (or `[head_dim, q_heads, T]`) written directly from partials.
+    Tensor* gate_out         = nullptr;
+
+    float eps                = 0.0F;
+    bool unit_offset         = false;
+
+    /// RoPE parameters. Set `rotary_dim == 0` for NoPE layers (Q/K RMSNorm + V/Gate split only;
+    /// `positions` may be null when `rotary_dim == 0`).
+    const Tensor* positions  = nullptr;
+    int rotary_dim           = 0;
+    int active_pairs         = 0;
+    float theta              = 0.0F;
+    std::array<int, 3> sections{};
+    const Tensor* table      = nullptr;
+    const RopeYarn* yarn     = nullptr;
+};
+
+/**
+ * Fused Split-K partial reduction + per-head Q/K RMSNorm (+ RoPE when `rotary_dim > 0`) +
+ * direct V/Gate BF16 split in a single launch. Matches `nvfp4_window_reduce_ks_kernel<KS, true>`
+ * followed by `ops::qk_norm_rope` (or `ops::rmsnorm` on NoPE layers) bit-for-bit.
+ *
+ * Returns false, launching nothing, when disabled (`LUMENFOLD_FUSED_QKVG_ROPE=0` or
+ * `LUMENFOLD_QK_NORM_ROPE=0`) or outside the supported geometry (`ks` in {2, 3, 4, 6},
+ * `head_dim` in {64, 128, 192, 256}, 16-byte aligned partials, 4-aligned offsets/outputs).
+ */
+[[nodiscard]] bool qk_norm_rope_from_partials(const QkNormRopeFromPartials& args,
+                                              cudaStream_t stream);
+
+namespace detail {
+[[nodiscard]] bool qk_norm_rope_from_partials_launch(const QkNormRopeFromPartials& args,
+                                                     cudaStream_t stream);
+} // namespace detail
+
 } // namespace sinfer::ops

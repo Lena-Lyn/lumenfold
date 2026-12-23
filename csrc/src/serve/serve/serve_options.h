@@ -107,6 +107,8 @@ struct ServeOptions {
     std::uint32_t max_thinking_requests    = 0; // decisions with thinking=true; 0 disables
     std::uint32_t max_image_requests       = 0; // decisions with images; 0 disables
     std::uint32_t pending_timeout_ms       = 30000;
+    std::uint32_t http_read_timeout_s      = 300;
+    std::uint32_t http_write_timeout_s     = 300;
     // --kv-admission reserve|ondemand, --kv-admission-headroom N, --kv-admission-watermark F
     // (api/types.h KvAdmissionOptions, DESIGN-kv-admission.md).
     KvAdmissionOptions kv_admission;

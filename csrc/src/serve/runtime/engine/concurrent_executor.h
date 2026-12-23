@@ -2,6 +2,7 @@
 
 // Configurable request scheduling and bounded batched decode execution for every backend.
 
+#include "core/device_footprint.h"
 #include "core/device_memory_error.h"
 #include "core/elastic_kv_region.h"
 #include "core/engine_context.h"
@@ -1268,6 +1269,10 @@ private:
         if constexpr (kOnDemandCapable) {
             snapshot.kv_growth_refusals = instance_.program->kv_growth_refusals();
         }
+        if constexpr (requires(const typename Package::Program& p) { p.prefill_graph_refusals(); }) {
+            snapshot.prefill_graph_refusals = instance_.program->prefill_graph_refusals();
+            snapshot.prefill_graph_capture_failures = instance_.program->prefill_graph_capture_failures();
+        }
         if constexpr (requires(const typename Package::Program& p) { p.host_kv_stats(); }) {
             snapshot.host_kv = instance_.program->host_kv_stats();
         }
@@ -1676,7 +1681,8 @@ private:
         request->cv.notify_one();
     }
 
-    void complete_success(const std::shared_ptr<Request>& request, FinishReason reason) {
+    [[nodiscard]] std::optional<GenerationResult>
+    prepare_success(const std::shared_ptr<Request>& request, FinishReason reason) {
         forget_lane_spill(request);
         release_planning_state(request);
         release_kv_original_prompt(request);
@@ -1727,9 +1733,7 @@ private:
             std::chrono::duration<double>(Clock::now() - request->submitted).count();
         {
             std::lock_guard lock(request->mutex);
-            if (request->done) { return; }
-            request->result = std::move(result);
-            request->done   = true;
+            if (request->done) { return std::nullopt; }
         }
         if (request->lane && !request->session_id.empty()) {
             instance_.program->control_update_session_priority(
@@ -1742,16 +1746,43 @@ private:
             reason == FinishReason::Cancelled ? "request_cancelled" : "request_completed");
         if (mark_completed(request)) { release_request_capacity(request); }
         mark_control_snapshots_dirty();
+        return result;
+    }
+
+    void publish_success(const std::shared_ptr<Request>& request,
+                         std::optional<GenerationResult> result) noexcept {
+        if (!result) { return; }
+        bool release = false;
+        {
+            std::lock_guard lock(request->mutex);
+            if (request->done) { return; }
+            request->result = std::move(*result);
+            request->done   = true;
+            if (request->consumer_released && !request->capacity_released) {
+                request->capacity_released = true;
+                release                    = true;
+            }
+        }
+        if (release) { release_request_capacity(request); }
         request->cv.notify_one();
     }
 
-    void complete_cancelled(const std::shared_ptr<Request>& request) {
+    void complete_success(const std::shared_ptr<Request>& request, FinishReason reason) {
+        publish_success(request, prepare_success(request, reason));
+    }
+
+    [[nodiscard]] std::optional<GenerationResult>
+    prepare_cancelled(const std::shared_ptr<Request>& request) {
         resolve_pending_terminal_park_error(*request, 409,
                                             "request cancelled before parking completed",
                                             "request_cancelled");
         (void)request->output.preview_terminal(FinishReason::Cancelled);
         append_output(request, request->output.commit_preview());
-        complete_success(request, FinishReason::Cancelled);
+        return prepare_success(request, FinishReason::Cancelled);
+    }
+
+    void complete_cancelled(const std::shared_ptr<Request>& request) {
+        publish_success(request, prepare_cancelled(request));
     }
 
     /// Opens a version run at the request's next token when its adapter's version moved. Called
@@ -1767,13 +1798,18 @@ private:
     }
 
     bool resolve_round(const std::shared_ptr<Request>& request, TokenId token, float logprob,
-                       bool cancel_at_boundary) {
+                       bool cancel_at_boundary,
+                       std::optional<GenerationResult>* deferred_result = nullptr) {
         const std::uint32_t lane = *request->lane;
         if (cancel_at_boundary) {
             (void)request->output.preview_terminal(FinishReason::Cancelled);
             instance_.program->abort_lane(lane);
             append_output(request, request->output.commit_preview());
-            complete_success(request, FinishReason::Cancelled);
+            if (deferred_result != nullptr) {
+                *deferred_result = prepare_success(request, FinishReason::Cancelled);
+            } else {
+                complete_success(request, FinishReason::Cancelled);
+            }
             return true;
         }
 
@@ -1795,7 +1831,11 @@ private:
         append_output(request, std::move(published));
         append_scores(request);
         if (decision.finished()) {
-            complete_success(request, decision.finish_reason);
+            if (deferred_result != nullptr) {
+                *deferred_result = prepare_success(request, decision.finish_reason);
+            } else {
+                complete_success(request, decision.finish_reason);
+            }
             return true;
         }
         return false;
@@ -2310,14 +2350,16 @@ private:
     cancel_active_requests(std::span<const std::uint8_t> cancelled_at_boundary) {
         bool changed = false;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            const auto& request = slots_[lane];
+            const std::shared_ptr<Request> request = slots_[lane];
             if (request == nullptr || !cancelled_at_boundary[lane]) { continue; }
             instance_.program->abort_lane(lane);
             if (prefill_lanes_.contains(lane)) {
                 release_prefill_owner(lane);
             }
-            complete_cancelled(request);
+            auto cancelled_result = prepare_cancelled(request);
             remove_completed_slot(lane);
+            if (!request->session_id.empty()) { refresh_control_snapshots_safe(); }
+            publish_success(request, std::move(cancelled_result));
             changed = true;
         }
         if (changed) { publish_runtime_stats(); }
@@ -2492,8 +2534,11 @@ private:
                 release_prefill_owner(lane);
             }
             instance_.program->abort_lane(lane);
-            complete_cancelled(request);
+            const std::shared_ptr<Request> req_keep = request;
+            auto cancelled_result = prepare_cancelled(req_keep);
             remove_completed_slot(lane);
+            if (!req_keep->session_id.empty()) { refresh_control_snapshots_safe(); }
+            publish_success(req_keep, std::move(cancelled_result));
             return;
         }
         if (!step.complete) { return; }
@@ -2514,8 +2559,13 @@ private:
         const float first_logprob =
             step.round.logprobs.empty() ? std::numeric_limits<float>::quiet_NaN()
                                         : step.round.logprobs.front();
-        if (resolve_round(request, step.round.tokens.front(), first_logprob, false)) {
-            remove_completed_slot(*request->lane);
+        std::optional<GenerationResult> finished_result;
+        if (resolve_round(request, step.round.tokens.front(), first_logprob, false,
+                          &finished_result)) {
+            const std::shared_ptr<Request> req_keep = request;
+            remove_completed_slot(*req_keep->lane);
+            if (!req_keep->session_id.empty()) { refresh_control_snapshots_safe(); }
+            publish_success(req_keep, std::move(finished_result));
         } else {
             request->decode_ready = true;
         }
@@ -4429,20 +4479,23 @@ private:
                 std::fprintf(stderr, "round-trace: decode-commit lane=%u tokens=%u\n", lane, accepted[row]);
             }
             if (terminal[row]) {
-                auto park_info = request->pending_terminal_park;
-                request->pending_terminal_park.active = false;
-                request->pending_terminal_park.promise.reset();
-                complete_success(request, finish_reasons[row]);
+                const std::shared_ptr<Request> req_keep = request;
+                auto park_info = req_keep->pending_terminal_park;
+                req_keep->pending_terminal_park.active = false;
+                req_keep->pending_terminal_park.promise.reset();
+                auto finished_result = prepare_success(req_keep, finish_reasons[row]);
                 remove_completed_slot(lane);
+                bool snapshot_refreshed = false;
                 if (park_info.active && park_info.promise) {
                     invalidate_lane_plans(lane);
                     pages_released_ = true;
                     try {
                         const auto fam_target = to_family_tier_target(park_info.target);
                         const auto prog_res   = instance_.program->control_park_lane(
-                            lane, request->session_id, fam_target,
-                            request->priority.load(std::memory_order_acquire), epoch_ms_now());
-                        refresh_control_snapshots_locked();
+                            lane, req_keep->session_id, fam_target,
+                            req_keep->priority.load(std::memory_order_acquire), epoch_ms_now());
+                        refresh_control_snapshots_safe();
+                        snapshot_refreshed = true;
                         control::SessionActionResult out;
                         out.http_status = prog_res.http_status;
                         out.ok          = prog_res.ok;
@@ -4457,6 +4510,10 @@ private:
                         } catch (...) {}
                     }
                 }
+                if (!snapshot_refreshed && !req_keep->session_id.empty()) {
+                    refresh_control_snapshots_safe();
+                }
+                publish_success(req_keep, std::move(finished_result));
             }
         }
         seg_timer_.append += std::chrono::duration<double>(Clock::now() - t_append).count();
@@ -5929,6 +5986,20 @@ private:
             out.max_num_seqs           = prog.max_num_seqs;
             out.max_model_len          = logical_max_context != 0 ? logical_max_context : prog.max_model_len;
             out.mapped_slot_vram_bytes = prog.mapped_slot_vram_bytes;
+            const auto kv              = instance_.program->kv_occupancy();
+            const std::uint64_t idle_g = kv.mapped_pages > kv.resident_pages_at_granule
+                                             ? (kv.mapped_pages - kv.resident_pages_at_granule)
+                                             : 0;
+            const std::uint64_t uncomm = kv.mapped_pages > kv.pages_in_use
+                                             ? (kv.mapped_pages - kv.pages_in_use)
+                                             : 0;
+            out.idle_mapped_kv_bytes        = idle_g * kv.page_bytes;
+            out.uncommitted_mapped_kv_bytes = uncomm * kv.page_bytes;
+            out.device_free_attributed      = sample_device_footprint().attributed;
+            if constexpr (requires(const typename Package::Program& p) { p.prefill_graph_refusals(); }) {
+                out.prefill_graph_refusals = instance_.program->prefill_graph_refusals();
+                out.prefill_graph_capture_failures = instance_.program->prefill_graph_capture_failures();
+            }
         } else {
             out.max_num_seqs  = max_concurrency_;
             out.max_model_len = logical_max_context;
@@ -5994,6 +6065,14 @@ private:
             last_control_snapshot_at_ = now;
         }
         control_snapshot_dirty_.store(false, std::memory_order_release);
+    }
+
+    void refresh_control_snapshots_safe() noexcept {
+        try {
+            refresh_control_snapshots_locked();
+        } catch (...) {
+            mark_control_snapshots_dirty();
+        }
     }
 
     void maybe_refresh_control_snapshots_locked() {

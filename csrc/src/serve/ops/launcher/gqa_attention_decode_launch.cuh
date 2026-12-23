@@ -17,6 +17,7 @@
 #include "ops/kernel/gqa_attention_decode_bf16.cuh"
 #include "ops/kernel/gqa_attention_decode_i8.cuh"
 #include "core/device.h" // CUDA_CHECK
+#include "api/ops/batch_invariant.h"
 #include "api/ops/gqa_attention.h"
 
 #include <algorithm>
@@ -557,7 +558,8 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
             implementation_window > 0 ? div_up(implementation_window, kKeysPerSplitCap) : 1;
         const std::int32_t needed = occupancy_split > page_floor ? occupancy_split : page_floor;
         splits                    = splits < needed ? splits : needed;
-    } else if ((cache.dtype == DType::NVFP4 || cache.dtype == DType::FP8_E4M3FN) && invocation.batch_size > 1) {
+    } else if ((cache.dtype == DType::NVFP4 || cache.dtype == DType::FP8_E4M3FN) && invocation.batch_size > 1 &&
+               !batch_invariant()) {
         // Batched NVFP4/FP8 already fans across blockIdx.z; the BF16/FP8/NVFP4 partial kernel loops
         // over strided partitions or uniform page chunks per CTA, so no 64-page floor is required
         // and splits can clamp cleanly without dropping keys.
@@ -714,7 +716,7 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                   invocation.width, invocation.full_width, invocation.column_begin,
                   invocation.batch_size, splits, invocation.sliding_window,
                   static_cast<__nv_bfloat16*>(out.data), lane_columns_of(invocation),
-                  gate_ptr, tree_mode));
+                  gate_ptr, tree_mode, invocation.selection.tree_shared_root));
               return;
           }
       }
@@ -739,7 +741,7 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
             invocation.width, invocation.full_width, invocation.column_begin,
             invocation.batch_size, splits, invocation.sliding_window,
             static_cast<__nv_bfloat16*>(out.data), lane_columns_of(invocation),
-            gate_ptr, tree_mode));
+            gate_ptr, tree_mode, invocation.selection.tree_shared_root));
       };
       // Prompt tiles supply enough query parallelism to give every reducer thread an
       // output value. Four 64-value blocks otherwise repeat the same maximum and ordered

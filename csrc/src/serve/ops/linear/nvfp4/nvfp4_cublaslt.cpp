@@ -363,11 +363,21 @@ int nvfp4_cutlass_tile_for(std::int32_t rows, std::int32_t k, std::int32_t token
             if (tokens <= 384) { return -1; }
             return 4;
         }
-        if (rows >= 8192) { // mlp gate/up [19968, 6656]
+        if (rows >= 16384) { // mlp gate/up [19968, 6656]
             if (tokens <= 48) { return 4; }
             if (tokens <= 160) { return -1; }
             if (tokens <= 320) { return 4; }
             return 1;
+        }
+        if (rows >= 8192) { // attn qkvg [8704, 6656]
+            if (tokens <= 16) { return -1; }
+            if (tokens <= 24) { return 3; }
+            if (tokens <= 48) { return -1; }
+            if (tokens <= 160) { return 0; }
+            if (tokens <= 192) { return -1; }
+            if (tokens <= 320) { return 1; }
+            if (tokens <= 448) { return 3; }
+            return 4;
         }
         if (rows >= 2048) { // attn q/gate [4096, 6656]
             if (tokens <= 384) { return -1; }

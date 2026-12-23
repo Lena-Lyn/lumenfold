@@ -261,9 +261,14 @@ void ProgramImplCore::archive_sequence_impl(const SequenceState& sequence, bool 
         }
         auto image = std::make_shared<ArchivedSequence>();
         image->storage = pinned ? std::move(*pinned) : family::detail::heap_archive_block(payload);
-        if (admit_trace_enabled() && !image->storage.pinned) {
-            std::fprintf(stderr, "admit-trace: lane %u archive of %zu bytes goes to the heap\n",
-                         sequence.lane, payload);
+        if (!image->storage.pinned) {
+            static std::atomic<std::uint64_t> heap_fallbacks{0};
+            const std::uint64_t count = heap_fallbacks.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (admit_trace_enabled() || count <= 4 || (count & (count - 1)) == 0) {
+                std::fprintf(stderr,
+                             "archive: lane %u image (%zu bytes) fell back to pageable heap (#%llu)\n",
+                             sequence.lane, payload, static_cast<unsigned long long>(count));
+            }
         }
         admit_trace_step("archive: allocate image", sequence.lane, step_started);
         step_started = std::chrono::steady_clock::now();
@@ -407,12 +412,17 @@ void ProgramImplCore::capture_gpu_prefix(SequenceState& sequence,
     const std::uint32_t capture_lane = sequence.lane;
     settle_deferred_folds(std::span<const std::uint32_t>(&capture_lane, 1));
     const auto tensors = prefix_state_tensors(sequence, false, false);
-    if (!storage || storage->free.empty()) throw std::logic_error("unreserved GPU prefix state");
+    if (!storage) throw std::logic_error("unreserved GPU prefix state");
+    const auto slot = storage->try_acquire_slot(/*min_free_headroom_bytes=*/0);
+    if (!slot) {
+        if (!storage->has_free_slot()) throw std::logic_error("unreserved GPU prefix state");
+        throw DeviceOutOfMemory("not enough GPU memory for GPU prefix state");
+    }
+    image->slot = *slot;
     image->storage = storage;
-    image->slot = storage->free.back();
-    storage->free.pop_back();
-    DeviceArena frame(DeviceSpan{static_cast<std::byte*>(storage->memory.base()) + image->slot * storage->stride,
-                                 storage->stride});
+    void* slot_ptr = storage->slot_base(image->slot);
+    if (!slot_ptr) throw std::logic_error("GPU prefix slot backing missing");
+    DeviceArena frame(DeviceSpan{slot_ptr, storage->stride});
     for (const auto& tensor : tensors) {
         if (!tensor.is_contiguous()) throw std::logic_error("noncontiguous GPU prefix state");
         auto memory = frame.alloc_bytes(tensor.bytes());
@@ -568,8 +578,10 @@ void ProgramImplCore::plan_shared_prefix_capture(RequestControl::Prefill& staged
             seen = k;
         }
     }
-    constexpr std::size_t kSeenGeneration = 1U << 16;
-    if (shared_prefix_seen[0].size() + hashes.size() > kSeenGeneration) {
+    const std::size_t seen_limit = std::max<std::size_t>(
+        std::size_t{1} << 16,
+        static_cast<std::size_t>(decoder->text_kv.pool().capacity_pages()) * 4U);
+    if (shared_prefix_seen[0].size() + hashes.size() > seen_limit) {
         shared_prefix_seen[1] = std::move(shared_prefix_seen[0]);
         shared_prefix_seen[0].clear();
     }
@@ -865,12 +877,34 @@ bool ProgramImplCore::drop_oldest_shared_prefix_impl(bool allow_borrowed_pages) 
         }
     }
     if (victim == shared_prefixes.end() && allow_borrowed_pages) {
-        // Retire stale intermediate checkpoints by LRU to recycle GpuPrefixStorage slots even when
-        // deeper children still borrow their KV pages.
+        // Retire stale intermediate checkpoints while protecting shared roots, frequently hit
+        // entries, and high-fan-out prefixes even when all slots are chained.
+        auto victim_fanout = std::size_t{0};
         for (auto it = shared_prefixes.begin(); it != shared_prefixes.end(); ++it) {
             if (!is_slot_reclaimable(it->second)) { continue; }
-            if (victim == shared_prefixes.end() || it->second->last_use < victim->second->last_use) {
-                victim = it;
+            const std::size_t fanout =
+                (it->second->pages ? static_cast<std::size_t>(it->second->pages.use_count()) : 0U) +
+                (it->second->backend_pages
+                     ? static_cast<std::size_t>(it->second->backend_pages.use_count())
+                     : 0U);
+            if (victim == shared_prefixes.end()) {
+                victim        = it;
+                victim_fanout = fanout;
+                continue;
+            }
+            const bool cold        = it->second->hits == 0;
+            const bool victim_cold = victim->second->hits == 0;
+            const bool better =
+                (cold != victim_cold)
+                    ? cold
+                    : (fanout != victim_fanout
+                           ? fanout < victim_fanout
+                           : (it->second->hits != victim->second->hits
+                                  ? it->second->hits < victim->second->hits
+                                  : it->second->last_use < victim->second->last_use));
+            if (better) {
+                victim        = it;
+                victim_fanout = fanout;
             }
         }
     }
@@ -932,7 +966,7 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
     // slots are chained.
     while (!shared_prefixes.empty() &&
            (shared_prefixes.size() >= shared_prefix_slots ||
-            (shared_prefix_storage && shared_prefix_storage->free.empty()))) {
+            (shared_prefix_storage && !shared_prefix_storage->has_free_slot()))) {
         if (!drop_oldest_shared_prefix_impl(/*allow_borrowed_pages=*/true)) { break; }
     }
     const bool dflash_local =
@@ -945,17 +979,12 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
             bytes = (bytes + 255) / 256 * 256 + tail_hidden_store.slice(1, 0, 1).bytes();
         }
         bytes = (bytes + 255) / 256 * 256;
-        try {
-            shared_prefix_storage = std::make_shared<GpuPrefixStorage>(bytes, shared_prefix_slots);
-        } catch (const std::exception&) {
-            // Opportunistic like the host archive: no room for the states means no cache.
-            (void)cudaGetLastError(); // the failed cudaMalloc must not fail a later launch check
-            shared_prefix_slots = 0;
-            return;
-        }
+        if (bytes == 0) { return; }
+        // Zero-floor lazy storage: allocates 0 B upfront and grows one slot at a time under headroom.
+        shared_prefix_storage = std::make_shared<GpuPrefixStorage>(bytes, shared_prefix_slots);
     }
     // A plan that still holds an evicted entry keeps its slot until the plan is dropped.
-    if (shared_prefix_storage->free.empty()) { return; }
+    if (!shared_prefix_storage->has_free_slot()) { return; }
     // Window-bounded KV: a copy of the window behind the boundary, which forks copy back.
     // Evict LRU shared prefixes when the window image region or ledger is full so new prefixes
     // do not permanently starve once image_windows slots fill up.
@@ -994,12 +1023,53 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
     entry->state.cacheable = true;
     entry->state.target_only = false;
     entry->state.rewrite_checkpoint = {};
+    const std::uint32_t target_rows = std::min<std::uint32_t>(
+        std::max<std::uint32_t>(1U, count_held_slot_lanes() + 1U), batch_capacity);
+    const std::size_t admission_margin =
+        required_admission_headroom_bytes(target_rows, /*include_round_buffers=*/true);
+    const std::size_t doubled_state_margin =
+        slot_headroom_bytes_ > (std::numeric_limits<std::size_t>::max() / 2U)
+            ? std::numeric_limits<std::size_t>::max()
+            : (2ULL * slot_headroom_bytes_);
+    const std::size_t min_free_headroom_bytes = std::max<std::size_t>(
+        std::size_t{1} << 30, std::max(admission_margin, doubled_state_margin));
+    auto acquired_slot = shared_prefix_storage->try_acquire_slot(min_free_headroom_bytes);
+    // Before giving up on headroom, evict coldest unborrowed prefix and reuse its allocated slot.
+    while (!acquired_slot && !shared_prefixes.empty()) {
+        if (!drop_oldest_shared_prefix_impl(/*allow_borrowed_pages=*/false)) { break; }
+        acquired_slot = shared_prefix_storage->try_acquire_slot(min_free_headroom_bytes);
+    }
+    if (!acquired_slot) {
+        static std::mutex log_mu;
+        static std::unordered_map<const ProgramImplCore*, std::chrono::steady_clock::time_point>
+            next_log;
+        const auto now  = std::chrono::steady_clock::now();
+        bool should_log = false;
+        {
+            std::lock_guard lock(log_mu);
+            auto& deadline = next_log[this];
+            if (deadline == std::chrono::steady_clock::time_point{} || now >= deadline) {
+                deadline   = now + std::chrono::seconds(5);
+                should_log = true;
+            }
+        }
+        if (should_log) {
+            const std::size_t raw_free = device_budget_free_bytes(device.device);
+            const std::size_t unmapped = elastic_kv_unmapped_commitment(device.device);
+            std::fprintf(stderr,
+                         "shared-prefix: skipping capture (stride=%zu B, allocated=%zu B, "
+                         "raw_free=%zu B, unmapped_kv=%zu B, min_headroom=%zu B, entries=%zu/%u)\n",
+                         shared_prefix_storage->stride, shared_prefix_storage->allocated_bytes(),
+                         raw_free, unmapped, min_free_headroom_bytes, shared_prefixes.size(),
+                         shared_prefix_storage->capacity);
+        }
+        return;
+    }
+    entry->slot    = *acquired_slot;
     entry->storage = shared_prefix_storage;
-    entry->slot = shared_prefix_storage->free.back();
-    shared_prefix_storage->free.pop_back();
-    DeviceArena frame(DeviceSpan{static_cast<std::byte*>(shared_prefix_storage->memory.base()) +
-                                     entry->slot * shared_prefix_storage->stride,
-                                 shared_prefix_storage->stride});
+    void* slot_ptr = shared_prefix_storage->slot_base(entry->slot);
+    if (!slot_ptr) { throw std::logic_error("shared prefix slot backing missing"); }
+    DeviceArena frame(DeviceSpan{slot_ptr, shared_prefix_storage->stride});
     for (const auto& tensor : tensors) {
         if (!tensor.is_contiguous()) { throw std::logic_error("noncontiguous shared prefix state"); }
         auto memory = frame.alloc_bytes(tensor.bytes());

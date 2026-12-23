@@ -251,6 +251,8 @@ sinfer::RuntimeStats sum_runtime_stats(const std::vector<GenerationService*>& se
         total.kv_preemptions += s.kv_preemptions;
         total.kv_recomputed_tokens += s.kv_recomputed_tokens;
         total.kv_growth_refusals += s.kv_growth_refusals;
+        total.prefill_graph_refusals += s.prefill_graph_refusals;
+        total.prefill_graph_capture_failures += s.prefill_graph_capture_failures;
         total.kv_preempted_waiting += s.kv_preempted_waiting;
         total.kv_capacity_pages += s.kv_capacity_pages;
         // The pool is the process's: every replica reports the same one.
@@ -377,6 +379,8 @@ HttpServer::HttpServer(ServeOptions options)
     // Keep persistent connections warm across sequential/concurrent requests
     // instead of forcing a full TCP handshake + slow-start per request.
     server_.set_keep_alive_max_count(64);
+    server_.set_read_timeout(options_.http_read_timeout_s, 0);
+    server_.set_write_timeout(options_.http_write_timeout_s, 0);
     server_.set_payload_max_length(options_.max_request_bytes);
     // Before bind(): the listening socket carries the option to every connection.
     disable_nagle(server_);
@@ -384,6 +388,8 @@ HttpServer::HttpServer(ServeOptions options)
         control_server_ = std::make_unique<httplib::Server>();
         control_server_->new_task_queue = [] { return new httplib::ThreadPool(16, 0); };
         control_server_->set_keep_alive_max_count(64);
+        control_server_->set_read_timeout(options_.http_read_timeout_s, 0);
+        control_server_->set_write_timeout(options_.http_write_timeout_s, 0);
         control_server_->set_payload_max_length(options_.max_request_bytes);
         disable_nagle(*control_server_);
     }
@@ -1103,6 +1109,11 @@ void write_lane_status(httplib::Response& res, const LaneControlStatus& status) 
         {"max_num_seqs_auto", t.max_num_seqs_auto},
         {"virtual_slot_capacity", t.virtual_slot_capacity},
         {"mapped_slot_vram_bytes", t.mapped_slot_vram_bytes},
+        {"idle_mapped_kv_bytes", t.idle_mapped_kv_bytes},
+        {"uncommitted_mapped_kv_bytes", t.uncommitted_mapped_kv_bytes},
+        {"device_free_attributed", t.device_free_attributed},
+        {"prefill_graph_refusals", t.prefill_graph_refusals},
+        {"prefill_graph_capture_failures", t.prefill_graph_capture_failures},
     };
 }
 
@@ -1299,6 +1310,11 @@ void HttpServer::handle_control_telemetry(const httplib::Request& req, httplib::
         total.max_num_seqs_auto      = total.max_num_seqs_auto || part.max_num_seqs_auto;
         total.virtual_slot_capacity += part.virtual_slot_capacity;
         total.mapped_slot_vram_bytes += part.mapped_slot_vram_bytes;
+        total.idle_mapped_kv_bytes += part.idle_mapped_kv_bytes;
+        total.uncommitted_mapped_kv_bytes += part.uncommitted_mapped_kv_bytes;
+        total.device_free_attributed = total.device_free_attributed && part.device_free_attributed;
+        total.prefill_graph_refusals += part.prefill_graph_refusals;
+        total.prefill_graph_capture_failures += part.prefill_graph_capture_failures;
     }
     res.status = 200;
     res.set_content(control_telemetry_json(total).dump(), "application/json");
@@ -2075,6 +2091,7 @@ void HttpServer::handle_kv_stats(const httplib::Request&, httplib::Response& res
     // the server stops answering anything at all. The static geometry is cached at attach time.
     const auto model_json = [this](const std::string& name, const GenerationService& service) {
         const sinfer::RuntimeStats stats = service.runtime_stats();
+        const auto tel                   = service.control_telemetry();
         const auto found                 = attached_memory_.find(&service);
         const auto bytes                 = [&](std::uint32_t pages) {
             return static_cast<std::uint64_t>(pages) * stats.kv_page_bytes;
@@ -2137,10 +2154,27 @@ void HttpServer::handle_kv_stats(const httplib::Request&, httplib::Response& res
                                  {"shared_prefix", stats.host_kv.shared_hit_tokens},
                                  {"host", stats.host_kv.host_hit_tokens}}},
              }},
-            {"pool_bytes", bytes(stats.kv_pages)},
+            {"virtual_pages", stats.kv_pages},
+            {"virtual_bytes", bytes(stats.kv_pages)},
+            {"capacity_bytes", bytes(stats.kv_capacity_pages)},
+            {"pool_bytes", bytes(stats.kv_capacity_pages)},
             {"in_use_bytes", bytes(stats.kv_pages_in_use)},
             {"resident_at_granule_bytes", bytes(stats.kv_pages_resident_at_granule)},
             {"mapped_bytes", bytes(stats.kv_pages_mapped)},
+            {"idle_mapped_kv_bytes", tel.idle_mapped_kv_bytes},
+            {"uncommitted_mapped_kv_bytes", tel.uncommitted_mapped_kv_bytes},
+            {"device_free_attributed", tel.device_free_attributed},
+            {"host_enabled", tel.host_enabled},
+            {"disk_enabled", tel.disk_enabled},
+            {"disk_cache",
+             nlohmann::json{{"enabled", tel.disk_enabled},
+                            {"capacity_bytes", tel.disk_capacity_bytes},
+                            {"used_bytes", tel.disk_used_bytes},
+                            {"entries", tel.disk_entries},
+                            {"spills", tel.disk_spills},
+                            {"restores", tel.disk_restores}}},
+            {"prefill_graph_refusals", stats.prefill_graph_refusals},
+            {"prefill_graph_capture_failures", stats.prefill_graph_capture_failures},
         };
     };
 
@@ -2449,6 +2483,18 @@ void HttpServer::handle_metrics(const httplib::Request&, httplib::Response& res)
         plain("thinking_retention_entries", retention.entries);
         help("thinking_retention_bytes", "gauge", "Bytes the held entries are charged.");
         plain("thinking_retention_bytes", retention.bytes);
+        help("thinking_retention_hits_total", "counter", "Lookups satisfied from retention store.");
+        plain("thinking_retention_hits_total", retention.hits);
+        help("thinking_retention_oversize_drops_total", "counter", "Entries dropped because one variant exceeded capacity.");
+        plain("thinking_retention_oversize_drops_total", retention.oversize_drops);
+    }
+    help("prefill_graph_refusals_total", "counter", "Lazy prefill graph captures refused by budget or device margin.");
+    for (const Row& r : rows) {
+        metric("prefill_graph_refusals_total", r.labels, r.stats.prefill_graph_refusals);
+    }
+    help("prefill_graph_capture_failures_total", "counter", "Lazy prefill graph captures that threw and fell back to eager.");
+    for (const Row& r : rows) {
+        metric("prefill_graph_capture_failures_total", r.labels, r.stats.prefill_graph_capture_failures);
     }
 
     res.set_content(out, "text/plain; version=0.0.4; charset=utf-8");
@@ -2580,8 +2626,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         request.ispar_attempt_id = optional_request_header(req, "X-Ispar-Attempt-Id");
         if (request.session_id.empty()) {
             const std::string hdr_sid = optional_request_header(req, "X-Session-Id");
-            if (!hdr_sid.empty() && hdr_sid.find('/') == std::string::npos) {
-                request.session_id = hdr_sid;
+            if (!hdr_sid.empty()) {
+                request.session_id = validate_session_id(hdr_sid, "X-Session-Id");
             }
         }
         if (limits.raw_chat) {
@@ -2919,8 +2965,8 @@ void HttpServer::handle_completions(const httplib::Request& req, httplib::Respon
         request.client_request_id = request_id_of(req);
         if (request.session_id.empty()) {
             const std::string hdr_sid = optional_request_header(req, "X-Session-Id");
-            if (!hdr_sid.empty() && hdr_sid.find('/') == std::string::npos) {
-                request.session_id = hdr_sid;
+            if (!hdr_sid.empty()) {
+                request.session_id = validate_session_id(hdr_sid, "X-Session-Id");
             }
         }
         t_routed_service          = &route_model(request.model, &request.lora_adapter, &req,

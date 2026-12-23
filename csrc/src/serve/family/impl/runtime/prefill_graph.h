@@ -45,13 +45,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <compare>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -67,9 +70,12 @@ class PrefillGraphFamily {
 public:
     using Clock = std::chrono::steady_clock;
 
-    // Graphs captured after startup may hold this much together (LUMENFOLD_PREFILL_GRAPH_BUDGET_MIB).
-    // Half the headroom the KV cache leaves free; the rest is for workspace growth.
-    static constexpr std::size_t kDefaultLazyBudgetBytes = 512ULL << 20;
+    // Sentinel selecting dynamic free-VRAM-minus-unmapped-KV budgeting when
+    // LUMENFOLD_PREFILL_GRAPH_BUDGET_MIB is unset.
+    static constexpr std::size_t kDynamicLazyBudgetBytes =
+        std::numeric_limits<std::size_t>::max();
+    // Legacy alias kept for compatibility; defaults to dynamic budgeting.
+    static constexpr std::size_t kDefaultLazyBudgetBytes = kDynamicLazyBudgetBytes;
     // A capture after startup must leave this much of the device free, counting what the
     // KV cache is entitled to but has not mapped yet.
     static constexpr std::size_t kLazyCaptureFloorBytes = 256ULL << 20;
@@ -83,7 +89,8 @@ public:
                        std::size_t lazy_budget_bytes = kDefaultLazyBudgetBytes)
         : device_(device), prefill_chunk_(static_cast<std::int32_t>(effective_prefill_chunk)),
           kv_capacity_(kv_capacity), scratch_state_slot_(scratch_state_slot),
-          lazy_budget_bytes_(lazy_budget_bytes) {
+          lazy_budget_bytes_(lazy_budget_bytes),
+          dynamic_budget_(lazy_budget_bytes == kDynamicLazyBudgetBytes) {
         if (prefill_chunk_ <= 0) {
             throw std::invalid_argument("prefill graph family requires a positive chunk");
         }
@@ -130,6 +137,7 @@ public:
     [[nodiscard]] std::size_t lazy_graph_bytes() const noexcept { return lazy_bytes_; }
     [[nodiscard]] std::uint64_t evictions() const noexcept { return evictions_; }
     [[nodiscard]] std::uint64_t refusals() const noexcept { return refusals_; }
+    [[nodiscard]] std::uint64_t capture_failures() const noexcept { return capture_failures_; }
     [[nodiscard]] std::size_t graph_count() const noexcept { return buckets_.size(); }
 
     // Tests: what the family reads as the device's free bytes (default
@@ -343,14 +351,19 @@ public:
             const std::size_t excluded = kv_after > kv_before ? kv_after - kv_before : 0;
             const std::size_t bytes    = counted > excluded ? counted - excluded : 0;
             graph_bytes_ += bytes;
-            largest_capture_bytes_ = std::max(largest_capture_bytes_, bytes);
+            if (startup_) {
+                largest_startup_capture_bytes_ = std::max(largest_startup_capture_bytes_, bytes);
+            } else {
+                largest_lazy_capture_bytes_ = std::max(largest_lazy_capture_bytes_, bytes);
+            }
 
             auto emplaced = buckets_.emplace(
                 key, Entry{std::move(executable), bytes, now, startup_});
             if (!startup_) {
                 lazy_bytes_ += bytes;
                 // Over only when the graph came out larger than the estimate admitted.
-                while (lazy_bytes_ > lazy_budget_bytes_ && evict_idle(now, &emplaced.first->first)) {}
+                const std::size_t budget_cap = effective_lazy_budget_cap();
+                while (lazy_bytes_ > budget_cap && evict_idle(now, &emplaced.first->first)) {}
             }
             if (log_enabled()) {
                 std::fprintf(stderr,
@@ -362,44 +375,33 @@ public:
             }
             return &emplaced.first->second.executable;
         } catch (const std::logic_error& error) {
-            // An op that refuses to run under a capture (an untuned width, a lazy allocation)
-            // is the engine's fault, not the device's: no flag or smaller budget fixes it.
+            ++capture_failures_;
+            ++refusals_;
             std::fprintf(stderr,
                          "prefill-graph: capture of the %s graph for chunk %d batch %d band %d ctx %u "
-                         "failed: %s\nThis is an engine fault, not a memory shortfall.\n",
+                         "failed (logic_error #%llu): %s; running eagerly.\n",
                          key_kind(key), key.chunk, key.batch, key.band, key.context_band,
-                         error.what());
+                         static_cast<unsigned long long>(capture_failures_), error.what());
             std::fflush(stderr);
-            std::_Exit(EXIT_FAILURE);
+            if (startup_) { throw; }
+            return nullptr;
         } catch (const std::exception& error) {
-            // Do not degrade to the eager body. A capture that runs out of
-            // memory leaves the device with no margin, and the other lazy
-            // allocators on this path (Marlin scratch, the derived weight
-            // planes) fail the same way a moment later without saying so —
-            // the observed sequence was a fallback that "worked" and then an
-            // illegal access one round later. Serving eagerly is a decision
-            // for the operator to make up front with --enforce-eager, so
-            // report the shortfall and stop while the state is still sound.
-            // The eager fallback that is safe happens before this point:
-            // admit_lazy_capture refuses a capture while the margin is still
-            // there, so reaching here means something outside that accounting
-            // took the memory.
+            ++capture_failures_;
+            ++refusals_;
+            const std::size_t reclaimed = startup_ ? 0 : evict_under_pressure();
             std::fprintf(stderr,
                          "prefill-graph: capture of the %s graph for chunk %d batch %d band %d ctx %u "
-                         "failed: %s\n"
-                         "Prefill graphs held %.1f MiB in %zu graphs (%.1f MiB of a %.1f MiB "
-                         "budget captured after startup; the largest took %.1f MiB) with "
-                         "%.1f MiB of the device free.\n"
-                         "The device has no room left for CUDA Graphs at this configuration. "
-                         "Re-run with --enforce-eager to serve without them, or lower "
-                         "--max-num-seqs / --kv-capacity / LUMENFOLD_PREFILL_GRAPH_BUDGET_MIB "
-                         "to leave room.\n",
+                         "failed (#%llu): %s; reclaimed %.1f MiB of unpinned lazy graphs, "
+                         "holding %.1f MiB in %zu graphs (lazy %.1f / %.1f MiB; largest lazy %.1f MiB, "
+                         "startup %.1f MiB) with %.1f MiB free; falling back to eager.\n",
                          key_kind(key), key.chunk, key.batch, key.band, key.context_band,
-                         error.what(), mib(graph_bytes_), buckets_.size(), mib(lazy_bytes_),
-                         mib(lazy_budget_bytes_), mib(largest_capture_bytes_),
-                         mib(device_budget_free_bytes(device_.device)));
+                         static_cast<unsigned long long>(capture_failures_), error.what(),
+                         mib(reclaimed), mib(graph_bytes_), buckets_.size(), mib(lazy_bytes_),
+                         mib(effective_lazy_budget_cap()), mib(largest_lazy_capture_bytes_),
+                         mib(largest_startup_capture_bytes_), mib(device_available_bytes()));
             std::fflush(stderr);
-            std::_Exit(EXIT_FAILURE);
+            if (startup_) { throw; }
+            return nullptr;
         }
     }
 
@@ -422,9 +424,18 @@ private:
     // What the device can still give a graph: free memory (under --gpu-memory-limit-mib,
     // the limit's). Pressure eviction drops idle lazy graphs before KV expansion stalls.
     [[nodiscard]] std::size_t device_available_bytes() const noexcept {
-        return free_bytes_probe_ != nullptr
-                   ? free_bytes_probe_()
-                   : device_budget_free_bytes(device_.device);
+        if (free_bytes_probe_ != nullptr) { return free_bytes_probe_(); }
+        const std::size_t raw_free = device_budget_free_bytes(device_.device);
+        const std::size_t unmapped = elastic_kv_unmapped_commitment(device_.device);
+        return raw_free > unmapped ? raw_free - unmapped : 0;
+    }
+
+    [[nodiscard]] std::size_t effective_lazy_budget_cap() const noexcept {
+        if (!dynamic_budget_) { return lazy_budget_bytes_; }
+        const std::size_t avail = device_available_bytes();
+        const std::size_t headroom =
+            avail > kLazyCaptureFloorBytes ? avail - kLazyCaptureFloorBytes : 0;
+        return lazy_bytes_ + headroom;
     }
 
     // Evicts the least recently used graph captured after startup (`force` bypasses the idle
@@ -462,10 +473,15 @@ private:
     // A graph is as large as the largest one captured so far, as far as anyone can tell
     // before capturing it; one that turns out larger is trimmed back after.
     bool admit_lazy_capture(const Key& key, Clock::time_point now) {
-        const std::size_t estimate = largest_capture_bytes_;
-        bool evicted               = false;
-        while (lazy_bytes_ + estimate > lazy_budget_bytes_ && evict_idle(now)) { evicted = true; }
-        bool fits = lazy_budget_bytes_ > 0 && lazy_bytes_ + estimate <= lazy_budget_bytes_;
+        const std::size_t estimate = largest_lazy_capture_bytes_;
+        const std::size_t budget_cap = effective_lazy_budget_cap();
+        bool evicted                 = false;
+        if (!dynamic_budget_) {
+            while (lazy_bytes_ + estimate > budget_cap && evict_idle(now)) { evicted = true; }
+        }
+        bool fits = dynamic_budget_
+                        ? (device_available_bytes() >= estimate + kLazyCaptureFloorBytes)
+                        : (budget_cap > 0 && lazy_bytes_ + estimate <= budget_cap);
         if (fits) {
             // Evicted executables return their memory once the stream has finished with them.
             if (evicted) { device_.synchronize(); }
@@ -479,17 +495,18 @@ private:
         }
         if (fits) { return true; }
         ++refusals_;
-        if (log_enabled() || !refusal_reported_) {
-            refusal_reported_ = true;
+        const bool new_refused_key = refused_keys_.insert(key).second;
+        if (log_enabled() || new_refused_key || (refusals_ % 16ULL == 0ULL)) {
             std::fprintf(stderr,
-                         "prefill-graph: not capturing the %s graph for chunk %d batch %d band %d ctx %u: "
-                         "graphs captured after startup hold %.1f of a %.1f MiB budget, the next "
-                         "needs about %.1f MiB, and %.1f MiB of the device is free. Rounds of shapes "
-                         "without a graph run eagerly until older graphs go idle; "
-                         "LUMENFOLD_PREFILL_GRAPH_BUDGET_MIB sets the budget.\n",
+                         "prefill-graph: not capturing the %s graph for chunk %d batch %d band %d ctx %u "
+                         "(refusal #%llu): lazy graphs hold %.1f of %.1f MiB (%s), next est %.1f MiB "
+                         "(largest startup %.1f MiB), device usable free (after unmapped KV) %.1f MiB, "
+                         "floor %.1f MiB. Running eagerly until memory frees or idle graphs evict.\n",
                          key_kind(key), key.chunk, key.batch, key.band, key.context_band,
-                         mib(lazy_bytes_), mib(lazy_budget_bytes_), mib(estimate),
-                         mib(device_available_bytes()));
+                         static_cast<unsigned long long>(refusals_), mib(lazy_bytes_),
+                         mib(budget_cap), dynamic_budget_ ? "dynamic" : "capped",
+                         mib(estimate), mib(largest_startup_capture_bytes_),
+                         mib(device_available_bytes()), mib(kLazyCaptureFloorBytes));
             std::fflush(stderr);
         }
         return false;
@@ -515,13 +532,16 @@ private:
     void* rope_positions_storage_       = nullptr;
 
     std::map<Key, Entry> buckets_;
-    std::size_t graph_bytes_           = 0;
-    std::size_t lazy_budget_bytes_     = 0;
-    std::size_t lazy_bytes_            = 0;
-    std::size_t largest_capture_bytes_ = 0;
-    std::uint64_t evictions_           = 0;
-    std::uint64_t refusals_            = 0;
-    bool refusal_reported_             = false;
+    std::size_t graph_bytes_                   = 0;
+    std::size_t lazy_budget_bytes_             = 0;
+    bool dynamic_budget_                       = false;
+    std::size_t lazy_bytes_                    = 0;
+    std::size_t largest_lazy_capture_bytes_    = 0;
+    std::size_t largest_startup_capture_bytes_ = 0;
+    std::uint64_t evictions_                   = 0;
+    std::uint64_t refusals_                    = 0;
+    std::uint64_t capture_failures_            = 0;
+    std::set<Key> refused_keys_;
     bool startup_                      = true;
     bool cublaslt_prewarmed_           = false;
     Clock::duration eviction_idle_     = kEvictionIdle;

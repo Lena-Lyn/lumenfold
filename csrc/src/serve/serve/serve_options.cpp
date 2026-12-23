@@ -219,6 +219,7 @@ std::string serve_usage_text(const char* argv0) {
            "N] "
            "[--max-num-seqs N|auto] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
+           "[--http-read-timeout-s N] [--http-write-timeout-s N] "
            "[--kv-admission reserve|ondemand] [--kv-admission-headroom N] "
            "[--kv-admission-watermark F] "
            "[--adapter-update-timeout-ms N] [--lora-swap in-place|drain] [--moe-route auto|w4a16|marlin] "
@@ -548,6 +549,14 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--pending-timeout-ms") {
             options.pending_timeout_ms = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--pending-timeout-ms"), "pending-timeout-ms"));
+        } else if (arg == "--http-read-timeout-s") {
+            const int v = parse_nonnegative_int(require_value("--http-read-timeout-s"), "http-read-timeout-s");
+            if (v == 0) { throw std::invalid_argument("--http-read-timeout-s must be positive"); }
+            options.http_read_timeout_s = static_cast<std::uint32_t>(v);
+        } else if (arg == "--http-write-timeout-s") {
+            const int v = parse_nonnegative_int(require_value("--http-write-timeout-s"), "http-write-timeout-s");
+            if (v == 0) { throw std::invalid_argument("--http-write-timeout-s must be positive"); }
+            options.http_write_timeout_s = static_cast<std::uint32_t>(v);
         } else if (arg == "--lora-swap") {
             const std::string mode = require_value("--lora-swap");
             if (mode == "in-place") {

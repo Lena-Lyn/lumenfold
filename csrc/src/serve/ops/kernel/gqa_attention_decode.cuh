@@ -254,7 +254,8 @@ __launch_bounds__(32) __global__ void gqa_attention_small_t_reduce_128_w32_kerne
     std::int32_t sliding_window, __nv_bfloat16* __restrict__ out,
     const std::int32_t* __restrict__ lane_columns = nullptr,
     const __nv_bfloat16* __restrict__ gate = nullptr,
-    bool tree_mode = false) {
+    bool tree_mode = false,
+    bool tree_shared_root = false) {
     sinfer::pdl::wait_for_dependencies();
     sinfer::pdl::trigger_dependents();
     static_assert(Geometry::HeadDim % 128 == 0);
@@ -292,7 +293,8 @@ __launch_bounds__(32) __global__ void gqa_attention_small_t_reduce_128_w32_kerne
         partial_m += stat_row;
         partial_l += stat_row;
     }
-    const int root_back = MultiBatch ? (batch * full_width) : (Offset ? column_begin : 0);
+    const int root_back =
+        (MultiBatch && tree_shared_root) ? (batch * full_width) : (Offset ? column_begin : 0);
     const int root_pos  = (tree_mode && !LaneColumns) ? positions[-root_back] : first_pos;
     const int key_lo   = gqa_small_t_key_lo(root_pos, sliding_window);
     const int active = UniformPages
@@ -363,7 +365,8 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
     std::int32_t split_count, std::int32_t sliding_window, __nv_bfloat16* out,
     const std::int32_t* lane_columns = nullptr,
     const __nv_bfloat16* __restrict__ gate = nullptr,
-    bool tree_mode = false) {
+    bool tree_mode = false,
+    bool tree_shared_root = false) {
     sinfer::pdl::wait_for_dependencies();
     sinfer::pdl::trigger_dependents();
     static_assert(DChunk > 0 && DChunk <= Geometry::HeadDim);
@@ -411,7 +414,8 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
     }
 
     // The same range the split kernels partitioned, derived the same way.
-    const int root_back = MultiBatch ? (batch * full_width) : (Offset ? column_begin : 0);
+    const int root_back =
+        (MultiBatch && tree_shared_root) ? (batch * full_width) : (Offset ? column_begin : 0);
     const int root_pos  = (tree_mode && !LaneColumns) ? positions[-root_back] : first_pos;
     const int key_lo   = gqa_small_t_key_lo(root_pos, sliding_window);
     const int window = (last_pos + 1) - key_lo;

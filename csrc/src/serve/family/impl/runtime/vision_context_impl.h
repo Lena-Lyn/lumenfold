@@ -162,10 +162,24 @@ bool VisionPrefillSession::advance_encoding(std::uint32_t begin, std::uint32_t n
         key.merged_count     = control.merged_count;
         key.output_hidden    = g.output_hidden;
         key.deepstack_layers = g.deepstack_layers;
+        {
+            std::uint64_t mh = 0xcbf29ce484222325ULL;
+            const auto mix   = [&](std::uint64_t v) noexcept {
+                mh ^= v;
+                mh *= 0x100000001b3ULL;
+            };
+            mix(static_cast<std::uint64_t>(g.hidden));
+            mix(static_cast<std::uint64_t>(g.layers));
+            mix(static_cast<std::uint64_t>(g.patch_dim));
+            mix(static_cast<std::uint64_t>(g.output_hidden));
+            mix(static_cast<std::uint64_t>(g.deepstack_layers));
+            key.model_digest = mh;
+        }
         std::uint64_t ts_h   = 0xcbf29ce484222325ULL;
         for (const double ts : source.timestamps) {
+            const double norm = (ts == 0.0) ? 0.0 : ts; // normalize -0.0 -> +0.0
             std::uint64_t bits = 0;
-            std::memcpy(&bits, &ts, sizeof(bits));
+            std::memcpy(&bits, &norm, sizeof(bits));
             ts_h ^= bits;
             ts_h *= 0x100000001b3ULL;
         }

@@ -152,14 +152,11 @@ void prefetch_elastic_regions_async(int device, std::size_t prompt_tokens) noexc
                                       std::numeric_limits<std::uint32_t>::max()));
             if (cap_granules == 0) { continue; }
             const std::size_t est_pages =
-                std::max<std::size_t>(1U, (prompt_tokens + 15U) / 16U);
+                std::max<std::size_t>(1U, (prompt_tokens + 63U) / 64U); // matches kPagedKVPageSize=64
             const std::size_t est_granules =
                 (est_pages + entry.granule_pages - 1U) / entry.granule_pages;
             const std::uint32_t desired = static_cast<std::uint32_t>(std::min<std::size_t>(
-                cap_granules,
-                std::clamp<std::size_t>(est_granules + entry.reserve_granules,
-                                        std::max<std::size_t>(4U, entry.reserve_granules),
-                                        16U)));
+                cap_granules, est_granules + entry.reserve_granules));
             if (desired > 0) {
                 targets.push_back(Pending{entry.weak_impl, entry.prefetch_fn, desired});
             }
@@ -789,8 +786,23 @@ struct ElasticKvRegion::Impl {
                 continue;
             }
 
-            (void)unmap_span(static_cast<std::uint32_t>(si));
-            for (SubSpan& ss : sub_spans) {
+            // Unmap old span VA WITHOUT releasing physical handles so we can atomically roll back
+            // if any replacement sub-span fails cuMemMap or cuMemSetAccess.
+            const std::vector<CUmemGenericAllocationHandle> old_handles = old_meta.handles;
+            for (std::size_t p = 0; p < spec.planes.size(); ++p) {
+                const std::size_t unit = spec.planes[p].page_bytes * spec.granule_pages;
+                const std::size_t span = unit * old_meta.count;
+                const CUdeviceptr at   = va + spec.planes[p].offset + unit * old_meta.first_g;
+                (void)cuMemUnmap(at, span);
+            }
+            struct MappedSub {
+                std::size_t sub_idx = 0;
+                std::size_t planes  = 0;
+            };
+            std::vector<MappedSub> mapped_subs;
+            bool all_ok = true;
+            for (std::size_t sub_i = 0; sub_i < sub_spans.size(); ++sub_i) {
+                SubSpan& ss               = sub_spans[sub_i];
                 std::size_t mapped_planes = 0;
                 bool map_ok               = true;
                 for (std::size_t p = 0; p < spec.planes.size(); ++p) {
@@ -806,14 +818,51 @@ struct ElasticKvRegion::Impl {
                     ++mapped_planes;
                 }
                 if (!map_ok) {
-                    for (std::size_t q = 0; q < mapped_planes; ++q) {
-                        unmap_plane_range(ss.first_g, ss.count, q, ss.handles[q]);
-                    }
-                    for (std::size_t q = mapped_planes; q < spec.planes.size(); ++q) {
-                        (void)cuMemRelease(ss.handles[q]);
-                    }
-                    continue;
+                    all_ok = false;
+                    mapped_subs.push_back(MappedSub{sub_i, mapped_planes});
+                    break;
                 }
+                mapped_subs.push_back(MappedSub{sub_i, mapped_planes});
+            }
+            if (!all_ok) {
+                // Roll back all partial sub-span mappings and restore original span handles.
+                for (const MappedSub& ms : mapped_subs) {
+                    const SubSpan& ss = sub_spans[ms.sub_idx];
+                    for (std::size_t q = 0; q < ms.planes; ++q) {
+                        const std::size_t unit = spec.planes[q].page_bytes * spec.granule_pages;
+                        const CUdeviceptr at   = va + spec.planes[q].offset + unit * ss.first_g;
+                        (void)cuMemUnmap(at, unit * ss.count);
+                    }
+                }
+                cleanup_prepared();
+                for (std::size_t p = 0; p < spec.planes.size(); ++p) {
+                    const std::size_t unit = spec.planes[p].page_bytes * spec.granule_pages;
+                    const std::size_t span = unit * old_meta.count;
+                    const CUdeviceptr at   = va + spec.planes[p].offset + unit * old_meta.first_g;
+                    if (cuMemMap(at, span, 0, old_handles[p], 0) != CUDA_SUCCESS ||
+                        cuMemSetAccess(at, span, &access, 1) != CUDA_SUCCESS) {
+                        std::fprintf(stderr,
+                                     "elastic kv: CRITICAL rollback cuMemMap/cuMemSetAccess failed on span [%u..%u) plane %zu\n",
+                                     old_meta.first_g, old_meta.first_g + old_meta.count, p);
+                    }
+                }
+                continue;
+            }
+            // All sub-spans are mapped and accessible: now commit span table and release old handles.
+            for (std::size_t p = 0; p < spec.planes.size(); ++p) {
+                (void)cuMemRelease(old_handles[p]);
+            }
+            for (std::uint32_t g = old_meta.first_g; g < old_meta.first_g + old_meta.count; ++g) {
+                state[g].mapped     = false;
+                state[g].span_index = kNoSpan;
+            }
+            spans[si].handles.clear();
+            spans[si].active          = false;
+            spans[si].in_flight_batch = false;
+            spans[si].count           = 0;
+            free_span_indices.push_back(static_cast<std::uint32_t>(si));
+            mapped -= static_cast<std::size_t>(old_meta.count) * granule_bytes;
+            for (SubSpan& ss : sub_spans) {
                 const std::uint32_t new_idx = allocate_span_slot();
                 Span& new_span              = spans[new_idx];
                 new_span.active             = true;
@@ -875,14 +924,14 @@ struct ElasticKvRegion::Impl {
                     std::unique(existing.prefetch_granules.begin(),
                                 existing.prefetch_granules.end()),
                     existing.prefetch_granules.end());
-                if (existing.prefetch_granules.size() > 64U) {
-                    existing.prefetch_granules.resize(64U);
+                if (existing.prefetch_granules.size() > granules) {
+                    existing.prefetch_granules.resize(granules);
                 }
                 cv.notify_all();
                 return;
             }
         }
-        if (target.size() > 64U) { target.resize(64U); }
+        if (target.size() > granules) { target.resize(granules); }
         Job job;
         job.kind              = Job::Kind::Prefetch;
         job.prefetch_granules = std::move(target);

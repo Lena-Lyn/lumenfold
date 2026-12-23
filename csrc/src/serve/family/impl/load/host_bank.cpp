@@ -58,19 +58,12 @@ std::size_t object_bytes(const HostObjectPlan& plan) {
     return plan.payload.size();
 }
 
-/// Drops clean file page-cache pages backing full interior pages of `payload` after copy
-/// completion, avoiding duplicate host RAM consumption alongside the pinned HostBank.
-/// Only read-only file-backed VMAs (`inode != 0` and `r-`) are advised; anonymous heap or
-/// writable mappings are untouched so unit-test fixtures are unaffected.
-void drop_clean_file_cache(std::span<const std::byte> payload, long page_size) noexcept {
-    if (payload.size() < 64ULL * 1024ULL || page_size <= 0) { return; }
-    const auto page = static_cast<std::uintptr_t>(page_size);
-    const auto addr = reinterpret_cast<std::uintptr_t>(payload.data());
-    const std::uintptr_t aligned_start = (addr + page - 1U) & ~(page - 1U);
-    const std::uintptr_t aligned_end   = (addr + payload.size()) & ~(page - 1U);
-    if (aligned_end <= aligned_start) { return; }
+using FileVmaRanges = std::vector<std::pair<std::uintptr_t, std::uintptr_t>>;
+
+FileVmaRanges snapshot_readonly_file_vmas() noexcept {
+    FileVmaRanges ranges;
     std::FILE* maps = std::fopen("/proc/self/maps", "r");
-    if (maps == nullptr) { return; }
+    if (maps == nullptr) { return ranges; }
     char line[512];
     while (std::fgets(line, sizeof(line), maps) != nullptr) {
         unsigned long long vma_start = 0, vma_end = 0, offset = 0, inode = 0;
@@ -82,13 +75,31 @@ void drop_clean_file_cache(std::span<const std::byte> payload, long page_size) n
             continue;
         }
         if (inode == 0 || perms[0] != 'r' || perms[1] != '-') { continue; }
-        const std::uintptr_t lo = std::max(aligned_start, static_cast<std::uintptr_t>(vma_start));
-        const std::uintptr_t hi = std::min(aligned_end, static_cast<std::uintptr_t>(vma_end));
+        ranges.emplace_back(static_cast<std::uintptr_t>(vma_start),
+                            static_cast<std::uintptr_t>(vma_end));
+    }
+    std::fclose(maps);
+    return ranges;
+}
+
+/// Drops clean file page-cache pages backing full interior pages of `payload` after copy
+/// completion, avoiding duplicate host RAM consumption alongside the pinned HostBank.
+/// Uses the pre-parsed `/proc/self/maps` snapshot instead of re-reading maps per object.
+void drop_clean_file_cache(std::span<const std::byte> payload, long page_size,
+                           const FileVmaRanges& file_vmas) noexcept {
+    if (payload.size() < 64ULL * 1024ULL || page_size <= 0 || file_vmas.empty()) { return; }
+    const auto page = static_cast<std::uintptr_t>(page_size);
+    const auto addr = reinterpret_cast<std::uintptr_t>(payload.data());
+    const std::uintptr_t aligned_start = (addr + page - 1U) & ~(page - 1U);
+    const std::uintptr_t aligned_end   = (addr + payload.size()) & ~(page - 1U);
+    if (aligned_end <= aligned_start) { return; }
+    for (const auto& [vma_start, vma_end] : file_vmas) {
+        const std::uintptr_t lo = std::max(aligned_start, vma_start);
+        const std::uintptr_t hi = std::min(aligned_end, vma_end);
         if (hi > lo) {
             (void)::madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);
         }
     }
-    std::fclose(maps);
 }
 
 } // namespace
@@ -111,6 +122,7 @@ HostBank::HostBank(const HostBankPlan& plan) : HostBank() {
         if (plan.progress.callback) { plan.progress.callback("expert bank", done, planned); }
     };
     report(0);
+    const FileVmaRanges file_vmas = snapshot_readonly_file_vmas();
     for (const auto& source : plan.objects) {
         if (source.decode_rows != 0 && (source.decode_rows < 0 || source.decode_k <= 0 || source.decode_k % 32 != 0)) {
             throw std::invalid_argument("host bank object " + source.name +
@@ -178,8 +190,11 @@ HostBank::HostBank(const HostBankPlan& plan) : HostBank() {
                 }
 #endif
                 {
-                    const std::size_t touch_workers = std::max<std::size_t>(
-                        16, std::thread::hardware_concurrency() / 2);
+                    const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency() / 2);
+                    const std::size_t by_size = std::max<std::size_t>(
+                        1, (object.bytes + (16ULL << 20) - 1) / (16ULL << 20));
+                    const std::size_t touch_workers = std::clamp<std::size_t>(
+                        std::min(hw, by_size), 1, 16);
                     std::vector<std::jthread> touchers;
                     touchers.reserve(touch_workers);
                     const std::size_t chunk =
@@ -201,15 +216,20 @@ HostBank::HostBank(const HostBankPlan& plan) : HostBank() {
                     }
                     for (auto& toucher : touchers) { toucher.join(); }
                 }
-                if (cudaHostRegister(mem, object.bytes,
-                                     cudaHostRegisterMapped | cudaHostRegisterPortable) ==
-                    cudaSuccess) {
+                const cudaError_t reg_err = cudaHostRegister(
+                    mem, object.bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+                if (reg_err == cudaSuccess) {
                     object.host       = mem;
                     object.registered = true;
                     payload_prefilled = direct_payload_copy;
                     (void)mapping.release();
                 } else {
                     (void)cudaGetLastError();
+                    std::fprintf(stderr,
+                                 "host bank: cudaHostRegister failed for %s (%zu bytes): %s (%d); "
+                                 "falling back to serialized cudaHostAlloc\n",
+                                 object.name.c_str(), object.bytes, cudaGetErrorString(reg_err),
+                                 static_cast<int>(reg_err));
                 }
             }
         }
@@ -449,9 +469,9 @@ HostBank::HostBank(const HostBankPlan& plan) : HostBank() {
         }
         for (auto& thread : threads) { thread.join(); }
         if (source.parts.empty()) {
-            drop_clean_file_cache(source.payload, page_size);
+            drop_clean_file_cache(source.payload, page_size, file_vmas);
         } else {
-            for (const auto part : source.parts) { drop_clean_file_cache(part, page_size); }
+            for (const auto part : source.parts) { drop_clean_file_cache(part, page_size, file_vmas); }
         }
         total_bytes_ += object.bytes;
         report(total_bytes_);
@@ -500,10 +520,14 @@ std::shared_ptr<HostBank> HostBank::shared(const HostBankPlan& plan) {
         key += source.name;
         key += ':';
         key += std::to_string(source.payload.size());
-        if (source.q4_rows > 0) { key += ":q4"; }
-        if (source.q5_rows > 0) { key += ":q5"; }
-        key += ":decode=" + std::to_string(source.decode_rows) + ":q8=" +
-               std::to_string(source.q8_rows);
+        key += ":parts=" + std::to_string(source.parts.size());
+        if (source.q4_rows > 0) { key += ":q4=" + std::to_string(source.q4_k); }
+        if (source.q5_rows > 0) { key += ":q5=" + std::to_string(source.q5_k); }
+        if (source.generic_decode) { key += ":gen"; }
+        key += ":decode=" + std::to_string(source.decode_rows) +
+               ":" + std::to_string(source.decode_k) +
+               ":" + std::to_string(static_cast<int>(source.decode_type)) +
+               ":q8=" + std::to_string(source.q8_rows);
         key += ';';
     }
     std::shared_future<std::shared_ptr<HostBank>> pending;

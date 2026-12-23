@@ -860,16 +860,7 @@ void parse_control_fields(const OJson& body, GenerationRequest& out) {
         if (!body.at("session_id").is_string()) {
             bad_request("session_id must be a string", "session_id");
         }
-        std::string sid = body.at("session_id").get<std::string>();
-        if (sid.empty() || sid.size() > 128) {
-            bad_request("session_id must be 1 to 128 characters", "session_id");
-        }
-        for (const unsigned char ch : sid) {
-            if (ch < 0x21 || ch > 0x7e || ch == '/') {
-                bad_request("session_id must be visible ASCII without '/'", "session_id");
-            }
-        }
-        out.session_id = std::move(sid);
+        out.session_id = validate_session_id(body.at("session_id").get<std::string>(), "session_id");
     }
 }
 
@@ -1332,6 +1323,18 @@ std::string new_completion_id() {
     std::array<char, 32> buf{};
     std::snprintf(buf.data(), buf.size(), "%016llx", static_cast<unsigned long long>(dist(rng)));
     return "cmpl-" + std::string(buf.data());
+}
+
+std::string validate_session_id(std::string_view raw, const char* param) {
+    if (raw.empty() || raw.size() > 128) {
+        bad_request(std::string(param) + " must be 1 to 128 characters", param);
+    }
+    for (const unsigned char ch : raw) {
+        if (ch < 0x21 || ch > 0x7e || ch == '/') {
+            bad_request(std::string(param) + " must be visible ASCII without '/'", param);
+        }
+    }
+    return std::string(raw);
 }
 
 std::string new_chat_completion_id() {

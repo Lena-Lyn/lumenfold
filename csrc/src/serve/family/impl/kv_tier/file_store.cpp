@@ -8,9 +8,11 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -194,8 +196,46 @@ struct ScopedFd {
     }
 };
 
+struct DirectIoTracker {
+    std::atomic<bool> supported{
+#ifdef O_DIRECT
+        true
+#else
+        false
+#endif
+    };
+    std::atomic<bool> observed{false};
+    std::atomic<std::uint64_t> fallbacks{0};
+    std::atomic<std::uint32_t> consecutive_einval{0};
+
+    void record_success() noexcept {
+        observed.store(true, std::memory_order_relaxed);
+        consecutive_einval.store(0, std::memory_order_relaxed);
+    }
+
+    void record_fallback(const char* op, const char* path, int err_code, bool open_level) noexcept {
+        const std::uint64_t n = fallbacks.fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::uint32_t consec =
+            consecutive_einval.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || (n & (n - 1)) == 0) {
+            std::fprintf(stderr,
+                         "disk prefix cache: O_DIRECT fallback #%llu on %s (%s, errno=%d: %s, consec=%u)\n",
+                         static_cast<unsigned long long>(n), op, path, err_code,
+                         std::strerror(err_code), consec);
+        }
+        // Only disable O_DIRECT after sustained consecutive failures (never on one file/offset EINVAL).
+        if ((open_level && consec >= 4U) || consec >= 8U) {
+            if (supported.exchange(false, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "disk prefix cache: disabling O_DIRECT after %u consecutive fallback errors\n",
+                             consec);
+            }
+        }
+    }
+};
+
 [[nodiscard]] bool open_for_read(const std::filesystem::path& path, ScopedFd& out, bool try_direct,
-                                 bool& used_direct) {
+                                 bool& used_direct, DirectIoTracker* tracker = nullptr) {
     used_direct = false;
 #ifdef O_DIRECT
     if (try_direct) {
@@ -206,9 +246,11 @@ struct ScopedFd {
             return true;
         }
         if (errno != EINVAL && errno != EOPNOTSUPP) { return false; }
+        if (tracker) { tracker->record_fallback("open_read", path.c_str(), errno, true); }
     }
 #else
     (void)try_direct;
+    (void)tracker;
 #endif
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) { return false; }
@@ -217,7 +259,7 @@ struct ScopedFd {
 }
 
 [[nodiscard]] bool open_for_write(const std::string& path, ScopedFd& out, bool try_direct,
-                                  bool& used_direct) {
+                                  bool& used_direct, DirectIoTracker* tracker = nullptr) {
     used_direct = false;
 #ifdef O_DIRECT
     if (try_direct) {
@@ -228,9 +270,11 @@ struct ScopedFd {
             return true;
         }
         if (errno != EINVAL && errno != EOPNOTSUPP) { return false; }
+        if (tracker) { tracker->record_fallback("open_write", path.c_str(), errno, true); }
     }
 #else
     (void)try_direct;
+    (void)tracker;
 #endif
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) { return false; }
@@ -383,7 +427,7 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
                                           std::string& out_temp_path,
                                           const kvtier::ObjectRef& object, const kvtier::Span& span,
                                           std::uint64_t temp_id, bool try_direct,
-                                          std::atomic<bool>& direct_supported,
+                                          DirectIoTracker& direct_tracker,
                                           bool& out_used_direct) {
     out_temp_path.clear();
     if (span.data == nullptr && object.bytes != 0) { return false; }
@@ -401,7 +445,7 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
     const auto write_pass = [&](bool attempt_direct) -> IoStatus {
         ScopedFd fd;
         bool opened_direct = false;
-        if (!open_for_write(temp_path, fd, attempt_direct, opened_direct)) {
+        if (!open_for_write(temp_path, fd, attempt_direct, opened_direct, &direct_tracker)) {
             return IoStatus::Failed;
         }
         out_used_direct = opened_direct;
@@ -462,9 +506,11 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
 
     IoStatus st = write_pass(try_direct);
     if (st == IoStatus::DirectUnsupported) {
-        direct_supported.store(false, std::memory_order_relaxed);
+        direct_tracker.record_fallback("pwrite", temp_path.c_str(), EINVAL, false);
         out_used_direct = false;
         st              = write_pass(false);
+    } else if (st == IoStatus::Ok && out_used_direct) {
+        direct_tracker.record_success();
     }
     if (st != IoStatus::Ok) {
         cleanup_temp();
@@ -477,19 +523,21 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
 
 [[nodiscard]] bool read_object_file(const std::filesystem::path& path,
                                     const kvtier::ObjectRef& wanted, const kvtier::Span& span,
-                                    bool try_direct, std::atomic<bool>& direct_supported,
+                                    bool try_direct, DirectIoTracker& direct_tracker,
                                     bool& out_corrupted) {
     out_corrupted = false;
     if (span.data == nullptr && wanted.bytes != 0) { return false; }
     if (span.bytes < wanted.bytes) { return false; }
 
+    bool used_direct_ok = false;
     const auto read_pass = [&](bool attempt_direct) -> IoStatus {
         ScopedFd fd;
         bool opened_direct = false;
-        if (!open_for_read(path, fd, attempt_direct, opened_direct)) {
+        if (!open_for_read(path, fd, attempt_direct, opened_direct, &direct_tracker)) {
             if (errno == ENOENT || errno == ENOTDIR) { out_corrupted = true; }
             return IoStatus::Failed;
         }
+        used_direct_ok = opened_direct;
 
         // First read 4 KiB header sector (or as much as exists for legacy SGK1 files).
         std::uint8_t* hdr  = thread_staging_buffer(kHeaderV2Bytes);
@@ -584,10 +632,12 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
 
     IoStatus st = read_pass(try_direct);
     if (st == IoStatus::DirectUnsupported) {
-        direct_supported.store(false, std::memory_order_relaxed);
+        direct_tracker.record_fallback("pread", path.c_str(), EINVAL, false);
         st = read_pass(false);
     } else if (st == IoStatus::LegacyUnaligned) {
         st = read_pass(false);
+    } else if (st == IoStatus::Ok && used_direct_ok) {
+        direct_tracker.record_success();
     }
     return st == IoStatus::Ok;
 }
@@ -597,10 +647,12 @@ void encode_header_v2(std::uint8_t* header, const kvtier::ObjectRef& object,
 struct FileKvStore::Impl {
     struct Entry {
         kvtier::ObjectRef ref;
-        std::uint64_t disk_bytes = 0;
-        std::uint32_t active_ops = 0;
-        std::uint64_t generation = 0;
-        bool corrupted           = false;
+        std::uint64_t disk_bytes      = 0;
+        std::uint32_t active_ops      = 0;
+        std::uint64_t generation      = 0;
+        std::uint64_t hits            = 0;
+        std::uint64_t last_access_seq = 0;
+        bool corrupted                = false;
     };
 
     struct TicketState {
@@ -669,6 +721,12 @@ struct FileKvStore::Impl {
             if (!inspect_existing_file(it->path(), key, ref, dbytes)) {
                 std::error_code rm_ec;
                 std::filesystem::remove(it->path(), rm_ec);
+                const std::uint64_t c = corrupt_removed_.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (c <= 4 || (c & (c - 1)) == 0) {
+                    std::fprintf(stderr,
+                                 "disk prefix cache: removed corrupt/truncated file #%llu: %s\n",
+                                 static_cast<unsigned long long>(c), name.c_str());
+                }
                 continue;
             }
             const auto mtime = it->last_write_time(ec);
@@ -683,7 +741,7 @@ struct FileKvStore::Impl {
         for (const auto& item : items) {
             auto [it, inserted] = by_key.emplace(item.ref.key, lru.end());
             if (inserted) {
-                lru.push_back(Entry{item.ref, item.disk_bytes, 0, ++next_entry_gen, false});
+                lru.push_back(Entry{item.ref, item.disk_bytes, 0, ++next_entry_gen, 0, ++next_access_seq, false});
                 it->second = std::prev(lru.end());
                 used_bytes_ += item.disk_bytes;
             }
@@ -695,20 +753,35 @@ struct FileKvStore::Impl {
     void evict_over_budget_locked(const std::unordered_set<kvtier::Key, kvtier::KeyHash>& pinned,
                                   std::vector<kvtier::ObjectRef>& out_removed) {
         if (budget_bytes_ == 0) { return; }
-        auto it = lru.begin();
-        while (used_bytes_ > budget_bytes_ && it != lru.end()) {
-            if (it->active_ops > 0 || pinned.contains(it->ref.key)) {
-                ++it;
-                continue;
+        // Hit/cost/kind-aware eviction (GDSF-style): shared Chunk objects and frequently hit
+        // entries resist eviction against large single-use Boundary files.
+        while (used_bytes_ > budget_bytes_) {
+            auto victim      = lru.end();
+            double best_cost = 0.0;
+            for (auto it = lru.begin(); it != lru.end(); ++it) {
+                if (it->active_ops > 0 || pinned.contains(it->ref.key)) { continue; }
+                const double kind_weight = it->ref.kind == kvtier::Kind::Chunk ? 4.0 : 1.0;
+                const double age = static_cast<double>(
+                    next_access_seq >= it->last_access_seq ? (next_access_seq - it->last_access_seq + 1) : 1);
+                const double size_mib = std::max(0.25, static_cast<double>(it->disk_bytes) / (1024.0 * 1024.0));
+                const double score =
+                    (kind_weight * static_cast<double>(it->hits + 1)) / (size_mib * age);
+                if (victim == lru.end() || score < best_cost - 1e-15 ||
+                    (std::fabs(score - best_cost) <= 1e-15 && it->last_access_seq < victim->last_access_seq)) {
+                    victim    = it;
+                    best_cost = score;
+                }
             }
-            const kvtier::Key victim_key = it->ref.key;
+            if (victim == lru.end()) { break; }
+            const kvtier::Key victim_key = victim->ref.key;
             const auto p                 = object_path(root, victim_key);
-            used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(it->disk_bytes));
-            out_removed.push_back(it->ref);
+            used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(victim->disk_bytes));
+            out_removed.push_back(victim->ref);
             std::error_code ignored;
             std::filesystem::remove(p, ignored);
             by_key.erase(victim_key);
-            it = lru.erase(it);
+            lru.erase(victim);
+            evictions_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -751,8 +824,24 @@ struct FileKvStore::Impl {
     }
 
     [[nodiscard]] bool direct_io() const noexcept {
-        return direct_observed.load(std::memory_order_relaxed) ||
-               direct_supported.load(std::memory_order_relaxed);
+        return direct_tracker.observed.load(std::memory_order_relaxed) ||
+               direct_tracker.supported.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t direct_io_fallbacks() const noexcept {
+        return direct_tracker.fallbacks.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t corrupt_removed() const noexcept {
+        return corrupt_removed_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t oversize_rejected() const noexcept {
+        return oversize_rejected_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t evictions() const noexcept {
+        return evictions_.load(std::memory_order_relaxed);
     }
 
     void contains(std::span<const kvtier::ObjectRef> objects, std::span<std::uint8_t> present) {
@@ -869,15 +958,16 @@ private:
         const auto existing = by_key.find(obj.key);
         if (existing != by_key.end()) {
             used_bytes_ -= std::min(used_bytes_, static_cast<std::size_t>(existing->second->disk_bytes));
-            existing->second->ref        = obj;
-            existing->second->disk_bytes = disk_bytes;
-            existing->second->generation = ++next_entry_gen;
-            existing->second->corrupted  = false;
+            existing->second->ref             = obj;
+            existing->second->disk_bytes      = disk_bytes;
+            existing->second->generation      = ++next_entry_gen;
+            existing->second->last_access_seq = ++next_access_seq;
+            existing->second->corrupted       = false;
             if (pin_active) { ++existing->second->active_ops; }
             used_bytes_ += static_cast<std::size_t>(disk_bytes);
             lru.splice(lru.end(), lru, existing->second);
         } else {
-            lru.push_back(Entry{obj, disk_bytes, pin_active ? 1U : 0U, ++next_entry_gen, false});
+            lru.push_back(Entry{obj, disk_bytes, pin_active ? 1U : 0U, ++next_entry_gen, 0, ++next_access_seq, false});
             by_key.emplace(obj.key, std::prev(lru.end()));
             used_bytes_ += static_cast<std::size_t>(disk_bytes);
         }
@@ -934,6 +1024,8 @@ private:
             const auto it = by_key.find(key);
             if (it != by_key.end()) {
                 if (pinned_gen != 0 && it->second->active_ops > 0) { --it->second->active_ops; }
+                ++it->second->hits;
+                it->second->last_access_seq = ++next_access_seq;
                 lru.splice(lru.end(), lru, it->second);
             }
             if (budget_bytes_ > 0 && used_bytes_ > budget_bytes_) {
@@ -960,6 +1052,12 @@ private:
                     std::filesystem::remove(object_path(root, key), ignored);
                     lru.erase(it->second);
                     by_key.erase(it);
+                    const std::uint64_t c = corrupt_removed_.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (c <= 4 || (c & (c - 1)) == 0) {
+                        std::fprintf(stderr,
+                                     "disk prefix cache: purged corrupt/missing object #%llu (%s)\n",
+                                     static_cast<unsigned long long>(c), hex_key(key).c_str());
+                    }
                 }
             }
             if (budget_bytes_ > 0 && used_bytes_ > budget_bytes_) {
@@ -983,7 +1081,7 @@ private:
             const kvtier::ObjectRef& obj = ticket->objects[index];
             const kvtier::Span& span     = ticket->spans[index];
             const auto path              = object_path(root, obj.key);
-            const bool try_direct        = direct_supported.load(std::memory_order_relaxed);
+            const bool try_direct        = direct_tracker.supported.load(std::memory_order_relaxed);
             if (ticket->is_put) {
                 const std::uint64_t needed = disk_bytes_for(obj.bytes);
                 std::size_t cur_budget     = 0;
@@ -992,14 +1090,20 @@ private:
                     cur_budget = budget_bytes_;
                 }
                 if (cur_budget > 0 && needed > cur_budget) {
+                    const std::uint64_t r = oversize_rejected_.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (r <= 4 || (r & (r - 1)) == 0) {
+                        std::fprintf(stderr,
+                                     "disk prefix cache: rejected oversize object #%llu (%llu B > budget %zu B)\n",
+                                     static_cast<unsigned long long>(r),
+                                     static_cast<unsigned long long>(needed), cur_budget);
+                    }
                     ok = false;
                 } else {
                     bool used_direct = false;
                     std::string temp_path;
                     ok = write_object_temp_file(path, temp_path, obj, span,
                                                 temp_seq.fetch_add(1, std::memory_order_relaxed),
-                                                try_direct, direct_supported, used_direct);
-                    if (used_direct) { direct_observed.store(true, std::memory_order_relaxed); }
+                                                try_direct, direct_tracker, used_direct);
                     if (ok) {
                         ok = commit_put_temp_file(temp_path, path, obj, needed);
                         if (ok) { ticket->pinned_puts[index] = 1; }
@@ -1008,7 +1112,7 @@ private:
             } else {
                 const std::uint64_t pinned_gen = pin_for_get(obj.key);
                 bool corrupted                 = false;
-                ok = read_object_file(path, obj, span, try_direct, direct_supported, corrupted);
+                ok = read_object_file(path, obj, span, try_direct, direct_tracker, corrupted);
                 if (ok) {
                     mark_get_hit_and_touch(obj.key, pinned_gen);
                 } else {
@@ -1058,9 +1162,10 @@ private:
     mutable std::mutex index_mutex;
     std::list<Entry> lru;
     std::unordered_map<kvtier::Key, std::list<Entry>::iterator, kvtier::KeyHash> by_key;
-    std::size_t budget_bytes_ = 0;
-    std::size_t used_bytes_   = 0;
-    std::uint64_t next_entry_gen = 0;
+    std::size_t budget_bytes_      = 0;
+    std::size_t used_bytes_        = 0;
+    std::uint64_t next_entry_gen   = 0;
+    std::uint64_t next_access_seq  = 0;
 
     std::mutex queue_mutex;
     std::condition_variable cv;
@@ -1073,13 +1178,10 @@ private:
     kvtier::Listener listener_;
 
     std::atomic<std::uint64_t> temp_seq{1};
-#ifdef O_DIRECT
-    std::atomic<bool> direct_supported{true};
-    std::atomic<bool> direct_observed{false};
-#else
-    std::atomic<bool> direct_supported{false};
-    std::atomic<bool> direct_observed{false};
-#endif
+    DirectIoTracker direct_tracker;
+    std::atomic<std::uint64_t> corrupt_removed_{0};
+    std::atomic<std::uint64_t> oversize_rejected_{0};
+    std::atomic<std::uint64_t> evictions_{0};
     std::vector<std::thread> workers;
 };
 
@@ -1107,6 +1209,22 @@ bool FileKvStore::parse_key_hex(std::string_view hex, kvtier::Key& out) noexcept
 }
 
 bool FileKvStore::direct_io() const noexcept { return impl_->direct_io(); }
+
+std::uint64_t FileKvStore::direct_io_fallbacks() const noexcept {
+    return impl_->direct_io_fallbacks();
+}
+
+std::uint64_t FileKvStore::corrupt_removed() const noexcept {
+    return impl_->corrupt_removed();
+}
+
+std::uint64_t FileKvStore::oversize_rejected() const noexcept {
+    return impl_->oversize_rejected();
+}
+
+std::uint64_t FileKvStore::evictions() const noexcept {
+    return impl_->evictions();
+}
 
 void FileKvStore::remove_tree(const std::string& path) noexcept {
     if (path.empty()) { return; }

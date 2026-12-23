@@ -37,6 +37,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1019,7 +1020,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         (void)workspace_recipe::post_mixer_hidden(layout, plan.geometry, last);
         scratch(layout, post_mixer_workspace_capacity<Variant>(plan, phase, first, last));
     };
-    const auto target_body = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
+    const auto target_body = [&]<class V = Variant>(WorkspaceLayoutBuilder& layout, std::int32_t first,
                                  std::int32_t last, family::TextPhase phase, GdnWorkspacePath path,
                                  std::int32_t batch_size, std::int32_t min_width,
                                  std::int32_t max_width, ops::GqaExecutionEnvelope envelope) {
@@ -1048,6 +1049,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             matrix(layout, DType::I32, 1, last);
             scratch(layout,
                     ResidualHooks<Variant>::layer_prologue_workspace_capacity_bytes(plan.geometry, first, last));
+        }
+        if constexpr (requires { &V::attention_output_projection_fused; }) {
+            if (phase != family::TextPhase::Prefill && last <= 64) {
+                // Persistent fused_mlp_h and fused_attn_h held across run_layers when use_fused_norms is active.
+                matrix(layout, DType::BF16, plan.geometry.hidden, last);
+                matrix(layout, DType::BF16, plan.geometry.hidden, last);
+            }
         }
         attention_stage(layout, first, last, phase, batch_size, min_width, max_width, envelope);
         // A pure-attention target has no linear mixer, so it needs none of the
@@ -1465,6 +1473,22 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     out.dflash_round = std::max(out.dflash_round, batch_dflash_bytes);
                 }
             }
+            if (!dflash_dspark && plan.geometry.dflash.has_selector() &&
+                ops::kSpeculativeTreeMaxNodes > verify) {
+                const std::int32_t tree_m = ops::kSpeculativeTreeMaxNodes;
+                WorkspaceLayoutBuilder tree_target;
+                matrix(tree_target, plan.geometry.residual_dtype(), plan.geometry.residual, tree_m);
+                target_body(tree_target, tree_m, tree_m, family::TextPhase::Verify,
+                            GdnWorkspacePath::ReplayRecord, 1, tree_m, tree_m, text_envelope);
+                const std::size_t tree_accept =
+                    ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+                        plan.geometry.token_domain, tree_m - 1, tree_m - 1, 1, 1, false);
+                const std::size_t tree_dflash_bytes =
+                    std::max({finish(tree_target), tree_accept,
+                              dflash_context_capacity(tree_m, true)});
+                out.dflash_round_b1 = std::max(out.dflash_round_b1, tree_dflash_bytes);
+                out.dflash_round    = std::max(out.dflash_round, tree_dflash_bytes);
+            }
         }
     }
 
@@ -1764,13 +1788,22 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                         : (272ULL + wide_prefill_mib + ordinary_mib + 10ULL * spec_cap);
             };
             const std::uint64_t sublinear_mib = dflash_curve_mib(batch_cap, spec_batch_cap);
+            // Measured on RTX 5090 (Qwen4 40L, prefill_chunk=4096, adaptive DFlash): graph prep
+            // reached 546.64 MiB vs the old min(flat*2, curve(2))+160 = 320 MiB cap. Reserve the
+            // curve's b=2 baseline plus wide_prefill_mib (and 160 MiB lazy margin) instead of
+            // squashing it with flat_per_lane_mib*2.
+            const std::uint64_t lazy_base_mib =
+                (impl->adaptive_dflash || impl->prefill_chunk > 2048U)
+                    ? (dflash_curve_mib(2ULL, std::min<std::uint64_t>(spec_batch_cap, 2ULL)) +
+                       wide_prefill_mib + 64ULL)
+                    : (std::min<std::uint64_t>(
+                           flat_per_lane_mib * 2ULL,
+                           dflash_curve_mib(2ULL, std::min<std::uint64_t>(spec_batch_cap, 2ULL))) +
+                       160ULL);
             const std::uint64_t total_mib = lazy_elastic_graphs
                 ? std::min<std::uint64_t>(
                       std::min<std::uint64_t>(flat_per_lane_mib * batch_cap, sublinear_mib),
-                      std::min<std::uint64_t>(
-                          flat_per_lane_mib * 2ULL,
-                          dflash_curve_mib(2ULL, std::min<std::uint64_t>(spec_batch_cap, 2ULL))) +
-                          160ULL)
+                      lazy_base_mib)
                 : std::min<std::uint64_t>(flat_per_lane_mib * batch_cap, sublinear_mib);
             const std::size_t single_flavor =
                 checked_mul(total_mib, kMiB, "DFlash exact-b graph allowance");

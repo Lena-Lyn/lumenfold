@@ -347,6 +347,11 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
         }
         rendered.text = std::move(expanded);
     }
+    if (g.muse_glimmer && render_options.add_generation_prompt && !render_options.enable_thinking &&
+        render_options.tool_jsons.empty() &&
+        std::string_view(rendered.text).ends_with("<|start|>assistant")) {
+        rendered.text.append(" to=user<|message|>");
+    }
     out.input_ids = encode_rendered_chat(tokenizer, rendered).input_ids;
     out.token_types.resize(out.input_ids.size(), 0);
     std::size_t cursor = 0;

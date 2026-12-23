@@ -296,7 +296,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
                 throw RequestError(RequestErrorKind::Overloaded, "not enough GPU memory for parallel classification states");
             }
         }
-        if (options.save_gpu_prefix && base->gpu_storage->free.empty())
+        if (options.save_gpu_prefix && !base->gpu_storage->has_free_slot())
             throw RequestError(RequestErrorKind::Overloaded, "GPU prefix state capacity exhausted");
     }
     base->prompt_logprobs = options.prompt_logprobs;

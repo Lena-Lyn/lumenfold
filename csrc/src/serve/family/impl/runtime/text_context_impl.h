@@ -16,6 +16,10 @@
 #include <chrono>
 #include <api/family/vision_control.h>
 #include "api/ops/argmax.h"
+
+namespace sinfer::ops::detail {
+[[nodiscard]] int speculative_round_get_tier_hint() noexcept;
+} // namespace sinfer::ops::detail
 #include "api/ops/next_token_nll.h"
 #include "api/ops/sampled_logprob.h"
 #include "api/ops/sparse_moe.h"
@@ -340,6 +344,12 @@ struct has_fused_attn_out_proj : std::false_type {};
 template <typename V>
 struct has_fused_attn_out_proj<V, std::void_t<decltype(&V::attention_output_projection_fused)>>
     : std::true_type {};
+
+template <typename V, typename = void>
+struct has_fused_attn_proj_qk_norm_rope : std::false_type {};
+template <typename V>
+struct has_fused_attn_proj_qk_norm_rope<
+    V, std::void_t<decltype(&V::attention_projection_fused_qk_norm_rope)>> : std::true_type {};
 
 template <typename V, typename = void>
 struct has_post_mixer_and_norm : std::false_type {};
@@ -1555,7 +1565,17 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
             finish_round_hidden_with_tap_hook<Variant, Hooks>(
                 weights_, x, cfg_.rms_eps, flat_hidden, flat_logits, *lm_head_, cfg_, work_,
                 stream, after_mix);
-            ops::argmax(flat_logits, flat_tokens, cfg_.token_domain, stream);
+            // For B=1 with speculative_tier >= 2 (NarrowTopK / UntruncatedWide), the single lane
+            // has temperature > 0.0F so no downstream accept kernel reads target_tokens.
+            // (Keep argmax for B > 1 because tier 2/3 can contain mixed sampled + greedy lanes.)
+            static const bool skip_sampled_argmax = [] {
+                const char* raw = std::getenv("LUMENFOLD_SKIP_SAMPLED_ARGMAX");
+                return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+            }();
+            if (!(skip_sampled_argmax && batch == 1 &&
+                  ops::detail::speculative_round_get_tier_hint() >= 2)) {
+                ops::argmax(flat_logits, flat_tokens, cfg_.token_domain, stream);
+            }
         } else {
             if constexpr (requires { tap.capture_positions(cache_positions, stream); }) {
                 tap.capture_positions(cache_positions, stream);
@@ -1710,6 +1730,39 @@ bool TextContext::fused_qk_norm_rope(const Tensor* q_norm, const Tensor* k_norm,
                                            s);
 }
 
+template <class Variant>
+inline bool run_fused_attn_proj_qk_norm_rope(
+    const ModelConfig& cfg, const family::TextGeometry& g, const Tensor& hidden,
+    const FullAttentionProjectionWeights& proj_weights, const Tensor* q_norm, const Tensor* k_norm,
+    int layer, Tensor& qn, Tensor& gate_flat, Tensor& kn, Tensor& v_flat,
+    const Tensor& rope_positions, bool owns_kv, bool probes_armed, bool q_fwht256, cudaStream_t s) {
+    if constexpr (has_fused_attn_proj_qk_norm_rope<Variant>::value &&
+                  attention_qk_norm<Variant>()) {
+        if (probes_armed || q_fwht256 || q_norm == nullptr || (owns_kv && k_norm == nullptr)) {
+            return false;
+        }
+        const bool has_rotary = applies_rotary<Variant>() && cfg.layer_rotary_dim(layer) > 0 &&
+                                layer_rope_theta(layer, g) > 0.0F;
+        const std::int32_t rotary_dim   = has_rotary ? cfg.layer_rotary_dim(layer) : 0;
+        const std::int32_t active_pairs = has_rotary ? cfg.layer_rotary_pairs(layer) : 0;
+        const float theta               = has_rotary ? layer_rope_theta(layer, g) : 0.0F;
+        std::array<int, 3> sections{};
+        if (has_rotary && !cfg.rope_yarn && rope_positions.ne[1] == 3 && g.mrope_temporal) {
+            sections = {g.mrope_temporal, g.mrope_height, g.mrope_width};
+        }
+        return Variant::attention_projection_fused_qk_norm_rope(
+            hidden, proj_weights, q_norm, k_norm, has_rotary ? &rope_positions : nullptr,
+            rotary_dim, active_pairs, theta, sections,
+            (has_rotary && cfg.rope_yarn) ? &*cfg.rope_yarn : nullptr, cfg.rms_eps, owns_kv, qn,
+            gate_flat, kn, v_flat, s);
+    } else {
+        (void)cfg; (void)g; (void)hidden; (void)proj_weights; (void)q_norm; (void)k_norm;
+        (void)layer; (void)qn; (void)gate_flat; (void)kn; (void)v_flat;
+        (void)rope_positions; (void)owns_kv; (void)probes_armed; (void)q_fwht256; (void)s;
+        return false;
+    }
+}
+
 inline bool verify_timing_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = std::getenv("LUMENFOLD_VERIFY_TIMING");
@@ -1834,22 +1887,6 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
     Tensor gate_flat = gate.view({layer_q_size, T});
     Tensor k_flat    = k.view({layer_kv_size, T});
     Tensor v_flat    = v.view({layer_kv_size, T});
-    Variant::attention_projection(h, *w.projection, q_flat, gate_flat, k_flat, v_flat, ph, work_,
-                                  s);
-    debug_probe<Variant>("q_proj_raw", q_flat, cfg_.n_layers, s);
-    debug_probe<Variant>("k_proj_raw", k_flat, cfg_.n_layers, s);
-    debug_probe<Variant>("v_proj_raw", v_flat, cfg_.n_layers, s);
-
-    const auto results = workspace_recipe::text_attention_results(
-        work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), T);
-    // A target without a per-head query/key norm has nothing to write into the
-    // normalised planes, so rope runs in place on the projection's own output.
-    Tensor qn = attention_qk_norm<Variant>()
-                    ? results.normalized_query.view({layer_head_dim, cfg_.n_q, T})
-                    : q;
-    Tensor kn = attention_qk_norm<Variant>()
-                    ? results.normalized_key.view({layer_head_dim, layer_n_kv, T})
-                    : k;
     const Tensor& cache_positions =
         active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
     const Tensor& rope_positions =
@@ -1893,9 +1930,46 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
             want_q_fwht256 = max_ctx_sparse && env_sparse;
         }
     }
-    const bool fused_norm_rope = run_fused_qk_norm_rope<Variant>(
-        cfg_, weights_.geometry, w.q_norm, w.k_norm, layer, q, k, qn, kn, rope_for_op, owns_kv,
-        debug_probes_armed(), want_q_fwht256, s);
+    workspace_recipe::TextAttentionResultRoots results{};
+    bool results_allocated = false;
+    Tensor qn = q;
+    Tensor kn = k;
+    bool fused_norm_rope = false;
+    if constexpr (has_fused_attn_proj_qk_norm_rope<Variant>::value &&
+                  attention_qk_norm<Variant>()) {
+        if (T >= 2 && T <= 32 && !debug_probes_armed() && !want_q_fwht256 &&
+            ops::fused_qkvg_rope_enabled()) {
+            results = workspace_recipe::text_attention_results(
+                work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), T);
+            results_allocated = true;
+            qn = results.normalized_query.view({layer_head_dim, cfg_.n_q, T});
+            kn = results.normalized_key.view({layer_head_dim, layer_n_kv, T});
+            fused_norm_rope = run_fused_attn_proj_qk_norm_rope<Variant>(
+                cfg_, weights_.geometry, h, *w.projection, w.q_norm, w.k_norm, layer, qn,
+                gate_flat, kn, v_flat, rope_for_op, owns_kv, debug_probes_armed(),
+                want_q_fwht256, s);
+        }
+    }
+    if (!fused_norm_rope) {
+        Variant::attention_projection(h, *w.projection, q_flat, gate_flat, k_flat, v_flat, ph,
+                                      work_, s);
+        debug_probe<Variant>("q_proj_raw", q_flat, cfg_.n_layers, s);
+        debug_probe<Variant>("k_proj_raw", k_flat, cfg_.n_layers, s);
+        debug_probe<Variant>("v_proj_raw", v_flat, cfg_.n_layers, s);
+        if (!results_allocated) {
+            results = workspace_recipe::text_attention_results(
+                work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), T);
+            qn = attention_qk_norm<Variant>()
+                     ? results.normalized_query.view({layer_head_dim, cfg_.n_q, T})
+                     : q;
+            kn = attention_qk_norm<Variant>()
+                     ? results.normalized_key.view({layer_head_dim, layer_n_kv, T})
+                     : k;
+        }
+        fused_norm_rope = run_fused_qk_norm_rope<Variant>(
+            cfg_, weights_.geometry, w.q_norm, w.k_norm, layer, q, k, qn, kn, rope_for_op, owns_kv,
+            debug_probes_armed(), want_q_fwht256, s);
+    }
     const bool q_fwht256_applied = want_q_fwht256 && fused_norm_rope;
     if constexpr (attention_qk_norm<Variant>()) {
         if (!fused_norm_rope) {
@@ -1960,7 +2034,8 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
         selection.image_begin = image_attention_begin_;
         selection.image_end   = image_attention_end_;
     }
-    if (!mtp && active_sequence_batch_ == 1 && active_sequence_width_ > 1 &&
+    if (!mtp && active_sequence_batch_ >= 1 && active_sequence_batch_ <= 8 &&
+        active_sequence_width_ > 1 &&
         g_text_tree_verify_ctx.active && g_text_tree_verify_ctx.ancestor_mask != nullptr) {
         selection.tree_ancestor_mask = g_text_tree_verify_ctx.ancestor_mask;
         selection.tree_depths        = g_text_tree_verify_ctx.tree_depths;
@@ -2809,7 +2884,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
     const int end = last_layer < 0 ? stage_last_ : std::min(stage_last_, last_layer);
     attention_round_.begin();
     constexpr bool kCanFuseNorms = has_fused_attn_out_proj<Variant>::value;
-    const bool use_fused_norms = kCanFuseNorms && !prefill && x.ne[1] <= 16 &&
+    const bool use_fused_norms = kCanFuseNorms && !prefill && x.ne[1] <= 64 &&
                                  deepstack == nullptr;
     auto fused_norm_scope = work_.scope();
     Tensor fused_mlp_h;
@@ -3531,27 +3606,49 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                 Tensor gate_flat = gate.view({layer_q_size, total});
                 Tensor k_flat    = k.view({layer_kv_size, total});
                 Tensor v_flat    = v.view({layer_kv_size, total});
-                Variant::attention_projection(h, *full.projection, q_flat, gate_flat, k_flat,
-                                              v_flat, Phase::Prefill, work_, s);
-                debug_probe<Variant>("q_proj_raw", q_flat, cfg_.n_layers, s);
-                debug_probe<Variant>("k_proj_raw", k_flat, cfg_.n_layers, s);
-                debug_probe<Variant>("v_proj_raw", v_flat, cfg_.n_layers, s);
-
-                const auto results = workspace_recipe::text_attention_results(
-                    work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer),
-                                                                                         total);
-                Tensor qn = attention_qk_norm<Variant>()
-                                ? results.normalized_query.view({layer_head_dim, cfg_.n_q, total})
-                                : q;
-                Tensor kn = attention_qk_norm<Variant>()
-                                ? results.normalized_key.view({layer_head_dim, layer_n_kv, total})
-                                : k;
                 Tensor rope_all = text_rope_positions<Variant>(roots.rope_positions);
                 if (weights_.vision_geometry.gemma_version && rope_all.ne[1] == 3) {
                     rope_all = rope_all.slice(1, 0, 1).view({total});
                 }
-                const bool fused_norm_rope = fused_qk_norm_rope(
-                    full.q_norm, full.k_norm, layer, q, k, qn, kn, rope_all, owns_kv, s);
+                workspace_recipe::TextAttentionResultRoots results{};
+                bool results_allocated = false;
+                Tensor qn = q;
+                Tensor kn = k;
+                bool fused_norm_rope = false;
+                if constexpr (has_fused_attn_proj_qk_norm_rope<Variant>::value &&
+                              attention_qk_norm<Variant>()) {
+                    if (total >= 2 && total <= 32 && !debug_probes_armed() &&
+                        ops::fused_qkvg_rope_enabled()) {
+                        results = workspace_recipe::text_attention_results(
+                            work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), total);
+                        results_allocated = true;
+                        qn = results.normalized_query.view({layer_head_dim, cfg_.n_q, total});
+                        kn = results.normalized_key.view({layer_head_dim, layer_n_kv, total});
+                        fused_norm_rope = run_fused_attn_proj_qk_norm_rope<Variant>(
+                            cfg_, weights_.geometry, h, *full.projection, full.q_norm, full.k_norm,
+                            layer, qn, gate_flat, kn, v_flat, rope_all, owns_kv,
+                            debug_probes_armed(), false, s);
+                    }
+                }
+                if (!fused_norm_rope) {
+                    Variant::attention_projection(h, *full.projection, q_flat, gate_flat, k_flat,
+                                                  v_flat, Phase::Prefill, work_, s);
+                    debug_probe<Variant>("q_proj_raw", q_flat, cfg_.n_layers, s);
+                    debug_probe<Variant>("k_proj_raw", k_flat, cfg_.n_layers, s);
+                    debug_probe<Variant>("v_proj_raw", v_flat, cfg_.n_layers, s);
+                    if (!results_allocated) {
+                        results = workspace_recipe::text_attention_results(
+                            work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), total);
+                        qn = attention_qk_norm<Variant>()
+                                 ? results.normalized_query.view({layer_head_dim, cfg_.n_q, total})
+                                 : q;
+                        kn = attention_qk_norm<Variant>()
+                                 ? results.normalized_key.view({layer_head_dim, layer_n_kv, total})
+                                 : k;
+                    }
+                    fused_norm_rope = fused_qk_norm_rope(
+                        full.q_norm, full.k_norm, layer, q, k, qn, kn, rope_all, owns_kv, s);
+                }
                 if constexpr (attention_qk_norm<Variant>()) {
                     if (!fused_norm_rope) {
                         ops::rmsnorm(q, *full.q_norm, cfg_.rms_eps, norm_unit_offset<Variant>(), qn, s);
@@ -4331,18 +4428,6 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                 Tensor gate_flat = gate.view({layer_q_size, total});
                 Tensor k_flat    = k.view({layer_kv_size, total});
                 Tensor v_flat    = v.view({layer_kv_size, total});
-                Variant::attention_projection(h, *full.projection, q_flat, gate_flat, k_flat,
-                                              v_flat, Phase::Prefill, work_, s);
-
-                const auto results = workspace_recipe::text_attention_results(
-                    work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer),
-                                                                                         total);
-                Tensor qn = attention_qk_norm<Variant>()
-                                ? results.normalized_query.view({layer_head_dim, cfg_.n_q, total})
-                                : q;
-                Tensor kn = attention_qk_norm<Variant>()
-                                ? results.normalized_key.view({layer_head_dim, layer_n_kv, total})
-                                : k;
                 Tensor rope_positions = roots.positions;
                 Tensor rope_all       = rope_positions.view({total});
                 if (batch > 0) {
@@ -4352,8 +4437,42 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                                                    sizeof(std::int32_t),
                                                cudaMemcpyDeviceToDevice, s));
                 }
-                const bool fused_norm_rope = fused_qk_norm_rope(
-                    full.q_norm, full.k_norm, layer, q, k, qn, kn, rope_all, owns_kv, s);
+                workspace_recipe::TextAttentionResultRoots results{};
+                bool results_allocated = false;
+                Tensor qn = q;
+                Tensor kn = k;
+                bool fused_norm_rope = false;
+                if constexpr (has_fused_attn_proj_qk_norm_rope<Variant>::value &&
+                              attention_qk_norm<Variant>()) {
+                    if (total >= 2 && total <= 32 && !debug_probes_armed() &&
+                        ops::fused_qkvg_rope_enabled()) {
+                        results = workspace_recipe::text_attention_results(
+                            work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), total);
+                        results_allocated = true;
+                        qn = results.normalized_query.view({layer_head_dim, cfg_.n_q, total});
+                        kn = results.normalized_key.view({layer_head_dim, layer_n_kv, total});
+                        fused_norm_rope = run_fused_attn_proj_qk_norm_rope<Variant>(
+                            cfg_, weights_.geometry, h, *full.projection, full.q_norm, full.k_norm,
+                            layer, qn, gate_flat, kn, v_flat, rope_all, owns_kv,
+                            debug_probes_armed(), false, s);
+                    }
+                }
+                if (!fused_norm_rope) {
+                    Variant::attention_projection(h, *full.projection, q_flat, gate_flat, k_flat,
+                                                  v_flat, Phase::Prefill, work_, s);
+                    if (!results_allocated) {
+                        results = workspace_recipe::text_attention_results(
+                            work_, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), total);
+                        qn = attention_qk_norm<Variant>()
+                                 ? results.normalized_query.view({layer_head_dim, cfg_.n_q, total})
+                                 : q;
+                        kn = attention_qk_norm<Variant>()
+                                 ? results.normalized_key.view({layer_head_dim, layer_n_kv, total})
+                                 : k;
+                    }
+                    fused_norm_rope = fused_qk_norm_rope(
+                        full.q_norm, full.k_norm, layer, q, k, qn, kn, rope_all, owns_kv, s);
+                }
                 if constexpr (attention_qk_norm<Variant>()) {
                     if (!fused_norm_rope) {
                         ops::rmsnorm(q, *full.q_norm, cfg_.rms_eps, norm_unit_offset<Variant>(), qn, s);

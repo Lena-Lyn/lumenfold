@@ -1059,7 +1059,8 @@ struct MemorySummary {
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
     std::size_t cuda_graph_allowance_bytes        = 0;
-    std::size_t cuda_graph_observed_bytes         = 0;
+    std::size_t cuda_graph_observed_bytes           = 0;
+    std::size_t cuda_graph_unattributed_delta_bytes = 0;
     std::size_t kv_payload_bytes                  = 0;
     // Models with recurrent state: turn checkpoints the engine can hold at once, and the device
     // memory reserved for them (mapped only while a lane holds one).
@@ -1187,6 +1188,8 @@ struct RuntimeStats {
     // engine admits on demand (1) or reserves prompt + max_tokens (0).
     std::uint32_t kv_capacity_pages            = 0;
     std::uint32_t kv_on_demand                 = 0;
+    std::uint64_t prefill_graph_refusals       = 0;
+    std::uint64_t prefill_graph_capture_failures = 0;
     HostKvStats host_kv;
 };
 

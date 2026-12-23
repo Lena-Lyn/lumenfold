@@ -43,6 +43,7 @@ struct GqaBlockMask {
     const std::uint32_t* tree_ancestor_mask = nullptr;
     const std::int8_t* tree_depths          = nullptr;
     std::int32_t tree_base_pos              = -1;
+    bool tree_shared_root                   = false;
     [[nodiscard]] __host__ __device__ bool uses_compact_ids() const {
         return selected_blocks != nullptr && selected_counts != nullptr && selected_stride > 0;
     }

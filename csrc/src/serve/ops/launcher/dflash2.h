@@ -18,6 +18,21 @@ void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, cons
                                 std::int32_t width, Tensor& residual, Tensor& norm_out,
                                 std::int32_t groups, cudaStream_t stream);
 
+/// Runtime toggle for fused DFlash2 Split-K reduction + dynamic conv + residual add + RMSNorm
+/// (`LUMENFOLD_DFLASH_FUSED_REDUCE_KS_CONV`, default ON; set to "0" to fall back).
+[[nodiscard]] bool dflash_reduce_ks_conv_rmsnorm_enabled() noexcept;
+
+/// Fused NVFP4 Split-K partial reduction (`partials[ks, columns, hidden]` FP32 * `alpha`)
+/// + 2-tap dynamic convolution + in-place residual add + next-sublayer RMSNorm in one launch.
+/// Supports `ks` in {2, 3, 4, 6}; uses SM90+/SM120 Cluster DSMEM widening for small `columns`
+/// (`columns <= 40, hidden <= 8192`) and a 512-thread single-CTA fallback otherwise.
+void dflash_reduce_ks_conv_rmsnorm_launch(const float* partials, float alpha, std::int32_t ks,
+                                          const Tensor& dynamic, const Tensor& base,
+                                          const Tensor& norm_weight, float rms_eps,
+                                          std::int32_t stage, std::int32_t width, Tensor& residual,
+                                          Tensor& norm_out, std::int32_t groups,
+                                          cudaStream_t stream);
+
 void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tensor& ids,
                                 Tensor& values, cudaStream_t stream);
 
@@ -34,10 +49,12 @@ struct DFlashTreeLaunchArgs {
     std::int32_t* q_ids             = nullptr; // optional [max_nodes * q_top_k * batch] I32
     float* q_probs                  = nullptr; // optional [max_nodes * q_top_k * batch] FP32
     std::int32_t q_top_k            = 0;       // <= 32, selector top-k for Sequoia exact walk
-    std::int32_t max_nodes          = 0;       // <= 16
+    std::int32_t max_nodes          = 0;       // <= 32
     float conf_threshold            = 0.88F;
     float edge_scale                = 0.60F;
-    bool force_tree                 = false;
+    const std::int32_t* suffix_branch_tokens = nullptr; // optional [max_nodes * batch] I32
+    const std::int32_t* suffix_branch_len    = nullptr; // optional [batch] I32
+    bool force_tree                          = false;
 };
 
 void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const Tensor& values,

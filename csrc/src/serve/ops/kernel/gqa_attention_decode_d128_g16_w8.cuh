@@ -149,7 +149,10 @@ __global__ void gqa_attention_d128_g16_w8_partial_kernel(
     }
 
     const std::int32_t root_pos =
-        (TreeMask && lane_columns == nullptr) ? pos[column_base - column_begin] : first_pos;
+        TreeMask ? (block_mask.tree_shared_root
+                        ? pos[0]
+                        : (lane_columns == nullptr ? pos[column_base - column_begin] : first_pos))
+                 : first_pos;
     const int key_lo             = gqa_small_t_key_lo(root_pos, sliding_window);
     const int key_hi             = last_pos + 1;
     const int u_first_page       = key_lo >> kPagedKVPageShift;

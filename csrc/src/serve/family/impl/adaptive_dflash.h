@@ -510,8 +510,11 @@ class AdaptiveDFlash {
             const double u_up_opt = utility(batch, context, w_up, waiting, prefilling, true);
             const bool unmeasured = up_arm.ms_samples == 0ULL;
             if (up_allowed && total_rounds_ >= up_arm.up_cooldown) {
+                const bool need_cold_slope = (n_timed < 2U) && (popcount_u32(distinct_k_mask_) < 2) &&
+                                             !jump_w4a4 && tail_reached && (h_f >= 0.75);
+                const double unmeasured_ratio = need_cold_slope ? 0.78 : 1.05;
                 if (unmeasured) {
-                    if (u_up_opt >= u_inc * 1.05) {
+                    if (u_up_opt >= u_inc * unmeasured_ratio) {
                         h.incumbent = w_up;
                         return w_up;
                     }
@@ -1224,6 +1227,381 @@ private:
     std::uint64_t rounds_  = 0;
     int probe_cooldown_    = 0;
     mutable bool pending_probe_ = false;
+};
+
+
+/// Unified online utility router for single-stream (B=1) speculative execution mode.
+/// Compares SoloCond vs PackedTree Mode A (M=8/16/24/32) vs PackedTree Sequoia (M=16/24/32) using
+/// live per-round accepted tokens/round divided by GPU latency, eliminating hardcoded context
+/// cutoffs and process-level mode switches.
+enum class SoloRouteArm : std::uint8_t {
+    SoloCond      = 0,
+    TreeModeA     = 1, // PackedTree Mode A, M=16
+    TreeSequoia   = 2, // PackedTree Sequoia, M=16
+    TreeModeA8    = 3, // PackedTree Mode A, M=8 (long-ctx fallback)
+    TreeModeA32   = 4, // PackedTree Mode A, M=24 (default) or M=32 override
+    TreeSequoia32 = 5, // PackedTree Sequoia, M=24 (default) or M=32 override
+};
+
+class SoloRoutePolicy {
+public:
+    static constexpr std::size_t kArms              = 6;
+    static constexpr std::size_t kSamplingClasses   = 3; // 0=greedy, 1=low-T, 2=high-T
+    static constexpr std::size_t kCtxBands          = 9;
+    static constexpr std::uint32_t kMinWarmSamples  = 3;
+    static constexpr std::uint32_t kMinDwellRounds  = 8;
+    static constexpr std::uint32_t kReprobeInterval = 96;
+    static constexpr std::uint32_t kTimingRefresh   = 32;
+    static constexpr double kSwitchMargin           = 1.04;
+    static constexpr std::uint32_t kSwitchStreak    = 2;
+    static constexpr double kEmaAlphaInit           = 0.30;
+    static constexpr double kEmaAlphaSteady         = 0.18;
+
+    static constexpr std::array<SoloRouteArm, kArms> kAllArms{
+        SoloRouteArm::SoloCond,
+        SoloRouteArm::TreeModeA8,
+        SoloRouteArm::TreeModeA,
+        SoloRouteArm::TreeModeA32,
+        SoloRouteArm::TreeSequoia,
+        SoloRouteArm::TreeSequoia32,
+    };
+
+    static constexpr std::size_t ctx_band(std::uint32_t frontier) noexcept {
+        if (frontier < 2048U) { return 0; }
+        if (frontier < 8192U) { return 1; }
+        if (frontier < 16384U) { return 2; }
+        if (frontier < 32768U) { return 3; }
+        if (frontier < 49152U) { return 4; }
+        if (frontier < 65536U) { return 5; }
+        if (frontier < 98304U) { return 6; }
+        if (frontier < 131072U) { return 7; }
+        return 8;
+    }
+
+    static constexpr std::size_t sampling_class(float temperature, std::int32_t top_k) noexcept {
+        if (temperature <= 0.0F || top_k == 1) { return 0; }
+        return (temperature < 0.85F) ? 1 : 2;
+    }
+
+    static constexpr std::uint32_t arm_bit(SoloRouteArm a) noexcept {
+        return 1U << static_cast<std::uint32_t>(a);
+    }
+
+    struct ArmStat {
+        double tpr_ema          = 0.0;
+        double ms_ema           = 0.0;
+        std::uint32_t samples   = 0;
+        std::uint32_t tpr_obs   = 0;
+        std::uint64_t last_seen = 0;
+    };
+
+    void clear_sequence() noexcept {
+        for (auto& s : seq_stats_) { s = ArmStat{}; }
+        dwell_            = 0;
+        switch_streak_    = 0;
+        probing_          = false;
+        probe_rounds_     = 0;
+        last_probe_round_ = 0;
+        initialized_      = false;
+    }
+
+    void reset_sequence(std::size_t band, std::size_t sclass, SoloRouteArm initial) noexcept {
+        for (auto& s : seq_stats_) { s = ArmStat{}; }
+        cur_band_         = band;
+        cur_sclass_       = sclass;
+        active_arm_       = initial;
+        dwell_            = 0;
+        switch_streak_    = 0;
+        probing_          = false;
+        probe_rounds_     = 0;
+        last_probe_round_ = 0;
+        initialized_      = true;
+    }
+
+    void observe(std::size_t band, std::size_t sclass, SoloRouteArm arm, std::int32_t accepted,
+                 double elapsed_ms, bool timing_valid) noexcept {
+        if (band >= kCtxBands || sclass >= kSamplingClasses || accepted < 0) { return; }
+        const std::size_t ai = static_cast<std::size_t>(arm);
+        if (ai >= kArms) { return; }
+        const double tpr = static_cast<double>(accepted) + 1.0;
+        ++round_;
+
+        auto update_tpr = [&](ArmStat& st) noexcept {
+            const double alpha = (st.tpr_obs < 6U) ? kEmaAlphaInit : kEmaAlphaSteady;
+            st.tpr_ema = (st.tpr_obs == 0U) ? tpr : (alpha * tpr + (1.0 - alpha) * st.tpr_ema);
+            ++st.tpr_obs;
+            st.last_seen = round_;
+        };
+        // Compute warm peer-arm baseline in this (band, sclass) so a one-time WDDM2 preemption /
+        // first-replay spike (e.g. 45-450ms when peer warm arms are ~13ms) cannot poison a new
+        // arm's sample 0/1 EMA and falsely mark it band_proven_slower.
+        double peer_ms = 0.0;
+        for (std::size_t k = 0; k < kArms; ++k) {
+            if (k == ai) { continue; }
+            const auto& ps = band_stats_[band][sclass][k];
+            if (ps.samples >= 2U && ps.ms_ema > 0.0) {
+                peer_ms = (peer_ms <= 0.0) ? ps.ms_ema : std::min(peer_ms, ps.ms_ema);
+            }
+        }
+        auto update_ms = [&](ArmStat& st) noexcept {
+            if (!timing_valid || !(elapsed_ms > 0.0) || !(elapsed_ms < 5000.0)) { return; }
+            double ms_c = elapsed_ms;
+            if (st.samples == 0U) {
+                if (peer_ms > 0.0 && ms_c > 3.0 * peer_ms) { ms_c = 3.0 * peer_ms; }
+            } else if (st.samples == 1U && st.ms_ema > 0.0) {
+                if (elapsed_ms < 0.65 * st.ms_ema) {
+                    // Sample 0 was a cold/JIT spike; snap EMA to the true warm sample 1.
+                    st.ms_ema = elapsed_ms;
+                    ++st.samples;
+                    return;
+                }
+                if (elapsed_ms > 4.0 * st.ms_ema) { return; }
+                if (elapsed_ms > 2.0 * st.ms_ema) { ms_c = 1.5 * st.ms_ema; }
+            } else if (st.samples >= 2U && st.ms_ema > 0.0) {
+                if (elapsed_ms > 4.0 * st.ms_ema) { return; }
+                ms_c = std::clamp(elapsed_ms, 0.35 * st.ms_ema, 2.5 * st.ms_ema);
+            }
+            const double alpha = (st.samples < 6U) ? kEmaAlphaInit : kEmaAlphaSteady;
+            st.ms_ema = (st.samples == 0U) ? ms_c : (alpha * ms_c + (1.0 - alpha) * st.ms_ema);
+            ++st.samples;
+        };
+
+        update_tpr(band_stats_[band][sclass][ai]);
+        update_ms(band_stats_[band][sclass][ai]);
+        if (initialized_ && band == cur_band_ && sclass == cur_sclass_) {
+            update_tpr(seq_stats_[ai]);
+            update_ms(seq_stats_[ai]);
+            ++dwell_;
+            if (probing_) {
+                ++probe_rounds_;
+                if (seq_stats_[ai].samples >= kMinWarmSamples || probe_rounds_ >= 6U) {
+                    probing_          = false;
+                    probe_rounds_     = 0;
+                    // Allow immediate utility comparison to revert an uncompetitive probe in kSwitchStreak rounds.
+                    dwell_            = kMinDwellRounds;
+                    last_probe_round_ = round_;
+                }
+            }
+        }
+    }
+
+    // Only emit GPU ev_round_start/end + ElapsedTime when warming/probing or periodic refresh
+    // (avoids 3 WDDM2 driver calls per steady-state round on WSL2).
+    [[nodiscard]] bool needs_timing(std::size_t band, std::size_t sclass, SoloRouteArm arm,
+                                    bool is_tree, bool suppress_periodic = false) const noexcept {
+        if (!is_tree) { return true; }
+        if (band >= kCtxBands || sclass >= kSamplingClasses) { return false; }
+        const std::size_t ai = static_cast<std::size_t>(arm);
+        if (ai >= kArms) { return false; }
+        if (probing_) { return true; }
+        if (!initialized_ || band != cur_band_ || sclass != cur_sclass_) { return true; }
+        if (seq_stats_[ai].samples < kMinWarmSamples) { return true; }
+        if (band_stats_[band][sclass][ai].samples < kMinWarmSamples) { return true; }
+        if (suppress_periodic) { return false; }
+        return ((round_ % kTimingRefresh) == 0ULL);
+    }
+
+    [[nodiscard]] SoloRouteArm select(std::size_t band, std::size_t sclass,
+                                      std::uint32_t eligible_mask, bool can_probe_unwarm,
+                                      bool is_dense_global_kv, std::uint32_t frontier_u) noexcept {
+        if (eligible_mask == 0U) { return SoloRouteArm::SoloCond; }
+        auto pick_default = [&]() noexcept -> SoloRouteArm {
+            if (is_dense_global_kv && frontier_u >= 49152U) {
+                for (SoloRouteArm a : {SoloRouteArm::TreeModeA8, SoloRouteArm::TreeModeA,
+                                       SoloRouteArm::TreeModeA32, SoloRouteArm::SoloCond,
+                                       SoloRouteArm::TreeSequoia, SoloRouteArm::TreeSequoia32}) {
+                    if ((eligible_mask & arm_bit(a)) != 0U) { return a; }
+                }
+            }
+            if (sclass == 2U && frontier_u < 49152U) {
+                for (SoloRouteArm a : {SoloRouteArm::TreeModeA32, SoloRouteArm::TreeModeA,
+                                       SoloRouteArm::TreeSequoia32, SoloRouteArm::TreeSequoia,
+                                       SoloRouteArm::TreeModeA8, SoloRouteArm::SoloCond}) {
+                    if ((eligible_mask & arm_bit(a)) != 0U) { return a; }
+                }
+            }
+            for (SoloRouteArm a : {SoloRouteArm::TreeModeA, SoloRouteArm::TreeModeA32,
+                                   SoloRouteArm::TreeModeA8, SoloRouteArm::SoloCond,
+                                   SoloRouteArm::TreeSequoia, SoloRouteArm::TreeSequoia32}) {
+                if ((eligible_mask & arm_bit(a)) != 0U) { return a; }
+            }
+            return SoloRouteArm::SoloCond;
+        };
+
+        if (!initialized_ || band != cur_band_ || sclass != cur_sclass_) {
+            SoloRouteArm keep    = pick_default();
+            const std::size_t ki = static_cast<std::size_t>(keep);
+            const auto& kb       = band_stats_[band][sclass][ki];
+            const double base_u =
+                (kb.samples >= kMinWarmSamples && kb.tpr_ema > 0.0 && kb.ms_ema > 0.0)
+                    ? (kb.tpr_ema / kb.ms_ema)
+                    : -1.0;
+            if (base_u > 0.0) {
+                double best_u = base_u;
+                for (SoloRouteArm cand : kAllArms) {
+                    if (cand == keep || (eligible_mask & arm_bit(cand)) == 0U) { continue; }
+                    const auto& cb = band_stats_[band][sclass][static_cast<std::size_t>(cand)];
+                    if (cb.samples >= kMinWarmSamples && cb.tpr_ema > 0.0 && cb.ms_ema > 0.0) {
+                        const double cu = cb.tpr_ema / cb.ms_ema;
+                        if (cu > best_u * kSwitchMargin) {
+                            best_u = cu;
+                            keep   = cand;
+                        }
+                    }
+                }
+            }
+            reset_sequence(band, sclass, keep);
+            return active_arm_;
+        }
+
+        if ((eligible_mask & arm_bit(active_arm_)) == 0U) {
+            active_arm_    = pick_default();
+            dwell_         = 0;
+            switch_streak_ = 0;
+            probing_       = false;
+            probe_rounds_  = 0;
+            return active_arm_;
+        }
+
+        if (probing_) { return active_arm_; }
+        const bool multi = (eligible_mask & (eligible_mask - 1U)) != 0U;
+        if (!multi) { return active_arm_; }
+
+        auto eff_util = [&](SoloRouteArm a) noexcept -> double {
+            const std::size_t ai = static_cast<std::size_t>(a);
+            const auto& ss       = seq_stats_[ai];
+            const auto& bs       = band_stats_[band][sclass][ai];
+            const double tpr     = (ss.tpr_obs >= 2U) ? ss.tpr_ema : bs.tpr_ema;
+            const double ms      = (ss.samples >= 2U) ? ss.ms_ema : bs.ms_ema;
+            if (tpr > 0.0 && ms > 0.0) { return tpr / ms; }
+            return -1.0;
+        };
+
+        const bool probe_cooldown_ok =
+            (last_probe_round_ == 0ULL) || ((round_ - last_probe_round_) >= kMinDwellRounds);
+
+        // At >=48K dense global-KV, prose stays on M=8 (tpr ~2.2-2.6), while code/structured
+        // streams (tpr >= 2.75) can gain substantially from M=16. Probe M=16 early per sequence.
+        if (active_arm_ == SoloRouteArm::TreeModeA8 && dwell_ >= kMinDwellRounds &&
+            probe_cooldown_ok && can_probe_unwarm &&
+            (eligible_mask & arm_bit(SoloRouteArm::TreeModeA)) != 0U) {
+            const auto& a8s  = seq_stats_[static_cast<std::size_t>(SoloRouteArm::TreeModeA8)];
+            const auto& a16s = seq_stats_[static_cast<std::size_t>(SoloRouteArm::TreeModeA)];
+            if (a8s.tpr_obs >= 4U && a8s.tpr_ema >= 2.75 && a16s.samples < kMinWarmSamples) {
+                active_arm_    = SoloRouteArm::TreeModeA;
+                probing_       = true;
+                probe_rounds_  = 0;
+                dwell_         = 0;
+                switch_streak_ = 0;
+                return active_arm_;
+            }
+        }
+        if (dwell_ >= kMinDwellRounds) {
+            if (probe_cooldown_ok && can_probe_unwarm) {
+                const bool high_t_chat = (sclass == 2U && frontier_u < 49152U);
+                const std::array<SoloRouteArm, kArms> probe_order =
+                    high_t_chat
+                        ? std::array<SoloRouteArm, kArms>{
+                              SoloRouteArm::TreeModeA32, SoloRouteArm::TreeModeA,
+                              SoloRouteArm::TreeSequoia32, SoloRouteArm::TreeSequoia,
+                              SoloRouteArm::TreeModeA8, SoloRouteArm::SoloCond}
+                        : std::array<SoloRouteArm, kArms>{
+                              SoloRouteArm::TreeModeA, SoloRouteArm::TreeModeA32,
+                              SoloRouteArm::TreeModeA8, SoloRouteArm::SoloCond,
+                              SoloRouteArm::TreeSequoia, SoloRouteArm::TreeSequoia32};
+                const auto& a16s = seq_stats_[static_cast<std::size_t>(SoloRouteArm::TreeModeA)];
+                for (SoloRouteArm cand : probe_order) {
+                    if (cand == active_arm_ || (eligible_mask & arm_bit(cand)) == 0U) { continue; }
+                    const std::size_t ci = static_cast<std::size_t>(cand);
+                    const auto& cb = band_stats_[band][sclass][ci];
+                    const auto& ab = band_stats_[band][sclass][static_cast<std::size_t>(active_arm_)];
+                    const bool band_proven_slower =
+                        (cb.samples >= kMinWarmSamples && ab.samples >= kMinWarmSamples &&
+                         cb.ms_ema > 0.0 && ab.ms_ema > 0.0 &&
+                         (cb.tpr_ema / cb.ms_ema) < (ab.tpr_ema / ab.ms_ema) * 0.98);
+                    const bool stale =
+                        (seq_stats_[ci].last_seen > 0ULL) && !band_proven_slower &&
+                        (round_ > seq_stats_[ci].last_seen) &&
+                        (round_ - seq_stats_[ci].last_seen >= kReprobeInterval);
+                    const bool cold = (seq_stats_[ci].samples < kMinWarmSamples) && !band_proven_slower;
+                    const bool any_mode_a_eligible =
+                        (eligible_mask & (arm_bit(SoloRouteArm::TreeModeA) |
+                                          arm_bit(SoloRouteArm::TreeModeA8) |
+                                          arm_bit(SoloRouteArm::TreeModeA32))) != 0U;
+                    if ((cand == SoloRouteArm::TreeSequoia ||
+                         cand == SoloRouteArm::TreeSequoia32) &&
+                        sclass < 2U && band_stats_[band][sclass][ci].samples == 0U) {
+                        continue;
+                    }
+                    if (is_dense_global_kv && cand == SoloRouteArm::SoloCond && any_mode_a_eligible) {
+                        continue;
+                    }
+                    if (is_dense_global_kv && frontier_u >= 49152U &&
+                        cand == SoloRouteArm::TreeModeA &&
+                        band_stats_[band][sclass][ci].samples == 0U &&
+                        (eligible_mask & arm_bit(SoloRouteArm::TreeModeA8)) != 0U) {
+                        const auto& a8s =
+                            seq_stats_[static_cast<std::size_t>(SoloRouteArm::TreeModeA8)];
+                        if (a8s.tpr_obs < 4U || a8s.tpr_ema < 2.75) { continue; }
+                    }
+                    if (is_dense_global_kv && frontier_u >= 49152U &&
+                        (cand == SoloRouteArm::TreeModeA32 ||
+                         cand == SoloRouteArm::TreeSequoia32) &&
+                        band_stats_[band][sclass][ci].samples == 0U &&
+                        (a16s.samples < kMinWarmSamples || a16s.tpr_ema < 4.0)) {
+                        continue;
+                    }
+                    if (cold || stale) {
+                        active_arm_    = cand;
+                        probing_       = true;
+                        probe_rounds_  = 0;
+                        dwell_         = 0;
+                        switch_streak_ = 0;
+                        return active_arm_;
+                    }
+                }
+            }
+
+            const double inc_u = eff_util(active_arm_);
+            SoloRouteArm best  = active_arm_;
+            double best_u      = inc_u;
+            for (SoloRouteArm cand : kAllArms) {
+                if (cand == active_arm_ || (eligible_mask & arm_bit(cand)) == 0U) { continue; }
+                const std::size_t ci = static_cast<std::size_t>(cand);
+                if (seq_stats_[ci].samples < kMinWarmSamples) { continue; }
+                const double cu = eff_util(cand);
+                if (cu > best_u) {
+                    best_u = cu;
+                    best   = cand;
+                }
+            }
+            if (best != active_arm_ && inc_u > 0.0 && best_u > inc_u * kSwitchMargin) {
+                ++switch_streak_;
+                if (switch_streak_ >= kSwitchStreak) {
+                    active_arm_    = best;
+                    dwell_         = 0;
+                    switch_streak_ = 0;
+                }
+            } else {
+                switch_streak_ = 0;
+            }
+        }
+        return active_arm_;
+    }
+
+private:
+    std::array<std::array<std::array<ArmStat, kArms>, kSamplingClasses>, kCtxBands> band_stats_{};
+    std::array<ArmStat, kArms> seq_stats_{};
+    std::size_t cur_band_           = 0;
+    std::size_t cur_sclass_         = 0;
+    SoloRouteArm active_arm_        = SoloRouteArm::TreeModeA;
+    std::uint32_t dwell_            = 0;
+    std::uint32_t switch_streak_    = 0;
+    bool probing_                   = false;
+    std::uint32_t probe_rounds_     = 0;
+    std::uint64_t last_probe_round_ = 0;
+    bool initialized_               = false;
+    std::uint64_t round_            = 0;
 };
 
 } // namespace sinfer::family

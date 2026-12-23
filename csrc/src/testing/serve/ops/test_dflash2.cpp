@@ -698,7 +698,7 @@ int run_walk_tree_proposal() {
     GuardedDeviceBuffer verify_ids(static_cast<std::size_t>(max_m) * sizeof(std::int32_t));
     GuardedDeviceBuffer parents(static_cast<std::size_t>(max_m) * sizeof(std::int8_t));
     GuardedDeviceBuffer depths(static_cast<std::size_t>(max_m) * sizeof(std::int8_t));
-    GuardedDeviceBuffer masks(static_cast<std::size_t>(max_m) * sizeof(std::uint16_t));
+    GuardedDeviceBuffer masks(static_cast<std::size_t>(max_m) * sizeof(std::uint32_t));
     GuardedDeviceBuffer tree_active(sizeof(std::int32_t));
     GuardedDeviceBuffer tree_width(sizeof(std::int32_t));
     GuardedDeviceBuffer policy_ext(sizeof(std::int32_t));
@@ -723,7 +723,7 @@ int run_walk_tree_proposal() {
     tree.verify_ids        = static_cast<std::int32_t*>(verify_ids.data());
     tree.parents           = static_cast<std::int8_t*>(parents.data());
     tree.depths            = static_cast<std::int8_t*>(depths.data());
-    tree.ancestor_masks    = static_cast<std::uint16_t*>(masks.data());
+    tree.ancestor_masks    = static_cast<std::uint32_t*>(masks.data());
     tree.active            = static_cast<std::int32_t*>(tree_active.data());
     tree.width_out         = static_cast<std::int32_t*>(tree_width.data());
     tree.policy_extents    = static_cast<std::int32_t*>(policy_ext.data());
@@ -750,7 +750,7 @@ int run_walk_tree_proposal() {
     const auto got_vids   = from_device<std::int32_t>(verify_ids.data(), max_m);
     const auto got_pars   = from_device<std::int8_t>(parents.data(), max_m);
     const auto got_deps   = from_device<std::int8_t>(depths.data(), max_m);
-    const auto got_msks   = from_device<std::uint16_t>(masks.data(), max_m);
+    const auto got_msks   = from_device<std::uint32_t>(masks.data(), max_m);
     const auto got_qids   = from_device<std::int32_t>(tree_q_ids.data(), max_m * k);
     const auto got_qprobs = from_device<float>(tree_q_probs.data(), max_m * k);
 
@@ -840,14 +840,15 @@ int run_walk_tree_proposal() {
     const auto lin_active = from_device<std::int32_t>(tree_active.data(), 1);
     const auto lin_width  = from_device<std::int32_t>(tree_width.data(), 1);
     const auto lin_pars   = from_device<std::int8_t>(parents.data(), positions + 1);
-    const auto lin_msks   = from_device<std::uint16_t>(masks.data(), positions + 1);
+    const auto lin_msks   = from_device<std::uint32_t>(masks.data(), positions + 1);
     if (lin_active[0] != 0 || lin_width[0] != positions + 1) {
         std::cerr << "run_walk_tree_proposal greedy linear fallback failed\n";
         ++failures;
     }
     for (int i = 0; i <= positions; ++i) {
+        const std::uint32_t want_msk = (i + 1 >= 32) ? 0xFFFFFFFFU : ((std::uint32_t{1U} << static_cast<unsigned>(i + 1)) - 1U);
         if (lin_pars[static_cast<std::size_t>(i)] != i - 1 ||
-            lin_msks[static_cast<std::size_t>(i)] != static_cast<std::uint16_t>((1U << (i + 1)) - 1U)) {
+            lin_msks[static_cast<std::size_t>(i)] != want_msk) {
             std::cerr << "run_walk_tree_proposal linear topology mismatch at i=" << i << '\n';
             ++failures;
         }
@@ -879,6 +880,498 @@ int run_walk_tree_proposal() {
     return failures;
 }
 
+
+int run_walk_tree_m32_and_calibration() {
+    int failures = 0;
+
+    auto check_tree_topology = [&](const std::string& label, const std::vector<std::int8_t>& pars,
+                                   const std::vector<std::int8_t>& deps,
+                                   const std::vector<std::uint32_t>& msks, int n) {
+        int f = 0;
+        if (n < 1 || pars[0] != -1 || deps[0] != 0 || msks[0] != 1U) {
+            std::cerr << label << ": invalid root n=" << n << "\n";
+            return 1;
+        }
+        for (int i = 1; i < n; ++i) {
+            const int p = pars[static_cast<std::size_t>(i)];
+            if (p < 0 || p >= i ||
+                deps[static_cast<std::size_t>(i)] != deps[static_cast<std::size_t>(p)] + 1) {
+                std::cerr << label << ": invalid parent/depth at " << i << " p=" << p << "\n";
+                ++f;
+            }
+            const std::uint32_t bit =
+                (i < 32) ? (std::uint32_t{1U} << static_cast<unsigned>(i)) : 0U;
+            if (msks[static_cast<std::size_t>(i)] != (msks[static_cast<std::size_t>(p)] | bit)) {
+                std::cerr << label << ": mask mismatch at " << i << "\n";
+                ++f;
+            }
+        }
+        return f;
+    };
+
+    // A. M=32 Parallel Walk (k=16 <= kWalkMaxK): Mode A greedy high-conf expand_greedy + stochastic never aborts + Sequoia M=32
+    {
+        constexpr int k         = 16;
+        constexpr int positions = 15;
+        constexpr int dims      = 64;
+        constexpr int vocab     = 256;
+        constexpr int max_m     = 32;
+
+        std::vector<float> pred(static_cast<std::size_t>(vocab) * dims, 0.0F);
+        std::vector<float> succ(static_cast<std::size_t>(vocab) * dims, 0.0F);
+        std::vector<float> hidden(static_cast<std::size_t>(dims) * positions, 0.0F);
+        std::vector<float> hi_vals(static_cast<std::size_t>(k) * positions, -10.0F);
+        std::vector<float> flat_vals(static_cast<std::size_t>(k) * positions, -2.0F);
+        std::vector<int> ids(static_cast<std::size_t>(k) * positions, 0);
+
+        for (int p = 0; p < positions; ++p) {
+            hidden[static_cast<std::size_t>(p) * dims] = 0.25F;
+            for (int j = 0; j < k; ++j) {
+                ids[static_cast<std::size_t>(p) * k + j] = (p * 17 + j + 1) % vocab;
+            }
+            hi_vals[static_cast<std::size_t>(p) * k + 0] = 10.0F;
+            hi_vals[static_cast<std::size_t>(p) * k + 1] = 6.0F;
+            // Flat root distribution for Sequoia root-degree-5 test (`p_top1 < 0.25` across 6 flat top logits)
+            if (p == 0) {
+                for (int j = 0; j < 6; ++j) {
+                    flat_vals[j] = 1.0F;
+                }
+            } else {
+                flat_vals[static_cast<std::size_t>(p) * k + 0] = 0.5F;
+                flat_vals[static_cast<std::size_t>(p) * k + 1] = 0.2F;
+                flat_vals[static_cast<std::size_t>(p) * k + 2] = -0.1F;
+            }
+        }
+
+        const std::vector<int> anchors{5};
+        const std::vector<int> frontiers{100};
+        ops::SamplingConfig cfg_greedy{};
+        cfg_greedy.temperature = 0.0F;
+
+        ops::SamplingConfig cfg_stoch{};
+        cfg_stoch.temperature = 1.0F;
+        cfg_stoch.top_k       = 16;
+        cfg_stoch.top_p       = 0.95F;
+        cfg_stoch.min_p       = 0.05F;
+        cfg_stoch.seed        = 4242U;
+
+        DeviceBuffer anchors_d = to_device(anchors), frontiers_d = to_device(frontiers);
+        DeviceBuffer ids_d = to_device(ids);
+        DeviceBuffer hi_vals_d = to_device(hi_vals), flat_vals_d = to_device(flat_vals);
+        DeviceBuffer hidden_d = to_device_bf16(hidden);
+        DeviceBuffer pred_d = to_device_bf16(pred), succ_d = to_device_bf16(succ);
+        DeviceBuffer cfg_greedy_d(sizeof(ops::SamplingConfig));
+        DeviceBuffer cfg_stoch_d(sizeof(ops::SamplingConfig));
+        CUDA_CHECK(cudaMemcpy(cfg_greedy_d.p, &cfg_greedy, sizeof(cfg_greedy), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(cfg_stoch_d.p, &cfg_stoch, sizeof(cfg_stoch), cudaMemcpyHostToDevice));
+
+        GuardedDeviceBuffer drafts(static_cast<std::size_t>(positions) * sizeof(std::int32_t));
+        GuardedDeviceBuffer dist_ids(static_cast<std::size_t>(k) * positions * sizeof(std::int32_t));
+        GuardedDeviceBuffer dist_probs(static_cast<std::size_t>(k) * positions * sizeof(float));
+        GuardedDeviceBuffer chosen_prob(static_cast<std::size_t>(positions) * sizeof(float));
+        GuardedDeviceBuffer conf(static_cast<std::size_t>(positions) * sizeof(float));
+
+        GuardedDeviceBuffer verify_ids(static_cast<std::size_t>(max_m) * sizeof(std::int32_t));
+        GuardedDeviceBuffer parents(static_cast<std::size_t>(max_m) * sizeof(std::int8_t));
+        GuardedDeviceBuffer depths(static_cast<std::size_t>(max_m) * sizeof(std::int8_t));
+        GuardedDeviceBuffer masks(static_cast<std::size_t>(max_m) * sizeof(std::uint32_t));
+        GuardedDeviceBuffer tree_active(sizeof(std::int32_t));
+        GuardedDeviceBuffer tree_width(sizeof(std::int32_t));
+        GuardedDeviceBuffer policy_ext(sizeof(std::int32_t));
+        GuardedDeviceBuffer policy_val(sizeof(std::int32_t));
+        GuardedDeviceBuffer tree_q_ids(static_cast<std::size_t>(max_m) * k * sizeof(std::int32_t));
+        GuardedDeviceBuffer tree_q_probs(static_cast<std::size_t>(max_m) * k * sizeof(float));
+
+        Tensor anchors_t(anchors_d.p, DType::I32, {1});
+        Tensor frontiers_t(frontiers_d.p, DType::I32, {1});
+        Tensor ids_t(ids_d.p, DType::I32, {k, positions});
+        Tensor hi_val_t(hi_vals_d.p, DType::FP32, {k, positions});
+        Tensor flat_val_t(flat_vals_d.p, DType::FP32, {k, positions});
+        Tensor hidden_t(hidden_d.p, DType::BF16, {dims, positions});
+        Tensor pred_t(pred_d.p, DType::BF16, {dims, vocab});
+        Tensor succ_t(succ_d.p, DType::BF16, {dims, vocab});
+        Tensor drafts_t(drafts.data(), DType::I32, {positions});
+        Tensor dist_ids_t(dist_ids.data(), DType::I32, {k, positions});
+        Tensor dist_probs_t(dist_probs.data(), DType::FP32, {k, positions});
+        Tensor chosen_prob_t(chosen_prob.data(), DType::FP32, {positions});
+        Tensor conf_t(conf.data(), DType::FP32, {positions});
+
+        // 1. Mode A Greedy T=0 with cap_m=32 > positions+1=16: spine 0..15 + expand nodes 16..31!
+        ops::detail::DFlashTreeLaunchArgs tree_mode_a{};
+        tree_mode_a.verify_ids        = static_cast<std::int32_t*>(verify_ids.data());
+        tree_mode_a.parents           = static_cast<std::int8_t*>(parents.data());
+        tree_mode_a.depths            = static_cast<std::int8_t*>(depths.data());
+        tree_mode_a.ancestor_masks    = static_cast<std::uint32_t*>(masks.data());
+        tree_mode_a.active            = static_cast<std::int32_t*>(tree_active.data());
+        tree_mode_a.width_out         = static_cast<std::int32_t*>(tree_width.data());
+        tree_mode_a.policy_extents    = static_cast<std::int32_t*>(policy_ext.data());
+        tree_mode_a.policy_valid_cols = static_cast<std::int32_t*>(policy_val.data());
+        tree_mode_a.max_nodes         = max_m;
+        tree_mode_a.conf_threshold    = 0.88F;
+
+        ops::detail::dflash_select_walk_tree(
+            anchors_t, ids_t, hi_val_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+            &frontiers_t, static_cast<const ops::SamplingConfig*>(cfg_greedy_d.p), nullptr, nullptr,
+            nullptr, 0.0F, &conf_t, tree_mode_a);
+        cuda_synchronize();
+
+        {
+            const auto act  = from_device<std::int32_t>(tree_active.data(), 1);
+            const auto w    = from_device<std::int32_t>(tree_width.data(), 1);
+            const auto pars = from_device<std::int8_t>(parents.data(), max_m);
+            const auto deps = from_device<std::int8_t>(depths.data(), max_m);
+            const auto msks = from_device<std::uint32_t>(masks.data(), max_m);
+            const auto vids = from_device<std::int32_t>(verify_ids.data(), max_m);
+            if (act[0] != 1 || w[0] != max_m) {
+                std::cerr << "m32 ModeA greedy high_conf should branch off spine to 32: active="
+                          << act[0] << " width=" << w[0] << "\n";
+                ++failures;
+            }
+            for (int i = 0; i <= positions; ++i) {
+                if (pars[static_cast<std::size_t>(i)] != i - 1) {
+                    std::cerr << "m32 ModeA greedy spine broken at " << i << "\n";
+                    ++failures;
+                }
+                if (i > 0 && vids[static_cast<std::size_t>(i)] != ids[static_cast<std::size_t>(i - 1) * k]) {
+                    std::cerr << "m32 ModeA greedy spine token mismatch at " << i << "\n";
+                    ++failures;
+                }
+            }
+            failures += check_tree_topology("m32 ModeA greedy", pars, deps, msks, w[0]);
+        }
+
+        // 2. Mode A Stochastic T=1.0 (`q_ids == nullptr`) with high-conf raw scores MUST NOT abort to high_conf_chain!
+        ops::detail::dflash_select_walk_tree(
+            anchors_t, ids_t, hi_val_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+            &frontiers_t, static_cast<const ops::SamplingConfig*>(cfg_stoch_d.p), &dist_ids_t,
+            &dist_probs_t, &chosen_prob_t, 1.40F, &conf_t, tree_mode_a);
+        cuda_synchronize();
+
+        {
+            const auto act  = from_device<std::int32_t>(tree_active.data(), 1);
+            const auto w    = from_device<std::int32_t>(tree_width.data(), 1);
+            const auto pars = from_device<std::int8_t>(parents.data(), max_m);
+            const auto deps = from_device<std::int8_t>(depths.data(), max_m);
+            const auto msks = from_device<std::uint32_t>(masks.data(), max_m);
+            int branches = 0;
+            for (int i = 1; i < w[0]; ++i) {
+                if (pars[static_cast<std::size_t>(i)] != i - 1) { ++branches; }
+            }
+            if (act[0] != 1 || w[0] != max_m || branches == 0) {
+                std::cerr << "m32 ModeA stoch high-conf aborted instead of best-first expansion: active="
+                          << act[0] << " w=" << w[0] << " branches=" << branches << "\n";
+                ++failures;
+            }
+            failures += check_tree_topology("m32 ModeA stoch high-conf", pars, deps, msks, w[0]);
+        }
+
+        // 3. Sequoia M=32: flat root degree == 5, normalized q_probs, no duplicate siblings
+        ops::detail::DFlashTreeLaunchArgs tree_seq = tree_mode_a;
+        tree_seq.q_ids   = static_cast<std::int32_t*>(tree_q_ids.data());
+        tree_seq.q_probs = static_cast<float*>(tree_q_probs.data());
+        tree_seq.q_top_k = k;
+
+        ops::detail::dflash_select_walk_tree(
+            anchors_t, ids_t, flat_val_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+            &frontiers_t, static_cast<const ops::SamplingConfig*>(cfg_stoch_d.p), &dist_ids_t,
+            &dist_probs_t, &chosen_prob_t, 1.40F, &conf_t, tree_seq);
+        cuda_synchronize();
+
+        {
+            const auto act    = from_device<std::int32_t>(tree_active.data(), 1);
+            const auto w      = from_device<std::int32_t>(tree_width.data(), 1);
+            const auto pars   = from_device<std::int8_t>(parents.data(), max_m);
+            const auto deps   = from_device<std::int8_t>(depths.data(), max_m);
+            const auto msks   = from_device<std::uint32_t>(masks.data(), max_m);
+            const auto vids   = from_device<std::int32_t>(verify_ids.data(), max_m);
+            const auto qprobs = from_device<float>(tree_q_probs.data(), max_m * k);
+            int root_children = 0;
+            for (int i = 1; i < w[0]; ++i) {
+                if (pars[static_cast<std::size_t>(i)] == 0) { ++root_children; }
+                for (int j = 1; j < i; ++j) {
+                    if (pars[static_cast<std::size_t>(j)] == pars[static_cast<std::size_t>(i)] &&
+                        vids[static_cast<std::size_t>(j)] == vids[static_cast<std::size_t>(i)]) {
+                        std::cerr << "m32 Sequoia duplicate sibling under parent "
+                                  << static_cast<int>(pars[static_cast<std::size_t>(i)]) << "\n";
+                        ++failures;
+                    }
+                }
+            }
+            double root_qsum = 0.0;
+            for (int j = 0; j < k; ++j) { root_qsum += qprobs[j]; }
+            if (act[0] != 1 || w[0] != max_m || root_children != 5 ||
+                std::abs(root_qsum - 1.0) > 1e-4) {
+                std::cerr << "m32 Sequoia flat root failed: active=" << act[0] << " w=" << w[0]
+                          << " root_children=" << root_children << " root_qsum=" << root_qsum << "\n";
+                ++failures;
+            }
+            failures += check_tree_topology("m32 Sequoia flat", pars, deps, msks, w[0]);
+        }
+
+        // 4. Sequoia M=32 with ultra-high confidence `p_top1 >= 0.72` -> linear fallback (width=16, active=0)
+        std::vector<float> ultra_hi(static_cast<std::size_t>(k) * positions, -10.0F);
+        for (int p = 0; p < positions; ++p) { ultra_hi[static_cast<std::size_t>(p) * k] = 10.0F; }
+        DeviceBuffer ultra_hi_d = to_device(ultra_hi);
+        Tensor ultra_hi_t(ultra_hi_d.p, DType::FP32, {k, positions});
+        ops::detail::dflash_select_walk_tree(
+            anchors_t, ids_t, ultra_hi_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+            &frontiers_t, static_cast<const ops::SamplingConfig*>(cfg_stoch_d.p), &dist_ids_t,
+            &dist_probs_t, &chosen_prob_t, 1.40F, &conf_t, tree_seq);
+        cuda_synchronize();
+        {
+            const auto act = from_device<std::int32_t>(tree_active.data(), 1);
+            const auto w   = from_device<std::int32_t>(tree_width.data(), 1);
+            if (act[0] != 0 || w[0] != positions + 1) {
+                std::cerr << "m32 Sequoia high-conf should stay linear: active=" << act[0]
+                          << " w=" << w[0] << "\n";
+                ++failures;
+            }
+        }
+
+        // 5. Calibrated filter support test (`draw_temp_scale = 1.40F` and `1.50F`):
+        // Gap -1.5 at T=1.0 with min_p=0.25: exp(-1.5/1.0)=0.223 < 0.25 (would truncate uncalibrated),
+        // but exp(-1.5/1.40)=0.342 >= 0.25 (must retain >= 2 tokens in BOTH Sequoia q_probs AND linear dist_probs).
+        std::vector<float> cal_vals(static_cast<std::size_t>(k) * positions, -12.0F);
+        for (int p = 0; p < positions; ++p) {
+            cal_vals[static_cast<std::size_t>(p) * k + 0] = 0.0F;
+            cal_vals[static_cast<std::size_t>(p) * k + 1] = -1.5F;
+        }
+        DeviceBuffer cal_vals_d = to_device(cal_vals);
+        Tensor cal_vals_t(cal_vals_d.p, DType::FP32, {k, positions});
+        ops::SamplingConfig cfg_cal{};
+        cfg_cal.temperature = 1.0F;
+        cfg_cal.top_k       = 16;
+        cfg_cal.top_p       = 0.99F;
+        cfg_cal.min_p       = 0.25F;
+        cfg_cal.seed        = 777U;
+        DeviceBuffer cfg_cal_d(sizeof(ops::SamplingConfig));
+        CUDA_CHECK(cudaMemcpy(cfg_cal_d.p, &cfg_cal, sizeof(cfg_cal), cudaMemcpyHostToDevice));
+
+        for (float scale : {1.40F, 1.50F}) {
+            ops::detail::dflash_select_walk_tree(
+                anchors_t, ids_t, cal_vals_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+                &frontiers_t, static_cast<const ops::SamplingConfig*>(cfg_cal_d.p), &dist_ids_t,
+                &dist_probs_t, &chosen_prob_t, scale, &conf_t, tree_seq);
+            cuda_synchronize();
+            const auto qp = from_device<float>(tree_q_probs.data(), k);
+            int nz_q      = 0;
+            double qsum   = 0.0;
+            for (int j = 0; j < k; ++j) {
+                if (qp[j] > 1e-6F) { ++nz_q; }
+                qsum += qp[j];
+            }
+            if (nz_q < 2 || std::abs(qsum - 1.0) > 1e-4) {
+                std::cerr << "Calibrated Sequoia q_probs truncated support at scale=" << scale
+                          << " nz_q=" << nz_q << " qsum=" << qsum << "\n";
+                ++failures;
+            }
+
+            // Linear aligned_walk path at same scale
+            ops::detail::dflash_select_walk_launch(
+                anchors_t, ids_t, cal_vals_t, hidden_t, pred_t, succ_t, positions, drafts_t, nullptr,
+                &frontiers_t, static_cast<const ops::SamplingConfig*>(cfg_cal_d.p), &dist_ids_t,
+                &dist_probs_t, &chosen_prob_t, scale, &conf_t, nullptr);
+            cuda_synchronize();
+            const auto dp = from_device<float>(dist_probs.data(), k);
+            int nz_lin    = 0;
+            double lsum   = 0.0;
+            for (int j = 0; j < k; ++j) {
+                if (dp[j] > 1e-6F) { ++nz_lin; }
+                lsum += dp[j];
+            }
+            if (nz_lin < 2 || std::abs(lsum - 1.0) > 1e-4) {
+                std::cerr << "Calibrated linear dist_probs truncated support at scale=" << scale
+                          << " nz_lin=" << nz_lin << " lsum=" << lsum << "\n";
+                ++failures;
+            }
+        }
+    }
+
+    // B. Multi-lane (B=4, M=16) Tree Proposal via dflash_select_walk_launch matches 4 independent B=1 runs
+    {
+        constexpr int B         = 4;
+        constexpr int k         = 16;
+        constexpr int positions = 7;
+        constexpr int dims      = 64;
+        constexpr int vocab     = 256;
+        constexpr int max_m     = 16;
+        const int cols          = B * positions;
+
+        std::vector<float> pred(static_cast<std::size_t>(vocab) * dims, 0.0F);
+        std::vector<float> succ(static_cast<std::size_t>(vocab) * dims, 0.0F);
+        for (int v = 0; v < vocab; ++v) {
+            pred[static_cast<std::size_t>(v) * dims + (v % dims)] = 0.5F;
+            succ[static_cast<std::size_t>(v) * dims + ((v + 3) % dims)] = 0.5F;
+        }
+        std::vector<float> hidden(static_cast<std::size_t>(dims) * cols, 0.0F);
+        std::vector<float> values(static_cast<std::size_t>(k) * cols, -3.0F);
+        std::vector<int> ids(static_cast<std::size_t>(k) * cols, 0);
+        for (int b = 0; b < B; ++b) {
+            for (int p = 0; p < positions; ++p) {
+                const int col = b * positions + p;
+                hidden[static_cast<std::size_t>(col) * dims + ((b * 7 + p) % dims)] = 0.75F;
+                for (int j = 0; j < k; ++j) {
+                    ids[static_cast<std::size_t>(col) * k + j] = (b * 37 + p * 11 + j) % vocab;
+                    values[static_cast<std::size_t>(col) * k + j] =
+                        (j < 4) ? (1.0F - 0.35F * static_cast<float>(j) - 0.05F * b) : -4.0F;
+                }
+            }
+        }
+        const std::vector<int> anchors{3, 19, 41, 77};
+        const std::vector<int> frontiers{10, 25, 60, 120};
+        std::vector<ops::SamplingConfig> cfgs(B);
+        cfgs[0].temperature = 0.0F;
+        for (int b = 1; b < B; ++b) {
+            cfgs[b].temperature = 1.0F;
+            cfgs[b].top_k       = 16;
+            cfgs[b].top_p       = 0.95F;
+            cfgs[b].seed        = static_cast<unsigned long long>(1000 + b * 17);
+        }
+
+        DeviceBuffer pred_d = to_device_bf16(pred), succ_d = to_device_bf16(succ);
+        Tensor pred_t(pred_d.p, DType::BF16, {dims, vocab});
+        Tensor succ_t(succ_d.p, DType::BF16, {dims, vocab});
+
+        DeviceBuffer b_anc_d = to_device(anchors), b_front_d = to_device(frontiers);
+        DeviceBuffer b_ids_d = to_device(ids), b_vals_d = to_device(values);
+        DeviceBuffer b_hid_d = to_device_bf16(hidden);
+        DeviceBuffer b_cfg_d = to_device(cfgs);
+
+        GuardedDeviceBuffer b_drafts(static_cast<std::size_t>(B) * positions * sizeof(std::int32_t));
+        GuardedDeviceBuffer b_dids(static_cast<std::size_t>(B) * k * positions * sizeof(std::int32_t));
+        GuardedDeviceBuffer b_dprobs(static_cast<std::size_t>(B) * k * positions * sizeof(float));
+        GuardedDeviceBuffer b_cprob(static_cast<std::size_t>(B) * positions * sizeof(float));
+        GuardedDeviceBuffer b_conf(static_cast<std::size_t>(B) * positions * sizeof(float));
+        GuardedDeviceBuffer b_vids(static_cast<std::size_t>(B) * max_m * sizeof(std::int32_t));
+        GuardedDeviceBuffer b_pars(static_cast<std::size_t>(B) * max_m * sizeof(std::int8_t));
+        GuardedDeviceBuffer b_deps(static_cast<std::size_t>(B) * max_m * sizeof(std::int8_t));
+        GuardedDeviceBuffer b_msks(static_cast<std::size_t>(B) * max_m * sizeof(std::uint32_t));
+        GuardedDeviceBuffer b_act(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        GuardedDeviceBuffer b_wid(static_cast<std::size_t>(B) * sizeof(std::int32_t));
+        GuardedDeviceBuffer b_qids(static_cast<std::size_t>(B) * max_m * k * sizeof(std::int32_t));
+        GuardedDeviceBuffer b_qprobs(static_cast<std::size_t>(B) * max_m * k * sizeof(float));
+
+        Tensor t_anc(b_anc_d.p, DType::I32, {B}), t_front(b_front_d.p, DType::I32, {B});
+        Tensor t_ids(b_ids_d.p, DType::I32, {k, cols}), t_vals(b_vals_d.p, DType::FP32, {k, cols});
+        Tensor t_hid(b_hid_d.p, DType::BF16, {dims, cols});
+        Tensor t_drf(b_drafts.data(), DType::I32, {positions, B});
+        Tensor t_dids(b_dids.data(), DType::I32, {k, cols});
+        Tensor t_dprobs(b_dprobs.data(), DType::FP32, {k, cols});
+        Tensor t_cprob(b_cprob.data(), DType::FP32, {positions, B});
+        Tensor t_conf(b_conf.data(), DType::FP32, {positions, B});
+
+        ops::detail::DFlashTreeLaunchArgs b_tree{};
+        b_tree.verify_ids     = static_cast<std::int32_t*>(b_vids.data());
+        b_tree.parents        = static_cast<std::int8_t*>(b_pars.data());
+        b_tree.depths         = static_cast<std::int8_t*>(b_deps.data());
+        b_tree.ancestor_masks = static_cast<std::uint32_t*>(b_msks.data());
+        b_tree.active         = static_cast<std::int32_t*>(b_act.data());
+        b_tree.width_out      = static_cast<std::int32_t*>(b_wid.data());
+        b_tree.q_ids          = static_cast<std::int32_t*>(b_qids.data());
+        b_tree.q_probs        = static_cast<float*>(b_qprobs.data());
+        b_tree.q_top_k        = k;
+        b_tree.max_nodes      = max_m;
+        b_tree.conf_threshold = 0.88F;
+
+        ops::detail::dflash_select_walk_launch(
+            t_anc, t_ids, t_vals, t_hid, pred_t, succ_t, positions, t_drf, nullptr, &t_front,
+            static_cast<const ops::SamplingConfig*>(b_cfg_d.p), &t_dids, &t_dprobs, &t_cprob,
+            1.40F, &t_conf, &b_tree);
+        cuda_synchronize();
+
+        const auto got_b_act   = from_device<std::int32_t>(b_act.data(), B);
+        const auto got_b_wid   = from_device<std::int32_t>(b_wid.data(), B);
+        const auto got_b_vids  = from_device<std::int32_t>(b_vids.data(), B * max_m);
+        const auto got_b_pars  = from_device<std::int8_t>(b_pars.data(), B * max_m);
+        const auto got_b_msks  = from_device<std::uint32_t>(b_msks.data(), B * max_m);
+        const auto got_b_qids  = from_device<std::int32_t>(b_qids.data(), B * max_m * k);
+        const auto got_b_qprbs = from_device<float>(b_qprobs.data(), B * max_m * k);
+
+        for (int b = 0; b < B; ++b) {
+            DeviceBuffer s_anc = to_device<int>({anchors[b]});
+            DeviceBuffer s_fr  = to_device<int>({frontiers[b]});
+            DeviceBuffer s_ids = to_device(std::vector<int>(
+                ids.begin() + static_cast<std::size_t>(b) * positions * k,
+                ids.begin() + static_cast<std::size_t>(b + 1) * positions * k));
+            DeviceBuffer s_val = to_device(std::vector<float>(
+                values.begin() + static_cast<std::size_t>(b) * positions * k,
+                values.begin() + static_cast<std::size_t>(b + 1) * positions * k));
+            DeviceBuffer s_hid = to_device_bf16(std::vector<float>(
+                hidden.begin() + static_cast<std::size_t>(b) * positions * dims,
+                hidden.begin() + static_cast<std::size_t>(b + 1) * positions * dims));
+            DeviceBuffer s_cfg = to_device<ops::SamplingConfig>({cfgs[b]});
+
+            DeviceBuffer s_drf(static_cast<std::size_t>(positions) * sizeof(std::int32_t));
+            DeviceBuffer s_vids(static_cast<std::size_t>(max_m) * sizeof(std::int32_t));
+            DeviceBuffer s_pars(static_cast<std::size_t>(max_m) * sizeof(std::int8_t));
+            DeviceBuffer s_deps(static_cast<std::size_t>(max_m) * sizeof(std::int8_t));
+            DeviceBuffer s_msks(static_cast<std::size_t>(max_m) * sizeof(std::uint32_t));
+            DeviceBuffer s_act(sizeof(std::int32_t)), s_wid(sizeof(std::int32_t));
+            DeviceBuffer s_qi(static_cast<std::size_t>(max_m) * k * sizeof(std::int32_t));
+            DeviceBuffer s_qp(static_cast<std::size_t>(max_m) * k * sizeof(float));
+
+            Tensor ta(s_anc.p, DType::I32, {1}), tf(s_fr.p, DType::I32, {1});
+            Tensor ti(s_ids.p, DType::I32, {k, positions}), tv(s_val.p, DType::FP32, {k, positions});
+            Tensor th(s_hid.p, DType::BF16, {dims, positions}), td(s_drf.p, DType::I32, {positions});
+            ops::detail::DFlashTreeLaunchArgs st{};
+            st.verify_ids     = static_cast<std::int32_t*>(s_vids.p);
+            st.parents        = static_cast<std::int8_t*>(s_pars.p);
+            st.depths         = static_cast<std::int8_t*>(s_deps.p);
+            st.ancestor_masks = static_cast<std::uint32_t*>(s_msks.p);
+            st.active         = static_cast<std::int32_t*>(s_act.p);
+            st.width_out      = static_cast<std::int32_t*>(s_wid.p);
+            st.q_ids          = static_cast<std::int32_t*>(s_qi.p);
+            st.q_probs        = static_cast<float*>(s_qp.p);
+            st.q_top_k        = k;
+            st.max_nodes      = max_m;
+            st.conf_threshold = 0.88F;
+
+            ops::detail::dflash_select_walk_launch(
+                ta, ti, tv, th, pred_t, succ_t, positions, td, nullptr, &tf,
+                static_cast<const ops::SamplingConfig*>(s_cfg.p), nullptr, nullptr, nullptr, 1.40F,
+                nullptr, &st);
+            cuda_synchronize();
+
+            const auto ref_act  = from_device<std::int32_t>(s_act.p, 1);
+            const auto ref_wid  = from_device<std::int32_t>(s_wid.p, 1);
+            const auto ref_vids = from_device<std::int32_t>(s_vids.p, max_m);
+            const auto ref_pars = from_device<std::int8_t>(s_pars.p, max_m);
+            const auto ref_msks = from_device<std::uint32_t>(s_msks.p, max_m);
+            const auto ref_qi   = from_device<std::int32_t>(s_qi.p, max_m * k);
+            const auto ref_qp   = from_device<float>(s_qp.p, max_m * k);
+            if (got_b_act[b] != ref_act[0] || got_b_wid[b] != ref_wid[0]) {
+                std::cerr << "B=4 lane " << b << " header mismatch\n";
+                ++failures;
+            }
+            for (int u = 0; u < ref_wid[0]; ++u) {
+                const std::size_t off = static_cast<std::size_t>(b) * max_m + u;
+                if (got_b_vids[off] != ref_vids[u] || got_b_pars[off] != ref_pars[u] ||
+                    got_b_msks[off] != ref_msks[u]) {
+                    std::cerr << "B=4 lane " << b << " node " << u << " mismatch\n";
+                    ++failures;
+                }
+            }
+            for (int idx = 0; idx < ref_wid[0] * k; ++idx) {
+                const std::size_t qoff = static_cast<std::size_t>(b) * max_m * k + idx;
+                if (got_b_qids[qoff] != ref_qi[idx] ||
+                    std::abs(got_b_qprbs[qoff] - ref_qp[idx]) > 1e-5F) {
+                    std::cerr << "B=4 lane " << b << " q mismatch at " << idx << "\n";
+                    ++failures;
+                    break;
+                }
+            }
+        }
+        failures += b_vids.verify_guards("B4 verify_ids");
+        failures += b_pars.verify_guards("B4 parents");
+        failures += b_deps.verify_guards("B4 depths");
+        failures += b_msks.verify_guards("B4 masks");
+        failures += b_qids.verify_guards("B4 q_ids");
+        failures += b_qprobs.verify_guards("B4 q_probs");
+    }
+
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -900,6 +1393,7 @@ int main() {
     failures += run_walk(1, 32);
     failures += run_walk_stochastic(16, 64);
     failures += run_walk_tree_proposal();
+    failures += run_walk_tree_m32_and_calibration();
     failures += run_fused_topk(1400, 128, 1024, 7, 16, true, 101U);
     failures += run_fused_topk(1400, 128, 2560, 14, 16, true, 102U);
     failures += run_fused_topk(300, 300, 1024, 7, 16, false, 103U);

@@ -14,15 +14,15 @@ inline constexpr std::int32_t kSpeculativeTreeMaxNodes         = 32;
 inline constexpr std::int32_t kSpeculativeTreeMaxCompactLayers = 32;
 
 struct SpeculativeTreeSpec {
-    const std::int32_t* tree_ids      = nullptr; // I32 [M] device: verify token IDs (node 0 = anchor)
-    const std::int8_t*  tree_parents  = nullptr; // I8  [M] device: parent[0] = -1, 0 <= parent[i] < i
-    const std::int8_t*  tree_depths   = nullptr; // I8  [M] device: depth[0] = 0, depth[i] = depth[parent[i]] + 1
-    const std::int32_t* tree_count    = nullptr; // optional I32 [1] device active node count in [1, M]
-    std::int32_t        max_nodes     = 0;       // fixed tree width M in [1, 16]
-    std::int32_t*       winning_nodes = nullptr; // I32 [M] device output: winning path [0, v_1, ..., v_a]
-    std::int32_t*       winning_leaf  = nullptr; // I32 [1] device output: winning_nodes[accepted]
-    const std::int32_t* tree_q_ids    = nullptr; // optional I32 [M * tree_q_top_k] device
-    const float*        tree_q_probs  = nullptr; // optional FP32 [M * tree_q_top_k] device
+    const std::int32_t* tree_ids      = nullptr; // I32 [M * batch] device: verify token IDs (node 0 = anchor)
+    const std::int8_t*  tree_parents  = nullptr; // I8  [M * batch] device: parent[0] = -1, 0 <= parent[i] < i
+    const std::int8_t*  tree_depths   = nullptr; // I8  [M * batch] device: depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    const std::int32_t* tree_count    = nullptr; // optional I32 [batch] device active node count in [1, M]
+    std::int32_t        max_nodes     = 0;       // fixed tree width M in [1, 32]
+    std::int32_t*       winning_nodes = nullptr; // I32 [M * batch] device output: winning path [0, v_1, ..., v_a]
+    std::int32_t*       winning_leaf  = nullptr; // I32 [batch] device output: winning_nodes[accepted]
+    const std::int32_t* tree_q_ids    = nullptr; // optional I32 [M * tree_q_top_k * batch] device
+    const float*        tree_q_probs  = nullptr; // optional FP32 [M * tree_q_top_k * batch] device
     std::int32_t        tree_q_top_k  = 0;       // <= 32; when > 0 with non-null q_ids/q_probs, runs Sequoia exact walk
 };
 
@@ -66,22 +66,26 @@ struct SpeculativeTreeGdnCompaction {
     std::size_t dst_beta_layer_stride  = 0;
     std::size_t beta_col_bytes         = 0;
     std::int32_t layers                = 0;
+    std::int32_t src_width             = 0; // optional per-lane column stride in src (0 -> max_nodes)
+    std::int32_t dst_width             = 0; // optional per-lane column stride in dst (0 -> src_width)
 };
 
 struct SpeculativeTreeDFlashFeatureCompaction {
-    const void* src_features           = nullptr; // BF16 [feature_rows, src_width, 1]
+    const void* src_features           = nullptr; // BF16 [feature_rows, src_width, batch]
     void* dst_features                 = nullptr; // BF16 [feature_rows, dst_width, max_concurrency]
     std::int32_t feature_rows          = 0;
     std::int32_t src_width             = 0;
     std::int32_t dst_width             = 0;
-    const std::int32_t* dst_lane       = nullptr; // optional I32 [1] device lane index (nullptr -> 0)
+    const std::int32_t* dst_lane       = nullptr; // optional I32 [batch] device lane index (nullptr -> row)
 };
 
 struct SpeculativeTreeQsaRawKeysCompaction {
-    void* raw_keys                     = nullptr; // BF16 [qsa_head_dim, width, num_layers]
+    void* raw_keys                     = nullptr; // BF16 [qsa_head_dim, width, num_layers] (B=1) or strided
     std::int32_t qsa_head_dim          = 0;
     std::int32_t width                 = 0;
     std::int32_t num_layers            = 0;
+    std::size_t layer_stride_cols      = 0; // optional column stride between layers (0 -> width)
+    std::size_t batch_stride_cols      = 0; // optional column stride between lanes (0 -> width * num_layers)
 };
 
 /**
@@ -245,8 +249,9 @@ void proposal_remap_token_ids(Tensor& proposal_tokens, const std::int32_t* id_ma
                               std::int32_t count, cudaStream_t stream);
 
 /**
- * Fills `cache_positions[0..M-1] = base_cache[0] + i`, `rope_positions[0..M-1] = base_rope[0] + tree_depths[i]`,
- * and optional `compact_rope_positions[0..M-1] = base_rope[0] + i` (`batch == 1` tree verify).
+ * Fills `cache_positions[row*M + i] = base_cache[row] + min(i, active_n-1)`,
+ * `rope_positions[row*M + i] = base_rope[row] + tree_depths[i]`,
+ * and optional `compact_rope_positions` / `dflash_rope_positions` across `batch = base_positions.ne[0] >= 1`.
  */
 void speculative_prepare_tree_positions(const Tensor& tree_depths, const Tensor& base_positions,
                                         Tensor& cache_positions, Tensor& rope_positions,
@@ -257,10 +262,10 @@ void speculative_prepare_tree_positions(const Tensor& tree_depths, const Tensor&
                                         Tensor* dflash_rope_positions     = nullptr);
 
 /**
- * Lossless coupled multi-branch tree verification (`batch == 1`, `M <= 16`).
+ * Lossless coupled multi-branch tree verification (`batch >= 1`, `M <= 32`).
  * Evaluates an exact target draw at each active tree node (honoring path penalties, depth RNG,
  * temp, top_k, top_p, min_p), walks `u = 0 -> matching child v` until mismatch, and emits the
- * winning token sequence, accepted count, winning node indices, and winning leaf selector.
+ * winning token sequence, accepted count, winning node indices, and winning leaf selector per lane.
  */
 void speculative_accept_tree_drafts(const SpeculativeTreeSpec& tree, const Tensor& target_tokens,
                                     const Tensor& logits, const Tensor& current_extents,
@@ -270,9 +275,11 @@ void speculative_accept_tree_drafts(const SpeculativeTreeSpec& tree, const Tenso
                                     WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * Compacts surviving winning-tree-path slots (`winning_nodes[0..accepted]`) across GQA KV cache
- * layers (`base_pos + winning_nodes[i] -> base_pos + i`), optional GDN replay records, optional
- * DFlash pending features, optional QSA raw keys, and optional `dst_licensed_tokens`.
+ * Compacts surviving winning-tree-path slots (`winning_nodes[row*M + 0..accepted[row]]`) across GQA
+ * KV cache layers (`base_pos + winning_nodes[i] -> base_pos + i`), optional GDN replay records,
+ * optional DFlash pending features, optional QSA raw keys, and optional `dst_licensed_tokens` for
+ * `batch_size >= 1` lanes (`max_nodes` = per-lane tree stride `M`, required when `batch_size > 1`
+ * if `dflash`/`qsa`/`gdn` widths are not supplied).
  */
 void speculative_compact_tree_state(const std::int32_t* winning_nodes,
                                     const std::int32_t* accepted_drafts,
@@ -286,6 +293,8 @@ void speculative_compact_tree_state(const std::int32_t* winning_nodes,
                                     const std::int32_t* src_licensed_tokens,
                                     std::int32_t* dst_licensed_tokens,
                                     std::int32_t dst_licensed_width,
-                                    cudaStream_t stream);
+                                    cudaStream_t stream,
+                                    std::int32_t batch_size = 1,
+                                    std::int32_t max_nodes = 0);
 
 } // namespace sinfer::ops

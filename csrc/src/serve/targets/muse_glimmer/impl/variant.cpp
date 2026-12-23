@@ -2,10 +2,11 @@
 #include "api/ops/directional_ablate.h"
 #include "api/ops/embedding.h"
 #include "api/ops/linear.h"
+#include "api/ops/qk_norm_rope.h"
 #include "api/ops/rmsnorm.h"
 #include "api/ops/silu_mul.h"
-#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_window_gemm.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "core/layout.h"
 #include "family/impl/dflash_profiles.h"
 #include "family/impl/lora_hook.h"
@@ -110,6 +111,84 @@ void Variant::attention_projection(const Tensor& hidden,
     family::apply_lora(weights.key, 1, hidden, key, stream);
     family::apply_lora(weights.value, 2, hidden, value, stream);
     family::apply_lora(weights.output_gate, 7, hidden, gate, stream);
+}
+
+bool Variant::attention_projection_fused_qk_norm_rope(
+    const Tensor& hidden, const FullAttentionProjectionWeights& weights, const Tensor* q_norm,
+    const Tensor* k_norm, const Tensor* rope_positions, std::int32_t rotary_dim,
+    std::int32_t active_pairs, float theta, const std::array<int, 3>& sections,
+    const ops::RopeYarn* yarn, float rms_eps, bool owns_kv, Tensor& query_out, Tensor& gate_out,
+    Tensor& key_out, Tensor& value_out, cudaStream_t stream) {
+    if (!ops::fused_qkvg_rope_enabled()) { return false; }
+    if (family::lora_bound(weights.query, 0) || family::lora_bound(weights.key, 1) ||
+        family::lora_bound(weights.value, 2) || family::lora_bound(weights.output_gate, 7)) {
+        return false;
+    }
+    if (hidden.dtype != DType::BF16 || q_norm == nullptr || (owns_kv && k_norm == nullptr)) {
+        return false;
+    }
+    const std::int32_t tokens   = hidden.ne[1];
+    const std::int32_t head_dim = query_out.ne[0];
+    if (tokens < 2 || head_dim < 64 || head_dim > 256 || (head_dim % 64) != 0) { return false; }
+    if (query_out.ne[2] != tokens || (owns_kv && key_out.ne[2] != tokens)) { return false; }
+    if (rotary_dim > 0) {
+        if (rope_positions == nullptr || !(theta > 0.0F)) { return false; }
+        const int quarter = rotary_dim / 4;
+        if ((rotary_dim % 4) != 0 || rotary_dim > head_dim ||
+            !(quarter % 32 == 0 || (quarter < 32 && (quarter & (quarter - 1)) == 0))) {
+            return false;
+        }
+    }
+
+    // Look up the prewarmed row-concatenated [Q, Gate, K, V] weight (matching package.cpp order).
+    const Weight ws[4] = {weights.query, weights.output_gate, weights.key, weights.value};
+    const Weight* fused = ops::detail::nvfp4_fused_projection_weight(ws, stream);
+    if (fused == nullptr || !ops::detail::nvfp4_window_fused_split_admits(*fused, tokens)) {
+        return false;
+    }
+
+    // Stage 1: TMA Split-K GEMM emitting FP32 partials [ks, T, fused->n] (no reduce_ks launch).
+    const ops::detail::Nvfp4WindowPartials parts =
+        ops::detail::launch_nvfp4_window_fused_split_partials(hidden, *fused, stream);
+    if (parts.data == nullptr ||
+        (parts.ks != 2 && parts.ks != 3 && parts.ks != 4 && parts.ks != 6)) {
+        return false;
+    }
+
+    // Stage 2: Single fused kernel reducing partials + Q/K RMSNorm (+ RoPE if rotary_dim > 0)
+    // and splitting Gate & V directly to BF16 outputs (offsets match [Q, Gate, K, V] order).
+    const std::int32_t q_offset    = 0;
+    const std::int32_t gate_offset = weights.query.n;
+    const std::int32_t k_offset    = gate_offset + weights.output_gate.n;
+    const std::int32_t v_offset    = k_offset + weights.key.n;
+
+    ops::QkNormRopeFromPartials args;
+    args.partials     = parts.data;
+    args.alpha        = parts.alpha;
+    args.ks           = parts.ks;
+    args.total_rows   = fused->n;
+    args.q_offset     = q_offset;
+    args.gate_offset  = gate_offset;
+    args.k_offset     = k_offset;
+    args.v_offset     = v_offset;
+    args.q_norm       = q_norm;
+    args.q_out        = &query_out;
+    if (owns_kv) {
+        args.k_norm  = k_norm;
+        args.k_out   = &key_out;
+        args.k_heads = key_out.ne[1];
+        args.v_out   = &value_out;
+    }
+    args.gate_out     = &gate_out;
+    args.eps          = rms_eps;
+    args.unit_offset  = norm_unit_offset;
+    args.positions    = rotary_dim > 0 ? rope_positions : nullptr;
+    args.rotary_dim   = rotary_dim;
+    args.active_pairs = active_pairs;
+    args.theta        = theta;
+    args.sections     = sections;
+    args.yarn         = yarn;
+    return ops::qk_norm_rope_from_partials(args, stream);
 }
 
 void Variant::attention_output_projection(const Tensor& attention, const Weight& weight,

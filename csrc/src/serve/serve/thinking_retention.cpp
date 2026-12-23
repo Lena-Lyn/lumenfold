@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
@@ -272,7 +273,15 @@ void ThinkingRetentionStore::store(const ThinkingDigest& key, const std::string&
     // Older answers go before the newest one does: it is what the conversation's next request most likely holds.
     while (variants.size() > 1 && charge_of(variants) > capacity_bytes_) { variants.pop_back(); }
     const std::size_t charge = charge_of(variants);
-    if (charge > capacity_bytes_) { return; }
+    if (charge > capacity_bytes_) {
+        ++counters_.oversize_drops;
+        if (counters_.oversize_drops == 1 || (counters_.oversize_drops % 32 == 0)) {
+            std::fprintf(stderr,
+                         "thinking-retention: dropped oversize reasoning (%zu bytes > cap %zu bytes, total=%llu)\n",
+                         charge, capacity_bytes_, static_cast<unsigned long long>(counters_.oversize_drops));
+        }
+        return;
+    }
     while (!lru_.empty() && bytes_ + charge > capacity_bytes_) {
         erase(entries_.find(lru_.back()));
         ++counters_.evictions;
@@ -299,6 +308,7 @@ std::vector<std::optional<std::string>> ThinkingRetentionStore::find(const std::
             return variant.call_ids == lookups[i].call_ids;
         });
         found[i] = (same_ids != variants.end() ? *same_ids : variants.front()).reasoning;
+        ++counters_.hits;
     }
     return found;
 }

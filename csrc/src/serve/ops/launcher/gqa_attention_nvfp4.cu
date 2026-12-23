@@ -322,7 +322,8 @@ __global__ void __launch_bounds__(Br * 2) nvfp4_flash_attend_kernel(Nvfp4AttendA
             const int q_abs = args.positions[t0 + tid + width * batch_row];
             const int q_log =
                 (has_tree && args.selection.tree_depths != nullptr && tree_base >= 0)
-                    ? (tree_base + static_cast<int>(args.selection.tree_depths[t0 + tid]))
+                    ? (tree_base +
+                       static_cast<int>(args.selection.tree_depths[width * batch_row + t0 + tid]))
                     : q_abs;
             s_q_abs[tid]    = q_abs;
             s_q_first[tid]  = args.sliding_window > 0 ? max(0, q_log + 1 - args.sliding_window) : 0;
@@ -923,7 +924,7 @@ __global__ void nvfp4_kv_attend_kernel(Nvfp4AttendArgs args) {
             : 0;
     const int query_log =
         (has_tree && args.selection.tree_depths != nullptr && tree_base >= 0)
-            ? (tree_base + static_cast<int>(args.selection.tree_depths[token]))
+            ? (tree_base + static_cast<int>(args.selection.tree_depths[args.width * row + token]))
             : query_pos;
     const std::uint32_t q_tree_mask =
         has_tree ? args.selection.tree_ancestor_mask[args.width * row + token] : 0xFFFFFFFFU;
@@ -1756,7 +1757,7 @@ __global__ void gqa_tree_generic_attend_kernel(
             : 0;
     const int query_log =
         (has_tree && selection.tree_depths != nullptr && tree_base >= 0)
-            ? (tree_base + static_cast<int>(selection.tree_depths[token]))
+            ? (tree_base + static_cast<int>(selection.tree_depths[width * row + token]))
             : query_pos;
     const std::uint32_t q_tree_mask =
         has_tree ? selection.tree_ancestor_mask[width * row + token] : 0xFFFFFFFFU;

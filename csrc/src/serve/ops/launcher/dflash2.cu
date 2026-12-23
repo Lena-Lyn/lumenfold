@@ -6,6 +6,7 @@
 #include "ops/linear/nvfp4/nvfp4_head_topk.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -143,6 +144,502 @@ void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, cons
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+bool dflash_conv_cluster_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_CONV_CLUSTER");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
+
+bool dflash_conv_sm90_supported() noexcept {
+    static const bool supported = [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return major >= 9;
+    }();
+    return supported;
+}
+
+__device__ __forceinline__ float df_warp_reduce_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffU, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ void df_load_f8_ldg(const __nv_bfloat16* source, float (&values)[8]) {
+    const uint4 packed = __ldg(reinterpret_cast<const uint4*>(source));
+    const auto* pairs  = reinterpret_cast<const __nv_bfloat162*>(&packed);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 pair = __bfloat1622float2(pairs[i]);
+        values[2 * i]     = pair.x;
+        values[2 * i + 1] = pair.y;
+    }
+}
+
+template <int KS>
+__device__ __forceinline__ void df_reduce_ks_vec8_as_f8(const float* __restrict__ partials,
+                                                        float alpha, std::int64_t total,
+                                                        std::int64_t base_idx, float (&out)[8]) {
+    float4 a = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    float4 b = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+#pragma unroll
+    for (int k = 0; k < KS; ++k) {
+        const float* p  = partials + static_cast<std::int64_t>(k) * total + base_idx;
+        const float4 va = __ldg(reinterpret_cast<const float4*>(p));
+        const float4 vb = __ldg(reinterpret_cast<const float4*>(p + 4));
+        a.x += va.x; a.y += va.y; a.z += va.z; a.w += va.w;
+        b.x += vb.x; b.y += vb.y; b.z += vb.z; b.w += vb.w;
+    }
+    // Round to BF16 identically to nvfp4_window_reduce_ks_kernel for bit-exact residual parity.
+    const float2 f0 = __bfloat1622float2(__floats2bfloat162_rn(a.x * alpha, a.y * alpha));
+    const float2 f1 = __bfloat1622float2(__floats2bfloat162_rn(a.z * alpha, a.w * alpha));
+    const float2 f2 = __bfloat1622float2(__floats2bfloat162_rn(b.x * alpha, b.y * alpha));
+    const float2 f3 = __bfloat1622float2(__floats2bfloat162_rn(b.z * alpha, b.w * alpha));
+    out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+    out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void df_cluster_arrive() {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ void df_cluster_wait() {
+    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ unsigned df_cluster_rank() {
+    unsigned r;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r));
+    return r;
+}
+__device__ __forceinline__ float df_cluster_load_f32(const float* smem_ptr, unsigned rank) {
+    const std::uint32_t local = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    std::uint32_t mapped;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(mapped) : "r"(local), "r"(rank));
+    float val;
+    asm volatile("ld.shared::cluster.f32 %0, [%1];\n" : "=f"(val) : "r"(mapped));
+    return val;
+}
+#else
+__device__ __forceinline__ void df_cluster_arrive() {}
+__device__ __forceinline__ void df_cluster_wait() {}
+__device__ __forceinline__ unsigned df_cluster_rank() { return 0U; }
+__device__ __forceinline__ float df_cluster_load_f32(const float* smem_ptr, unsigned) {
+    return *smem_ptr;
+}
+#endif
+
+// SM90+/SM120 Cluster DSMEM widened kernel: ClusterN CTAs cooperate per column (MaxVec8 = 1 for
+// hidden <= 8192). Preloads base/dynamic/norm_weight/residual before PDL wait, reduces KS slices
+// of FP32 partials in registers, updates BF16 residual in place, reduces sum_sq via DSMEM, and
+// emits norm_out from registers (zero intermediate BF16 write/read, zero residual re-read).
+template <int KS, int ClusterN, int Block>
+__global__ __launch_bounds__(Block, 2) void dflash_reduce_ks_conv_rmsnorm_cluster_kernel(
+    const float* __restrict__ partials, float alpha, const __nv_bfloat16* __restrict__ dynamic,
+    const __nv_bfloat16* __restrict__ base, const __nv_bfloat16* __restrict__ norm_weight,
+    float rms_eps, __nv_bfloat16* __restrict__ residual, __nv_bfloat16* __restrict__ norm_out,
+    int hidden, int columns, int groups, int stage, int width) {
+    const int col          = static_cast<int>(blockIdx.x) / ClusterN;
+    const int rank         = static_cast<int>(df_cluster_rank());
+    const int vecs         = hidden >> 3;
+    const int per_cta      = (vecs + ClusterN - 1) / ClusterN;
+    const int vi           = rank * per_cta + static_cast<int>(threadIdx.x);
+    const bool valid       = (col < columns) && (static_cast<int>(threadIdx.x) < per_cta) && (vi < vecs);
+    const int row          = col % width;
+    const int channel      = vi * 8;
+    const int ch_per_group = hidden / groups;
+    const std::int64_t total = static_cast<std::int64_t>(columns) * hidden;
+    const std::int64_t off   = static_cast<std::int64_t>(col) * hidden + channel;
+
+    // Preload all producer-independent inputs before waiting on Split-K partials.
+    float cur_w[8]{};
+    float prev_w[8]{};
+    float stream_val[8]{};
+    uint4 nw_vec = make_uint4(0U, 0U, 0U, 0U);
+    float cd     = 0.0F;
+    float pd     = 0.0F;
+    if (valid) {
+        const int group              = channel / ch_per_group;
+        const __nv_bfloat16* weights = dynamic + static_cast<std::int64_t>(col) * 4 * groups;
+        df_load_f8_ldg(base + (stage * 2) * hidden + channel, cur_w);
+        cd = __bfloat162float(__ldg(weights + (stage * 2) * groups + group));
+        if (row > 0) {
+            df_load_f8_ldg(base + (stage * 2 + 1) * hidden + channel, prev_w);
+            pd = __bfloat162float(__ldg(weights + (stage * 2 + 1) * groups + group));
+        }
+        nw_vec = __ldg(reinterpret_cast<const uint4*>(norm_weight + channel));
+        df_load_f8_ldg(residual + off, stream_val);
+    }
+
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
+
+    float sum_sq     = 0.0F;
+    uint4 packed_res = make_uint4(0U, 0U, 0U, 0U);
+    if (valid) {
+        float x[8];
+        float value[8];
+        df_reduce_ks_vec8_as_f8<KS>(partials, alpha, total, off, x);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { value[i] = x[i] * (cur_w[i] + cd); }
+        if (row > 0) {
+            float before[8];
+            df_reduce_ks_vec8_as_f8<KS>(partials, alpha, total, off - hidden, before);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] += before[i] * (prev_w[i] + pd); }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { value[i] += stream_val[i]; }
+        auto* res_pairs = reinterpret_cast<__nv_bfloat162*>(&packed_res);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            res_pairs[i]    = __floats2bfloat162_rn(value[2 * i], value[2 * i + 1]);
+            const float2 rp = __bfloat1622float2(res_pairs[i]);
+            sum_sq += rp.x * rp.x + rp.y * rp.y;
+        }
+        *reinterpret_cast<uint4*>(residual + off) = packed_res;
+    }
+
+    constexpr int kWarps = Block / 32;
+    const int lane       = static_cast<int>(threadIdx.x) & 31;
+    const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    __shared__ float warp_sums[kWarps];
+    __shared__ float s_cta;
+    __shared__ float s_tot;
+
+    const float ws = df_warp_reduce_sum(sum_sq);
+    if (lane == 0) { warp_sums[warp] = ws; }
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < kWarps ? warp_sums[lane] : 0.0F;
+#pragma unroll
+        for (int o = kWarps / 2; o > 0; o >>= 1) {
+            t += __shfl_xor_sync(0xffffffffU, t, o);
+        }
+        if (lane == 0) { s_cta = t; }
+    }
+    __syncthreads();
+    df_cluster_arrive();
+    df_cluster_wait();
+    if (warp == 0) {
+        float c = lane < ClusterN ? df_cluster_load_f32(&s_cta, static_cast<unsigned>(lane)) : 0.0F;
+#pragma unroll
+        for (int o = ClusterN / 2; o > 0; o >>= 1) {
+            c += __shfl_xor_sync(0xffffffffU, c, o);
+        }
+        if (lane == 0) { s_tot = c; }
+    }
+    __syncthreads();
+    // Overlap cluster exit barrier with global norm_out stores while keeping peer SMEM alive.
+    df_cluster_arrive();
+    if (valid) {
+        const float inv_rms   = rsqrtf(s_tot / static_cast<float>(hidden) + rms_eps);
+        const auto* res_pairs = reinterpret_cast<const __nv_bfloat162*>(&packed_res);
+        const auto* nw_pairs  = reinterpret_cast<const __nv_bfloat162*>(&nw_vec);
+        uint4 out_vec;
+        auto* out_pairs = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 rp = __bfloat1622float2(res_pairs[i]);
+            const float2 np = __bfloat1622float2(nw_pairs[i]);
+            out_pairs[i]    = __floats2bfloat162_rn(rp.x * inv_rms * np.x, rp.y * inv_rms * np.y);
+        }
+        *reinterpret_cast<uint4*>(norm_out + off) = out_vec;
+    }
+    df_cluster_wait();
+}
+
+// Single-CTA fallback kernel (Block = 512, caches up to 2 vec8s = hidden <= 8192 in registers,
+// handles arbitrary hidden via strided loop).
+template <int KS, int Block = 512>
+__global__ __launch_bounds__(Block) void dflash_reduce_ks_conv_rmsnorm_1cta_kernel(
+    const float* __restrict__ partials, float alpha, const __nv_bfloat16* __restrict__ dynamic,
+    const __nv_bfloat16* __restrict__ base, const __nv_bfloat16* __restrict__ norm_weight,
+    float rms_eps, __nv_bfloat16* __restrict__ residual, __nv_bfloat16* __restrict__ norm_out,
+    int hidden, int columns, int groups, int stage, int width) {
+    constexpr int kWarps   = Block / 32;
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int lane         = tid & 31;
+    const int warp         = tid >> 5;
+    const int col          = static_cast<int>(blockIdx.x);
+    const int vecs         = hidden >> 3;
+    const int ch_per_group = hidden / groups;
+    const int row          = col % width;
+    const std::int64_t total = static_cast<std::int64_t>(columns) * hidden;
+
+    __shared__ float warp_sums[kWarps];
+    __shared__ float inv_rms_sh;
+
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
+
+    float sum_sq = 0.0F;
+    uint4 cached[2] = {make_uint4(0U, 0U, 0U, 0U), make_uint4(0U, 0U, 0U, 0U)};
+    const __nv_bfloat16* weights = dynamic + static_cast<std::int64_t>(col) * 4 * groups;
+    if (col < columns) {
+        int iter = 0;
+        for (int vec = tid; vec < vecs; vec += Block, ++iter) {
+            const int channel      = vec * 8;
+            const int group        = channel / ch_per_group;
+            const std::int64_t off = static_cast<std::int64_t>(col) * hidden + channel;
+            float current[8];
+            df_load_f8_ldg(base + (stage * 2) * hidden + channel, current);
+            const float cd = __bfloat162float(__ldg(weights + (stage * 2) * groups + group));
+            float x[8];
+            float value[8];
+            df_reduce_ks_vec8_as_f8<KS>(partials, alpha, total, off, x);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] = x[i] * (current[i] + cd); }
+            if (row > 0) {
+                float previous[8];
+                df_load_f8_ldg(base + (stage * 2 + 1) * hidden + channel, previous);
+                const float pd = __bfloat162float(__ldg(weights + (stage * 2 + 1) * groups + group));
+                float before[8];
+                df_reduce_ks_vec8_as_f8<KS>(partials, alpha, total, off - hidden, before);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { value[i] += before[i] * (previous[i] + pd); }
+            }
+            float stream_val[8];
+            df_load_f8_ldg(residual + off, stream_val);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { value[i] += stream_val[i]; }
+            uint4 packed_res;
+            auto* res_pairs = reinterpret_cast<__nv_bfloat162*>(&packed_res);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                res_pairs[i]    = __floats2bfloat162_rn(value[2 * i], value[2 * i + 1]);
+                const float2 rp = __bfloat1622float2(res_pairs[i]);
+                sum_sq += rp.x * rp.x + rp.y * rp.y;
+            }
+            *reinterpret_cast<uint4*>(residual + off) = packed_res;
+            if (iter < 2) { cached[iter] = packed_res; }
+        }
+    }
+
+    const float ws = df_warp_reduce_sum(sum_sq);
+    if (lane == 0) { warp_sums[warp] = ws; }
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < kWarps ? warp_sums[lane] : 0.0F;
+#pragma unroll
+        for (int o = kWarps / 2; o > 0; o >>= 1) {
+            t += __shfl_xor_sync(0xffffffffU, t, o);
+        }
+        if (lane == 0) { inv_rms_sh = rsqrtf(t / static_cast<float>(hidden) + rms_eps); }
+    }
+    __syncthreads();
+
+    if (col < columns) {
+        const float inv_rms = inv_rms_sh;
+        int iter            = 0;
+        for (int vec = tid; vec < vecs; vec += Block, ++iter) {
+            const int channel      = vec * 8;
+            const std::int64_t off = static_cast<std::int64_t>(col) * hidden + channel;
+            const uint4 res_vec =
+                (iter < 2) ? cached[iter] : *reinterpret_cast<const uint4*>(residual + off);
+            const uint4 nw_vec    = __ldg(reinterpret_cast<const uint4*>(norm_weight + channel));
+            const auto* res_pairs = reinterpret_cast<const __nv_bfloat162*>(&res_vec);
+            const auto* nw_pairs  = reinterpret_cast<const __nv_bfloat162*>(&nw_vec);
+            uint4 out_vec;
+            auto* out_pairs = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 rp = __bfloat1622float2(res_pairs[i]);
+                const float2 np = __bfloat1622float2(nw_pairs[i]);
+                out_pairs[i]    = __floats2bfloat162_rn(rp.x * inv_rms * np.x, rp.y * inv_rms * np.y);
+            }
+            *reinterpret_cast<uint4*>(norm_out + off) = out_vec;
+        }
+    }
+}
+
+template <int KS, int ClusterN, int Block>
+bool dflash_conv_cluster_ready(cudaStream_t stream) noexcept {
+    static std::atomic<int> cached_ok[32]{}; // 0 = unknown, 1 = no, 2 = yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (dev >= 0 && dev < 32) {
+        const int state = cached_ok[dev].load(std::memory_order_acquire);
+        if (state == 2) { return true; }
+        if (state == 1) { return false; }
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamGetCaptureInfo(stream, &cap, nullptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cap = cudaStreamCaptureStatusNone;
+    }
+    const auto kernel = dflash_reduce_ks_conv_rmsnorm_cluster_kernel<KS, ClusterN, Block>;
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, kernel) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (cap == cudaStreamCaptureStatusNone && dev >= 0 && dev < 32) {
+            cached_ok[dev].store(1, std::memory_order_release);
+        }
+        return false;
+    }
+    if (fa.ptxVersion < 90 || fa.binaryVersion < 90) {
+        if (dev >= 0 && dev < 32) { cached_ok[dev].store(1, std::memory_order_release); }
+        return false;
+    }
+    if (cap == cudaStreamCaptureStatusNone) {
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) !=
+            cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+    }
+    cudaLaunchConfig_t occ_cfg{};
+    occ_cfg.gridDim  = dim3(static_cast<unsigned>(ClusterN), 1U, 1U);
+    occ_cfg.blockDim = dim3(static_cast<unsigned>(Block), 1U, 1U);
+    int max_cluster  = 0;
+    if (cudaOccupancyMaxPotentialClusterSize(&max_cluster, kernel, &occ_cfg) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (cap == cudaStreamCaptureStatusNone && dev >= 0 && dev < 32) {
+            cached_ok[dev].store(1, std::memory_order_release);
+        }
+        return false;
+    }
+    const bool ok = max_cluster >= ClusterN;
+    if (dev >= 0 && dev < 32) {
+        cached_ok[dev].store(ok ? 2 : 1, std::memory_order_release);
+    }
+    return ok;
+}
+
+template <int KS>
+void dispatch_dflash_reduce_ks_conv_rmsnorm(const float* partials, float alpha,
+                                            const Tensor& dynamic, const Tensor& base,
+                                            const Tensor& norm_weight, float rms_eps,
+                                            std::int32_t stage, std::int32_t width,
+                                            Tensor& residual, Tensor& norm_out, std::int32_t hidden,
+                                            std::int32_t columns, std::int32_t groups,
+                                            cudaStream_t stream) {
+    const auto* dyn_p = static_cast<const __nv_bfloat16*>(dynamic.data);
+    const auto* bas_p = static_cast<const __nv_bfloat16*>(base.data);
+    const auto* nw_p  = static_cast<const __nv_bfloat16*>(norm_weight.data);
+    auto* res_p       = static_cast<__nv_bfloat16*>(residual.data);
+    auto* out_p       = static_cast<__nv_bfloat16*>(norm_out.data);
+
+    const auto launch_cluster = [&]<int ClusterN, int Block>() {
+        cudaLaunchAttribute attrs[2]{};
+        int num_attrs                   = 0;
+        attrs[num_attrs].id             = cudaLaunchAttributeClusterDimension;
+        attrs[num_attrs].val.clusterDim = {static_cast<unsigned>(ClusterN), 1U, 1U};
+        ++num_attrs;
+        if (pdl::pdl_supported()) {
+            attrs[num_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attrs[num_attrs].val.programmaticStreamSerializationAllowed = 1;
+            ++num_attrs;
+        }
+        cudaLaunchConfig_t config{};
+        config.gridDim          = dim3(static_cast<unsigned>(columns * ClusterN));
+        config.blockDim         = dim3(static_cast<unsigned>(Block));
+        config.dynamicSmemBytes = 0;
+        config.stream           = stream;
+        config.attrs            = attrs;
+        config.numAttrs         = static_cast<unsigned>(num_attrs);
+        CUDA_CHECK(cudaLaunchKernelEx(
+            &config, dflash_reduce_ks_conv_rmsnorm_cluster_kernel<KS, ClusterN, Block>, partials,
+            alpha, dyn_p, bas_p, nw_p, rms_eps, res_p, out_p, hidden, columns, groups, stage,
+            width));
+    };
+
+    if (dflash_conv_cluster_enabled() && dflash_conv_sm90_supported() && columns <= 40 &&
+        hidden <= 8192) {
+        if (columns <= 20 && dflash_conv_cluster_ready<KS, 8, 128>(stream)) {
+            launch_cluster.template operator()<8, 128>();
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (dflash_conv_cluster_ready<KS, 4, 256>(stream)) {
+            launch_cluster.template operator()<4, 256>();
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(static_cast<unsigned>(columns)), dim3(512), 0, stream},
+        dflash_reduce_ks_conv_rmsnorm_1cta_kernel<KS, 512>, partials, alpha, dyn_p, bas_p, nw_p,
+        rms_eps, res_p, out_p, hidden, columns, groups, stage, width));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+bool dflash_reduce_ks_conv_rmsnorm_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_FUSED_REDUCE_KS_CONV");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
+
+void dflash_reduce_ks_conv_rmsnorm_launch(const float* partials, float alpha, std::int32_t ks,
+                                          const Tensor& dynamic, const Tensor& base,
+                                          const Tensor& norm_weight, float rms_eps,
+                                          std::int32_t stage, std::int32_t width, Tensor& residual,
+                                          Tensor& norm_out, std::int32_t groups,
+                                          cudaStream_t stream) {
+    const std::int32_t hidden  = residual.ne[0];
+    const std::int32_t columns = residual.ne[1];
+    if (columns <= 0 || hidden <= 0) { return; }
+    if (partials == nullptr || !std::isfinite(alpha) || (reinterpret_cast<std::uintptr_t>(partials) & 15U) != 0U) {
+        throw std::invalid_argument("dflash_reduce_ks_conv_rmsnorm: invalid or unaligned partials");
+    }
+    if ((hidden & 7) != 0 || groups <= 0 || (hidden % groups) != 0 ||
+        ((hidden / groups) & 7) != 0 || width <= 0 || (stage != 0 && stage != 1)) {
+        throw std::invalid_argument("dflash_reduce_ks_conv_rmsnorm: invalid hidden/group/stage alignment");
+    }
+    if (residual.dtype != DType::BF16 || norm_out.dtype != DType::BF16 ||
+        dynamic.dtype != DType::BF16 || base.dtype != DType::BF16 ||
+        norm_weight.dtype != DType::BF16 || norm_out.ne[0] != hidden || norm_out.ne[1] != columns ||
+        !residual.is_contiguous() || !norm_out.is_contiguous() || !dynamic.is_contiguous() ||
+        !base.is_contiguous() || !norm_weight.is_contiguous()) {
+        throw std::invalid_argument("dflash_reduce_ks_conv_rmsnorm: operands must be contiguous BF16");
+    }
+    switch (ks) {
+    case 2:
+        dispatch_dflash_reduce_ks_conv_rmsnorm<2>(partials, alpha, dynamic, base, norm_weight,
+                                                  rms_eps, stage, width, residual, norm_out, hidden,
+                                                  columns, groups, stream);
+        break;
+    case 3:
+        dispatch_dflash_reduce_ks_conv_rmsnorm<3>(partials, alpha, dynamic, base, norm_weight,
+                                                  rms_eps, stage, width, residual, norm_out, hidden,
+                                                  columns, groups, stream);
+        break;
+    case 4:
+        dispatch_dflash_reduce_ks_conv_rmsnorm<4>(partials, alpha, dynamic, base, norm_weight,
+                                                  rms_eps, stage, width, residual, norm_out, hidden,
+                                                  columns, groups, stream);
+        break;
+    case 6:
+        dispatch_dflash_reduce_ks_conv_rmsnorm<6>(partials, alpha, dynamic, base, norm_weight,
+                                                  rms_eps, stage, width, residual, norm_out, hidden,
+                                                  columns, groups, stream);
+        break;
+    default:
+        throw std::invalid_argument(
+            "dflash_reduce_ks_conv_rmsnorm: unsupported ks (expected 2, 3, 4, or 6)");
+    }
+}
+
 void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tensor& ids,
                                 Tensor& values, cudaStream_t stream) {
     const std::int32_t k       = ids.ne[0];
@@ -230,12 +727,14 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
         tree_args.max_nodes         = tree->max_nodes;
         tree_args.conf_threshold    = tree->conf_threshold;
         tree_args.edge_scale        = tree->edge_scale;
-        tree_args.force_tree        = tree->force_tree;
+        tree_args.suffix_branch_tokens = tree->suffix_branch_tokens;
+        tree_args.suffix_branch_len    = tree->suffix_branch_len;
+        tree_args.force_tree           = tree->force_tree;
     }
     const float temp_scale   = draw_temp_scale >= 0.0F ? draw_temp_scale : dflash_draw_temp_scale();
     const bool aligned_walk  = dflash_aligned_walk_enabled();
     const int dims           = hidden.ne[0];
-    if ((tree_args.verify_ids == nullptr || lanes == 1) && dflash_parallel_walk_enabled() && k >= 2 &&
+    if (dflash_parallel_walk_enabled() && k >= 2 &&
         k <= dflash2::kWalkMaxK && positions >= 2 && positions <= dflash2::kWalkMaxPos &&
         lanes >= 1 && lanes <= dflash2::kWalkMaxLanes && (dims & 7) == 0 && dims > 0 &&
         dims <= 512) {

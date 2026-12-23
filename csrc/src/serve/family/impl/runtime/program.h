@@ -10,7 +10,9 @@
 // Qwen3.6 family runtime implementation; instantiated only by exact variants.
 
 #include "core/arena.h"
+#include "core/device_footprint.h"
 #include "core/elastic_kv_region.h"
+#include <cuda_runtime.h>
 #include "core/paged_kv_cache.h"
 #include "core/gdn_replay_records.h"
 #include "api/ops/lora_store.h"
@@ -41,7 +43,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstdio>
 #include <cstdint>
+#include <limits>
 #include <deque>
 #include <memory>
 #include <string>
@@ -344,13 +348,122 @@ struct SequenceState {
 };
 
 struct GpuPrefixStorage {
-    DeviceArena memory;
-    std::size_t stride;
+    std::vector<std::unique_ptr<DeviceArena>> slots;
+    std::size_t stride     = 0;
+    std::uint32_t capacity = 0;
+    int device             = 0;
     std::vector<std::uint32_t> free;
-    GpuPrefixStorage(std::size_t bytes, std::uint32_t count) : memory(bytes * count), stride(bytes) {
+
+    GpuPrefixStorage(std::size_t bytes, std::uint32_t count)
+        : slots(count), stride(bytes), capacity(count) {
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            device = 0;
+        }
         free.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) free.push_back(count - i - 1);
     }
+
+    [[nodiscard]] bool has_free_slot() const noexcept {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return !free.empty();
+    }
+
+    [[nodiscard]] bool has_allocated_free_slot() const noexcept {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const std::uint32_t idx : free) {
+            if (idx < slots.size() && slots[idx]) { return true; }
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::size_t allocated_bytes() const noexcept {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return allocated_bytes_;
+    }
+
+    [[nodiscard]] void* slot_base(std::uint32_t slot) const noexcept {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (slot >= slots.size() || !slots[slot]) { return nullptr; }
+        return slots[slot]->base();
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t>
+    try_acquire_slot(std::size_t min_free_headroom_bytes) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (free.empty()) { return std::nullopt; }
+        // Reuse an already-allocated recycled slot first (zero cudaMalloc, zero headroom cost).
+        for (std::size_t i = free.size(); i > 0; --i) {
+            const std::uint32_t idx = free[i - 1];
+            if (idx < slots.size() && slots[idx]) {
+                free[i - 1] = free.back();
+                free.pop_back();
+                return idx;
+            }
+        }
+        if (stride == 0) { return std::nullopt; }
+        const auto now = std::chrono::steady_clock::now();
+        if (alloc_retry_after_ != std::chrono::steady_clock::time_point{} &&
+            now < alloc_retry_after_) {
+            return std::nullopt;
+        }
+        const std::size_t free_bytes = device_budget_free_bytes(device);
+        const std::size_t unmapped   = elastic_kv_unmapped_commitment(device);
+        const std::size_t usable     = free_bytes > unmapped ? (free_bytes - unmapped) : 0;
+        const std::size_t max_sz     = std::numeric_limits<std::size_t>::max();
+        const std::size_t needed =
+            stride > max_sz - min_free_headroom_bytes ? max_sz : (stride + min_free_headroom_bytes);
+        if (usable < needed) { return std::nullopt; }
+        const std::uint32_t idx = free.back();
+        if (idx >= slots.size()) {
+            free.pop_back();
+            return std::nullopt;
+        }
+        try {
+            slots[idx] = std::make_unique<DeviceArena>(stride);
+        } catch (const std::exception& err) {
+            (void)cudaGetLastError();
+            alloc_retry_after_ = now + std::chrono::seconds(5);
+            std::fprintf(stderr,
+                         "gpu-prefix: lazy slot alloc (%zu B, %zu B allocated) failed (%s); "
+                         "retrying new allocs in 5 s\n",
+                         stride, allocated_bytes_, err.what());
+            return std::nullopt;
+        }
+        free.pop_back();
+        allocated_bytes_ += slots[idx]->capacity();
+        alloc_retry_after_ = {};
+        return idx;
+    }
+
+    // Defer cudaFree until trim_free() after stream/device synchronization.
+    void release_slot(std::uint32_t slot) noexcept {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (slot < slots.size()) { free.push_back(slot); }
+    }
+
+    // Caller must synchronize streams that last touched released slots before calling.
+    std::size_t trim_free() noexcept {
+        std::vector<std::unique_ptr<DeviceArena>> doomed;
+        std::size_t freed = 0;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            for (const std::uint32_t idx : free) {
+                if (idx < slots.size() && slots[idx]) {
+                    freed += slots[idx]->capacity();
+                    doomed.push_back(std::move(slots[idx]));
+                }
+            }
+            allocated_bytes_ = allocated_bytes_ > freed ? (allocated_bytes_ - freed) : 0;
+            if (freed > 0) { alloc_retry_after_ = {}; }
+        }
+        return freed;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::size_t allocated_bytes_ = 0;
+    std::chrono::steady_clock::time_point alloc_retry_after_{};
 };
 struct GpuPrefix {
     std::weak_ptr<const GpuPrefixKey> key;
@@ -359,7 +472,7 @@ struct GpuPrefix {
     std::shared_ptr<GpuPrefixStorage> storage;
     std::uint32_t slot = 0;
     std::vector<Tensor> current;
-    ~GpuPrefix() { if (storage) storage->free.push_back(slot); }
+    ~GpuPrefix() { if (storage) storage->release_slot(slot); }
 };
 
 // A prompt prefix several conversations share (a system prompt, tool definitions), kept on
@@ -388,7 +501,7 @@ struct SharedPrefix {
     std::uint32_t hits = 0;
     bool host_offloaded = false;
     mutable std::atomic<std::uint32_t> async_copy_pins{0};
-    ~SharedPrefix() { if (storage) storage->free.push_back(slot); }
+    ~SharedPrefix() { if (storage) storage->release_slot(slot); }
 };
 
 /// Where one host-tier snapshot's bytes are (--prefix-cache-host-gb; api/kv_tier.h): whole
@@ -897,7 +1010,8 @@ public:
     const bool use_cuda_graph;
     const std::size_t kv_payload_bytes;
     const std::size_t graph_allowance_bytes;
-    std::size_t graph_observed_bytes = 0;
+    std::size_t graph_observed_bytes           = 0;
+    std::size_t graph_unattributed_delta_bytes = 0;
     const WorkspacePlan workspace_plan;
 
     DeviceArena persistent;
@@ -1141,6 +1255,12 @@ public:
     // Prefill CUDA graphs (PATCHES.md #27); engaged in prepare_graphs when the
     // backend is plain decode and LUMENFOLD_PREFILL_GRAPH != 0.
     std::optional<PrefillGraphFamily> prefill_graphs;
+    [[nodiscard]] std::uint64_t prefill_graph_refusals() const noexcept {
+        return prefill_graphs ? prefill_graphs->refusals() : 0;
+    }
+    [[nodiscard]] std::uint64_t prefill_graph_capture_failures() const noexcept {
+        return prefill_graphs ? prefill_graphs->capture_failures() : 0;
+    }
     DecodeGraphFlavors mtp_graphs;
     /// The narrow round's graphs, captured only when a width limit makes them reachable.
     DecodeGraphFlavors mtp_narrow_graphs;

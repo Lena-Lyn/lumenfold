@@ -122,15 +122,16 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
     constexpr int kRowTiles    = Schedule::kRowTiles;
     constexpr int kMaxK        = Schedule::kMaxK;
     constexpr int kScaleTilesK = kHidden / 64;
-    constexpr int kCodeChunks  = kBlockK / 32;
-    constexpr int kCodeSwizzle = kCodeChunks < 8 ? kCodeChunks - 1 : 7;
+    constexpr int kCodeChunks   = kBlockK / 32;
+    constexpr int kCodeSwizzle  = kCodeChunks < 8 ? kCodeChunks - 1 : 7;
+    constexpr int kOwnerWarps   = kTokenMmas < kWarps ? kTokenMmas : kWarps;
+    constexpr int kMmasPerOwner = (kTokenMmas + kOwnerWarps - 1) / kOwnerWarps;
 
     // Static shared memory keeps SMEM base addresses compile-time constants in the MMA inner loop.
     __shared__ Nvfp4HeadTopKShared<Schedule> shared;
+    // Per-column binary min-heap (root cta_topk[col][0] is always the current minimum).
     __shared__ std::uint64_t cta_topk[kBlockTokens][kMaxK];
-    __shared__ std::uint64_t cta_min_key[kBlockTokens];
-    __shared__ int cta_min_idx[kBlockTokens];
-    __shared__ std::uint64_t stage_keys[4][8];
+    __shared__ std::uint64_t stage_keys[kOwnerWarps][4][8];
     __shared__ std::int32_t tile_parent[HasRowIds ? kBlockRows : 1];
     static_assert(!HasRowIds || kBlockRows <= Schedule::kThreads);
 
@@ -151,10 +152,6 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
     for (int i = tid; i < kBlockTokens * kMaxK; i += Schedule::kThreads) {
         cta_topk[i / kMaxK][i % kMaxK] = 0ULL;
     }
-    if (tid < kBlockTokens) {
-        cta_min_key[tid] = 0ULL;
-        cta_min_idx[tid] = 0;
-    }
     pdl::wait_for_dependencies();
     __syncthreads();
 
@@ -162,7 +159,7 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
     const int b_k_offset = ((lane >> 3) & 1) << 3;
     const int warp_k0    = warp * kTileK;
 
-    std::uint64_t my_min_key[kTokenMmas * 2] = {};
+    std::uint64_t my_min_key[kMmasPerOwner * 2] = {};
     (void)req_k;
 
     const auto stage_activation = [&](int stage, int group_k0) {
@@ -333,49 +330,29 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
             }
         }
 
-        __syncthreads();
+        // Single-barrier parallel warp reduction & top-K:
+        // The K-loop already ends with __syncthreads() (kGroups >= 1), so shared.partial is safe
+        // to write immediately. All indices into accumulators[] stay compile-time constants to keep
+        // accumulators in registers (0 local stack spill), and owner warps [0..kOwnerWarps-1] each
+        // reduce and maintain the binary min-heap for disjoint 8-token slices in parallel.
         auto* partial = shared.partial;
         const auto slot = [&](int w, int rt, int token_mma) {
             return partial + (((w * kRowTiles + rt) * kTokenMmas + token_mma) * 32 + lane) * 4;
         };
-        if ((warp & 1) != 0) {
 #pragma unroll
-            for (int rt = 0; rt < kRowTiles; ++rt) {
+        for (int rt = 0; rt < kRowTiles; ++rt) {
 #pragma unroll
-                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
-                    store_vec(slot(warp, rt, token_mma),
-                              make_float4(accumulators[rt][token_mma][0],
-                                          accumulators[rt][token_mma][1],
-                                          accumulators[rt][token_mma][2],
-                                          accumulators[rt][token_mma][3]));
-                }
+            for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                store_vec(slot(warp, rt, token_mma),
+                          make_float4(accumulators[rt][token_mma][0],
+                                      accumulators[rt][token_mma][1],
+                                      accumulators[rt][token_mma][2],
+                                      accumulators[rt][token_mma][3]));
             }
         }
         __syncthreads();
 
-        if ((warp & 1) == 0) {
-#pragma unroll
-            for (int rt = 0; rt < kRowTiles; ++rt) {
-#pragma unroll
-                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
-                    const float4 partner = load_vec<float4>(slot(warp + 1, rt, token_mma));
-                    accumulators[rt][token_mma][0] += partner.x;
-                    accumulators[rt][token_mma][1] += partner.y;
-                    accumulators[rt][token_mma][2] += partner.z;
-                    accumulators[rt][token_mma][3] += partner.w;
-                    if (warp != 0) {
-                        store_vec(slot(warp, rt, token_mma),
-                                  make_float4(accumulators[rt][token_mma][0],
-                                              accumulators[rt][token_mma][1],
-                                              accumulators[rt][token_mma][2],
-                                              accumulators[rt][token_mma][3]));
-                    }
-                }
-            }
-        }
-        __syncthreads();
-
-        if (warp == 0) {
+        if (warp < kOwnerWarps) {
             bool any_hit = false;
             std::int32_t row_gid_a[kRowTiles];
             std::int32_t row_gid_b[kRowTiles];
@@ -391,93 +368,111 @@ nvfp4_head_topk_kernel(const __nv_bfloat16* __restrict__ x,
                     row_gid_b[rt] = (rb < domain) ? rb : -1;
                 }
             }
+            float owned[kRowTiles][kMmasPerOwner][4];
 #pragma unroll
-            for (int rt = 0; rt < kRowTiles; ++rt) {
+            for (int m = 0; m < kMmasPerOwner; ++m) {
+                const int token_mma = warp + m * kOwnerWarps;
+                if (token_mma < kTokenMmas) {
+                    const int col0          = token_mma * 8 + 2 * lid;
+                    const int col1          = col0 + 1;
+                    const std::uint64_t mk0 = my_min_key[m * 2];
+                    const std::uint64_t mk1 = my_min_key[m * 2 + 1];
 #pragma unroll
-                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
-                    float s0 = accumulators[rt][token_mma][0];
-                    float s1 = accumulators[rt][token_mma][1];
-                    float s2 = accumulators[rt][token_mma][2];
-                    float s3 = accumulators[rt][token_mma][3];
+                    for (int rt = 0; rt < kRowTiles; ++rt) {
+                        const float4 v0 = load_vec<float4>(slot(0, rt, token_mma));
+                        float s0 = v0.x;
+                        float s1 = v0.y;
+                        float s2 = v0.z;
+                        float s3 = v0.w;
 #pragma unroll
-                    for (int split = 2; split < kWarps; split += 2) {
-                        const float4 val = load_vec<float4>(slot(split, rt, token_mma));
-                        s0 += val.x;
-                        s1 += val.y;
-                        s2 += val.z;
-                        s3 += val.w;
-                    }
-                    s0 *= alpha;
-                    s1 *= alpha;
-                    s2 *= alpha;
-                    s3 *= alpha;
-                    accumulators[rt][token_mma][0] = s0;
-                    accumulators[rt][token_mma][1] = s1;
-                    accumulators[rt][token_mma][2] = s2;
-                    accumulators[rt][token_mma][3] = s3;
-                    const int col0 = token_mma * 8 + 2 * lid;
-                    const int col1 = col0 + 1;
-                    const int ga   = row_gid_a[rt];
-                    const int gb   = row_gid_b[rt];
-                    if (col0 < live_columns) {
-                        const int slot0 = token_mma * 2;
-                        if ((ga >= 0 && nvfp4_topk_order_key(s0, ga) > my_min_key[slot0]) ||
-                            (gb >= 0 && nvfp4_topk_order_key(s2, gb) > my_min_key[slot0])) {
-                            any_hit = true;
+                        for (int w = 1; w < kWarps; ++w) {
+                            const float4 val = load_vec<float4>(slot(w, rt, token_mma));
+                            s0 += val.x;
+                            s1 += val.y;
+                            s2 += val.z;
+                            s3 += val.w;
                         }
-                    }
-                    if (col1 < live_columns) {
-                        const int slot1 = token_mma * 2 + 1;
-                        if ((ga >= 0 && nvfp4_topk_order_key(s1, ga) > my_min_key[slot1]) ||
-                            (gb >= 0 && nvfp4_topk_order_key(s3, gb) > my_min_key[slot1])) {
-                            any_hit = true;
+                        s0 *= alpha;
+                        s1 *= alpha;
+                        s2 *= alpha;
+                        s3 *= alpha;
+                        owned[rt][m][0] = s0;
+                        owned[rt][m][1] = s1;
+                        owned[rt][m][2] = s2;
+                        owned[rt][m][3] = s3;
+                        const int ga    = row_gid_a[rt];
+                        const int gb    = row_gid_b[rt];
+                        if (col0 < live_columns) {
+                            if ((ga >= 0 && nvfp4_topk_order_key(s0, ga) > mk0) ||
+                                (gb >= 0 && nvfp4_topk_order_key(s2, gb) > mk0)) {
+                                any_hit = true;
+                            }
+                        }
+                        if (col1 < live_columns) {
+                            if ((ga >= 0 && nvfp4_topk_order_key(s1, ga) > mk1) ||
+                                (gb >= 0 && nvfp4_topk_order_key(s3, gb) > mk1)) {
+                                any_hit = true;
+                            }
                         }
                     }
                 }
             }
             if (__any_sync(0xffffffffU, any_hit)) {
 #pragma unroll
-                for (int s = 0; s < kTokenMmas * 2; ++s) {
-                    const int token_mma = s >> 1;
-                    const int tok_off   = s & 1;
-                    const int col       = token_mma * 8 + 2 * lid + tok_off;
-                    const bool col_live = (col < live_columns);
+                for (int m = 0; m < kMmasPerOwner; ++m) {
+                    const int token_mma = warp + m * kOwnerWarps;
+                    if (token_mma < kTokenMmas) {
 #pragma unroll
-                    for (int rt = 0; rt < kRowTiles; ++rt) {
+                        for (int tok_off = 0; tok_off < 2; ++tok_off) {
+                            const int s         = m * 2 + tok_off;
+                            const int col       = token_mma * 8 + 2 * lid + tok_off;
+                            const bool col_live = (col < live_columns);
 #pragma unroll
-                        for (int half = 0; half < 2; ++half) {
-                            const int gid_tok = (half == 0) ? row_gid_a[rt] : row_gid_b[rt];
-                            const float val = accumulators[rt][token_mma][half * 2 + tok_off];
-                            const std::uint64_t key =
-                                (col_live && gid_tok >= 0) ? nvfp4_topk_order_key(val, gid_tok)
-                                                           : 0ULL;
-                            const bool h = col_live && (gid_tok >= 0) && (key > my_min_key[s]);
-                            if (__any_sync(0xffffffffU, h)) {
-                                stage_keys[lid][gid] = h ? key : 0ULL;
-                                __syncwarp();
-                                if (gid == 0 && col_live) {
-                                    std::uint64_t mk = cta_min_key[col];
-                                    int mi           = cta_min_idx[col];
-                                    for (int g = 0; g < 8; ++g) {
-                                        const std::uint64_t kc = stage_keys[lid][g];
-                                        if (kc > mk) {
-                                            cta_topk[col][mi] = kc;
-                                            mk                = cta_topk[col][0];
-                                            mi                = 0;
-                                            for (int q = 1; q < kMaxK; ++q) {
-                                                const std::uint64_t kq = cta_topk[col][q];
-                                                if (kq < mk) {
-                                                    mk = kq;
-                                                    mi = q;
+                            for (int rt = 0; rt < kRowTiles; ++rt) {
+#pragma unroll
+                                for (int half = 0; half < 2; ++half) {
+                                    const int gid_tok = (half == 0) ? row_gid_a[rt] : row_gid_b[rt];
+                                    const float val   = owned[rt][m][half * 2 + tok_off];
+                                    const std::uint64_t key =
+                                        (col_live && gid_tok >= 0) ? nvfp4_topk_order_key(val, gid_tok)
+                                                                   : 0ULL;
+                                    const bool h = col_live && (gid_tok >= 0) && (key > my_min_key[s]);
+                                    if (__any_sync(0xffffffffU, h)) {
+                                        stage_keys[warp][lid][gid] = h ? key : 0ULL;
+                                        __syncwarp();
+                                        if (gid == 0 && col_live) {
+                                            std::uint64_t* heap = cta_topk[col];
+                                            std::uint64_t mk    = heap[0];
+                                            for (int g = 0; g < 8; ++g) {
+                                                const std::uint64_t kc = stage_keys[warp][lid][g];
+                                                if (kc > mk) {
+                                                    int idx = 0;
+                                                    while (true) {
+                                                        const int left = idx * 2 + 1;
+                                                        if (left >= kMaxK) { break; }
+                                                        const int right = left + 1;
+                                                        int best        = left;
+                                                        std::uint64_t bv = heap[left];
+                                                        if (right < kMaxK) {
+                                                            const std::uint64_t rv = heap[right];
+                                                            if (rv < bv) {
+                                                                best = right;
+                                                                bv   = rv;
+                                                            }
+                                                        }
+                                                        if (kc <= bv) { break; }
+                                                        heap[idx] = bv;
+                                                        idx       = best;
+                                                    }
+                                                    heap[idx] = kc;
+                                                    mk        = heap[0];
                                                 }
                                             }
                                         }
+                                        __syncwarp();
+                                        if (col_live) { my_min_key[s] = cta_topk[col][0]; }
                                     }
-                                    cta_min_key[col] = mk;
-                                    cta_min_idx[col] = mi;
                                 }
-                                __syncwarp();
-                                if (col_live) { my_min_key[s] = cta_min_key[col]; }
                             }
                         }
                     }

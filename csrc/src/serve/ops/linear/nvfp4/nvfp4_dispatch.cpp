@@ -42,17 +42,31 @@ std::int32_t env_int_default(const char* name, std::int32_t fallback) {
 
 std::int32_t a16_direct_w4a4_min_t(std::int32_t output_rows, std::int32_t input_rows) {
     static const std::int32_t kOverride = env_int_default("LUMENFOLD_NVFP4_A16_W4A4_MIN_T", 0);
+    static const std::int32_t kWideKMinT =
+        env_int_default("LUMENFOLD_NVFP4_WIDE_K_W4A4_MIN_T", 33);
     static const std::int32_t kHeadMinT = [] {
         const std::int32_t v = env_int_default("LUMENFOLD_NVFP4_HEAD_MIN_T", 0);
-        return v > 0 ? v : env_int_default("LUMENFOLD_NVFP4_A16_HEAD_W4A4_MIN_T", 17);
+        if (v > 0) { return v; }
+        const std::int32_t v2 = env_int_default("LUMENFOLD_NVFP4_A16_HEAD_W4A4_MIN_T", 0);
+        if (v2 > 0) { return v2; }
+        return (nvfp4_window_gemm_enabled() && nvfp4_window_head_enabled())
+                   ? (nvfp4_window_head_max_t() + 1)
+                   : std::int32_t{17};
     }();
     if (output_rows >= 100000) { return kHeadMinT; }
     if (kOverride > 0) { return kOverride; }
-    // RTX 5090 cold-L2 (bench_c1_opt8/probe2): at T=16, sliced-K A16 beats W4A4 cutlass/lt on
-    // K=6656 (qkvg 30.6 vs 49.7 us, gate/up 58.4 vs 58.7 us, no quant/rounding) and K=4096
-    // (attn_o 20.1 vs 23.4 us); down K=19968 & df_fc K=33280 stay on W4A4 Stream-K at T>=16.
+    // RTX 5090 cold-L2: at T=2..32, WindowGEMM (+ fused ablate+reduce, exact 24-col NT=1/CS=3
+    // for T=17..24) avoids W4A4 quantize overhead on K=4096 (attn_o), K=6656 (output_rows<=16384),
+    // and wide-K down/df_fc (K=19968/33280, kWideKMinT=33), while unfused gate/up [19968, 6656]
+    // stays on W4A4 from T>=17 (SwiGLU runs via launch_nvfp4_window_swiglu directly).
+    if (nvfp4_window_gemm_enabled() && output_rows <= 16384 &&
+        (input_rows == 4096 || input_rows == 6656)) {
+        return nvfp4_window_gemm_max_t() + 1;
+    }
     if (input_rows == 6656 || input_rows == 4096) { return 17; }
-    if (nvfp4_window_gemm_enabled() && (input_rows == 19968 || input_rows == 33280)) { return 17; }
+    if (nvfp4_window_gemm_enabled() && (input_rows == 19968 || input_rows == 33280)) {
+        return kWideKMinT;
+    }
     return 16;
 }
 
@@ -146,12 +160,16 @@ Nvfp4LinearRoute resolve_route(std::int32_t output_rows, std::int32_t input_rows
         return Nvfp4LinearRoute::A16;
     }
     if (is_nvfp4_generic_problem(output_rows, input_rows)) {
+        const bool wg_6k_or_4k = nvfp4_window_gemm_enabled() && output_rows <= 16384 &&
+                                 (input_rows == 6656 || input_rows == 4096);
+        const bool wg_wide_k = nvfp4_window_gemm_enabled() && output_rows <= 16384 &&
+                               (input_rows == 19968 || input_rows == 33280);
+        const std::int32_t wg_wide_max = std::min<std::int32_t>(
+            32, std::max<std::int32_t>(1, a16_direct_w4a4_min_t(output_rows, input_rows) - 1));
         if (nvfp4_generic_sliced_k(input_rows) &&
-            (tokens <= 8 || ((policy == LinearPolicy::A16Only ||
-                              (nvfp4_window_gemm_enabled() && output_rows <= 16384 &&
-                               (input_rows == 19968 || input_rows == 33280 ||
-                                input_rows == 6656 || input_rows == 4096))) &&
-                             tokens <= 16))) {
+            (tokens <= 8 || (tokens <= 16 && policy == LinearPolicy::A16Only) ||
+             (wg_wide_k && tokens <= wg_wide_max) ||
+             (wg_6k_or_4k && tokens <= nvfp4_window_gemm_max_t()))) {
             return Nvfp4LinearRoute::A16;
         }
         return Nvfp4LinearRoute::W4A4;
@@ -183,7 +201,8 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
     const std::int32_t step =
         use_o_sliced_k
             ? 16
-            : (nvfp4_window_gemm_admits(weight, std::min<std::int32_t>(x.ne[1], 32))
+            : ((nvfp4_window_gemm_admits(weight, std::min<std::int32_t>(x.ne[1], 32)) ||
+                nvfp4_window_head_admits(weight, std::min<std::int32_t>(x.ne[1], 32)))
                    ? 32
                    : (is_nvfp4_generic_problem(weight.n, weight.k) &&
                               nvfp4_generic_sliced_k(weight.k)
@@ -203,6 +222,8 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
             launch_nvfp4_generic_small_t(input_chunk, weight, output_chunk, stream);
         } else if (nvfp4_window_gemm_admits(weight, active)) {
             launch_nvfp4_window_gemm(input_chunk, weight, output_chunk, stream);
+        } else if (nvfp4_window_head_admits(weight, active)) {
+            launch_nvfp4_window_head_logits(input_chunk, weight, output_chunk, 1.0F, 0.0F, stream);
         } else if (is_nvfp4_generic_problem(weight.n, weight.k) &&
                    nvfp4_generic_sliced_k(weight.k) && active <= 16) {
             launch_nvfp4_generic_small_t(input_chunk, weight, output_chunk, stream);
@@ -571,6 +592,19 @@ void nvfp4_prewarm_fused_projections(std::span<const Weight> weights, cudaStream
     (void)ensure_fused_proj_entry(weights, first.input_scale_divisor, stream, nullptr);
 }
 
+const Weight* nvfp4_fused_projection_weight(std::span<const Weight> weights, cudaStream_t stream) {
+    if (!nvfp4_fuse_projs_enabled() || weights.size() < 2 || weights.size() > 4) { return nullptr; }
+    for (const auto& w : weights) {
+        if (w.k != 6656 || (w.n % 128) != 0 || !is_nvfp4_generic_problem(w.n, w.k)) {
+            return nullptr;
+        }
+    }
+    const Weight first = weights[0].qtype == QType::NVFP4_A16 ? as_nvfp4_view(weights[0]) : weights[0];
+    const FusedProjEntry* ep =
+        ensure_fused_proj_entry(weights, first.input_scale_divisor, stream, nullptr);
+    return ep != nullptr ? &ep->weight : nullptr;
+}
+
 std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t output_rows, std::int32_t input_rows,
                                                   LinearPolicy policy, std::int32_t min_tokens,
                                                   std::int32_t max_tokens) {
@@ -759,6 +793,12 @@ bool nvfp4_head_uses_stateless_a16(const Weight& head, std::int32_t tokens) noex
            is_nvfp4_generic_problem(head.n, head.k) && !direct_uses_w4a4(head.n, head.k, tokens);
 }
 
+bool nvfp4_head_supports_side_overlap(const Weight& head, std::int32_t cols) noexcept {
+    return cols >= 1 && cols <= 64 && head.qtype == QType::NVFP4_A16 &&
+           head.layout == QuantLayout::BlockScaleK16M128x4 &&
+           is_nvfp4_generic_problem(head.n, head.k);
+}
+
 bool try_nvfp4_fused_head_logits(const Tensor& x, const Weight& weight, Tensor& out,
                                  float logit_scale, float logit_softcap, cudaStream_t stream) {
     static const bool enabled = [] {
@@ -784,7 +824,7 @@ bool try_nvfp4_fused_head_logits(const Tensor& x, const Weight& weight, Tensor& 
         return false;
     }
     const std::int32_t tokens = x.ne[1];
-    if (tokens < 2 || tokens > 16) { return false; }
+    if (tokens < 2 || tokens > 32) { return false; }
     const Weight view = weight.qtype == QType::NVFP4_A16 ? as_nvfp4_view(weight) : weight;
     if (view.n <= 0 || (view.n % 128) != 0 || view.k <= 0 ||
         !is_nvfp4_generic_problem(view.n, view.k) || !nvfp4_generic_sliced_k(view.k)) {
@@ -793,6 +833,11 @@ bool try_nvfp4_fused_head_logits(const Tensor& x, const Weight& weight, Tensor& 
     if (direct_uses_w4a4(view.n, view.k, tokens)) { return false; }
     if (nvfp4_window_gemm_admits(view, std::min<std::int32_t>(tokens, 16))) { return false; }
     validate_nvfp4_weight(view, "nvfp4 fused head");
+
+    if (nvfp4_window_head_admits(view, tokens)) {
+        launch_nvfp4_window_head_logits(x, view, out, logit_scale, logit_softcap, stream);
+        return true;
+    }
 
     constexpr std::int32_t kStep = 16;
     for (std::int32_t token_begin = 0; token_begin < tokens; token_begin += kStep) {

@@ -9,8 +9,20 @@ namespace {
 
 __device__ __forceinline__ std::uint32_t load_sys_u32(const std::uint32_t* p) {
     std::uint32_t v;
+#if __CUDA_ARCH__ >= 700
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+#endif
     return v;
+}
+
+__device__ __forceinline__ void store_sys_relaxed_u32(std::uint32_t* p, std::uint32_t v) {
+#if __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *reinterpret_cast<volatile std::uint32_t*>(p) = v;
+#endif
 }
 
 __device__ __forceinline__ void store_sys_release_u64(std::uint64_t* p, std::uint64_t v) {
@@ -20,6 +32,60 @@ __device__ __forceinline__ void store_sys_release_u64(std::uint64_t* p, std::uin
     __threadfence_system();
     *reinterpret_cast<volatile std::uint64_t*>(p) = v;
 #endif
+}
+
+__device__ __forceinline__ std::uint64_t load_sys_acquire_u64(const std::uint64_t* p) {
+#if __CUDA_ARCH__ >= 700
+    std::uint64_t v;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#else
+    __threadfence_system();
+    return *reinterpret_cast<const volatile std::uint64_t*>(p);
+#endif
+}
+
+__global__ void __launch_bounds__(32)
+    dflash_doorbell_set_cond_kernel(std::uint64_t* __restrict__ cmd_mapped,
+                                    std::uint64_t* __restrict__ ack_mapped,
+                                    std::uint64_t* __restrict__ exited_mapped,
+                                    std::uint64_t* __restrict__ dev_expected_seq,
+                                    unsigned long long cond_handle_raw,
+                                    std::uint64_t timeout_cycles) {
+    if (threadIdx.x != 0) { return; }
+    const std::uint64_t expected = *dev_expected_seq;
+    const std::uint64_t t0       = static_cast<std::uint64_t>(clock64());
+    while (true) {
+        const std::uint64_t cmd = load_sys_acquire_u64(cmd_mapped);
+        if (cmd == 0ULL) {
+            __threadfence_system();
+            store_sys_release_u64(exited_mapped, 1ULL);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(cond_handle_raw), 0U);
+#endif
+            return;
+        }
+        if (cmd >= expected) {
+            *dev_expected_seq = cmd + 1ULL;
+            __threadfence_system();
+            store_sys_release_u64(ack_mapped, cmd);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(cond_handle_raw), 1U);
+#endif
+            return;
+        }
+        if ((static_cast<std::uint64_t>(clock64()) - t0) >= timeout_cycles) {
+            __threadfence_system();
+            store_sys_release_u64(exited_mapped, 2ULL);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(cond_handle_raw), 0U);
+#endif
+            return;
+        }
+#if __CUDA_ARCH__ >= 700
+        __nanosleep(128U);
+#endif
+    }
 }
 
 __global__ void __launch_bounds__(128)
@@ -76,7 +142,10 @@ __global__ void __launch_bounds__(128)
 __global__ void __launch_bounds__(128)
     dflash_store_mapped_bytes_kernel(std::uint32_t* __restrict__ dst,
                                      const std::uint32_t* __restrict__ src, std::uint32_t words) {
-    for (std::uint32_t i = threadIdx.x; i < words; i += blockDim.x) { dst[i] = src[i]; }
+    for (std::uint32_t i = threadIdx.x; i < words; i += blockDim.x) {
+        store_sys_relaxed_u32(dst + i, src[i]);
+    }
+    __threadfence_system();
 }
 
 __global__ void __launch_bounds__(128)
@@ -102,28 +171,36 @@ __global__ void __launch_bounds__(128)
     const std::uint32_t total = bw + b + b + score_w + conf_w;
     for (std::uint32_t idx = threadIdx.x; idx < total; idx += blockDim.x) {
         if (idx < bw) {
-            reinterpret_cast<std::uint32_t*>(dst_base + tok_off)[idx] =
-                reinterpret_cast<const std::uint32_t*>(src_base + tok_off)[idx];
+            store_sys_relaxed_u32(
+                reinterpret_cast<std::uint32_t*>(dst_base + tok_off) + idx,
+                reinterpret_cast<const std::uint32_t*>(src_base + tok_off)[idx]);
         } else if (idx < bw + b) {
             const std::uint32_t r = idx - bw;
-            reinterpret_cast<std::uint32_t*>(dst_base + cnt_off)[r] =
-                reinterpret_cast<const std::uint32_t*>(src_base + cnt_off)[r];
+            store_sys_relaxed_u32(
+                reinterpret_cast<std::uint32_t*>(dst_base + cnt_off) + r,
+                reinterpret_cast<const std::uint32_t*>(src_base + cnt_off)[r]);
         } else if (idx < bw + 2U * b) {
             const std::uint32_t r = idx - (bw + b);
-            reinterpret_cast<std::uint32_t*>(dst_base + acc_off)[r] =
-                reinterpret_cast<const std::uint32_t*>(src_base + acc_off)[r];
+            store_sys_relaxed_u32(
+                reinterpret_cast<std::uint32_t*>(dst_base + acc_off) + r,
+                reinterpret_cast<const std::uint32_t*>(src_base + acc_off)[r]);
         } else if (idx < bw + 2U * b + score_w) {
             const std::uint32_t j = idx - (bw + 2U * b);
-            reinterpret_cast<std::uint32_t*>(dst_base + score_off)[j] =
-                reinterpret_cast<const std::uint32_t*>(src_base + score_off)[j];
+            store_sys_relaxed_u32(
+                reinterpret_cast<std::uint32_t*>(dst_base + score_off) + j,
+                reinterpret_cast<const std::uint32_t*>(src_base + score_off)[j]);
         } else {
             const std::uint32_t j = idx - (bw + 2U * b + score_w);
-            solo_h_conf_mapped[j] = solo_d_conf[j];
+            store_sys_relaxed_u32(
+                reinterpret_cast<std::uint32_t*>(solo_h_conf_mapped + j),
+                __float_as_uint(solo_d_conf[j]));
         }
     }
+    __threadfence_system();
     if (dev_epoch != nullptr && host_epoch_mapped != nullptr) {
         __syncthreads();
         if (threadIdx.x == 0) {
+            __threadfence_system();
             const std::uint64_t next = (*dev_epoch) + 1ULL;
             *dev_epoch               = next;
             store_sys_release_u64(host_epoch_mapped, next);
@@ -264,6 +341,33 @@ void dflash_store_egress_mapped_launch(void* dst_mapped_dev, const void* src_dev
         static_cast<std::uint8_t*>(dst_mapped_dev), static_cast<const std::uint8_t*>(src_dev),
         layout, batch_size, width, include_logprobs, solo_d_conf, solo_h_conf_mapped_dev,
         solo_k_eff, dev_epoch, host_epoch_mapped_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_doorbell_set_cond_launch(std::uint64_t* cmd_mapped_dev,
+                                     std::uint64_t* ack_mapped_dev,
+                                     std::uint64_t* exited_mapped_dev,
+                                     std::uint64_t* dev_expected_seq,
+                                     unsigned long long cond_handle,
+                                     cudaStream_t stream) {
+    if (cmd_mapped_dev == nullptr || ack_mapped_dev == nullptr || exited_mapped_dev == nullptr ||
+        dev_expected_seq == nullptr) {
+        throw std::invalid_argument("dflash_doorbell_set_cond_launch: invalid arguments");
+    }
+    static const std::uint64_t timeout_cycles = []() noexcept -> std::uint64_t {
+        int dev = 0;
+        int khz = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess ||
+            khz <= 100000) {
+            (void)cudaGetLastError();
+            return 2500000ULL * 700ULL;
+        }
+        return static_cast<std::uint64_t>(khz) * 700ULL;
+    }();
+    dflash_doorbell_set_cond_kernel<<<1, 32, 0, stream>>>(
+        cmd_mapped_dev, ack_mapped_dev, exited_mapped_dev, dev_expected_seq, cond_handle,
+        timeout_cycles);
     CUDA_CHECK(cudaGetLastError());
 }
 

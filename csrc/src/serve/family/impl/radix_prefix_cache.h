@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -23,7 +24,7 @@ namespace sinfer::family::detail {
 template<class Value> class RadixPrefixCache {
 public:
     using Pointer = std::shared_ptr<const Value>;
-    explicit RadixPrefixCache(std::size_t capacity, std::size_t max_entries = 64)
+    explicit RadixPrefixCache(std::size_t capacity, std::size_t max_entries = 1024)
         : capacity_(capacity), max_entries_(max_entries) {}
 
     /// New bounds for an empty cache (a program sizing its host tier at startup).
@@ -41,14 +42,23 @@ public:
         return true;
     }
 
-    /// Drops the least recently used value no request plan holds; false when every value is
-    /// held (or there is none). Its storage goes back when the last reference does.
+    /// Drops the least valuable unpinned entry (hit/depth/recency-aware); false when every value
+    /// is held (or there is none). Its storage goes back when the last reference does.
     bool evict_oldest() {
-        auto oldest = values_.end();
+        auto oldest      = values_.end();
+        double min_score = 0.0;
         for (auto it = values_.begin(); it != values_.end(); ++it) {
-            if (it->second.value.use_count() == 1 &&
-                (oldest == values_.end() || it->second.access < oldest->second.access)) {
-                oldest = it;
+            if (it->second.value.use_count() != 1) { continue; }
+            const double age = static_cast<double>(
+                clock_ >= it->second.access ? (clock_ - it->second.access + 1) : 1);
+            const double value =
+                (static_cast<double>(it->second.hits) + 1.0) *
+                (1.0 + std::log2(1.0 + static_cast<double>(it->second.depth)));
+            const double score = value / age;
+            if (oldest == values_.end() || score < min_score - 1e-12 ||
+                (std::fabs(score - min_score) <= 1e-12 && it->second.access < oldest->second.access)) {
+                oldest    = it;
+                min_score = score;
             }
         }
         if (oldest == values_.end()) { return false; }
@@ -83,19 +93,22 @@ public:
     bool insert(std::span<const std::int32_t> tokens, std::span<const std::uint32_t> boundaries,
                 Pointer value, std::size_t bytes) {
         if (!value || !bytes || bytes > capacity_ || boundaries.empty()) { return false; }
+        std::size_t max_boundary = 0;
         for (auto end : boundaries) {
             if (end == 0 || end > tokens.size()) { return false; }
+            max_boundary = std::max<std::size_t>(max_boundary, end);
         }
         if (!reserve(bytes)) { return false; }
         const auto id = ++clock_;
-        values_.emplace(id, Entry{std::move(value), bytes, id});
+        values_.emplace(id, Entry{std::move(value), bytes, id, 0, max_boundary});
         used_ += bytes;
         try {
             for (auto end : boundaries) { insert_node(tokens.first(end), id); }
         } catch (...) {
-            // A failed edge split must not leave an empty or unreachable node.
-            // Request plans keep any already leased snapshots alive.
-            clear();
+            // Roll back only this failed entry instead of wiping the entire radix tree.
+            values_.erase(id);
+            used_ -= bytes;
+            prune(root_);
             throw;
         }
         ++revision_;
@@ -135,6 +148,7 @@ public:
         if (!selected) { return {}; }
         auto& entry = values_.at(selected);
         entry.access = ++clock_;
+        ++entry.hits;
         return entry.value;
     }
 
@@ -153,7 +167,13 @@ private:
         std::unordered_map<std::int32_t, std::unique_ptr<Node>> children;
         std::vector<std::uint64_t> values;
     };
-    struct Entry { Pointer value; std::size_t bytes; std::uint64_t access; };
+    struct Entry {
+        Pointer value;
+        std::size_t bytes;
+        std::uint64_t access;
+        std::uint64_t hits = 0;
+        std::size_t depth  = 0;
+    };
     static std::size_t common_prefix(std::span<const std::int32_t> a,
                                      std::span<const std::int32_t> b) {
         std::size_t count = 0;

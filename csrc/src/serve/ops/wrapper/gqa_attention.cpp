@@ -23,6 +23,21 @@
 #include <vector>
 
 namespace sinfer::ops {
+
+namespace detail {
+[[nodiscard]] bool gqa_d128_g16_w24_enabled() noexcept;
+[[nodiscard]] std::int32_t gqa_d128_g16_w24_split_capacity(
+    std::int32_t width, DType cache_dtype, GqaExecutionEnvelope envelope) noexcept;
+[[nodiscard]] bool try_gqa_d128_g16_w24_launch(
+    const Tensor& q, const Tensor* k_new, const Tensor* v_new, const Tensor& pos,
+    const Tensor* valid_columns, const Tensor* table_rows, const Tensor* lane_columns,
+    float scale, PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
+    std::int32_t full_width, std::int32_t column_begin, std::int32_t width,
+    std::int32_t batch_size, Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
+    Tensor& out, cudaStream_t stream, GqaBlockMask selection,
+    const Tensor* gate, bool* gate_fused);
+} // namespace detail
+
 namespace {
 
 constexpr std::int32_t kQuantGroup                   = 64;
@@ -418,8 +433,26 @@ bool d128_g16_w16_active(std::int32_t head_dim, std::int32_t q_heads, std::int32
            detail::gqa_d128_g16_w16_enabled();
 }
 
+bool d128_g16_w24_active(std::int32_t head_dim, std::int32_t q_heads, std::int32_t kv_heads,
+                         DType cache_dtype) noexcept {
+    return head_dim == 128 && q_heads == 32 && kv_heads == 2 &&
+           (cache_dtype == DType::FP8_E4M3FN || cache_dtype == DType::NVFP4) &&
+           detail::gqa_d128_g16_w24_enabled();
+}
+
+std::int32_t small_t_split_capacity(std::int32_t head_dim, std::int32_t q_heads,
+                                    std::int32_t kv_heads, std::int32_t width,
+                                    DType cache_dtype, GqaExecutionEnvelope envelope) {
+    if (width >= 17 && width <= 24 &&
+        d128_g16_w24_active(head_dim, q_heads, kv_heads, cache_dtype)) {
+        return detail::gqa_d128_g16_w24_split_capacity(width, cache_dtype, envelope);
+    }
+    return detail::gqa_attention_split_capacity(head_dim, q_heads, kv_heads, width, cache_dtype,
+                                                envelope);
+}
+
 // QSA compact dense-tree (544*4 = 2,176 key cap, 3 row passes at Br=96) is bypassed for
-// Gqa128_32q2 when direct 1-pass W16 (or W8) split-KV is active so Global NVFP4 layers never
+// Gqa128_32q2 when direct 1-pass W24/W16/W8 split-KV is active so Global NVFP4 layers never
 // pay union-kernel overhead or hit a 2,176-key mode-switch cliff. Override with
 // LUMENFOLD_GQA_NVFP4_DENSE_COMPACT_TREE=1 if needed for A/B comparison.
 bool nvfp4_dense_compact_tree_allowed(std::int32_t head_dim, std::int32_t q_heads,
@@ -431,7 +464,8 @@ bool nvfp4_dense_compact_tree_allowed(std::int32_t head_dim, std::int32_t q_head
     }();
     if (override_flag == 1) { return true; }
     if (override_flag == 0) { return false; }
-    return !d128_g16_w16_active(head_dim, q_heads, kv_heads, DType::NVFP4) &&
+    return !d128_g16_w24_active(head_dim, q_heads, kv_heads, DType::NVFP4) &&
+           !d128_g16_w16_active(head_dim, q_heads, kv_heads, DType::NVFP4) &&
            !d128_g16_w8_active(head_dim, q_heads, kv_heads, DType::NVFP4);
 }
 
@@ -855,10 +889,18 @@ void launch_cached_prompt_tiles(const Tensor& q, const Tensor& positions,
             gate_view = gate->slice(2, begin, count).view({q.ne[0], q.ne[1], width, lanes});
             gate_arg  = &gate_view;
         }
+        GqaBlockMask tile_selection = selection;
+        if (tile_selection.has_tree_mask()) {
+            if (begin != 0) {
+                throw std::logic_error(
+                    "gqa_attention: packed tree prompt tiles require begin == 0");
+            }
+            tile_selection.tree_shared_root = true;
+        }
         bool tile_fused = false;
         detail::gqa_attention_cached_batch_small_t_launch(queries, pos, valid, rows, scale,
             cache, envelope, 0, width, partial.acc, partial.m, partial.l, result, stream,
-            selection, gate_arg, &tile_fused);
+            tile_selection, gate_arg, &tile_fused);
         if (gate != nullptr && !tile_fused) { all_fused = false; }
     });
     if (gate_fused != nullptr && gate != nullptr) { *gate_fused = all_fused; }
@@ -871,6 +913,9 @@ std::int32_t small_t_max_width_for(std::int32_t head_dim, std::int32_t q_heads,
     }
     if (q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0) {
         throw std::invalid_argument("gqa_attention small-T width: unsupported head geometry");
+    }
+    if (d128_g16_w24_active(head_dim, q_heads, kv_heads, cache_dtype)) {
+        return 24;
     }
     if (d128_g16_w16_active(head_dim, q_heads, kv_heads, cache_dtype)) {
         return 16;
@@ -915,8 +960,7 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
         const std::int32_t count = std::min(step, q.ne[2] - begin);
         auto chunk_scope         = workspace.scope();
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q.ne[0], q.ne[1], kv_heads, count,
-                                                 cache_dtype, envelope);
+            small_t_split_capacity(q.ne[0], q.ne[1], kv_heads, count, cache_dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], count, splits);
         Tensor q_chunk          = q.slice(2, begin, count);
@@ -924,6 +968,66 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
         Tensor out_chunk        = out.slice(2, begin, count);
         launch(begin, count, q_chunk, position_chunk, partial, out_chunk);
     }
+}
+
+void dispatch_small_t_append(const Tensor& q, const Tensor& k, const Tensor& v,
+                             const Tensor& positions, const Tensor& valid_columns,
+                             const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
+                             GqaExecutionEnvelope envelope, std::int32_t column_begin,
+                             std::int32_t width, SmallTWorkspace& partial, Tensor& out,
+                             cudaStream_t stream, GqaBlockMask selection, const Tensor* gate,
+                             bool* gate_fused) {
+    if (width >= 17 && width <= 24 && selection.words == nullptr &&
+        detail::try_gqa_d128_g16_w24_launch(
+            q, &k, &v, positions, valid_columns.data == nullptr ? nullptr : &valid_columns,
+            table_rows.data == nullptr ? nullptr : &table_rows, nullptr, scale, cache, envelope,
+            q.ne[2], column_begin, width, q.ne[3], partial.acc, partial.m, partial.l, out, stream,
+            selection, gate, gate_fused)) {
+        return;
+    }
+    detail::gqa_attention_small_t_launch(q, k, v, positions, valid_columns, table_rows, scale,
+                                         cache, envelope, column_begin, width, partial.acc,
+                                         partial.m, partial.l, out, stream, selection, gate,
+                                         gate_fused);
+}
+
+void dispatch_small_t_cached_batch(const Tensor& q, const Tensor& positions,
+                                   const Tensor& valid_columns, const Tensor& table_rows,
+                                   float scale, PagedKVBatchLayerView cache,
+                                   GqaExecutionEnvelope envelope, std::int32_t column_begin,
+                                   std::int32_t width, SmallTWorkspace& partial, Tensor& out,
+                                   cudaStream_t stream, GqaBlockMask selection, const Tensor* gate,
+                                   bool* gate_fused) {
+    if (width >= 17 && width <= 24 && selection.words == nullptr &&
+        detail::try_gqa_d128_g16_w24_launch(
+            q, nullptr, nullptr, positions,
+            valid_columns.data == nullptr ? nullptr : &valid_columns,
+            table_rows.data == nullptr ? nullptr : &table_rows, nullptr, scale, cache, envelope,
+            q.ne[2], column_begin, width, q.ne[3], partial.acc, partial.m, partial.l, out, stream,
+            selection, gate, gate_fused)) {
+        return;
+    }
+    detail::gqa_attention_cached_batch_small_t_launch(
+        q, positions, valid_columns, table_rows, scale, cache, envelope, column_begin, width,
+        partial.acc, partial.m, partial.l, out, stream, selection, gate, gate_fused);
+}
+
+void dispatch_small_t_cached_single(const Tensor& q, const Tensor& positions, float scale,
+                                    const PagedKVLayerView& cache,
+                                    const PagedKVBatchLayerView& batch_cache,
+                                    GqaExecutionEnvelope envelope, SmallTWorkspace& partial,
+                                    Tensor& out, cudaStream_t stream, GqaBlockMask selection,
+                                    const Tensor* gate = nullptr, bool* gate_fused = nullptr) {
+    if (q.ne[2] >= 17 && q.ne[2] <= 24 && selection.words == nullptr &&
+        detail::try_gqa_d128_g16_w24_launch(
+            q, nullptr, nullptr, positions, nullptr, nullptr, nullptr, scale, batch_cache,
+            envelope, q.ne[2], 0, q.ne[2], 1, partial.acc, partial.m, partial.l, out, stream,
+            selection, gate, gate_fused)) {
+        return;
+    }
+    detail::gqa_attention_cached_small_t_launch(q, positions, scale, cache, envelope, partial.acc,
+                                                partial.m, partial.l, out, stream, selection, gate,
+                                                gate_fused);
 }
 
 void launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -938,14 +1042,12 @@ void launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
         const std::int32_t count = std::min(step, q.ne[2] - begin);
         auto chunk_scope         = workspace.scope();
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q.ne[0], q.ne[1], k.ne[1], count, cache.dtype,
-                                                 envelope);
+            small_t_split_capacity(q.ne[0], q.ne[1], k.ne[1], count, cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], count, splits, q.ne[3]);
         bool cf = false;
-        detail::gqa_attention_small_t_launch(q, k, v, positions, valid_columns, table_rows, scale,
-                                             cache, envelope, begin, count, partial.acc, partial.m,
-                                             partial.l, out, stream, selection, gate, &cf);
+        dispatch_small_t_append(q, k, v, positions, valid_columns, table_rows, scale, cache,
+                                envelope, begin, count, partial, out, stream, selection, gate, &cf);
         if (gate != nullptr && !cf) { all_fused = false; }
     }
     if (gate_fused != nullptr && gate != nullptr) { *gate_fused = all_fused; }
@@ -964,14 +1066,14 @@ void launch_cached_chunked_batch_small_t(const Tensor& q, const Tensor& position
     for (std::int32_t begin = 0; begin < width; begin += step) {
         const std::int32_t chunk = std::min(step, width - begin);
         auto chunk_scope         = workspace.scope();
-        const std::int32_t splits = detail::gqa_attention_split_capacity(
+        const std::int32_t splits = small_t_split_capacity(
             q.ne[0], q.ne[1], cache.num_kv_heads, chunk, cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], chunk, splits, q.ne[3]);
         bool cf = false;
-        detail::gqa_attention_cached_batch_small_t_launch(
-            q, positions, valid_columns, table_rows, scale, cache, envelope, begin, chunk,
-            partial.acc, partial.m, partial.l, out, stream, selection, gate, &cf);
+        dispatch_small_t_cached_batch(q, positions, valid_columns, table_rows, scale, cache,
+                                      envelope, begin, chunk, partial, out, stream, selection, gate,
+                                      &cf);
         if (gate != nullptr && !cf) { all_fused = false; }
     }
     if (gate_fused != nullptr && gate != nullptr) { *gate_fused = all_fused; }
@@ -981,13 +1083,25 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
                                    const PagedKVLayerView& cache, GqaExecutionEnvelope envelope,
                                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
                                    GqaBlockMask selection = {}) {
+    const PagedKVBatchLayerView batch_cache{
+        .k_pages       = cache.k_pages,
+        .v_pages       = cache.v_pages,
+        .k_scale_pages = cache.k_scale_pages,
+        .v_scale_pages = cache.v_scale_pages,
+        .indexer_pages = cache.indexer_pages,
+        .indexer_tail  = cache.indexer_tail,
+        .block_tables  = cache.block_table.view({cache.block_table.ne[0], 1}),
+        .head_dim      = cache.head_dim,
+        .num_kv_heads  = cache.num_kv_heads,
+        .dtype         = cache.dtype,
+        .quant_group   = cache.quant_group,
+    };
     for_each_small_t_chunk(
         q, positions, workspace, cache.num_kv_heads, cache.dtype, envelope, out,
         [&](std::int32_t, std::int32_t, const Tensor& q_chunk, const Tensor& position_chunk,
             SmallTWorkspace& partial, Tensor& out_chunk) {
-            detail::gqa_attention_cached_small_t_launch(q_chunk, position_chunk, scale, cache,
-                                                        envelope, partial.acc, partial.m, partial.l,
-                                                        out_chunk, stream, selection);
+            dispatch_small_t_cached_single(q_chunk, position_chunk, scale, cache, batch_cache,
+                                           envelope, partial, out_chunk, stream, selection);
         });
 }
 
@@ -1095,8 +1209,7 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t head_dim, std::i
 
     const auto chunk_capacity = [&](std::int32_t width) {
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(head_dim, q_heads, kv_heads, width,
-                                                 cache_dtype, envelope);
+            small_t_split_capacity(head_dim, q_heads, kv_heads, width, cache_dtype, envelope);
         WorkspaceLayoutBuilder layout;
         (void)allocate_small_t_workspace(layout, head_dim, q_heads, width, splits, batch_size);
         return layout.peak_bytes(1);
@@ -1144,7 +1257,8 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t head_dim, std::i
     };
 
     std::size_t maximum = 0;
-    const int last = std::min(max_width, std::max(kMaximumVerifyTokens, prompt_capacity));
+    const int small_t_cap = small_t_max_width_for(head_dim, q_heads, kv_heads, cache_dtype);
+    const int last = std::min(max_width, std::max({kMaximumVerifyTokens, small_t_cap, prompt_capacity}));
     for (int width = min_width; width <= last; ++width) {
         maximum = std::max(maximum, exact_capacity(width));
     }
@@ -1238,9 +1352,24 @@ void validate_optional_gate(const Tensor* gate, const Tensor& out, const char* o
 // SmallT schedule; prompt widths, image blocks, and other shapes run through gqa_nvfp4_attend.
 bool small_t_tree_supported(std::int32_t head_dim, std::int32_t q_heads, std::int32_t kv_heads,
                             std::int32_t width, std::int32_t batch, DType dtype) {
-    return batch == 1 && head_dim == 128 && q_heads == 32 && kv_heads == 2 &&
-           width >= 2 && width <= 32 &&
+    return batch >= 1 && batch <= 8 && head_dim == 128 && q_heads == 32 && kv_heads == 2 &&
+           width >= 2 && width <= (batch > 1 ? 16 : 32) &&
            (dtype == DType::FP8_E4M3FN || dtype == DType::BF16 || dtype == DType::NVFP4);
+}
+
+detail::GqaAttentionRoute resolve_tree_route_for(std::int32_t head_dim, std::int32_t q_heads,
+                                                 std::int32_t kv_heads, std::int32_t width,
+                                                 std::int32_t batch, DType cache_dtype,
+                                                 GqaExecutionEnvelope envelope) {
+    const std::int32_t step = small_t_max_width_for(head_dim, q_heads, kv_heads, cache_dtype);
+    if (width <= step) { return detail::GqaAttentionRoute::SmallT; }
+    const int cap = prompt_query_capacity(head_dim, q_heads, kv_heads, cache_dtype, envelope);
+    if (batch == 1 && tree_packed_attn_enabled() && cache_dtype != DType::I8 &&
+        (width % prompt_query_tile_width(head_dim, q_heads, kv_heads, cache_dtype, width)) == 0 &&
+        cap >= width) {
+        return detail::GqaAttentionRoute::Prompt;
+    }
+    return detail::GqaAttentionRoute::ChunkedSmallT;
 }
 
 bool nvfp4_tuned_small_t(std::int32_t head_dim, std::int32_t q_heads, std::int32_t kv_heads,
@@ -1322,15 +1451,8 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
         auto route =
             resolve_route_for(q.ne[0], q.ne[1], kv_heads, width, batch, cache.dtype, envelope);
         if (selection.has_tree_mask()) {
-            const std::int32_t step = small_t_max_width_for(q.ne[0], q.ne[1], kv_heads, cache.dtype);
-            const int cap = prompt_query_capacity(q.ne[0], q.ne[1], kv_heads, cache.dtype, envelope);
-            if (width <= step) {
-                route = detail::GqaAttentionRoute::SmallT;
-            } else if (tree_packed_attn_enabled() && (width % prompt_query_tile_width(q.ne[0], q.ne[1], kv_heads, cache.dtype, width)) == 0 && cap >= width) {
-                route = detail::GqaAttentionRoute::Prompt;
-            } else {
-                route = detail::GqaAttentionRoute::ChunkedSmallT;
-            }
+            route = resolve_tree_route_for(q.ne[0], q.ne[1], kv_heads, width, batch, cache.dtype,
+                                           envelope);
         }
         if (route == detail::GqaAttentionRoute::Prompt) {
             launch_cached_prompt_tiles(q, positions, valid_columns, kv_table_rows, scale, cache,
@@ -1343,13 +1465,13 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                                                 gate, gate_fused);
             return;
         }
-        const std::int32_t splits = detail::gqa_attention_split_capacity(
+        const std::int32_t splits = small_t_split_capacity(
             head_dim, q.ne[1], kv_heads, width, cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, head_dim, q.ne[1], width, splits, batch);
-        detail::gqa_attention_cached_batch_small_t_launch(
-            q, positions, valid_columns, kv_table_rows, scale, cache, envelope, 0, width,
-            partial.acc, partial.m, partial.l, out, stream, selection, gate, gate_fused);
+        dispatch_small_t_cached_batch(q, positions, valid_columns, kv_table_rows, scale, cache,
+                                      envelope, 0, width, partial, out, stream, selection, gate,
+                                      gate_fused);
         return;
     }
 
@@ -1410,16 +1532,8 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
     detail::GqaAttentionRoute route =
         resolve_route_for(q.ne[0], q.ne[1], kv_heads, width, batch, cache.dtype, envelope);
     if (selection.has_tree_mask()) {
-        const std::int32_t step = small_t_max_width_for(q.ne[0], q.ne[1], kv_heads, cache.dtype);
-        const int cap = prompt_query_capacity(q.ne[0], q.ne[1], kv_heads, cache.dtype, envelope);
-        if (width <= step) {
-            route = detail::GqaAttentionRoute::SmallT;
-        } else if (tree_packed_attn_enabled() && cache.dtype != DType::I8 &&
-                   (width % prompt_query_tile_width(q.ne[0], q.ne[1], kv_heads, cache.dtype, width)) == 0 && cap >= width) {
-            route = detail::GqaAttentionRoute::Prompt;
-        } else {
-            route = detail::GqaAttentionRoute::ChunkedSmallT;
-        }
+        route = resolve_tree_route_for(q.ne[0], q.ne[1], kv_heads, width, batch, cache.dtype,
+                                       envelope);
     }
     if (route == detail::GqaAttentionRoute::ChunkedSmallT) {
         launch_chunked_small_t(q, k, v, positions, valid_columns, kv_table_rows, scale, cache,
@@ -1428,14 +1542,12 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
     }
     if (route == detail::GqaAttentionRoute::SmallT) {
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q.ne[0], q.ne[1], kv_heads, width,
-                                                 cache.dtype, envelope);
+            small_t_split_capacity(q.ne[0], q.ne[1], kv_heads, width, cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], width, splits, batch);
-        detail::gqa_attention_small_t_launch(q, k, v, positions, valid_columns, kv_table_rows,
-                                             scale, cache, envelope, 0, width, partial.acc,
-                                             partial.m, partial.l, out, stream, selection,
-                                             gate, gate_fused);
+        dispatch_small_t_append(q, k, v, positions, valid_columns, kv_table_rows, scale, cache,
+                                envelope, 0, width, partial, out, stream, selection, gate,
+                                gate_fused);
         return;
     }
     if (cache.dtype != DType::I8 && !selection.words) {
@@ -1535,15 +1647,8 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
         auto route = resolve_route_for(q.ne[0], q.ne[1], cache.num_kv_heads, width,
                                        batch, cache.dtype, envelope);
         if (selection.has_tree_mask()) {
-            const std::int32_t step = small_t_max_width_for(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype);
-            const int cap = prompt_query_capacity(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype, envelope);
-            if (width <= step) {
-                route = detail::GqaAttentionRoute::SmallT;
-            } else if (tree_packed_attn_enabled() && (width % prompt_query_tile_width(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype, width)) == 0 && cap >= width) {
-                route = detail::GqaAttentionRoute::Prompt;
-            } else {
-                route = detail::GqaAttentionRoute::ChunkedSmallT;
-            }
+            route = resolve_tree_route_for(q.ne[0], q.ne[1], cache.num_kv_heads, width, batch,
+                                           cache.dtype, envelope);
         }
         if (route == detail::GqaAttentionRoute::Prompt) {
             launch_cached_prompt_tiles(q, positions, valid_columns, kv_table_rows, scale, cache,
@@ -1556,13 +1661,13 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
                                                 gate, gate_fused);
             return;
         }
-        const std::int32_t splits = detail::gqa_attention_split_capacity(
+        const std::int32_t splits = small_t_split_capacity(
             q.ne[0], q.ne[1], cache.num_kv_heads, width, cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], width, splits, batch);
-        detail::gqa_attention_cached_batch_small_t_launch(
-            q, positions, valid_columns, kv_table_rows, scale, cache, envelope, 0, width,
-            partial.acc, partial.m, partial.l, out, stream, selection, gate, gate_fused);
+        dispatch_small_t_cached_batch(q, positions, valid_columns, kv_table_rows, scale, cache,
+                                      envelope, 0, width, partial, out, stream, selection, gate,
+                                      gate_fused);
         return;
     }
 
@@ -1613,16 +1718,8 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
     detail::GqaAttentionRoute route =
         resolve_route_for(q.ne[0], q.ne[1], cache.num_kv_heads, width, batch, cache.dtype, envelope);
     if (selection.has_tree_mask()) {
-        const std::int32_t step = small_t_max_width_for(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype);
-        const int cap = prompt_query_capacity(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype, envelope);
-        if (width <= step) {
-            route = detail::GqaAttentionRoute::SmallT;
-        } else if (tree_packed_attn_enabled() && cache.dtype != DType::I8 &&
-                   (width % prompt_query_tile_width(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype, width)) == 0 && cap >= width) {
-            route = detail::GqaAttentionRoute::Prompt;
-        } else {
-            route = detail::GqaAttentionRoute::ChunkedSmallT;
-        }
+        route = resolve_tree_route_for(q.ne[0], q.ne[1], cache.num_kv_heads, width, batch,
+                                       cache.dtype, envelope);
     }
     if (route == detail::GqaAttentionRoute::ChunkedSmallT) {
         launch_cached_chunked_batch_small_t(q, positions, valid_columns, kv_table_rows, scale,
@@ -1631,13 +1728,13 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, const Tensor
         return;
     }
     if (route == detail::GqaAttentionRoute::SmallT) {
-        const std::int32_t splits = detail::gqa_attention_split_capacity(
+        const std::int32_t splits = small_t_split_capacity(
             q.ne[0], q.ne[1], cache.num_kv_heads, width, cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], width, splits, batch);
-        detail::gqa_attention_cached_batch_small_t_launch(
-            q, positions, valid_columns, kv_table_rows, scale, cache, envelope, 0, width,
-            partial.acc, partial.m, partial.l, out, stream, selection, gate, gate_fused);
+        dispatch_small_t_cached_batch(q, positions, valid_columns, kv_table_rows, scale, cache,
+                                      envelope, 0, width, partial, out, stream, selection, gate,
+                                      gate_fused);
         return;
     }
     if (cache.dtype != DType::I8 && !selection.words) {
@@ -1693,21 +1790,42 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
             return;
         }
         auto scope = workspace.scope();
-        const auto route1 = resolve_route_for(q.ne[0], q.ne[1], cache.num_kv_heads, q.ne[2], 1,
-                                              cache.dtype, envelope);
+        const auto route1 = selection.has_tree_mask()
+                                ? resolve_tree_route_for(q.ne[0], q.ne[1], cache.num_kv_heads,
+                                                         q.ne[2], 1, cache.dtype, envelope)
+                                : resolve_route_for(q.ne[0], q.ne[1], cache.num_kv_heads,
+                                                    q.ne[2], 1, cache.dtype, envelope);
+        if (selection.has_tree_mask() && route1 == detail::GqaAttentionRoute::Prompt) {
+            Tensor q4 = q.view({q.ne[0], q.ne[1], q.ne[2], 1});
+            Tensor pos2 = positions.view({positions.ne[0], 1});
+            Tensor out4 = out.view({out.ne[0], out.ne[1], out.ne[2], 1});
+            launch_cached_prompt_tiles(q4, pos2, Tensor{}, Tensor{}, scale, batch_cache, envelope,
+                                       workspace, out4, stream, gate, gate_fused, selection);
+            return;
+        }
+        if (selection.has_tree_mask() && route1 == detail::GqaAttentionRoute::ChunkedSmallT) {
+            Tensor q4 = q.view({q.ne[0], q.ne[1], q.ne[2], 1});
+            Tensor pos2 = positions.view({positions.ne[0], 1});
+            Tensor out4 = out.view({out.ne[0], out.ne[1], out.ne[2], 1});
+            Tensor zero_row = workspace.alloc(DType::I32, {1});
+            CUDA_CHECK(cudaMemsetAsync(zero_row.data, 0, sizeof(std::int32_t), stream));
+            launch_cached_chunked_batch_small_t(q4, pos2, Tensor{}, zero_row, scale, batch_cache,
+                                                envelope, workspace, out4, stream, selection,
+                                                gate, gate_fused);
+            return;
+        }
         if (route1 == detail::GqaAttentionRoute::ChunkedSmallT ||
             route1 == detail::GqaAttentionRoute::Prompt) {
             launch_cached_chunked_small_t(q, positions, scale, cache, envelope, workspace, out,
                                           stream, selection);
             return;
         }
-        const std::int32_t splits = detail::gqa_attention_split_capacity(
+        const std::int32_t splits = small_t_split_capacity(
             q.ne[0], q.ne[1], cache.num_kv_heads, q.ne[2], cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], q.ne[2], splits);
-        detail::gqa_attention_cached_small_t_launch(q, positions, scale, cache, envelope,
-                                                    partial.acc, partial.m, partial.l, out, stream,
-                                                    selection);
+        dispatch_small_t_cached_single(q, positions, scale, cache, batch_cache, envelope, partial,
+                                       out, stream, selection, gate, gate_fused);
         return;
     }
 
@@ -1761,13 +1879,12 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
     if (q.ne[2] >= 1 &&
         q.ne[2] <= small_t_max_width_for(q.ne[0], q.ne[1], cache.num_kv_heads, cache.dtype)) {
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q.ne[0], q.ne[1], cache.num_kv_heads, q.ne[2],
-                                                 cache.dtype, envelope);
+            small_t_split_capacity(q.ne[0], q.ne[1], cache.num_kv_heads, q.ne[2],
+                                   cache.dtype, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[0], q.ne[1], q.ne[2], splits);
-        detail::gqa_attention_cached_small_t_launch(q, positions, scale, cache, envelope,
-                                                    partial.acc, partial.m, partial.l, out, stream,
-                                                    selection);
+        dispatch_small_t_cached_single(q, positions, scale, cache, batch_cache, envelope, partial,
+                                       out, stream, selection, gate, gate_fused);
         return;
     }
     if (cache.dtype != DType::I8 && !selection.words) {

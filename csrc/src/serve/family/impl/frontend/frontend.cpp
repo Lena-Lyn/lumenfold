@@ -1415,7 +1415,16 @@ public:
             chat_template.rendered_by_tokenizer() && spells_qwen3_coder_tool_calls(*tokenizer) &&
             chat_template.jinja_source().find("<function=") != std::string_view::npos &&
             chat_template.jinja_source().find("<parameter=") != std::string_view::npos;
+        template_reads_enable_thinking       = capabilities.enable_thinking;
         capabilities.muse_glimmer_tool_calls = reasoning.muse_glimmer;
+        if (reasoning.muse_glimmer) {
+            // Muse-Glimmer's Jinja template only exposes reasoning_effort (no enable_thinking
+            // variable) and ends with <|start|>assistant. Thinking can still be disabled
+            // (enable_thinking=false or reasoning_effort="none") by rendering effort="low"
+            // and appending " to=user<|message|>" when no tools are offered.
+            capabilities.enable_thinking     = true;
+            capabilities.thinking_by_default = true;
+        }
         // How a message's text parts reach the template. Qwen's templates -- and the hand-written
         // reproductions of them -- iterate the parts and write them back to back, which is what
         // vLLM (content format "openai") and transformers render; an artifact's own template is
@@ -1480,7 +1489,7 @@ public:
         if (options.preserve_thinking && tokenizer->renders_chat_template() && !preserves_thinking) {
             throw std::invalid_argument("loaded chat template does not support preserving completed-turn reasoning");
         }
-        if (capabilities.enable_thinking) { variables.enable_thinking = options.enable_thinking; }
+        if (template_reads_enable_thinking) { variables.enable_thinking = options.enable_thinking; }
         if (options.reasoning_effort) {
             if (!capabilities.reasoning_effort.supports(*options.reasoning_effort)) {
                 throw std::invalid_argument(
@@ -1489,6 +1498,9 @@ public:
             }
             variables.reasoning_effort =
                 std::string(reasoning_effort_name(*options.reasoning_effort));
+        } else if (reasoning.muse_glimmer && !options.enable_thinking &&
+                   capabilities.reasoning_effort.supports(ReasoningEffort::Low)) {
+            variables.reasoning_effort = std::string(reasoning_effort_name(ReasoningEffort::Low));
         }
         return variables;
     }
@@ -1731,6 +1743,11 @@ public:
         fi::RenderedChat rendered;
         rendered.text = tokenizer->render_chat_template_json(structured_messages(messages).dump(),
             options.tool_jsons, options.add_generation_prompt, variables);
+        if (reasoning.muse_glimmer && options.add_generation_prompt && !options.enable_thinking &&
+            options.tool_jsons.empty() &&
+            std::string_view(rendered.text).ends_with("<|start|>assistant")) {
+            rendered.text.append(" to=user<|message|>");
+        }
         if (options.add_generation_prompt && !rendered.text.empty()) {
             rendered.rewrite_checkpoint = fi::RewriteCheckpointByteSpec{
                 .kind = RewriteCheckpointKind::ResponseReplay, .offset = rendered.text.size()};
@@ -1788,6 +1805,7 @@ public:
     /// templates state it; an artifact's own Jinja is asked, by rendering it.
     PromptCapabilities capabilities;
     fi::ReasoningSyntax reasoning;
+    bool template_reads_enable_thinking = false;
     bool preserves_thinking = false;
     /// The artifact's template has a developer role of its own (see consolidate_system_messages).
     bool supports_developer_role = false;
@@ -1807,7 +1825,7 @@ public:
 class OutputSession::Impl {
 public:
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, OutputOptions output,
-         bool starts_in_reasoning, fi::ReasoningSyntax reasoning)
+         bool starts_in_reasoning, fi::ReasoningSyntax reasoning, bool starts_in_answer = false)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           preserve_special(output.raw || output.preserve_special_tokens),
           report_token_ids(output.report_token_ids) {
@@ -1815,7 +1833,11 @@ public:
         // The raw path publishes the stream as the model wrote it, markers included, so it
         // is given no pair to act on.
         if (!output.raw && !output.structured) {
-            if (reasoning.muse_glimmer) { preserve_special = true; state.in_reasoning = false; }
+            if (reasoning.muse_glimmer) {
+                preserve_special   = true;
+                state.in_reasoning = false;
+                if (starts_in_answer) { state.muse_header = false; }
+            }
             state.reasoning = std::move(reasoning);
         }
         // `preview_state` is assigned from `state` wholesale before it is fed, so it inherits
@@ -2242,6 +2264,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     // asked for: its capabilities are what the artifact can actually do.
     bool opens_reasoning = options.add_generation_prompt && options.enable_thinking &&
                            impl_->capabilities.enable_thinking;
+    bool muse_answer_opened = false;
     if (has_media) {
         fi::Processor processor(*impl_->tokenizer, impl_->chat_template, impl_->processor,
                                 impl_->media_cache);
@@ -2260,7 +2283,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                                           std::move(rendered));
             if (impl_->tokenizer->renders_chat_template() && (impl_->processor.lfm2_vl || impl_->processor.gemma.version || impl_->processor.gemma.muse_glimmer)) {
                 const std::string decoded_prompt = impl_->tokenizer->decode(processed.input_ids);
-                opens_reasoning = options.add_generation_prompt &&
+                muse_answer_opened = impl_->reasoning.muse_glimmer && options.add_generation_prompt &&
+                    std::string_view(decoded_prompt).ends_with("<|start|>assistant to=user<|message|>");
+                opens_reasoning = options.add_generation_prompt && !muse_answer_opened &&
                     (fi::prompt_opens_reasoning(decoded_prompt, impl_->reasoning.open) ||
                      (impl_->reasoning.muse_glimmer && std::string_view(decoded_prompt).ends_with("<|start|>assistant")));
             }
@@ -2315,7 +2340,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         // vocabulary for asking. GLM-5.3-Flash always opens one and was answering
         // with its reasoning in `content` because this was assumed instead.
         if (impl_->tokenizer->renders_chat_template()) {
-            opens_reasoning = options.add_generation_prompt &&
+            muse_answer_opened = result.uses_chat_template && impl_->reasoning.muse_glimmer &&
+                                 options.add_generation_prompt &&
+                                 std::string_view(rendered.text).ends_with("<|start|>assistant to=user<|message|>");
+            opens_reasoning = options.add_generation_prompt && !muse_answer_opened &&
                               (fi::prompt_opens_reasoning(rendered.text, impl_->reasoning.open) ||
                                (impl_->reasoning.muse_glimmer && std::string_view(rendered.text).ends_with("<|start|>assistant")));
         }
@@ -2332,6 +2360,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     (void)checked_token_count(result.token_ids.size());
     result.identity.reusable   = true;
     result.starts_in_reasoning = opens_reasoning;
+    result.answer_continuation = muse_answer_opened;
     result.prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
@@ -2605,7 +2634,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     }
     return OutputSession(std::make_unique<OutputSession::Impl>(
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
-        std::move(reasoning)));
+        std::move(reasoning), prompt.data_->answer_continuation));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

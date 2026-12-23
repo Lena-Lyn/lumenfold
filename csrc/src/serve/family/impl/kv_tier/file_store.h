@@ -31,6 +31,10 @@ public:
     [[nodiscard]] std::vector<std::string> list_keys() const;
     [[nodiscard]] static bool parse_key_hex(std::string_view hex, kvtier::Key& out) noexcept;
     [[nodiscard]] bool direct_io() const noexcept;
+    [[nodiscard]] std::uint64_t direct_io_fallbacks() const noexcept;
+    [[nodiscard]] std::uint64_t corrupt_removed() const noexcept;
+    [[nodiscard]] std::uint64_t oversize_rejected() const noexcept;
+    [[nodiscard]] std::uint64_t evictions() const noexcept;
 
     /// Deletes `path` and everything under it. Missing paths are not an error.
     static void remove_tree(const std::string& path) noexcept;

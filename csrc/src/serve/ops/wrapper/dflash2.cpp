@@ -88,9 +88,10 @@ bool copy_registered_static_base(int dev_id, const void* output_key,
     return false;
 }
 
-// Controls NVFP4 DFlash-2 calibrated shortlist (default 0 = OFF: full-vocab lossless scan,
-// zero extra shortlist VRAM):
-//   unset / "0" ->  0 (OFF: full-vocab lossless scan)
+// Controls NVFP4 DFlash-2 calibrated shortlist (default -1 = AUTO):
+//   unset       -> -1 (AUTO: ON with 65536 budget when target registers a calibrated static base,
+//                      e.g. muse_glimmer; OFF / full-vocab otherwise)
+//   "0"         ->  0 (OFF: full-vocab lossless scan, zero extra shortlist VRAM)
 //   "1"         ->  1 (ON: budget 65536 if static base registered, else LUMENFOLD_DFLASH_BASE_ROWS/32768)
 //   >=1024      ->  N (ON with N base rows, aligned to 128)
 std::int32_t nvfp4_dflash_shortlist_mode() noexcept {
@@ -159,7 +160,7 @@ std::int32_t nvfp4_head_topk_max_cols_for(const Weight& head) noexcept {
     // Allow up to 64 cols on the fused A16 path only when a <=65536 NVFP4 shortlist is active.
     const std::int32_t mode = nvfp4_dflash_shortlist_mode();
     const bool small_shortlist =
-        use_shortlist_for_head(head, nullptr) && mode > 0 && mode <= 65536;
+        use_shortlist_for_head(head, nullptr) && mode != 0 && mode <= 65536;
     return small_shortlist ? std::int32_t{64} : std::int32_t{16};
 }
 

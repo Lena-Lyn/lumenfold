@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <thread>
 #include <unordered_set>
@@ -586,55 +587,101 @@ void ProgramImplCore::configure_host_tier(const std::optional<std::size_t>& budg
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         if (!tier->pool) {
             std::fprintf(stderr,
-                         "host prefix cache: %.1f GiB for GPU %d not available (%s); conversations the KV "
-                         "cache gives back are dropped\n",
+                         "host prefix cache: %.1f GiB page-locked for GPU %d not available (%s)\n",
                          static_cast<double>(*effective_budget) / (1ULL << 30), device.device, error.c_str());
         } else {
-            tier->owner = tier->pool->add_owner();
+            tier->budget = tier->pool->capacity_bytes();
+            tier->owner  = tier->pool->add_owner();
             CUDA_CHECK(cudaStreamCreateWithFlags(&tier->copy_stream, cudaStreamNonBlocking));
             std::fprintf(stderr,
                          "host prefix cache: %.1f GiB page-locked for GPU %d in %.1f s (%.1f MiB blocks, "
                          "process pool %.1f GiB)\n",
-                         static_cast<double>(*effective_budget) / (1ULL << 30), device.device, seconds,
+                         static_cast<double>(tier->budget) / (1ULL << 30), device.device, seconds,
                          static_cast<double>(tier->block_bytes) / (1 << 20),
                          static_cast<double>(tier->pool->capacity_bytes()) / (1ULL << 30));
-            if (resolved_disk_budget && *resolved_disk_budget > 0) {
-                std::string dir = disk_dir;
-                if (dir.empty()) {
-                    if (const char* env_dir = std::getenv("LUMENFOLD_PREFIX_CACHE_DISK_DIR");
-                        env_dir != nullptr && *env_dir != '\0') {
-                        dir = env_dir;
-                    } else if (const char* xdg = std::getenv("XDG_CACHE_HOME");
-                               xdg != nullptr && *xdg != '\0') {
-                        dir = (std::filesystem::path(xdg) / "lumenfold" / "kv_tier").string();
-                    } else if (const char* home = std::getenv("HOME");
-                               home != nullptr && *home != '\0') {
-                        dir = (std::filesystem::path(home) / ".cache" / "lumenfold" / "kv_tier").string();
-                    } else {
-                        dir = "/tmp/lumenfold-kv-tier";
-                    }
-                }
-                try {
-                    tier->disk_store = std::make_shared<family::detail::FileKvStore>(dir, *resolved_disk_budget);
-                    HostTier* raw    = tier.get();
-                    tier->disk_store->set_listener(
-                        [raw](std::span<const kvtier::ObjectRef> objects, bool stored) {
-                            if (stored) { return; }
-                            std::lock_guard lock(raw->disk_mutex);
-                            for (const auto& obj : objects) { raw->disk_evicted.push_back(obj.key); }
-                        });
-                    std::fprintf(stderr,
-                                 "disk prefix cache: %.1f GiB at %s (O_DIRECT=%s, xxHash64, LRU)\n",
-                                 static_cast<double>(*resolved_disk_budget) / (1ULL << 30), dir.c_str(),
-                                 tier->disk_store->direct_io() ? "on" : "fallback");
-                    tier->disk_stage_thread =
-                        std::thread(host_tier_detail::run_disk_stage_worker, tier.get());
-                } catch (const std::exception& err) {
-                    std::fprintf(stderr, "disk prefix cache disabled (%s): %s\n", dir.c_str(), err.what());
-                    tier->disk_store.reset();
-                }
+        }
+    }
+    // Always initialize NVMe disk tier independently of pinned host RAM pool success.
+    if (resolved_disk_budget && *resolved_disk_budget > 0) {
+        std::string dir = disk_dir;
+        if (dir.empty()) {
+            if (const char* env_dir = std::getenv("LUMENFOLD_PREFIX_CACHE_DISK_DIR");
+                env_dir != nullptr && *env_dir != '\0') {
+                dir = env_dir;
+            } else if (const char* xdg = std::getenv("XDG_CACHE_HOME");
+                       xdg != nullptr && *xdg != '\0') {
+                dir = (std::filesystem::path(xdg) / "lumenfold" / "kv_tier").string();
+            } else if (const char* home = std::getenv("HOME");
+                       home != nullptr && *home != '\0') {
+                dir = (std::filesystem::path(home) / ".cache" / "lumenfold" / "kv_tier").string();
+            } else {
+                dir = "/tmp/lumenfold-kv-tier";
             }
         }
+        try {
+            tier->disk_store = std::make_shared<family::detail::FileKvStore>(dir, *resolved_disk_budget);
+            HostTier* raw    = tier.get();
+            tier->disk_store->set_listener(
+                [raw](std::span<const kvtier::ObjectRef> objects, bool stored) {
+                    if (stored) { return; }
+                    std::lock_guard lock(raw->disk_mutex);
+                    for (const auto& obj : objects) { raw->disk_evicted.push_back(obj.key); }
+                });
+            // If pinned RAM pool failed (or --prefix-cache-host-gb 0), create a bounded
+            // pageable staging pool so NVMe disk tier remains fully operational.
+            if (!tier->pool) {
+                std::size_t avail_bytes = 256ULL << 20;
+                {
+                    std::ifstream in("/proc/meminfo");
+                    std::string key, unit;
+                    std::size_t kb = 0;
+                    while (in >> key >> kb >> unit) {
+                        if (key == "MemAvailable:") {
+                            avail_bytes = kb * 1024ULL;
+                            break;
+                        }
+                    }
+                }
+                const std::size_t max_stage_bytes =
+                    std::min<std::size_t>(512ULL << 20, avail_bytes / 8);
+                const std::size_t min_stage_blocks = 8;
+                const std::size_t stage_blocks =
+                    std::max<std::size_t>(min_stage_blocks, max_stage_bytes / tier->block_bytes);
+                tier->pool   = family::detail::HostKvPool::create_unpinned(tier->block_bytes, stage_blocks);
+                tier->budget = 0;
+                tier->owner  = tier->pool->add_owner();
+                CUDA_CHECK(cudaStreamCreateWithFlags(&tier->copy_stream, cudaStreamNonBlocking));
+                std::fprintf(stderr,
+                             "host prefix cache: using %.1f MiB pageable staging pool (%zu blocks) "
+                             "to keep NVMe disk tier active without page-locked RAM\n",
+                             static_cast<double>(tier->pool->capacity_bytes()) / (1ULL << 20),
+                             stage_blocks);
+            }
+            std::fprintf(stderr,
+                         "disk prefix cache: %.1f GiB at %s (O_DIRECT=%s, fallbacks=%llu, corrupt_removed=%llu, entries=%zu, used=%.2f GiB)\n",
+                         static_cast<double>(*resolved_disk_budget) / (1ULL << 30), dir.c_str(),
+                         tier->disk_store->direct_io() ? "on" : "fallback",
+                         static_cast<unsigned long long>(tier->disk_store->direct_io_fallbacks()),
+                         static_cast<unsigned long long>(tier->disk_store->corrupt_removed()),
+                         tier->disk_store->entry_count(),
+                         static_cast<double>(tier->disk_store->used_bytes()) / (1ULL << 30));
+            tier->disk_stage_thread =
+                std::thread(host_tier_detail::run_disk_stage_worker, tier.get());
+        } catch (const std::exception& err) {
+            std::fprintf(stderr, "disk prefix cache disabled (%s): %s\n", dir.c_str(), err.what());
+            tier->disk_store.reset();
+        }
+    }
+    if (!tier->pool && !tier->disk_store) {
+        // Revert cleanly so the 512 MiB archived_prefixes fallback stays functional instead of
+        // silently dropping every evicted conversation.
+        host_tier = false;
+        archived_prefixes.configure(kArchivedPrefixBytes, 1024);
+        std::fprintf(stderr,
+                     "host prefix cache: neither host RAM pool nor disk tier active; "
+                     "falling back to %.1f MiB archived_prefixes cache\n",
+                     static_cast<double>(kArchivedPrefixBytes) / (1ULL << 20));
+        return;
     }
     host_tier_state = std::move(tier);
 }
@@ -819,8 +866,36 @@ void ProgramImplCore::drain_host_losses() {
                 }
                 if (!lost_any) { return false; }
                 if (value.tier->resident_in_ram) {
-                    // Still alive in DDR5 RAM; keep RAM snapshot intact and clear disk_objects
-                    // only for the lost entries, scheduling remaining orphaned disk objects when dropped.
+                    // Still alive in DDR5 RAM: clear stale disk_objects unless the background disk
+                    // stage worker currently holds/references them, and schedule remaining unshared
+                    // fragments for orphan cleanup.
+                    bool staging_busy = false;
+                    {
+                        std::lock_guard lock(tier.disk_stage_mutex);
+                        for (const auto& obj : value.tier->disk_objects) {
+                            if (std::find(tier.disk_stage_active_keys.begin(),
+                                          tier.disk_stage_active_keys.end(),
+                                          obj.key) != tier.disk_stage_active_keys.end()) {
+                                staging_busy = true;
+                                break;
+                            }
+                            for (const auto& job : tier.disk_stage_queue) {
+                                if (std::find(job.keys.begin(), job.keys.end(), obj.key) !=
+                                    job.keys.end()) {
+                                    staging_busy = true;
+                                    break;
+                                }
+                            }
+                            if (staging_busy) { break; }
+                        }
+                    }
+                    if (staging_busy) { return false; }
+                    for (const auto& obj : value.tier->disk_objects) {
+                        if (!std::binary_search(disk_lost.begin(), disk_lost.end(), obj.key, key_less)) {
+                            orphan_disk_keys.push_back(obj.key);
+                        }
+                    }
+                    value.tier->disk_objects.clear();
                     return false;
                 }
                 clear_shared(value.tier->shared_prefix_hash);
@@ -1156,7 +1231,9 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     const PagedKVPool* backend_pool = draft_pages ? &backend_kv_cache()->pool() : nullptr;
     const std::uint32_t text_pages =
         std::min<std::uint32_t>(static_cast<std::uint32_t>(text_ids.size()), pages_for(frontier));
-    const std::uint32_t draft_tokens  = draft_pages ? frontier - 1 : 0;
+    const bool mtp_backend            = draft_pages && speculative_backend == SpeculativeBackend::Mtp;
+    const std::uint32_t draft_tokens  =
+        !draft_pages ? 0U : (mtp_backend ? (frontier > 0U ? frontier - 1U : 0U) : frontier);
     const std::uint32_t backend_pages = std::min<std::uint32_t>(
         static_cast<std::uint32_t>(backend_ids.size()), pages_for(draft_tokens));
     if (text_pages < pages_for(frontier) || (draft_pages && backend_pages < pages_for(draft_tokens))) {
@@ -1261,7 +1338,7 @@ bool ProgramImplCore::snapshot_sequence_to_host(
     for (std::uint32_t c = 0; c < chunks; ++c) {
         kvtier::ObjectRef ref;
         ref.key = kvkeys::chunk_key(
-            chain[c], draft_pages ? std::optional<std::int32_t>(ledger[(c + 1) * kvtier::kChunkTokens])
+            chain[c], mtp_backend ? std::optional<std::int32_t>(ledger[(c + 1) * kvtier::kChunkTokens])
                                   : std::nullopt);
         ref.kind        = kvtier::Kind::Chunk;
         ref.first_token = c * kvtier::kChunkTokens;
@@ -1462,13 +1539,21 @@ bool ProgramImplCore::snapshot_sequence_to_host(
         record_control_archive(image, control_force);
     }
     const bool copy_skip_disk = skip_disk || (!inserted && seq_state.session_id.empty());
+    if (!inserted && seq_state.session_id.empty()) {
+        // Entry was not indexed anywhere: drop it immediately so its blocks return as soon as
+        // the in-flight writer lease releases in poll_host_copies.
+        tier.pool->drop_entry(image->tier->entry);
+        image->tier->resident_in_ram = false;
+    }
     tier.copies.push_back(HostTier::Copy{start, done, reason, copy_lane, std::move(created),
                                          std::move(writer), bytes, image,
                                          HostTier::SharedCopyPin{std::move(shared_pin)},
                                          copy_skip_disk});
     if (copy_lane < tier.lane_copy.size()) {
-        tier.lane_copy[copy_lane]     = done;
-        tier.lane_snapshot[copy_lane] = image;
+        tier.lane_copy[copy_lane] = done;
+        if (inserted || !seq_state.session_id.empty()) {
+            tier.lane_snapshot[copy_lane] = image;
+        }
     }
     if (!superseded_disk_keys.empty() && tier.disk_store) {
         tier.pending_disk_erases.insert(tier.pending_disk_erases.end(),
@@ -1547,6 +1632,13 @@ void ProgramImplCore::restore_host_snapshot(SequenceState& sequence, const Reque
     clear_lane(sequence, requests[sequence.lane]);
     ensure_lane_state(sequence.lane);
     sequence.copy_metadata(image.state);
+    if (speculative_backend == SpeculativeBackend::DFlash && dflash && !dflash->full &&
+        !snapshot.state_has_draft) {
+        // SWA-only DFlash (dflash->local, no paged dflash->full) travels in snapshot.state.
+        // If a snapshot omitted draft state, reset the frontier so DFlash rebuilds cleanly
+        // instead of reading uninitialized local KV.
+        sequence.dflash_context_frontier = 0U;
+    }
     reserve_sequence_kv(sequence, plan.text_kv_page_entitlement, plan.backend_kv_page_entitlement);
     // Window-bounded KV: map the saved window pages first (materializing checks the reuse point's
     // window), the frontier's and, when the checkpoint comes along, the checkpoint's; their bytes
@@ -1575,6 +1667,9 @@ void ProgramImplCore::restore_host_snapshot(SequenceState& sequence, const Reque
         window_physical = lookup(snapshot.window_logical);
         if (checkpoint_window) { checkpoint_window_physical = lookup(snapshot.checkpoint_window_logical); }
     }
+    // Paged backend KV tokens only (MTP or DFlash full-attention KV). SWA-only DFlash
+    // (dflash->local) has no paged backend pool; its KV + pending_features travel in
+    // snapshot.state and sequence.dflash_context_frontier is preserved via copy_metadata.
     const auto backend_tokens = speculative_backend == SpeculativeBackend::Mtp
         ? plan.reuse_base - 1
         : (speculative_backend == SpeculativeBackend::DFlash && dflash && dflash->full ? plan.reuse_base : 0);
@@ -1724,10 +1819,16 @@ void ProgramImplCore::background_offload() noexcept {
                     dflash ? schedule::dflash_commit_mapped_bytes(&*dflash) : 0ULL;
                 std::size_t dflash_single_row_aligned = 0ULL;
                 if (dflash && dflash_mapped_commit > 0ULL && keep_rows > 0U) {
-                    const auto& dcfg        = model.geometry.dflash;
+                    const auto& dcfg = model.geometry.dflash;
+                    // Match ensure_dflash_commit_device() max_w (includes ops::kSpeculativeTreeMaxNodes).
+                    std::size_t frame_w =
+                        static_cast<std::size_t>(std::max(draft_window, active_dflash_window)) + 1U;
+                    if (io.dflash_decode) {
+                        frame_w = std::max<std::size_t>(
+                            frame_w, static_cast<std::size_t>(std::max(0, io.dflash_decode->append_positions.ne[0])));
+                    }
                     const std::size_t max_w = std::max<std::size_t>(
-                        1U,
-                        static_cast<std::size_t>(std::max(draft_window, active_dflash_window)) + 1U);
+                        static_cast<std::size_t>(ops::kSpeculativeTreeMaxNodes), frame_w);
                     const auto align256 = [](std::size_t bytes) noexcept {
                         return (bytes + 255U) & ~std::size_t{255};
                     };
@@ -1749,10 +1850,31 @@ void ProgramImplCore::background_offload() noexcept {
                 const bool has_wide_replay =
                     gdn_replay_pool_ && gdn_replay_pool_->mapped_bytes() > 0 &&
                     (keep_rows == 0U || last_replay_rows_ > keep_rows);
-                const bool has_wide_round_prefix =
-                    round_prefix_pool_ && round_prefix_pool_->mapped_bytes() > 0 &&
-                    (keep_rows == 0U || last_replay_rows_ > keep_rows ||
-                     last_round_prefix_ranges_.size() > 1U);
+                bool has_wide_round_prefix = false;
+                if (round_prefix_pool_ && round_prefix_pool_->mapped_bytes() > 0) {
+                    if (keep_rows == 0U) {
+                        has_wide_round_prefix = true;
+                    } else if (last_replay_rows_ > keep_rows) {
+                        has_wide_round_prefix = true;
+                    } else {
+                        const std::uint32_t spec_w_chk =
+                            speculative_backend == SpeculativeBackend::DFlash
+                                ? (active_dflash_window > 0 ? active_dflash_window + 1U
+                                                            : draft_window + 1U)
+                                : (draft_window + 1U);
+                        const std::vector<ElasticPrefixRange> keep_chk = round_prefix_ranges_for(
+                            io.ordinary ? keep_rows : 0U,
+                            io.mtp_decode ? keep_rows : 0U,
+                            io.dflash_decode ? keep_rows : 0U,
+                            spec_w_chk,
+                            speculative_token_bitmask_in_prefix_ ? keep_rows : 0U,
+                            spec_w_chk);
+                        const std::size_t tgt_chk =
+                            host_tier_detail::aligned_prefix_ranges_bytes(
+                                keep_chk, round_prefix_pool_->granule_bytes());
+                        has_wide_round_prefix = (tgt_chk < round_prefix_pool_->mapped_bytes());
+                    }
+                }
                 const bool has_wide_dflash =
                     dflash && dflash_mapped_commit > 0ULL &&
                     (keep_rows == 0U || dflash_mapped_commit > dflash_single_row_aligned);
@@ -1805,6 +1927,7 @@ void ProgramImplCore::background_offload() noexcept {
                         }
                     }
                     if (has_wide_dflash) {
+                        if (io.dflash_decode) { schedule::dflash_disarm_doorbell_for_frame(*io.dflash_decode); }
                         schedule::release_dflash_commit_elastic_pool(&*dflash);
                         trimmed = true;
                     }
@@ -1814,12 +1937,26 @@ void ProgramImplCore::background_offload() noexcept {
                         trimmed                      = true;
                     }
                     if (trimmed) {
+                        if (io.dflash_decode) { schedule::dflash_disarm_doorbell_for_frame(*io.dflash_decode); }
                         try { flush_lane_slot_releases(); } catch (...) {}
                         host_tier_detail::trim_default_cuda_mem_pool(device.device);
                         ++elastic_release_epoch_;
                     }
                 }
                 if (active_lanes == 0U && kv_empty && in_flight_.rows == 0 && !mixed_in_flight_.valid) {
+                    if (shared_prefix_storage) {
+                        std::size_t freed_shared = 0;
+                        if (shared_prefix_storage->has_allocated_free_slot()) {
+                            try { device.synchronize(); } catch (...) {}
+                            freed_shared = shared_prefix_storage->trim_free();
+                        }
+                        if (shared_prefixes.empty()) {
+                            shared_prefix_storage.reset();
+                        }
+                        if (freed_shared > 0) {
+                            host_tier_detail::trim_default_cuda_mem_pool(device.device);
+                        }
+                    }
                     const std::uint32_t keep_b =
                         std::min<std::uint32_t>(1U, eager_decode_graph_batch_limit_);
                     const bool has_lazy_pf = prefill_graphs && prefill_graphs->lazy_graph_bytes() > 0;
@@ -1828,6 +1965,7 @@ void ProgramImplCore::background_offload() noexcept {
                         lazy_warmed_batches_.begin(), lazy_warmed_batches_.end(),
                         [&](const LazyGraphWarmKey& k) noexcept { return k.batch_size > keep_b; });
                     if (has_lazy_pf || has_wide_df || has_wide_lazy) {
+                        if (io.dflash_decode) { schedule::dflash_disarm_doorbell_for_frame(*io.dflash_decode); }
                         (void)reclaim_wide_graphs_and_excess_pools(keep_b, /*evict_prefill=*/true);
                         try { flush_lane_slot_releases(); } catch (...) {}
                         host_tier_detail::trim_default_cuda_mem_pool(device.device);
@@ -1854,11 +1992,12 @@ void ProgramImplCore::background_offload() noexcept {
             return raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10))
                        : std::min<std::uint32_t>(kvtier::kChunkTokens, 1024U);
         }();
-        constexpr std::size_t kMaxBackgroundInFlight = 4U;
-        const std::size_t max_bg_in_flight = tier.disk_store
-            ? std::max<std::size_t>(1U, std::min<std::size_t>(
-                  kMaxBackgroundInFlight, tier.pool->capacity_bytes() / (512ULL << 20)))
-            : kMaxBackgroundInFlight;
+        // Derive background offload concurrency from live pool capacity & block geometry (and
+        // concurrency) rather than a hardcoded 4U / 512 MiB constant.
+        const std::size_t block_quantum = std::max<std::size_t>(1, tier.block_bytes * 16U);
+        const std::size_t pool_slots    = std::max<std::size_t>(1U, tier.pool->capacity_bytes() / block_quantum);
+        const std::size_t max_bg_cap    = std::max<std::size_t>(4U, max_concurrency);
+        const std::size_t max_bg_in_flight = std::min(pool_slots, max_bg_cap);
         std::size_t bg_pending = bg_in_flight + (tier.disk_store ? tier.disk_puts.size() : std::size_t{0});
         while (bg_pending < max_bg_in_flight) {
             std::optional<std::uint32_t> pick;
@@ -1945,6 +2084,8 @@ bool ProgramImplCore::snapshot_active_lane_for_host_spill(std::uint32_t lane) {
                                                                pages_for(frontier));
     if (text_pages < pages_for(frontier)) { return false; }
 
+    // Paged backend KV tokens only; SWA-only dflash->local KV travels in spill->state
+    // and spill->dflash_context_frontier is saved verbatim below.
     const std::uint32_t backend_tokens = (has_backend && !sequence.target_only)
         ? (speculative_backend == SpeculativeBackend::Mtp
                ? std::max(sequence.mtp_kv_valid, frontier > 0 ? frontier - 1U : 0U)
@@ -2554,9 +2695,9 @@ family::ControlHostDiskTelemetry ProgramImplCore::control_telemetry() noexcept {
         const auto& tier = *host_tier_state;
         if (tier.pool) {
             try {
-                out.host_enabled        = true;
-                out.host_capacity_bytes = tier.pool->capacity_bytes();
-                out.host_used_bytes     = tier.pool->used_bytes();
+                out.host_enabled        = tier.budget > 0;
+                out.host_capacity_bytes = tier.budget > 0 ? tier.pool->capacity_bytes() : 0;
+                out.host_used_bytes     = tier.budget > 0 ? tier.pool->used_bytes() : 0;
                 out.host_offloads       = tier.offloads;
                 out.host_restores       = tier.restores;
             } catch (...) {}

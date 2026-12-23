@@ -504,7 +504,11 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     // were staged and scored only to be masked away.
     // Absolute partitions keep each query's arithmetic independent of its batch or tile.
     const int orig_split   = split;
-    const std::int32_t root_pos = (TreeMask && !LaneColumns) ? pos[-column_base] : first_pos;
+    const std::int32_t root_pos =
+        TreeMask ? (block_mask.tree_shared_root
+                        ? pos[-column_base]
+                        : (!LaneColumns ? pos[-column_begin] : first_pos))
+                 : first_pos;
     const int key_lo       = gqa_small_t_key_lo(root_pos, sliding_window);
     const int key_hi       = last_pos + 1;
     int first_partition    = 0;

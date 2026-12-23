@@ -1282,7 +1282,7 @@ __global__ void __launch_bounds__((Br / 16) * 32)
         const int q_abs = positions[b * width + tid];
         const int q_log =
             (has_tree && selection.tree_depths != nullptr && tree_base >= 0)
-                ? (tree_base + static_cast<int>(selection.tree_depths[tid]))
+                ? (tree_base + static_cast<int>(selection.tree_depths[b * width + tid]))
                 : q_abs;
         s_q_first[tid] = (q_log >= 0 && sliding_window > 0) ? max(0, q_log + 1 - sliding_window) : 0;
         s_q_last[tid]  = q_abs >= 0 ? selection.last_key(q_abs) : -1;
@@ -2355,7 +2355,8 @@ __global__ void __launch_bounds__(128, 2)
             : 0;
     const int q_log =
         (has_tree && selection.tree_depths != nullptr && tree_base >= 0)
-            ? (tree_base + static_cast<int>(selection.tree_depths[t]))
+            ? (tree_base +
+               static_cast<int>(selection.tree_depths[static_cast<std::int64_t>(b) * width + t]))
             : q_abs;
     const int first_key = sliding_window > 0 ? max(0, q_log + 1 - sliding_window) : 0;
     const int last_key  = selection.last_key(q_abs);

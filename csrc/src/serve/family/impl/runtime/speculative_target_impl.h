@@ -7,6 +7,12 @@
 #include "family/impl/runtime/dspark_round.h"
 #include "ops/linear/w8/cert_w8_head.h"
 
+#include <cstdlib>
+
+namespace sinfer::ops::detail {
+[[nodiscard]] int speculative_round_get_tier_hint() noexcept;
+} // namespace sinfer::ops::detail
+
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS::schedule {
 
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
@@ -40,9 +46,16 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
     }
     if (execution.stage.last >= 0 && execution.stage.last < execution.model.geometry.layers) { return; }
     if (execution.constraints) { execution.constraints->enqueue(frame.drafts, execution.device.stream); }
-    ops::sampling_update_greedy_targets(frame.target_logits, frame.target_tokens,
-                                       execution.model.geometry.token_domain, frame.sampling,
-                                       execution.device.stream);
+    static const bool skip_sampled_greedy_targets = [] {
+        const char* raw = std::getenv("LUMENFOLD_SKIP_SAMPLED_ARGMAX");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    if (!(skip_sampled_greedy_targets && frame.lanes.ne[0] == 1 &&
+          ops::detail::speculative_round_get_tier_hint() >= 2)) {
+        ops::sampling_update_greedy_targets(frame.target_logits, frame.target_tokens,
+                                            execution.model.geometry.token_domain, frame.sampling,
+                                            execution.device.stream);
+    }
     const bool has_draft_dist = frame.ids.ne[0] > 1 && frame.draft_dist_ids.data != nullptr &&
                                 frame.draft_dist_probs.data != nullptr &&
                                 frame.draft_chosen_prob.data != nullptr;

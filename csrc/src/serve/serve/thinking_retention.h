@@ -112,8 +112,10 @@ struct ThinkingRetentionCounters {
     std::uint64_t dropped   = 0; ///< restored turns taken back so the prompt fits the context
     std::uint64_t evictions = 0; ///< entries dropped for room (least recently used first)
     std::uint64_t expired   = 0; ///< entries dropped after --thinking-retention-ttl without use
-    std::uint64_t entries   = 0; ///< entries held now
-    std::uint64_t bytes     = 0; ///< bytes they are charged (reasoning + a fixed per-entry overhead)
+    std::uint64_t entries        = 0; ///< entries held now
+    std::uint64_t bytes          = 0; ///< bytes they are charged (reasoning + a fixed per-entry overhead)
+    std::uint64_t hits           = 0; ///< lookups satisfied from store
+    std::uint64_t oversize_drops = 0; ///< entries rejected because a single variant exceeded capacity
 };
 
 /// One lookup: the key of an assistant turn, and the ids of its tool calls as the client sent them back.

@@ -26,6 +26,7 @@
 #include <memory>
 #include <sstream>
 #include <utility>
+#include <unistd.h>
 
 namespace {
 
@@ -248,6 +249,10 @@ int main(int argc, char** argv) {
                  << " slack=" << format_bytes(memory.planned_slack_bytes)
                  << " graphs=" << format_bytes(memory.cuda_graph_observed_bytes) << '/'
                  << format_bytes(memory.cuda_graph_allowance_bytes);
+        if (memory.cuda_graph_unattributed_delta_bytes != 0) {
+            capacity << " graphs-unattributed-delta="
+                     << format_bytes(memory.cuda_graph_unattributed_delta_bytes);
+        }
         if (memory.conversation_checkpoints != 0) {
             capacity << " turn-checkpoints=" << memory.conversation_checkpoints << 'x'
                      << format_bytes(memory.conversation_checkpoint_bytes /
@@ -264,6 +269,20 @@ int main(int argc, char** argv) {
                      << " media-live=" << format_bytes(media.live_capacity_bytes);
         }
         sinfer::serve::write_console_log(sinfer::serve::ConsoleLogLevel::Info, capacity.str());
+        {
+            char exe_buf[4096] = {};
+            const ssize_t exe_len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+            std::ostringstream prov;
+            prov << "build provenance: exe=" << (exe_len > 0 ? std::string(exe_buf, static_cast<std::size_t>(exe_len)) : "unknown")
+                 << " built=" << __DATE__ << ' ' << __TIME__
+                 << " spec=" << static_cast<int>(options.speculative.backend)
+                 << " draft_tokens=" << options.speculative.draft_tokens
+                 << " adaptive=" << (options.speculative.adaptive ? 1 : 0)
+                 << " vision=" << (options.enable_vision ? 1 : 0)
+                 << " vision_fp8=" << (options.vision_fp8 ? 1 : 0)
+                 << " prefill_chunk=" << options.prefill_chunk;
+            sinfer::serve::write_console_log(sinfer::serve::ConsoleLogLevel::Info, prov.str());
+        }
         // A calibrated server says so: its decisions answers are not the model's raw readout.
         // The server_start record carries the value either way.
         if (options.decision_temperature != sinfer::serve::kDecisionDefaultTemperature) {

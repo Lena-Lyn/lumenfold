@@ -7,10 +7,12 @@
 #include "api/ops/qsa_indexer.h"
 #include "ops/kernel/gqa_attention_geometry.cuh"
 #include "ops/launcher/gqa_attention.h"
+#include "ops/kernel/nvfp4_kv.h"
 #include "ops/fp8_reference.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -2114,6 +2116,615 @@ int verify_resident_query_matches_legacy() {
 // bit for bit, over global and windowed layers (two input sets), whole and split histories, and
 // rounds whose positions moved, eagerly and replayed from a captured graph. Elsewhere the round
 // is ignored and the outputs match trivially.
+
+struct HostTreeSpec {
+    std::vector<std::uint32_t> masks;
+    std::vector<std::int8_t> depths;
+};
+
+HostTreeSpec make_host_tree_from_parents(std::span<const std::int8_t> parents) {
+    const std::size_t n = parents.size();
+    HostTreeSpec spec;
+    spec.masks.assign(n, 0U);
+    spec.depths.assign(n, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+        std::uint32_t m = 1U << static_cast<unsigned>(i);
+        std::int8_t d   = 0;
+        if (parents[i] >= 0) {
+            const auto par = static_cast<std::size_t>(parents[i]);
+            m |= spec.masks[par];
+            d = static_cast<std::int8_t>(spec.depths[par] + 1);
+        }
+        spec.masks[i]  = m;
+        spec.depths[i] = d;
+    }
+    return spec;
+}
+
+std::vector<double> compute_nvfp4_tree_reference_from_cache(
+    const Geometry& geometry, const std::vector<std::uint8_t>& k_codes,
+    const std::vector<std::uint8_t>& v_codes, const std::vector<std::uint8_t>& k_scales,
+    const std::vector<std::uint8_t>& v_scales, std::span<const std::int32_t> block_table,
+    std::int32_t tree_base, std::int32_t width, std::int32_t valid_cols,
+    std::int32_t sliding_window, std::span<const float> q_host,
+    std::span<const std::int32_t> positions, std::span<const std::uint32_t> masks,
+    std::span<const std::int8_t> depths) {
+    const std::int32_t dim      = geometry.head_dim;
+    const std::int32_t q_heads  = geometry.q_heads;
+    const std::int32_t kv_heads = geometry.kv_heads;
+    const std::int32_t group    = geometry.query_group();
+    const double scale          = static_cast<double>(attention_scale(geometry));
+    std::vector<double> expected(static_cast<std::size_t>(width) * q_heads * dim, 0.0);
+
+    const auto decode_kv = [&](bool is_k, std::int32_t kvh, std::int32_t key, std::int32_t d) {
+        const std::int32_t page = block_table[static_cast<std::size_t>(key) / kPagedKVPageSize];
+        const std::size_t cell =
+            (static_cast<std::size_t>(page) * kv_heads + static_cast<std::size_t>(kvh)) *
+                kPagedKVPageSize +
+            static_cast<std::size_t>(key & (kPagedKVPageSize - 1));
+        const std::uint8_t* codes  = is_k ? k_codes.data() : v_codes.data();
+        const std::uint8_t* scales = is_k ? k_scales.data() : v_scales.data();
+        const std::size_t c_off =
+            cell * static_cast<std::size_t>(dim / 2) + static_cast<std::size_t>(d / 2);
+        const std::size_t s_off =
+            cell * static_cast<std::size_t>(dim / 16) + static_cast<std::size_t>(d / 16);
+        return static_cast<double>(ops::dequantize_nvfp4_kv(codes[c_off], d & 1, scales[s_off]));
+    };
+
+    for (std::int32_t col = 0; col < valid_cols; ++col) {
+        const std::int32_t q_abs = positions[static_cast<std::size_t>(col)];
+        const std::int32_t q_log =
+            !depths.empty()
+                ? (tree_base + static_cast<std::int32_t>(depths[static_cast<std::size_t>(col)]))
+                : q_abs;
+        const std::uint32_t mask = masks[static_cast<std::size_t>(col)];
+        const std::int32_t lo    = sliding_window > 0 ? std::max(0, q_log + 1 - sliding_window) : 0;
+
+        std::vector<std::int32_t> vis_keys;
+        for (std::int32_t key = lo; key <= q_abs; ++key) {
+            if (key < tree_base) {
+                vis_keys.push_back(key);
+            } else {
+                const std::int32_t slot = key - tree_base;
+                if (slot < 32 && ((mask >> static_cast<unsigned>(slot)) & 1U) != 0U) {
+                    vis_keys.push_back(key);
+                }
+            }
+        }
+        std::vector<double> scores(vis_keys.size(), 0.0);
+        std::vector<double> probs(vis_keys.size(), 0.0);
+        for (std::int32_t h = 0; h < q_heads; ++h) {
+            const std::int32_t kvh = h / group;
+            double max_s           = -std::numeric_limits<double>::infinity();
+            for (std::size_t ki = 0; ki < vis_keys.size(); ++ki) {
+                const std::int32_t key = vis_keys[ki];
+                double dot             = 0.0;
+                for (std::int32_t d = 0; d < dim; ++d) {
+                    dot += static_cast<double>(q_host[q_index(geometry, h, d, col)]) *
+                           decode_kv(true, kvh, key, d);
+                }
+                const double s = dot * scale;
+                scores[ki]     = s;
+                max_s          = std::max(max_s, s);
+            }
+            double sum_w = 0.0;
+            for (std::size_t ki = 0; ki < vis_keys.size(); ++ki) {
+                const double w = std::exp(scores[ki] - max_s);
+                probs[ki]      = w;
+                sum_w += w;
+            }
+            for (double& prob : probs) { prob /= sum_w; }
+            for (std::int32_t d = 0; d < dim; ++d) {
+                double acc = 0.0;
+                for (std::size_t ki = 0; ki < vis_keys.size(); ++ki) {
+                    acc += probs[ki] * decode_kv(false, kvh, vis_keys[ki], d);
+                }
+                expected[q_index(geometry, h, d, col)] = acc;
+            }
+        }
+    }
+    return expected;
+}
+
+void fill_sibling_distinct_tree_inputs(const Geometry& geometry, std::int32_t width,
+                                       std::span<const std::int8_t> parents, std::uint32_t seed,
+                                       std::vector<float>& q_out, std::vector<float>& k_out,
+                                       std::vector<float>& v_out) {
+    const std::size_t q_elems =
+        static_cast<std::size_t>(geometry.head_dim) * geometry.q_heads * width;
+    const std::size_t kv_elems =
+        static_cast<std::size_t>(geometry.head_dim) * geometry.kv_heads * width;
+    q_out = make_bf16_values(q_elems, seed, -0.15f, 0.15f);
+    k_out = make_bf16_values(kv_elems, seed + 1U, -0.15f, 0.15f);
+    v_out = make_bf16_values(kv_elems, seed + 2U, -0.25f, 0.25f);
+
+    const std::int32_t half = geometry.head_dim / 2;
+    for (std::int32_t col = 0; col < width; ++col) {
+        const bool in_branch_a = col >= 1 && col <= 5;
+        const bool in_branch_b = col >= 16 && col <= 20;
+        const bool in_b_other  = col >= 21 && parents[static_cast<std::size_t>(col)] >= 16;
+        if (in_branch_a || in_branch_b || in_b_other) {
+            for (std::int32_t kvh = 0; kvh < geometry.kv_heads; ++kvh) {
+                for (std::int32_t d = 0; d < geometry.head_dim; ++d) {
+                    const float kv = in_branch_a
+                                         ? (d < half ? 0.9f : -0.25f)
+                                         : (d < half ? -0.25f : 0.9f);
+                    const float vv = in_branch_a
+                                         ? (d < half ? 2.5f : -2.5f)
+                                         : (d < half ? -2.5f : 2.5f);
+                    k_out[kv_input_index(geometry, kvh, d, col)] = kv;
+                    v_out[kv_input_index(geometry, kvh, d, col)] = vv;
+                }
+            }
+            for (std::int32_t h = 0; h < geometry.q_heads; ++h) {
+                for (std::int32_t d = 0; d < geometry.head_dim; ++d) {
+                    const float qv = in_branch_a
+                                         ? (d < half ? 0.9f : 0.35f)
+                                         : (d < half ? 0.5f : 0.95f);
+                    q_out[q_index(geometry, h, d, col)] = qv;
+                }
+            }
+        }
+    }
+    round_to_bf16(q_out);
+    round_to_bf16(k_out);
+    round_to_bf16(v_out);
+}
+
+int verify_nvfp4_packed_tree_widths() {
+    constexpr ReductionCriterion kNvfp4TreeCriterion{
+        /*relative_l2*/ 6.0e-3,
+        /*gross_absolute*/ 2.0e-2,
+        /*gross_relative_to_max_reference*/ 6.0e-3,
+    };
+    const Geometry geometry{"nvfp4_packed_tree_32q2_d128", 32, 2, 128};
+    constexpr std::int32_t kHistory      = 128;
+    constexpr std::int32_t kMaxContext   = 192;
+    constexpr std::int32_t kLogicalPages = 3;
+    constexpr std::int32_t kPhysPages    = 6;
+    const std::vector<std::int32_t> block_table{4, 1, 3};
+
+    // 32-node branched tree: Branch A = [1..5] off root 0 (with subtrees [6..15]); Branch B = [16..31]
+    // with node 16 as a direct child of root 0 (depth = 1).
+    const std::array<std::int8_t, 32> parents32 = {
+        -1,                                                 // 0 (root, depth 0)
+        0,  1,  2,  3,  4,                                  // 1..5 Branch A spine
+        2,  6,  7,  8,  9,  5,  11, 12, 13, 14,             // 6..15 Branch A subtrees
+        0,  16, 17, 18, 19,                                 // 16..20 Branch B spine (16 -> root 0)
+        17, 21, 22, 20, 24, 25, 26, 16, 28, 29, 30          // 21..31 Branch B subtrees
+    };
+
+    const std::size_t page_code_elems =
+        static_cast<std::size_t>(geometry.head_dim / 2) * kPagedKVPageSize * geometry.kv_heads *
+        kPhysPages;
+    const std::size_t page_scale_elems =
+        static_cast<std::size_t>(geometry.head_dim / 16) * kPagedKVPageSize * geometry.kv_heads *
+        kPhysPages;
+
+    DeviceBuffer d_k_pages(page_code_elems), d_v_pages(page_code_elems);
+    DeviceBuffer d_ks_pages(page_scale_elems), d_vs_pages(page_scale_elems);
+    DeviceBuffer d_bt = to_device_i32(block_table);
+
+    PagedKVBatchLayerView batch_cache;
+    batch_cache.head_dim     = geometry.head_dim;
+    batch_cache.num_kv_heads = geometry.kv_heads;
+    batch_cache.dtype        = DType::NVFP4;
+    batch_cache.quant_group  = ops::kNvfp4KvGroup;
+    batch_cache.k_pages =
+        Tensor(d_k_pages.p, DType::NVFP4, {geometry.head_dim / 2, kPagedKVPageSize, geometry.kv_heads, kPhysPages});
+    batch_cache.v_pages =
+        Tensor(d_v_pages.p, DType::NVFP4, {geometry.head_dim / 2, kPagedKVPageSize, geometry.kv_heads, kPhysPages});
+    batch_cache.k_scale_pages =
+        Tensor(d_ks_pages.p, DType::FP8_E4M3FN, {geometry.head_dim / 16, kPagedKVPageSize, geometry.kv_heads, kPhysPages});
+    batch_cache.v_scale_pages =
+        Tensor(d_vs_pages.p, DType::FP8_E4M3FN, {geometry.head_dim / 16, kPagedKVPageSize, geometry.kv_heads, kPhysPages});
+    batch_cache.block_tables = Tensor(d_bt.p, DType::I32, {kLogicalPages, 1});
+
+    const ops::GqaExecutionEnvelope env_hist{1U, static_cast<std::uint32_t>(kMaxContext), 0};
+    WorkspaceArena ws(std::max<std::size_t>(
+        4096U,
+        std::max(ops::gqa_attention_workspace_capacity_bytes(
+                     geometry.head_dim, geometry.q_heads, geometry.kv_heads, DType::NVFP4, env_hist,
+                     1, 1, kHistory),
+                 ops::gqa_attention_history_workspace_capacity_bytes(
+                     geometry.head_dim, geometry.q_heads, geometry.kv_heads, DType::NVFP4, env_hist,
+                     1, 1, 32))));
+
+    const std::vector<float> h_qh = make_bf16_values(
+        static_cast<std::size_t>(geometry.head_dim) * geometry.q_heads * kHistory, 8801U, -0.25f, 0.25f);
+    const std::vector<float> h_kh = make_bf16_values(
+        static_cast<std::size_t>(geometry.head_dim) * geometry.kv_heads * kHistory, 8802U, -0.25f, 0.25f);
+    const std::vector<float> h_vh = make_bf16_values(
+        static_cast<std::size_t>(geometry.head_dim) * geometry.kv_heads * kHistory, 8803U, -0.25f, 0.25f);
+    std::vector<std::int32_t> h_pos_h(kHistory);
+    for (std::int32_t i = 0; i < kHistory; ++i) { h_pos_h[static_cast<std::size_t>(i)] = i; }
+
+    DeviceBuffer d_qh = to_device_bf16(h_qh), d_kh = to_device_bf16(h_kh), d_vh = to_device_bf16(h_vh);
+    DeviceBuffer d_ph = to_device_i32(h_pos_h), d_row = to_device_i32({0});
+    DeviceBuffer d_oh(static_cast<std::size_t>(geometry.head_dim) * geometry.q_heads * kHistory * 2U);
+
+    Tensor t_qh(d_qh.p, DType::BF16, {geometry.head_dim, geometry.q_heads, kHistory, 1});
+    Tensor t_kh(d_kh.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, kHistory, 1});
+    Tensor t_vh(d_vh.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, kHistory, 1});
+    Tensor t_ph(d_ph.p, DType::I32, {kHistory, 1});
+    Tensor t_r(d_row.p, DType::I32, {1});
+    Tensor t_oh(d_oh.p, DType::BF16, {geometry.head_dim, geometry.q_heads, kHistory, 1});
+
+    ops::gqa_attention(t_qh, t_kh, t_vh, t_ph, Tensor{}, t_r, attention_scale(geometry), batch_cache,
+                       env_hist, ws, t_oh, nullptr);
+    cuda_synchronize();
+
+    const std::vector<std::uint8_t> snap_k  = from_device<std::uint8_t>(d_k_pages, page_code_elems);
+    const std::vector<std::uint8_t> snap_v  = from_device<std::uint8_t>(d_v_pages, page_code_elems);
+    const std::vector<std::uint8_t> snap_ks = from_device<std::uint8_t>(d_ks_pages, page_scale_elems);
+    const std::vector<std::uint8_t> snap_vs = from_device<std::uint8_t>(d_vs_pages, page_scale_elems);
+
+    int failures = 0;
+    for (const std::int32_t width : {24, 32}) {
+        const HostTreeSpec tree =
+            make_host_tree_from_parents(std::span<const std::int8_t>(parents32.data(), width));
+        std::vector<float> q_host, k_host, v_host;
+        fill_sibling_distinct_tree_inputs(
+            geometry, width, std::span<const std::int8_t>(parents32.data(), width),
+            8900U + static_cast<std::uint32_t>(width), q_host, k_host, v_host);
+
+        std::vector<std::int32_t> pos_host(static_cast<std::size_t>(width));
+        for (std::int32_t i = 0; i < width; ++i) {
+            pos_host[static_cast<std::size_t>(i)] = kHistory + i;
+        }
+
+        DeviceBuffer d_qt = to_device_bf16(q_host), d_kt = to_device_bf16(k_host),
+                     d_vt = to_device_bf16(v_host);
+        DeviceBuffer d_pt = to_device_i32(pos_host);
+        DeviceBuffer d_masks = to_device(tree.masks), d_depths = to_device(tree.depths);
+
+        Tensor t_qt(d_qt.p, DType::BF16, {geometry.head_dim, geometry.q_heads, width, 1});
+        Tensor t_kt(d_kt.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, width, 1});
+        Tensor t_vt(d_vt.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, width, 1});
+        Tensor t_pt(d_pt.p, DType::I32, {width, 1});
+
+        ops::GqaBlockMask selection;
+        selection.tree_ancestor_mask = static_cast<const std::uint32_t*>(d_masks.p);
+        selection.tree_depths        = static_cast<const std::int8_t*>(d_depths.p);
+
+        for (const std::int32_t window : {0, 16}) {
+            d_k_pages.copy_from_host(snap_k.data(), snap_k.size());
+            d_v_pages.copy_from_host(snap_v.data(), snap_v.size());
+            d_ks_pages.copy_from_host(snap_ks.data(), snap_ks.size());
+            d_vs_pages.copy_from_host(snap_vs.data(), snap_vs.size());
+
+            const ops::GqaExecutionEnvelope env{1U, static_cast<std::uint32_t>(kHistory + width), window};
+            GuardedDeviceBuffer d_out(
+                static_cast<std::size_t>(geometry.head_dim) * geometry.q_heads * width *
+                sizeof(std::uint16_t));
+            Tensor t_out(d_out.data(), DType::BF16, {geometry.head_dim, geometry.q_heads, width, 1});
+
+            ops::gqa_attention(t_qt, t_kt, t_vt, t_pt, Tensor{}, t_r, attention_scale(geometry),
+                               batch_cache, env, ws, t_out, nullptr, selection);
+            cuda_synchronize();
+            const std::string tag =
+                "nvfp4 packed tree M=" + std::to_string(width) + " win=" + std::to_string(window);
+            failures += d_out.verify_guards((tag + " append guard").c_str());
+
+            const std::vector<std::uint8_t> post_k  = from_device<std::uint8_t>(d_k_pages, page_code_elems);
+            const std::vector<std::uint8_t> post_v  = from_device<std::uint8_t>(d_v_pages, page_code_elems);
+            const std::vector<std::uint8_t> post_ks = from_device<std::uint8_t>(d_ks_pages, page_scale_elems);
+            const std::vector<std::uint8_t> post_vs = from_device<std::uint8_t>(d_vs_pages, page_scale_elems);
+
+            const std::vector<double> ref = compute_nvfp4_tree_reference_from_cache(
+                geometry, post_k, post_v, post_ks, post_vs, block_table, kHistory, width, width,
+                window, q_host, pos_host, tree.masks, tree.depths);
+
+            const std::size_t q_total =
+                static_cast<std::size_t>(geometry.head_dim) * geometry.q_heads * width;
+            failures += verify_attention(
+                tag + " gqa_attention",
+                bf16_bits_to_double(copy_from_guarded<std::uint16_t>(d_out, q_total)), ref,
+                kNvfp4TreeCriterion);
+
+            d_out.fill(0x00);
+            ops::gqa_attention_cached(t_qt, t_pt, Tensor{}, t_r, attention_scale(geometry),
+                                      batch_cache, env, ws, t_out, nullptr, selection);
+            cuda_synchronize();
+            failures += d_out.verify_guards((tag + " cached batch guard").c_str());
+            failures += verify_attention(
+                tag + " cached_batch",
+                bf16_bits_to_double(copy_from_guarded<std::uint16_t>(d_out, q_total)), ref,
+                kNvfp4TreeCriterion);
+
+            PagedKVLayerView view_1d{
+                batch_cache.k_pages,
+                batch_cache.v_pages,
+                batch_cache.k_scale_pages,
+                batch_cache.v_scale_pages,
+                batch_cache.indexer_pages,
+                batch_cache.indexer_tail,
+                Tensor(d_bt.p, DType::I32, {kLogicalPages}),
+                geometry.head_dim,
+                geometry.kv_heads,
+                DType::NVFP4,
+                ops::kNvfp4KvGroup,
+            };
+            d_out.fill(0x00);
+            Tensor t_q1(d_qt.p, DType::BF16, {geometry.head_dim, geometry.q_heads, width});
+            Tensor t_p1(d_pt.p, DType::I32, {width});
+            Tensor t_o1(d_out.data(), DType::BF16, {geometry.head_dim, geometry.q_heads, width});
+            ops::gqa_attention_cached(t_q1, t_p1, attention_scale(geometry), view_1d, env, ws, t_o1,
+                                      nullptr, selection);
+            cuda_synchronize();
+            failures += d_out.verify_guards((tag + " cached 1D guard").c_str());
+            failures += verify_attention(
+                tag + " cached_1D",
+                bf16_bits_to_double(copy_from_guarded<std::uint16_t>(d_out, q_total)), ref,
+                kNvfp4TreeCriterion);
+        }
+    }
+    return failures;
+}
+
+int verify_nvfp4_multilane_tree_b4() {
+    constexpr ReductionCriterion kNvfp4TreeCriterion{
+        /*relative_l2*/ 6.0e-3,
+        /*gross_absolute*/ 2.0e-2,
+        /*gross_relative_to_max_reference*/ 6.0e-3,
+    };
+    const Geometry geometry{"nvfp4_multilane_b4_m16_32q2_d128", 32, 2, 128};
+    constexpr std::int32_t kBatch        = 4;
+    constexpr std::int32_t kWidth        = 16;
+    constexpr std::int32_t kMaxContext   = 2688;
+    constexpr std::int32_t kLogicalPages = kMaxContext / kPagedKVPageSize;
+    constexpr std::int32_t kPhysPages    = kBatch * kLogicalPages;
+    const std::array<std::int32_t, kBatch> valid_cols{16, 11, 14, 9};
+    const std::array<std::int32_t, kBatch> row_perm{2, 0, 3, 1};
+
+    // 4 distinct per-lane tree structures over M=16 nodes (Branch A vs Branch B sibling patterns).
+    const std::array<std::array<std::int8_t, kWidth>, kBatch> lane_parents{{
+        {{-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7}},
+        {{-1, 0, 1, 2, 0, 4, 5, 6, 0, 8, 9, 10, 10, 10, 10, 10}},
+        {{-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 13}},
+        {{-1, 0, 0, 0, 1, 1, 2, 2, 3, 0, 0, 0, 0, 0, 0, 0}},
+    }};
+
+    std::vector<std::int32_t> block_tables(static_cast<std::size_t>(kLogicalPages) * kBatch);
+    for (std::int32_t row = 0; row < kBatch; ++row) {
+        for (std::int32_t pg = 0; pg < kLogicalPages; ++pg) {
+            block_tables[static_cast<std::size_t>(row) * kLogicalPages + pg] =
+                ((row + 1) % kBatch) * kLogicalPages + (kLogicalPages - 1 - pg);
+        }
+    }
+
+    const std::size_t page_code_elems =
+        static_cast<std::size_t>(geometry.head_dim / 2) * kPagedKVPageSize * geometry.kv_heads *
+        kPhysPages;
+    const std::size_t page_scale_elems =
+        static_cast<std::size_t>(geometry.head_dim / 16) * kPagedKVPageSize * geometry.kv_heads *
+        kPhysPages;
+
+    DeviceBuffer d_k_pages(page_code_elems), d_v_pages(page_code_elems);
+    DeviceBuffer d_ks_pages(page_scale_elems), d_vs_pages(page_scale_elems);
+    DeviceBuffer d_bt = to_device_i32(block_tables);
+
+    PagedKVBatchLayerView batch_cache;
+    batch_cache.head_dim     = geometry.head_dim;
+    batch_cache.num_kv_heads = geometry.kv_heads;
+    batch_cache.dtype        = DType::NVFP4;
+    batch_cache.quant_group  = ops::kNvfp4KvGroup;
+    batch_cache.k_pages =
+        Tensor(d_k_pages.p, DType::NVFP4, {geometry.head_dim / 2, kPagedKVPageSize, geometry.kv_heads, kPhysPages});
+    batch_cache.v_pages =
+        Tensor(d_v_pages.p, DType::NVFP4, {geometry.head_dim / 2, kPagedKVPageSize, geometry.kv_heads, kPhysPages});
+    batch_cache.k_scale_pages =
+        Tensor(d_ks_pages.p, DType::FP8_E4M3FN, {geometry.head_dim / 16, kPagedKVPageSize, geometry.kv_heads, kPhysPages});
+    batch_cache.v_scale_pages =
+        Tensor(d_vs_pages.p, DType::FP8_E4M3FN, {geometry.head_dim / 16, kPagedKVPageSize, geometry.kv_heads, kPhysPages});
+    batch_cache.block_tables = Tensor(d_bt.p, DType::I32, {kLogicalPages, kBatch});
+
+    const ops::GqaExecutionEnvelope env_max{1U, static_cast<std::uint32_t>(kMaxContext), 0};
+    WorkspaceArena ws(std::max<std::size_t>(
+        4096U,
+        std::max(ops::gqa_attention_workspace_capacity_bytes(
+                     geometry.head_dim, geometry.q_heads, geometry.kv_heads, DType::NVFP4, env_max,
+                     1, 1, kMaxContext),
+                 ops::gqa_attention_history_workspace_capacity_bytes(
+                     geometry.head_dim, geometry.q_heads, geometry.kv_heads, DType::NVFP4, env_max,
+                     kBatch, 1, kWidth))));
+
+    struct Regime {
+        std::int32_t window;
+        std::array<std::int32_t, kBatch> histories;
+    };
+    const std::array<Regime, 4> regimes{{
+        {0, {37, 145, 290, 560}},
+        {48, {37, 83, 145, 221}},
+        {96, {37, 83, 145, 221}},
+        {1024, {700, 1200, 1800, 2600}},
+    }};
+
+    int failures = 0;
+    for (const Regime& reg : regimes) {
+        for (std::int32_t b = 0; b < kBatch; ++b) {
+            const std::int32_t h_len = reg.histories[static_cast<std::size_t>(b)];
+            const std::vector<float> hq = make_bf16_values(
+                static_cast<std::size_t>(geometry.head_dim) * geometry.q_heads * h_len,
+                9100U + static_cast<std::uint32_t>(b * 10 + reg.window), -0.25f, 0.25f);
+            const std::vector<float> hk = make_bf16_values(
+                static_cast<std::size_t>(geometry.head_dim) * geometry.kv_heads * h_len,
+                9200U + static_cast<std::uint32_t>(b * 10 + reg.window), -0.25f, 0.25f);
+            const std::vector<float> hv = make_bf16_values(
+                static_cast<std::size_t>(geometry.head_dim) * geometry.kv_heads * h_len,
+                9300U + static_cast<std::uint32_t>(b * 10 + reg.window), -0.25f, 0.25f);
+            std::vector<std::int32_t> hp(static_cast<std::size_t>(h_len));
+            for (std::int32_t i = 0; i < h_len; ++i) { hp[static_cast<std::size_t>(i)] = i; }
+            DeviceBuffer d_hq = to_device_bf16(hq), d_hk = to_device_bf16(hk), d_hv = to_device_bf16(hv);
+            DeviceBuffer d_hp = to_device_i32(hp);
+            DeviceBuffer d_hr = to_device_i32({row_perm[static_cast<std::size_t>(b)]});
+            DeviceBuffer d_ho(static_cast<std::size_t>(geometry.head_dim) * geometry.q_heads * h_len * 2U);
+            Tensor thq(d_hq.p, DType::BF16, {geometry.head_dim, geometry.q_heads, h_len, 1});
+            Tensor thk(d_hk.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, h_len, 1});
+            Tensor thv(d_hv.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, h_len, 1});
+            Tensor thp(d_hp.p, DType::I32, {h_len, 1});
+            Tensor thr(d_hr.p, DType::I32, {1});
+            Tensor tho(d_ho.p, DType::BF16, {geometry.head_dim, geometry.q_heads, h_len, 1});
+            ops::gqa_attention(thq, thk, thv, thp, Tensor{}, thr, attention_scale(geometry),
+                               batch_cache, env_max, ws, tho, nullptr);
+        }
+        cuda_synchronize();
+
+        const std::size_t lane_q_stride =
+            static_cast<std::size_t>(geometry.head_dim) * geometry.q_heads * kWidth;
+        const std::size_t lane_kv_w_stride =
+            static_cast<std::size_t>(geometry.head_dim) * geometry.kv_heads * kWidth;
+        std::vector<float> q_batch(lane_q_stride * kBatch, 0.0f);
+        std::vector<float> k_batch(lane_kv_w_stride * kBatch, 0.0f);
+        std::vector<float> v_batch(lane_kv_w_stride * kBatch, 0.0f);
+        std::vector<std::int32_t> pos_batch(static_cast<std::size_t>(kWidth) * kBatch, 0);
+        std::vector<std::uint32_t> mask_batch(static_cast<std::size_t>(kWidth) * kBatch, 0U);
+        std::vector<std::int8_t> depth_batch(static_cast<std::size_t>(kWidth) * kBatch, 0);
+        std::vector<std::int32_t> valid_vec(valid_cols.begin(), valid_cols.end());
+        std::vector<std::int32_t> rows_vec(row_perm.begin(), row_perm.end());
+
+        std::uint32_t max_vis = 1;
+        for (std::int32_t b = 0; b < kBatch; ++b) {
+            const HostTreeSpec spec =
+                make_host_tree_from_parents(lane_parents[static_cast<std::size_t>(b)]);
+            std::vector<float> ql, kl, vl;
+            fill_sibling_distinct_tree_inputs(
+                geometry, kWidth, lane_parents[static_cast<std::size_t>(b)],
+                9400U + static_cast<std::uint32_t>(b * 37 + reg.window), ql, kl, vl);
+            std::copy(ql.begin(), ql.end(),
+                      q_batch.begin() + static_cast<std::ptrdiff_t>(b * lane_q_stride));
+            std::copy(kl.begin(), kl.end(),
+                      k_batch.begin() + static_cast<std::ptrdiff_t>(b * lane_kv_w_stride));
+            std::copy(vl.begin(), vl.end(),
+                      v_batch.begin() + static_cast<std::ptrdiff_t>(b * lane_kv_w_stride));
+            std::copy(spec.masks.begin(), spec.masks.end(), mask_batch.begin() + b * kWidth);
+            std::copy(spec.depths.begin(), spec.depths.end(), depth_batch.begin() + b * kWidth);
+            const std::int32_t vc   = valid_cols[static_cast<std::size_t>(b)];
+            const std::int32_t base = reg.histories[static_cast<std::size_t>(b)];
+            for (std::int32_t col = 0; col < kWidth; ++col) {
+                pos_batch[static_cast<std::size_t>(b) * kWidth + col] =
+                    base + std::min(col, vc - 1);
+            }
+            max_vis = std::max(max_vis, static_cast<std::uint32_t>(base + vc));
+        }
+
+        const ops::GqaExecutionEnvelope env{1U, max_vis, reg.window};
+        DeviceBuffer d_qb = to_device_bf16(q_batch), d_kb = to_device_bf16(k_batch),
+                     d_vb = to_device_bf16(v_batch);
+        DeviceBuffer d_pb = to_device_i32(pos_batch), d_val = to_device_i32(valid_vec),
+                     d_rows = to_device_i32(rows_vec);
+        DeviceBuffer d_masks = to_device(mask_batch), d_depths = to_device(depth_batch);
+        GuardedDeviceBuffer d_out_b(lane_q_stride * kBatch * sizeof(std::uint16_t));
+        d_out_b.fill(0x5a);
+
+        Tensor tqb(d_qb.p, DType::BF16, {geometry.head_dim, geometry.q_heads, kWidth, kBatch});
+        Tensor tkb(d_kb.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, kWidth, kBatch});
+        Tensor tvb(d_vb.p, DType::BF16, {geometry.head_dim, geometry.kv_heads, kWidth, kBatch});
+        Tensor tpb(d_pb.p, DType::I32, {kWidth, kBatch});
+        Tensor tval(d_val.p, DType::I32, {kBatch});
+        Tensor trows(d_rows.p, DType::I32, {kBatch});
+        Tensor toutb(d_out_b.data(), DType::BF16, {geometry.head_dim, geometry.q_heads, kWidth, kBatch});
+
+        ops::GqaBlockMask sel_b;
+        sel_b.tree_ancestor_mask = static_cast<const std::uint32_t*>(d_masks.p);
+        sel_b.tree_depths        = static_cast<const std::int8_t*>(d_depths.p);
+
+        ops::gqa_attention(tqb, tkb, tvb, tpb, tval, trows, attention_scale(geometry), batch_cache,
+                           env, ws, toutb, nullptr, sel_b);
+        cuda_synchronize();
+        const std::string reg_tag = "nvfp4 B=4 M=16 win=" + std::to_string(reg.window);
+        failures += d_out_b.verify_guards((reg_tag + " append guard").c_str());
+
+        const std::vector<std::uint16_t> got_b4_append_bits =
+            copy_from_guarded<std::uint16_t>(d_out_b, lane_q_stride * kBatch);
+
+        d_out_b.fill(0x5a);
+        ops::gqa_attention_cached(tqb, tpb, tval, trows, attention_scale(geometry), batch_cache, env,
+                                  ws, toutb, nullptr, sel_b);
+        cuda_synchronize();
+        failures += d_out_b.verify_guards((reg_tag + " cached guard").c_str());
+        const std::vector<std::uint16_t> got_b4_cached_bits =
+            copy_from_guarded<std::uint16_t>(d_out_b, lane_q_stride * kBatch);
+
+        const std::vector<std::uint8_t> post_k  = from_device<std::uint8_t>(d_k_pages, page_code_elems);
+        const std::vector<std::uint8_t> post_v  = from_device<std::uint8_t>(d_v_pages, page_code_elems);
+        const std::vector<std::uint8_t> post_ks = from_device<std::uint8_t>(d_ks_pages, page_scale_elems);
+        const std::vector<std::uint8_t> post_vs = from_device<std::uint8_t>(d_vs_pages, page_scale_elems);
+
+        for (std::int32_t b = 0; b < kBatch; ++b) {
+            const std::int32_t vc   = valid_cols[static_cast<std::size_t>(b)];
+            const std::int32_t base = reg.histories[static_cast<std::size_t>(b)];
+            const std::int32_t tr   = row_perm[static_cast<std::size_t>(b)];
+            const std::span<const std::int32_t> lane_bt(
+                block_tables.data() + static_cast<std::size_t>(tr) * kLogicalPages, kLogicalPages);
+
+            const std::vector<float> q_lane(
+                q_batch.begin() + static_cast<std::ptrdiff_t>(b * lane_q_stride),
+                q_batch.begin() + static_cast<std::ptrdiff_t>((b + 1) * lane_q_stride));
+            const std::vector<std::int32_t> pos_lane(
+                pos_batch.begin() + b * kWidth, pos_batch.begin() + (b + 1) * kWidth);
+            const std::vector<std::uint32_t> mask_lane(
+                mask_batch.begin() + b * kWidth, mask_batch.begin() + (b + 1) * kWidth);
+            const std::vector<std::int8_t> depth_lane(
+                depth_batch.begin() + b * kWidth, depth_batch.begin() + (b + 1) * kWidth);
+
+            DeviceBuffer d_q1 = to_device_bf16(q_lane), d_p1 = to_device_i32(pos_lane);
+            DeviceBuffer d_v1 = to_device_i32({vc}), d_r1 = to_device_i32({tr});
+            DeviceBuffer d_m1 = to_device(mask_lane), d_d1 = to_device(depth_lane);
+            GuardedDeviceBuffer d_o1(lane_q_stride * sizeof(std::uint16_t));
+            Tensor tq1(d_q1.p, DType::BF16, {geometry.head_dim, geometry.q_heads, kWidth, 1});
+            Tensor tp1(d_p1.p, DType::I32, {kWidth, 1});
+            Tensor tv1(d_v1.p, DType::I32, {1});
+            Tensor tr1(d_r1.p, DType::I32, {1});
+            Tensor to1(d_o1.data(), DType::BF16, {geometry.head_dim, geometry.q_heads, kWidth, 1});
+
+            const ops::GqaExecutionEnvelope env_lane{
+                1U, static_cast<std::uint32_t>(base + vc), reg.window};
+            ops::GqaBlockMask sel_1;
+            sel_1.tree_ancestor_mask = static_cast<const std::uint32_t*>(d_m1.p);
+            sel_1.tree_depths        = static_cast<const std::int8_t*>(d_d1.p);
+
+            ops::gqa_attention_cached(tq1, tp1, tv1, tr1, attention_scale(geometry), batch_cache,
+                                      env_lane, ws, to1, nullptr, sel_1);
+            cuda_synchronize();
+
+            const std::size_t valid_elems =
+                static_cast<std::size_t>(vc) * geometry.q_heads * geometry.head_dim;
+            const std::vector<double> got_b1_valid =
+                bf16_bits_to_double(copy_from_guarded<std::uint16_t>(d_o1, valid_elems));
+            const std::vector<std::uint16_t> b4_app_lane(
+                got_b4_append_bits.begin() + static_cast<std::ptrdiff_t>(b * lane_q_stride),
+                got_b4_append_bits.begin() + static_cast<std::ptrdiff_t>(b * lane_q_stride + valid_elems));
+            const std::vector<std::uint16_t> b4_cac_lane(
+                got_b4_cached_bits.begin() + static_cast<std::ptrdiff_t>(b * lane_q_stride),
+                got_b4_cached_bits.begin() + static_cast<std::ptrdiff_t>(b * lane_q_stride + valid_elems));
+
+            const std::vector<double> cpu_ref_full = compute_nvfp4_tree_reference_from_cache(
+                geometry, post_k, post_v, post_ks, post_vs, lane_bt, base, kWidth, vc,
+                reg.window, q_lane, pos_lane, mask_lane, depth_lane);
+            const std::vector<double> cpu_ref_valid(
+                cpu_ref_full.begin(), cpu_ref_full.begin() + static_cast<std::ptrdiff_t>(valid_elems));
+
+            const std::string ltag = reg_tag + " lane=" + std::to_string(b);
+            failures += verify_attention(ltag + " append vs cpu", bf16_bits_to_double(b4_app_lane),
+                                         cpu_ref_valid, kNvfp4TreeCriterion);
+            failures += verify_attention(ltag + " cached vs cpu", bf16_bits_to_double(b4_cac_lane),
+                                         cpu_ref_valid, kNvfp4TreeCriterion);
+            failures += verify_attention(ltag + " append vs B=1", bf16_bits_to_double(b4_app_lane),
+                                         got_b1_valid, kAttentionBf16Criterion);
+            failures += verify_attention(ltag + " cached vs B=1", bf16_bits_to_double(b4_cac_lane),
+                                         got_b1_valid, kAttentionBf16Criterion);
+
+            const std::vector<std::uint16_t> tail_got(
+                got_b4_cached_bits.begin() + static_cast<std::ptrdiff_t>(b * lane_q_stride + valid_elems),
+                got_b4_cached_bits.begin() + static_cast<std::ptrdiff_t>((b + 1) * lane_q_stride));
+            const std::vector<std::uint16_t> tail_zeros(tail_got.size(), 0U);
+            failures += verify_exact((ltag + " invalid tail zero").c_str(), tail_got, tail_zeros);
+        }
+    }
+    return failures;
+}
+
 int verify_round_metadata_sharing() {
     int failures = 0;
     constexpr int dim = 128, heads = 32, kv_heads = 8, batch = 5, layers = 4;
@@ -2623,6 +3234,8 @@ int main() {
     failures += verify_fp8_image_attention();
     failures += verify_fp8_wide_prompts();
     failures += verify_round_metadata_sharing();
+    failures += verify_nvfp4_packed_tree_widths();
+    failures += verify_nvfp4_multilane_tree_b4();
     for (const Geometry& geometry : kGeometries) { failures += run_geometry(geometry); }
     for (const Geometry geometry : {Geometry{"fallback_16q8_d64", 16, 8, 64},
                                     Geometry{"fallback_12q4_d256", 12, 4, 256},

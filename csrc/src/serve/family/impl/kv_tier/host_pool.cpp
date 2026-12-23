@@ -2,25 +2,64 @@
 
 #include <cuda_runtime_api.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace sinfer::family::detail {
 namespace {
 
+struct HostMemInfo {
+    std::size_t total_bytes     = 0;
+    std::size_t available_bytes = 0;
+    bool valid                  = false;
+};
+
+HostMemInfo read_host_meminfo() noexcept {
+    HostMemInfo info;
+    std::ifstream in("/proc/meminfo");
+    if (!in.is_open()) { return info; }
+    std::string key;
+    std::size_t kb = 0;
+    std::string unit;
+    while (in >> key >> kb >> unit) {
+        if (key == "MemTotal:") {
+            info.total_bytes = kb * 1024ULL;
+        } else if (key == "MemAvailable:") {
+            info.available_bytes = kb * 1024ULL;
+        }
+    }
+    info.valid = info.total_bytes > 0 && info.available_bytes > 0;
+    return info;
+}
+
+std::size_t read_memlock_limit() noexcept {
+    struct rlimit rl {};
+    if (::getrlimit(RLIMIT_MEMLOCK, &rl) != 0) { return 0; }
+    if (rl.rlim_cur == RLIM_INFINITY) { return std::numeric_limits<std::size_t>::max(); }
+    return static_cast<std::size_t>(rl.rlim_cur);
+}
+
 /// Page-locks `bytes` of fresh anonymous memory: mmap, first touch from many threads, then
 /// cudaHostRegister. cudaHostAlloc pins at ~1.8 GB/s and serialises (load/host_bank.cpp says so
-/// for the expert bank); this runs at memory bandwidth. Null when a step refuses.
-std::shared_ptr<std::byte> register_host_range(std::size_t bytes) noexcept {
+/// for the expert bank); this runs at memory bandwidth. Records exact CUDA error when refused.
+std::shared_ptr<std::byte> register_host_range(std::size_t bytes, cudaError_t* out_err) noexcept {
+    if (out_err) { *out_err = cudaSuccess; }
     void* mem = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) { return nullptr; }
     try {
-        const std::size_t workers = std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, 16);
+        const std::size_t hw = std::thread::hardware_concurrency();
+        const std::size_t by_size = std::max<std::size_t>(1, (bytes + (16ULL << 20) - 1) / (16ULL << 20));
+        const std::size_t workers = std::clamp<std::size_t>(std::min<std::size_t>(std::max<std::size_t>(1, hw / 2), by_size), 1, 16);
         const std::size_t chunk   = (bytes + workers - 1) / workers;
         std::vector<std::jthread> touchers;
         for (std::size_t w = 0; w < workers && w * chunk < bytes; ++w) {
@@ -33,7 +72,9 @@ std::shared_ptr<std::byte> register_host_range(std::size_t bytes) noexcept {
         (void)::munmap(mem, bytes);
         return nullptr;
     }
-    if (cudaHostRegister(mem, bytes, cudaHostRegisterPortable) != cudaSuccess) {
+    const cudaError_t err = cudaHostRegister(mem, bytes, cudaHostRegisterPortable);
+    if (err != cudaSuccess) {
+        if (out_err) { *out_err = err; }
         (void)cudaGetLastError();
         (void)::munmap(mem, bytes);
         return nullptr;
@@ -65,11 +106,95 @@ std::shared_ptr<HostKvPool> HostKvPool::attach(std::size_t block_bytes, std::siz
         if (error) { *error = "the budget holds less than one block"; }
         return nullptr;
     }
-    const std::size_t blocks = add_bytes / block_bytes;
-    auto memory = register_host_range(blocks * block_bytes);
+    const std::size_t requested_blocks = add_bytes / block_bytes;
+    const HostMemInfo meminfo          = read_host_meminfo();
+    const std::size_t rlim_memlock     = read_memlock_limit();
+    std::size_t target_blocks          = requested_blocks;
+    if (meminfo.valid) {
+        const std::size_t safety = std::max<std::size_t>(2ULL << 30, meminfo.total_bytes / 10);
+        if (meminfo.available_bytes <= safety + block_bytes) {
+            if (error) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "insufficient MemAvailable (avail=%.2f GiB, total=%.2f GiB, safety=%.2f GiB, req=%.2f GiB)",
+                              static_cast<double>(meminfo.available_bytes) / (1ULL << 30),
+                              static_cast<double>(meminfo.total_bytes) / (1ULL << 30),
+                              static_cast<double>(safety) / (1ULL << 30),
+                              static_cast<double>(add_bytes) / (1ULL << 30));
+                *error = buf;
+            }
+            return nullptr;
+        }
+        const std::size_t avail_blocks = (meminfo.available_bytes - safety) / block_bytes;
+        if (avail_blocks < target_blocks) {
+            target_blocks = avail_blocks;
+            std::fprintf(stderr,
+                         "host prefix cache: clamping requested %.2f GiB to %.2f GiB "
+                         "(MemAvailable=%.2f GiB, MemTotal=%.2f GiB, safety=%.2f GiB, RLIMIT_MEMLOCK=%s)\n",
+                         static_cast<double>(add_bytes) / (1ULL << 30),
+                         static_cast<double>(target_blocks * block_bytes) / (1ULL << 30),
+                         static_cast<double>(meminfo.available_bytes) / (1ULL << 30),
+                         static_cast<double>(meminfo.total_bytes) / (1ULL << 30),
+                         static_cast<double>(safety) / (1ULL << 30),
+                         rlim_memlock == std::numeric_limits<std::size_t>::max()
+                             ? "unlimited"
+                             : (std::to_string(rlim_memlock >> 20) + " MiB").c_str());
+        }
+    }
+    if (rlim_memlock != std::numeric_limits<std::size_t>::max() &&
+        rlim_memlock < target_blocks * block_bytes) {
+        std::fprintf(stderr,
+                     "host prefix cache: note RLIMIT_MEMLOCK=%zu MiB < target=%.2f GiB (attempting register anyway)\n",
+                     rlim_memlock >> 20,
+                     static_cast<double>(target_blocks * block_bytes) / (1ULL << 30));
+    }
+
+    const std::size_t min_blocks = std::max<std::size_t>(1, target_blocks / 8);
+    std::shared_ptr<std::byte> memory;
+    std::size_t blocks     = target_blocks;
+    cudaError_t last_err   = cudaSuccess;
+    while (blocks >= 1) {
+        memory = register_host_range(blocks * block_bytes, &last_err);
+        if (memory) { break; }
+        std::fprintf(stderr,
+                     "host prefix cache: cudaHostRegister(%.2f GiB) failed (%s=%d); backing off\n",
+                     static_cast<double>(blocks * block_bytes) / (1ULL << 30),
+                     last_err == cudaSuccess ? "mmap/touch" : cudaGetErrorString(last_err),
+                     static_cast<int>(last_err));
+        if (blocks <= min_blocks && blocks == 1) { break; }
+        const std::size_t next = std::min(blocks - 1, std::max<std::size_t>(1, (blocks * 3) / 4));
+        if (blocks <= min_blocks && next < min_blocks) {
+            if (blocks == min_blocks && min_blocks > 1) {
+                blocks = std::max<std::size_t>(1, blocks / 2);
+                continue;
+            }
+            break;
+        }
+        blocks = next;
+    }
     if (!memory) {
-        if (error) { *error = "the host would not page-lock it"; }
+        if (error) {
+            char buf[320];
+            std::snprintf(buf, sizeof(buf),
+                          "cudaHostRegister failed (%s=%d) down to %.2f GiB (requested %.2f GiB, MemAvailable=%.2f GiB, RLIMIT_MEMLOCK=%s)",
+                          last_err == cudaSuccess ? "mmap/touch" : cudaGetErrorString(last_err),
+                          static_cast<int>(last_err),
+                          static_cast<double>(blocks * block_bytes) / (1ULL << 30),
+                          static_cast<double>(add_bytes) / (1ULL << 30),
+                          static_cast<double>(meminfo.available_bytes) / (1ULL << 30),
+                          rlim_memlock == std::numeric_limits<std::size_t>::max()
+                              ? "unlimited"
+                              : (std::to_string(rlim_memlock >> 20) + " MiB").c_str());
+            *error = buf;
+        }
         return nullptr;
+    }
+    if (blocks < requested_blocks) {
+        std::fprintf(stderr,
+                     "host prefix cache: granted %.2f GiB of requested %.2f GiB (%zu / %zu blocks)\n",
+                     static_cast<double>(blocks * block_bytes) / (1ULL << 30),
+                     static_cast<double>(add_bytes) / (1ULL << 30),
+                     blocks, requested_blocks);
     }
     std::lock_guard lock(registry_mutex());
     auto& slot = registry()[block_bytes];
@@ -202,18 +327,68 @@ void HostKvPool::retire_entry(EntryId id, std::vector<kvtier::ObjectRef>& remove
 }
 
 bool HostKvPool::make_room(std::size_t blocks, std::vector<kvtier::ObjectRef>& removed) {
-    while (free_blocks_.size() < blocks) {
-        auto victim = entries_.end();
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            const Entry& entry = it->second;
-            if (!entry.alive || entry.leases != 0) { continue; }
-            if (victim == entries_.end()) { victim = it; continue; }
-            const Entry& best = victim->second;
-            // Unpinned before pinned (captured shared prefixes), then least recently used.
-            if (entry.pinned != best.pinned ? !entry.pinned : entry.last_use < best.last_use) { victim = it; }
+    if (free_blocks_.size() >= blocks) { return true; }
+
+    // Pass 1 (dry-run): rank unleased entries by hit/fan-out/cost/recency and verify that
+    // reclaiming them can actually satisfy `blocks` BEFORE destroying any entry.
+    struct Candidate {
+        EntryId id            = 0;
+        bool pinned           = false;
+        double score          = 0.0;
+        std::uint64_t last_use = 0;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(entries_.size());
+    for (const auto& [id, entry] : entries_) {
+        if (!entry.alive || entry.leases != 0) { continue; }
+        std::size_t own_blocks   = 0;
+        std::size_t shared_refs  = 0;
+        for (const ObjectId oid : entry.objects) {
+            const Object& obj = objects_[oid];
+            if (obj.holds <= 1) {
+                own_blocks += obj.blocks.size();
+            } else {
+                shared_refs += obj.holds - 1;
+            }
         }
-        if (victim == entries_.end()) { return false; }
-        const EntryId id = victim->first;
+        const double age = static_cast<double>(clock_ >= entry.last_use ? (clock_ - entry.last_use + 1) : 1);
+        const double value =
+            (static_cast<double>(entry.hits) + 0.5) * (1.0 + static_cast<double>(shared_refs));
+        const double cost = std::max(1.0, static_cast<double>(own_blocks));
+        const double score = value / (cost * age);
+        candidates.push_back(Candidate{id, entry.pinned, score, entry.last_use});
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.pinned != b.pinned) { return !a.pinned; }
+        if (std::fabs(a.score - b.score) > 1e-12) { return a.score < b.score; }
+        return a.last_use < b.last_use;
+    });
+
+    std::unordered_map<ObjectId, std::uint32_t> pending_drops;
+    std::vector<EntryId> victims;
+    std::size_t projected_free = free_blocks_.size();
+    for (const Candidate& cand : candidates) {
+        if (projected_free >= blocks) { break; }
+        const Entry& entry = entries_.at(cand.id);
+        victims.push_back(cand.id);
+        for (const ObjectId oid : entry.objects) {
+            const Object& obj = objects_[oid];
+            std::uint32_t& dropped = pending_drops[oid];
+            if (obj.holds > dropped && obj.holds - dropped == 1) {
+                projected_free += obj.blocks.size();
+            }
+            ++dropped;
+        }
+    }
+    if (projected_free < blocks) { return false; }
+
+    // Pass 2: actually retire the planned victim prefix until `free_blocks_.size() >= blocks`.
+    for (const EntryId id : victims) {
+        if (free_blocks_.size() >= blocks) { break; }
+        auto victim = entries_.find(id);
+        if (victim == entries_.end() || !victim->second.alive || victim->second.leases != 0) {
+            continue;
+        }
         if (victim->second.owner != kNoOwner) { dropped_[victim->second.owner].push_back(id); }
         for (auto ext = external_.begin(); ext != external_.end(); ++ext) {
             if (ext->second == id) { external_.erase(ext); break; }
@@ -221,7 +396,7 @@ bool HostKvPool::make_room(std::size_t blocks, std::vector<kvtier::ObjectRef>& r
         ++evictions_;
         retire_entry(id, removed);
     }
-    return true;
+    return free_blocks_.size() >= blocks;
 }
 
 std::optional<HostKvPool::Placement> HostKvPool::acquire(const kvtier::ObjectRef& ref, OwnerId writer) {
@@ -282,9 +457,9 @@ void HostKvPool::release_objects(std::span<const Placement> placements) {
         std::lock_guard lock(mutex_);
         for (const Placement& placement : placements) {
             Object& object = objects_.at(placement.object);
-            if (placement.created && !object.ready) {
-                // Nobody will complete these bytes: entries that found the object in the
-                // meantime must not lease it, and the next writer starts afresh.
+            if (placement.created && object.live && !object.ready && !object.poisoned) {
+                // Only an abandoning creator poisons an unfinished object; already-ready or
+                // shared completed objects are never invalidated.
                 object.poisoned = true;
                 if (auto it = by_key_.find(object.ref.key); it != by_key_.end() && it->second == placement.object) {
                     by_key_.erase(it);
@@ -339,7 +514,10 @@ void HostKvPool::drop_entry(EntryId id) {
 
 void HostKvPool::touch(EntryId id) {
     std::lock_guard lock(mutex_);
-    if (auto it = entries_.find(id); it != entries_.end()) { it->second.last_use = ++clock_; }
+    if (auto it = entries_.find(id); it != entries_.end()) {
+        it->second.last_use = ++clock_;
+        ++it->second.hits;
+    }
 }
 
 HostKvPool::Lease HostKvPool::lease(EntryId id, OwnerId reader) {
@@ -348,11 +526,12 @@ HostKvPool::Lease HostKvPool::lease(EntryId id, OwnerId reader) {
     if (it == entries_.end() || !it->second.alive) { return {}; }
     for (const ObjectId object : it->second.objects) {
         const Object& o = objects_[object];
-        if (o.poisoned || (!o.ready && o.writer != reader)) { return {}; }
+        if (!o.live || o.poisoned || (!o.ready && o.writer != reader)) { return {}; }
     }
     ++it->second.leases;
     ++active_leases_;
     it->second.last_use = ++clock_;
+    ++it->second.hits;
     return Lease(shared_from_this(), id);
 }
 

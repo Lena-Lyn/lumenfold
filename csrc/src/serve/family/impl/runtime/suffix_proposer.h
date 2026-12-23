@@ -44,7 +44,7 @@ inline std::int32_t dflash_suffix_skip_min_match() noexcept {
         if (raw == nullptr || raw[0] == '\0') {
             raw = std::getenv("LUMENFOLD_SUFFIX_SKIP_MATCH");
         }
-        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{20}; }
+        if (raw == nullptr || raw[0] == '\0') { return std::int32_t{16}; }
         const long parsed = std::strtol(raw, nullptr, 10);
         if (parsed < 8) { return std::int32_t{8}; }
         if (parsed > 64) { return std::int32_t{64}; }
@@ -66,6 +66,9 @@ struct SuffixRowResult {
     std::int32_t proposed_count = 0;
     float empirical_accept_rate = 0.0F;
     float empirical_obs         = 0.0F;
+    float accept_ag0            = 0.0F; // agreement=0: matches DFlash Top-1
+    float accept_ag1            = 0.0F; // agreement=1: in DFlash Top-2..K
+    float accept_ag2            = 0.0F; // agreement=2: outside DFlash Top-K
 };
 
 /// Bounded-window Suffix Automaton over a sequence's verified token history.
@@ -78,7 +81,7 @@ struct SuffixRowResult {
 class SuffixAutomaton {
 public:
     static constexpr std::int32_t kMaxQueryLength = 64;
-    static constexpr std::int32_t kRetainWindow   = 16384;
+    static constexpr std::int32_t kRetainWindow   = 65536;
     static constexpr std::int32_t kRebuildLimit   = 2 * kRetainWindow;
 
     SuffixAutomaton() { reset(0); }
@@ -114,7 +117,43 @@ public:
         anchor_frontier_     = frontier;
         if (retain <= 0) { return; }
         const std::int32_t begin = count - retain;
-        for (std::int32_t i = begin; i < count; ++i) { extend_internal(tokens[i]); }
+        for (std::int32_t i = begin; i < count; ++i) { extend_sam_core(tokens[i]); }
+        // Exact O(N) bottom-up topological last_pos propagation across all SAM states.
+        const std::size_t n_nodes = nodes_.size();
+        std::vector<std::int32_t> cnt(static_cast<std::size_t>(retain) + 1U, 0);
+        for (std::size_t v = 0; v < n_nodes; ++v) {
+            const std::size_t l =
+                static_cast<std::size_t>(std::clamp<std::int32_t>(nodes_[v].len, 0, retain));
+            ++cnt[l];
+        }
+        for (std::int32_t l = 1; l <= retain; ++l) {
+            cnt[static_cast<std::size_t>(l)] += cnt[static_cast<std::size_t>(l - 1)];
+        }
+        std::vector<std::int32_t> order(n_nodes);
+        for (std::size_t v = 0; v < n_nodes; ++v) {
+            const std::size_t l =
+                static_cast<std::size_t>(std::clamp<std::int32_t>(nodes_[v].len, 0, retain));
+            order[static_cast<std::size_t>(--cnt[l])] = static_cast<std::int32_t>(v);
+        }
+        for (std::size_t idx = n_nodes; idx > 1; --idx) {
+            const std::int32_t u    = order[idx - 1];
+            const std::int32_t link = nodes_[u].link;
+            if (link > 0 && nodes_[u].last_pos > nodes_[link].last_pos) {
+                nodes_[link].last_pos = nodes_[u].last_pos;
+            }
+        }
+        const std::int32_t sz = static_cast<std::int32_t>(tokens_.size());
+        if (sz < kMaxQueryLength) {
+            tail_s63_ = last_;
+        } else {
+            const std::int32_t start = sz - (kMaxQueryLength - 1);
+            std::int32_t s           = 0;
+            for (std::int32_t i = start; i < sz; ++i) {
+                const std::int32_t ei = find_edge(s, tokens_[i]);
+                s                     = (ei >= 0) ? edges_[ei].to : 0;
+            }
+            tail_s63_ = s;
+        }
     }
 
     [[nodiscard]] bool synced_to(std::int32_t frontier) const noexcept {
@@ -277,7 +316,7 @@ private:
         insert_table(state, tok, ei);
     }
 
-    void extend_internal(std::int32_t tok) {
+    std::int32_t extend_sam_core(std::int32_t tok) {
         const std::int32_t pos = static_cast<std::int32_t>(tokens_.size());
         tokens_.push_back(tok);
 
@@ -316,6 +355,12 @@ private:
         }
         if (nodes_[cur].link == -1) { nodes_[cur].link = 0; }
         last_ = cur;
+        return pos;
+    }
+
+    void extend_internal(std::int32_t tok) {
+        const std::int32_t pos = extend_sam_core(tok);
+        const std::int32_t cur = last_;
 
         for (std::int32_t u = cur, hop = 0; u > 0 && hop < 32; u = nodes_[u].link, ++hop) {
             nodes_[u].last_pos = pos;
@@ -352,8 +397,7 @@ private:
         retained.push_back(new_tok);
 
         const std::int32_t saved_frontier = anchor_frontier_;
-        reset(saved_frontier);
-        for (std::int32_t t : retained) { extend_internal(t); }
+        seed_prefix(retained.data(), static_cast<std::int32_t>(retained.size()), saved_frontier);
     }
 
     std::vector<std::int32_t> tokens_;
@@ -374,7 +418,9 @@ template <std::int32_t MaxBatch, std::int32_t MaxDrafts>
 class SuffixBatchTracker {
 public:
     void commit_previous_egress(const std::int32_t* licensed_counts,
-                                const std::int32_t* licensed_tokens) {
+                                const std::int32_t* licensed_tokens,
+                                const std::int8_t* row0_agreements  = nullptr,
+                                std::int32_t row0_agreement_count   = 0) {
         if (!pending_.active) { return; }
         pending_.active = false;
         if (licensed_counts == nullptr || licensed_tokens == nullptr) { return; }
@@ -398,7 +444,22 @@ public:
                 ls.lookup_ok[b] =
                     ls.lookup_ok[b] * LaneState::kLookupDecay + static_cast<double>(matched);
                 ls.lookup_bad[b] = ls.lookup_bad[b] * LaneState::kLookupDecay +
-                                   static_cast<double>(matched < n_prop ? 1 : 0);
+                                   static_cast<double>(matched < lim ? 1 : 0);
+                if (r == 0 && row0_agreements != nullptr && row0_agreement_count > 0) {
+                    const int s = ls.last_sampling_mode ? 1 : 0;
+                    for (std::int32_t c = 0; c < matched && c < row0_agreement_count; ++c) {
+                        const int ag = static_cast<int>(row0_agreements[c]);
+                        if (ag >= 0 && ag < LaneState::kAgreeClasses) {
+                            ls.observe_4d(s, b, LaneState::depth_bucket(c), ag, true);
+                        }
+                    }
+                    if (matched < n_prop && matched < count && matched < row0_agreement_count) {
+                        const int ag = static_cast<int>(row0_agreements[matched]);
+                        if (ag >= 0 && ag < LaneState::kAgreeClasses) {
+                            ls.observe_4d(s, b, LaneState::depth_bucket(matched), ag, false);
+                        }
+                    }
+                }
                 ls.last_match_len = 0;
                 ls.last_proposed.clear();
             }
@@ -469,7 +530,10 @@ public:
                        SuppressedFn&& is_suppressed, std::int32_t* out_override_tokens,
                        std::uint8_t* out_override_valid,
                        SuffixRowResult* out_row_results = nullptr,
-                       std::int32_t active_rows         = -1) {
+                       std::int32_t active_rows              = -1,
+                       const std::int32_t* row0_ledger       = nullptr,
+                       std::size_t row0_ledger_count         = 0,
+                       const std::uint8_t* row_sampling_mode = nullptr) {
         if (batch_size <= 0 || batch_size > MaxBatch || k < 0 || k > MaxDrafts) {
             pending_.active = false;
             return false;
@@ -552,16 +616,35 @@ public:
                     (out_override_valid != nullptr)
                         ? (out_override_valid + static_cast<std::size_t>(r) * k)
                         : nullptr;
-                const std::int32_t avail =
+                std::int32_t avail =
                     ls.sam.propose(anchor, extent, min_match, dst_tok, &match_len);
+                if (r == 0 && row0_ledger != nullptr &&
+                    row0_ledger_count > static_cast<std::size_t>(SuffixAutomaton::kRetainWindow) &&
+                    frontier > SuffixAutomaton::kRetainWindow &&
+                    static_cast<std::size_t>(frontier) <= row0_ledger_count &&
+                    match_len < 12) {
+                    std::int32_t r_tok[MaxDrafts]{};
+                    std::int32_t r_ml = 0;
+                    const std::int32_t r_avail = ls.propose_full_ledger(
+                        row0_ledger, static_cast<std::int32_t>(frontier), anchor, extent,
+                        min_match, r_tok, &r_ml);
+                    if (r_avail > 0 && r_ml > match_len) {
+                        match_len = r_ml;
+                        avail     = r_avail;
+                        std::memcpy(dst_tok, r_tok, static_cast<std::size_t>(avail) * sizeof(std::int32_t));
+                    }
+                }
                 for (std::int32_t c = 0; c < avail; ++c) {
                     if (is_suppressed(r, c, dst_tok[c])) { break; }
                     if (dst_mask != nullptr) { dst_mask[c] = 1; }
                     any_override = true;
                     ++emitted;
                 }
+                const int samp_mode =
+                    (row_sampling_mode != nullptr && row_sampling_mode[r] != 0) ? 1 : 0;
                 if (emitted > 0) {
-                    ls.last_match_len = match_len;
+                    ls.last_match_len     = match_len;
+                    ls.last_sampling_mode = samp_mode;
                     ls.last_proposed.assign(dst_tok, dst_tok + emitted);
                 } else {
                     ls.last_match_len = 0;
@@ -572,11 +655,19 @@ public:
                 ls.last_proposed.clear();
             }
             if (out_row_results != nullptr && emitted > 0) {
+                const int samp_mode =
+                    (row_sampling_mode != nullptr && row_sampling_mode[r] != 0) ? 1 : 0;
                 out_row_results[r] = SuffixRowResult{
                     .match_len             = match_len,
                     .proposed_count        = emitted,
                     .empirical_accept_rate = static_cast<float>(ls.lookup_rate(match_len)),
                     .empirical_obs         = static_cast<float>(ls.lookup_obs(match_len)),
+                    .accept_ag0 =
+                        static_cast<float>(ls.lookup_rate_4d(samp_mode, match_len, 1, 0)),
+                    .accept_ag1 =
+                        static_cast<float>(ls.lookup_rate_4d(samp_mode, match_len, 1, 1)),
+                    .accept_ag2 =
+                        static_cast<float>(ls.lookup_rate_4d(samp_mode, match_len, 1, 2)),
                 };
             }
             ls.sam.push_token(anchor);
@@ -596,13 +687,57 @@ public:
 
 private:
     struct LaneState {
+        static constexpr int kSamplingModes                   = 2;
         static constexpr int kLookupBuckets                   = 4;
-        static constexpr double kLookupDecay                  = 0.97;
-        static constexpr double kLookupPriorN                 = 4.0;
+        static constexpr int kDepthBuckets                    = 4;
+        static constexpr int kAgreeClasses                    = 3;
+        static constexpr double kLookupDecay                  = 0.96;
+        static constexpr double kLookupPriorN                 = 3.0;
         static constexpr double kLookupPriorQ[kLookupBuckets] = {0.50, 0.65, 0.78, 0.85};
 
         static int lookup_bucket(std::int32_t match) noexcept {
             return match < 6 ? 0 : (match < 12 ? 1 : (match < 24 ? 2 : 3));
+        }
+
+        static int depth_bucket(std::int32_t depth) noexcept {
+            return depth <= 0 ? 0 : (depth <= 2 ? 1 : (depth <= 5 ? 2 : 3));
+        }
+
+        static double prior_4d(int samp_mode, std::int32_t match, int db, int ag) noexcept {
+            static constexpr double kDepthDecay[kDepthBuckets] = {1.0, 0.95, 0.88, 0.78};
+            const double m_prior = std::clamp(static_cast<double>(match) / 12.0, 0.20, 0.85);
+            double base          = 0.0;
+            if (ag == 0) {
+                base = std::clamp(0.65 + 0.30 * m_prior, 0.75, 0.96);
+            } else if (ag == 1) {
+                base = std::clamp(0.30 + 0.50 * m_prior, 0.40, 0.86);
+            } else {
+                base = std::clamp(0.10 + 0.65 * m_prior, 0.20, 0.82);
+            }
+            const double samp_scale = (samp_mode != 0) ? (ag == 2 ? 0.80 : 0.86) : 1.0;
+            return std::clamp(base * samp_scale * kDepthDecay[db], 0.05, 0.97);
+        }
+
+        void observe_4d(int samp_mode, int mb, int db, int ag, bool accepted) noexcept {
+            const double ok_inc  = accepted ? 1.0 : 0.0;
+            const double bad_inc = accepted ? 0.0 : 1.0;
+            ok4[samp_mode][mb][db][ag]  = ok4[samp_mode][mb][db][ag] * kLookupDecay + ok_inc;
+            bad4[samp_mode][mb][db][ag] = bad4[samp_mode][mb][db][ag] * kLookupDecay + bad_inc;
+            ok3[samp_mode][mb][ag]      = ok3[samp_mode][mb][ag] * kLookupDecay + ok_inc;
+            bad3[samp_mode][mb][ag]     = bad3[samp_mode][mb][ag] * kLookupDecay + bad_inc;
+        }
+
+        [[nodiscard]] double lookup_rate_4d(int samp_mode, std::int32_t match, std::int32_t depth,
+                                            int ag) const noexcept {
+            if (match < 2 || ag < 0 || ag >= kAgreeClasses) { return 0.0; }
+            const int s  = samp_mode ? 1 : 0;
+            const int mb = lookup_bucket(match);
+            const int db = depth_bucket(depth);
+            const double p0 = prior_4d(s, match, db, ag);
+            const double pool_n = ok3[s][mb][ag] + bad3[s][mb][ag];
+            const double pool_p = (ok3[s][mb][ag] + kLookupPriorN * p0) / (pool_n + kLookupPriorN);
+            const double cell_n = ok4[s][mb][db][ag] + bad4[s][mb][db][ag];
+            return std::clamp((ok4[s][mb][db][ag] + 2.0 * pool_p) / (cell_n + 2.0), 0.03, 0.98);
         }
 
         [[nodiscard]] double lookup_rate(std::int32_t match) const noexcept {
@@ -623,9 +758,108 @@ private:
                 lookup_ok[b]  = 0.0;
                 lookup_bad[b] = 0.0;
             }
-            last_match_len = 0;
+            for (int s = 0; s < kSamplingModes; ++s) {
+                for (int mb = 0; mb < kLookupBuckets; ++mb) {
+                    for (int ag = 0; ag < kAgreeClasses; ++ag) {
+                        ok3[s][mb][ag]  = 0.0;
+                        bad3[s][mb][ag] = 0.0;
+                        for (int db = 0; db < kDepthBuckets; ++db) {
+                            ok4[s][mb][db][ag]  = 0.0;
+                            bad4[s][mb][db][ag] = 0.0;
+                        }
+                    }
+                }
+            }
+            last_match_len     = 0;
+            last_sampling_mode = 0;
             last_proposed.clear();
+            remote_hash_indexed_ = 0;
+            remote_hash_head_.clear();
+            remote_hash_mask_ = 0;
         }
+
+        static std::uint64_t hash4(std::int32_t a, std::int32_t b, std::int32_t c,
+                                   std::int32_t d) noexcept {
+            std::uint64_t h = static_cast<std::uint32_t>(a);
+            h = h * 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint32_t>(b);
+            h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL ^ static_cast<std::uint32_t>(c);
+            h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL ^ static_cast<std::uint32_t>(d);
+            return h ^ (h >> 31);
+        }
+
+        static constexpr std::size_t kRemoteHashWays = 4U;
+
+        struct RemoteHashBucket {
+            std::int32_t pos[kRemoteHashWays]{-1, -1, -1, -1};
+        };
+
+        std::int32_t propose_full_ledger(const std::int32_t* ledger, std::int32_t frontier,
+                                         std::int32_t anchor, std::int32_t extent,
+                                         std::int32_t min_match, std::int32_t* out_drafts,
+                                         std::int32_t* out_match_len) {
+            if (ledger == nullptr || frontier < 6 || extent <= 0 || out_drafts == nullptr) {
+                return 0;
+            }
+            const std::size_t need_end = static_cast<std::size_t>(frontier - 1);
+            if (remote_hash_head_.empty() || need_end < remote_hash_indexed_ ||
+                (remote_hash_indexed_ > 0 && need_end > remote_hash_mask_ * 2U &&
+                 remote_hash_head_.size() < (1U << 20))) {
+                std::size_t cap = 65536U;
+                while (cap < need_end * 2U && cap < (1U << 20)) { cap <<= 1; }
+                remote_hash_head_.assign(cap, RemoteHashBucket{});
+                remote_hash_mask_    = cap - 1U;
+                remote_hash_indexed_ = 0;
+            }
+            const std::size_t start_i = std::max<std::size_t>(3U, remote_hash_indexed_);
+            for (std::size_t i = start_i; i < need_end; ++i) {
+                const std::uint64_t h =
+                    hash4(ledger[i - 3], ledger[i - 2], ledger[i - 1], ledger[i]);
+                auto& b  = remote_hash_head_[h & remote_hash_mask_];
+                b.pos[3] = b.pos[2];
+                b.pos[2] = b.pos[1];
+                b.pos[1] = b.pos[0];
+                b.pos[0] = static_cast<std::int32_t>(i);
+            }
+            remote_hash_indexed_ = need_end;
+
+            if (frontier < 4) { return 0; }
+            const std::uint64_t qh =
+                hash4(ledger[frontier - 3], ledger[frontier - 2], ledger[frontier - 1], anchor);
+            const auto& qb       = remote_hash_head_[qh & remote_hash_mask_];
+            std::int32_t best_ml  = 0;
+            std::int32_t best_hit = -1;
+            for (std::size_t w = 0; w < kRemoteHashWays; ++w) {
+                const std::int32_t hit = qb.pos[w];
+                if (hit < 3 || hit + 1 >= frontier) { continue; }
+                if (ledger[hit] != anchor || ledger[hit - 1] != ledger[frontier - 1] ||
+                    ledger[hit - 2] != ledger[frontier - 2] ||
+                    ledger[hit - 3] != ledger[frontier - 3]) {
+                    continue;
+                }
+                std::int32_t ml = 4;
+                while (ml < 64 && ml <= hit && ml < frontier &&
+                       ledger[hit - ml] == ledger[frontier - ml]) {
+                    ++ml;
+                }
+                // Strictly greater selects longest historical match; ties keep newest ring slot.
+                if (ml > best_ml) {
+                    best_ml  = ml;
+                    best_hit = hit;
+                }
+            }
+            if (best_hit < 0 || best_ml < min_match) { return 0; }
+            const std::int32_t avail = std::min<std::int32_t>(extent, frontier - 1 - best_hit);
+            if (avail <= 0) { return 0; }
+            for (std::int32_t i = 0; i < avail; ++i) {
+                out_drafts[i] = ledger[best_hit + 1 + i];
+            }
+            if (out_match_len != nullptr) { *out_match_len = best_ml; }
+            return avail;
+        }
+
+        std::size_t remote_hash_indexed_ = 0;
+        std::size_t remote_hash_mask_    = 0;
+        std::vector<RemoteHashBucket> remote_hash_head_;
 
         SuffixAutomaton sam;
         bool has_pending                       = false;
@@ -635,8 +869,13 @@ private:
         std::int32_t expected_anchor           = 0;
         std::int32_t prev_context_frontier     = 0;
         std::int32_t last_match_len            = 0;
+        int last_sampling_mode                 = 0;
         double lookup_ok[kLookupBuckets]{};
         double lookup_bad[kLookupBuckets]{};
+        double ok3[kSamplingModes][kLookupBuckets][kAgreeClasses]{};
+        double bad3[kSamplingModes][kLookupBuckets][kAgreeClasses]{};
+        double ok4[kSamplingModes][kLookupBuckets][kDepthBuckets][kAgreeClasses]{};
+        double bad4[kSamplingModes][kLookupBuckets][kDepthBuckets][kAgreeClasses]{};
         std::vector<std::int32_t> pending_tokens;
         std::vector<std::int32_t> last_proposed;
     };

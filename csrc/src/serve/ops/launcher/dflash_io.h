@@ -51,6 +51,13 @@ void dflash_pack_proposal_cols_launch(void* dst_bf16, const void* src_bf16, std:
                                       std::int32_t k, std::int32_t batch_size,
                                       cudaStream_t stream);
 
+void dflash_doorbell_set_cond_launch(std::uint64_t* cmd_mapped_dev,
+                                     std::uint64_t* ack_mapped_dev,
+                                     std::uint64_t* exited_mapped_dev,
+                                     std::uint64_t* dev_expected_seq,
+                                     unsigned long long cond_handle,
+                                     cudaStream_t stream);
+
 void dflash_split_qkv_rows_launch(const void* src_packed_bf16, void* q_bf16, void* k_bf16,
                                   void* v_bf16, std::int32_t q_rows, std::int32_t k_rows,
                                   std::int32_t v_rows, std::int32_t cols, cudaStream_t stream);

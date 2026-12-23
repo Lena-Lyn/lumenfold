@@ -15,6 +15,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <thread>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include "api/ops/kv_cache_append_prefix.h"
 #include "api/ops/qsa_indexer.h"
 #include "core/gdn_replay_records.h"
@@ -52,6 +57,9 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -112,6 +120,14 @@ bool dflash_selector_enabled() {
 
 /// Stochastic top-K draft sampling in DFlash selector walk (with exact residual verification on target).
 /// Enabled by default; `LUMENFOLD_DFLASH_SAMPLED_DRAFTS=0` reverts to legacy greedy draft selection.
+inline std::atomic<std::uint64_t>& dflash_eager_fallback_count() noexcept {
+    static std::atomic<std::uint64_t> counter{0};
+    return counter;
+}
+inline std::atomic<std::uint64_t>& dflash_graph_eviction_count() noexcept {
+    static std::atomic<std::uint64_t> counter{0};
+    return counter;
+}
 bool dflash_sampled_drafts_enabled() {
     static const bool value = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_SAMPLED_DRAFTS");
@@ -761,25 +777,24 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
                         // Pre-tune nvfp4_cublaslt bucket T=32 on slot=1 (commit_dev->stream)
                         // outside CUDA graph capture so overlapped B=2 (T=32) batches never
                         // trigger synchronous cudaEventSynchronize stalls on live requests.
-                        constexpr std::int32_t kSideTuneT = 32;
-                        const std::size_t avail_ws =
-                            state.execution.work.capacity() > state.execution.work.used()
-                                ? (state.execution.work.capacity() - state.execution.work.used())
-                                : 0U;
-                        const std::size_t need_ws =
-                            static_cast<std::size_t>(cfg.feature_rows + cfg.hidden * 2 +
-                                                     cfg.kv_size() * 2) *
-                                static_cast<std::size_t>(kSideTuneT) * sizeof(std::uint16_t) +
-                            (std::size_t{4} << 20);
-                        if (avail_ws >= need_ws) {
-                            // Ensure main stream is idle before dev->stream borrows state.execution.work.
-                            CUDA_CHECK(cudaStreamSynchronize(state.execution.device.stream));
+                        CUDA_CHECK(cudaStreamSynchronize(state.execution.device.stream));
+                        for (const std::int32_t side_t : {std::int32_t{32}, std::int32_t{64}}) {
+                            const std::size_t avail_ws =
+                                state.execution.work.capacity() > state.execution.work.used()
+                                    ? (state.execution.work.capacity() - state.execution.work.used())
+                                    : 0U;
+                            const std::size_t need_ws =
+                                static_cast<std::size_t>(cfg.feature_rows + cfg.hidden * 2 +
+                                                         cfg.kv_size() * 2) *
+                                    static_cast<std::size_t>(side_t) * sizeof(std::uint16_t) +
+                                (std::size_t{4} << 20);
+                            if (avail_ws < need_ws) { continue; }
                             ops::detail::ScopedNvfp4StreamSlot slot_guard(1);
                             auto ws_scope = state.execution.work.scope();
                             Tensor x_feat = state.execution.work.alloc(
-                                DType::BF16, {cfg.feature_rows, kSideTuneT});
+                                DType::BF16, {cfg.feature_rows, side_t});
                             Tensor y_feat = state.execution.work.alloc(
-                                DType::BF16, {cfg.hidden, kSideTuneT});
+                                DType::BF16, {cfg.hidden, side_t});
                             CUDA_CHECK(cudaMemsetAsync(x_feat.data, 0, x_feat.bytes(), dev->stream));
                             if (df_model.feature_projection.qtype == QType::NVFP4) {
                                 ops::linear(x_feat, df_model.feature_projection, y_feat,
@@ -789,13 +804,16 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
                                 ops::linear(x_feat, df_model.feature_projection, y_feat,
                                             dev->stream);
                             }
-                            for (const auto& dl : df_model.layers) {
-                                if ((dl.context_key.qtype == QType::NVFP4_A16 ||
-                                     dl.context_key.qtype == QType::NVFP4) &&
-                                    (dl.context_value.qtype == QType::NVFP4_A16 ||
-                                     dl.context_value.qtype == QType::NVFP4)) {
-                                    const Weight ckcv[2] = {dl.context_key, dl.context_value};
-                                    ops::detail::nvfp4_prewarm_fused_projections(ckcv, dev->stream);
+                            if (side_t == 32) {
+                                for (const auto& dl : df_model.layers) {
+                                    if ((dl.context_key.qtype == QType::NVFP4_A16 ||
+                                         dl.context_key.qtype == QType::NVFP4) &&
+                                        (dl.context_value.qtype == QType::NVFP4_A16 ||
+                                         dl.context_value.qtype == QType::NVFP4)) {
+                                        const Weight ckcv[2] = {dl.context_key, dl.context_value};
+                                        ops::detail::nvfp4_prewarm_fused_projections(
+                                            ckcv, dev->stream);
+                                    }
                                 }
                             }
                             if (!df_model.layers.empty()) {
@@ -805,11 +823,11 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
                                     (l0.context_value.qtype == QType::NVFP4_A16 ||
                                      l0.context_value.qtype == QType::NVFP4)) {
                                     Tensor x_ctx = state.execution.work.alloc(
-                                        DType::BF16, {cfg.hidden, kSideTuneT});
+                                        DType::BF16, {cfg.hidden, side_t});
                                     Tensor y_k = state.execution.work.alloc(
-                                        DType::BF16, {cfg.kv_size(), kSideTuneT});
+                                        DType::BF16, {cfg.kv_size(), side_t});
                                     Tensor y_v = state.execution.work.alloc(
-                                        DType::BF16, {cfg.kv_size(), kSideTuneT});
+                                        DType::BF16, {cfg.kv_size(), side_t});
                                     CUDA_CHECK(
                                         cudaMemsetAsync(x_ctx.data, 0, x_ctx.bytes(), dev->stream));
                                     WorkspaceArena* proj_ws =
@@ -823,10 +841,8 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
                                         dev->stream);
                                 }
                             }
-                            CUDA_CHECK(cudaStreamSynchronize(dev->stream));
-                        } else {
-                            CUDA_CHECK(cudaStreamSynchronize(dev->stream));
                         }
+                        CUDA_CHECK(cudaStreamSynchronize(dev->stream));
                         dev->nvfp4_side_prewarmed.store(true, std::memory_order_release);
                     } else {
                         (void)cudaGetLastError();
@@ -889,7 +905,7 @@ template <class V>
     }
     const Weight& head = state.execution.model.output_head;
     const bool nvfp4_ov =
-        dflash_overlap_nvfp4_enabled() && ops::detail::nvfp4_head_uses_stateless_a16(head, cols);
+        dflash_overlap_nvfp4_enabled() && ops::detail::nvfp4_head_supports_side_overlap(head, cols);
     const bool head_stateless =
         (head.qtype == QType::W8G32_F16S &&
          !(cols >= ops::detail::marlin_min_band_tokens() &&
@@ -1921,9 +1937,21 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
         (*victim)->exec = DecodeGraphExecutable{};
         reg.entries.erase(victim);
         reg.epoch.fetch_add(1, std::memory_order_acq_rel);
+        const auto ev = dflash_graph_eviction_count().fetch_add(1, std::memory_order_relaxed) + 1;
         avail_bytes = dflash_available_device_bytes(dev_id);
+        if (ev == 1 || (ev % 16 == 0)) {
+            std::fprintf(stderr, "dflash: evicted variant graph (total=%llu, avail=%.1f MiB)\n",
+                         static_cast<unsigned long long>(ev), static_cast<double>(avail_bytes) / (1024.0 * 1024.0));
+        }
     }
     if (avail_bytes < kVariantGraphHardFloorBytes) {
+        const auto fb = dflash_eager_fallback_count().fetch_add(1, std::memory_order_relaxed) + 1;
+        if (fb == 1 || (fb % 32 == 0)) {
+            std::fprintf(stderr, "dflash: variant graph eager fallback #%llu (batch=%d, avail=%.1f MiB < floor=%.1f MiB)\n",
+                         static_cast<unsigned long long>(fb), batch_size,
+                         static_cast<double>(avail_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(kVariantGraphHardFloorBytes) / (1024.0 * 1024.0));
+        }
         state.execution.work.reset();
         body();
         state.execution.work.reset();
@@ -1988,32 +2016,66 @@ void run_dflash_variant_graph(DFlashBatchContext& state, DecodeGraphExecutable* 
                std::move(built)};
 }
 
+inline int parse_strict_bool_env(const char* name) noexcept {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') { return -1; }
+    if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0) { return 0; }
+    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0) { return 1; }
+    std::fprintf(stderr, "dflash: invalid %s='%s' (expected 0|1|true|false); using default\n", name, raw);
+    return -1;
+}
+inline float parse_strict_float_env(const char* name, float lo_excl, float hi_incl, float fallback) noexcept {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') { return fallback; }
+    errno = 0;
+    char* end = nullptr;
+    const float value = std::strtof(raw, &end);
+    if (end != raw && *end == '\0' && errno == 0 && std::isfinite(value) &&
+        value > lo_excl && value <= hi_incl) {
+        return value;
+    }
+    std::fprintf(stderr, "dflash: invalid %s='%s' (expected (%.2f, %.2f]); using %.2f\n",
+                 name, raw, static_cast<double>(lo_excl), static_cast<double>(hi_incl),
+                 static_cast<double>(fallback));
+    return fallback;
+}
+
 inline bool dflash_tree_verify_enabled(bool default_enabled = true) noexcept {
-    static const int env_override = []() noexcept -> int {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_VERIFY");
-        if (raw == nullptr || *raw == '\0') { return -1; }
-        return (std::strcmp(raw, "0") == 0) ? 0 : 1;
-    }();
+    static const int env_override = parse_strict_bool_env("LUMENFOLD_DFLASH_TREE_VERIFY");
     return (env_override >= 0) ? (env_override != 0) : default_enabled;
 }
 
-inline std::int32_t dflash_tree_verify_max_nodes() noexcept {
-    static const std::int32_t max_n = [] {
+inline std::int32_t dflash_tree_verify_max_nodes_override() noexcept {
+    static const std::int32_t max_n = []() -> std::int32_t {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_M");
         if (raw != nullptr && *raw != '\0') {
+            errno = 0;
             char* end        = nullptr;
             const long value = std::strtol(raw, &end, 10);
-            if (end != raw && *end == '\0' && value >= 4 && value <= ops::kSpeculativeTreeMaxNodes) {
+            if (end != raw && *end == '\0' && errno == 0 && value >= 4 && value <= ops::kSpeculativeTreeMaxNodes) {
                 return static_cast<std::int32_t>(value);
             }
+            std::fprintf(stderr, "dflash: invalid LUMENFOLD_DFLASH_TREE_M='%s' (expected [4, %d]); using default\n",
+                         raw, static_cast<int>(ops::kSpeculativeTreeMaxNodes));
         }
-        return std::int32_t{16};
+        return -1;
     }();
     return max_n;
 }
 
+inline std::int32_t dflash_tree_verify_max_nodes() noexcept {
+    const std::int32_t ov = dflash_tree_verify_max_nodes_override();
+    return (ov >= 4) ? ov : std::int32_t{16};
+}
+
+inline bool dflash_batch_tree_enabled() noexcept {
+    static const int ov = parse_strict_bool_env("LUMENFOLD_DFLASH_BATCH_TREE");
+    return ov < 0 ? true : (ov != 0);
+}
+
 inline std::int32_t dflash_tree_verify_long_ctx_max_nodes(std::uint32_t max_visible_keys,
-                                                          std::int32_t base_m) noexcept {
+                                                          std::int32_t base_m,
+                                                          bool is_dense_global_kv = false) noexcept {
     static const std::uint32_t threshold = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_LONG_CTX_THRESHOLD");
         if (raw != nullptr && *raw != '\0') {
@@ -2023,7 +2085,7 @@ inline std::int32_t dflash_tree_verify_long_ctx_max_nodes(std::uint32_t max_visi
         }
         return std::uint32_t{49152U}; // 48K
     }();
-    static const std::int32_t long_m = [] {
+    static const std::int32_t long_m_override = []() -> std::int32_t {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_LONG_CTX_MAX_NODES");
         if (raw != nullptr && *raw != '\0') {
             char* end    = nullptr;
@@ -2032,15 +2094,17 @@ inline std::int32_t dflash_tree_verify_long_ctx_max_nodes(std::uint32_t max_visi
                 return static_cast<std::int32_t>(v);
             }
         }
-        return std::int32_t{8};
+        return -1;
     }();
     if (threshold > 0U && max_visible_keys >= threshold) {
-        return std::clamp<std::int32_t>(long_m, 4, base_m);
+        if (long_m_override >= 4) { return std::clamp<std::int32_t>(long_m_override, 4, base_m); }
+        return is_dense_global_kv ? base_m : std::clamp<std::int32_t>(8, 4, base_m);
     }
     return base_m;
 }
 
 inline std::uint32_t dflash_tree_verify_max_ctx(bool is_dense_global_kv) noexcept {
+    (void)is_dense_global_kv;
     static const std::int64_t env_override = []() -> std::int64_t {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_MAX_CTX");
         if (raw != nullptr && *raw != '\0') {
@@ -2051,78 +2115,52 @@ inline std::uint32_t dflash_tree_verify_max_ctx(bool is_dense_global_kv) noexcep
         return -1;
     }();
     if (env_override >= 0) { return static_cast<std::uint32_t>(env_override); }
-    // Dense global-KV models (e.g. Muse-Glimmer) gain +13-16% by routing >=48K to 5-arm SoloCond;
-    // QSA/GDN models (e.g. Qwen4-35B-A3B) keep long-ctx M=8 tree verify unlimited (0U).
-    return is_dense_global_kv ? std::uint32_t{49152U} : std::uint32_t{0U};
+    // No hardcoded 48K cliff: SoloRoutePolicy selects SoloCond vs PackedTree Mode A vs Sequoia
+    // online per context band and sampling class using live accepted-tokens / GPU-ms utility.
+    return std::uint32_t{0U};
+}
+
+inline bool dflash_doorbell_enabled() noexcept {
+    static const int ov = parse_strict_bool_env("LUMENFOLD_DFLASH_DOORBELL");
+    return ov < 0 ? true : (ov != 0);
 }
 
 inline float dflash_tree_verify_p1_threshold() noexcept {
-    static const float thresh = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_P1");
-        if (raw != nullptr && *raw != '\0') {
-            char* end         = nullptr;
-            const float value = std::strtof(raw, &end);
-            if (end != raw && *end == '\0' && value > 0.0F && value <= 1.0F) { return value; }
-        }
-        return 0.82F;
-    }();
+    static const float thresh = parse_strict_float_env("LUMENFOLD_DFLASH_TREE_P1", 0.0F, 1.0F, 0.82F);
     return thresh;
 }
 
 inline bool dflash_tree_verify_force() noexcept {
-    static const bool forced = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_FORCE");
-        return raw != nullptr && std::strcmp(raw, "1") == 0;
-    }();
-    return forced;
+    static const int ov = parse_strict_bool_env("LUMENFOLD_DFLASH_TREE_FORCE");
+    return ov > 0;
 }
 
 inline float dflash_tree_edge_scale() noexcept {
-    static const float scale = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_SCALE");
-        if (raw != nullptr && *raw != 0) {
-            char* end         = nullptr;
-            const float value = std::strtof(raw, &end);
-            if (end != raw && *end == 0 && value > 0.05F && value <= 2.0F) { return value; }
-        }
-        return 0.60F;
-    }();
+    static const float scale = parse_strict_float_env("LUMENFOLD_DFLASH_TREE_SCALE", 0.05F, 2.0F, 0.60F);
     return scale;
 }
 
 inline bool dflash_tree_use_sequoia() noexcept {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_SEQUOIA");
-        return raw != nullptr && std::strcmp(raw, "1") == 0;
-    }();
-    return enabled;
+    static const int ov = parse_strict_bool_env("LUMENFOLD_DFLASH_TREE_SEQUOIA");
+    return ov > 0;
 }
 
 inline bool dflash_tree_allow_uncoupled_t() noexcept {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_ALLOW_UNCOUPLED_T");
-        return !(raw != nullptr && std::strcmp(raw, "0") == 0);
-    }();
-    return enabled;
+    static const int ov = parse_strict_bool_env("LUMENFOLD_DFLASH_TREE_ALLOW_UNCOUPLED_T");
+    return ov < 0 ? true : (ov != 0);
 }
 
 inline float dflash_tree_verify_conf_threshold() noexcept {
-    static const float thresh = [] {
-        const char* raw = std::getenv("LUMENFOLD_DFLASH_TREE_CONF");
-        if (raw != nullptr && *raw != '\0') {
-            char* end         = nullptr;
-            const float value = std::strtof(raw, &end);
-            if (end != raw && *end == '\0' && value > 0.0F && value <= 1.0F) { return value; }
-        }
-        return 0.88F;
-    }();
+    static const float thresh = parse_strict_float_env("LUMENFOLD_DFLASH_TREE_CONF", 0.0F, 1.0F, 0.88F);
     return thresh;
 }
 
 struct DFlashTreeVerifySlab {
     int device_id                      = -1;
     std::int32_t alloc_max_nodes       = 0;
+    std::int32_t alloc_batch           = 0;
     std::int32_t max_nodes             = 0;
+    std::int32_t batch_size            = 1;
     std::int32_t output_rows           = 0;
     std::int32_t hidden_rows           = 0;
     std::int32_t feature_rows          = 0;
@@ -2150,6 +2188,8 @@ struct DFlashTreeVerifySlab {
     Tensor policy_valid_cols;
     Tensor node_cap;
     Tensor lane_zero;
+    Tensor lane_ids;
+    Tensor base_rope;
     Tensor winning_nodes;
     Tensor winning_leaf;
     Tensor cache_positions;
@@ -2166,6 +2206,8 @@ struct DFlashTreeVerifySlab {
     Tensor qsa_raw_keys;
     Tensor tree_q_ids;
     Tensor tree_q_probs;
+    Tensor suffix_branch_tokens;
+    Tensor suffix_branch_len;
 
     bool has_replay = false;
     GdnReplayRecords replay_records;
@@ -2195,7 +2237,7 @@ struct DFlashTreeVerifySlab {
         if (switched) { (void)cudaSetDevice(cur); }
     }
 
-    void ensure(const DFlashBatchContext& state, std::int32_t M) {
+    void ensure(const DFlashBatchContext& state, std::int32_t M, std::int32_t B = 1) {
         int dev = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
         const auto& g            = state.execution.model.geometry;
@@ -2207,20 +2249,34 @@ struct DFlashTreeVerifySlab {
             std::max<std::int32_t>(1, static_cast<std::int32_t>(state.text_cache.layers()));
         const std::int32_t q_k   = std::max<std::int32_t>(0, g.dflash.selector_top_k);
         const DType l_dt         = state.frame.target_logits.dtype;
-        const bool want_replay   = state.execution.replay_records != nullptr;
+        const bool want_replay   = (B == 1) && (state.execution.replay_records != nullptr);
 
         const bool shape_matches =
-            backing != nullptr && device_id == dev && alloc_max_nodes >= M && output_rows == o_r &&
-            hidden_rows == h_r && feature_rows == f_r && indexer_head_dim == iq_d &&
-            full_layers == n_fl && q_top_k == q_k && logits_dtype == l_dt &&
-            has_replay == want_replay;
-        if (shape_matches && max_nodes == M) {
+            backing != nullptr && device_id == dev && alloc_max_nodes >= M && alloc_batch >= B &&
+            output_rows == o_r && hidden_rows == h_r && feature_rows == f_r &&
+            indexer_head_dim == iq_d && full_layers == n_fl && q_top_k == q_k &&
+            logits_dtype == l_dt && has_replay == want_replay;
+        if (shape_matches && max_nodes == M && batch_size == B) {
             return;
         }
 
+        // Allocate once for the full range used by this slab so B=1 mode switches (8/16/32)
+        // and B=2..8 batch changes (8/16) never reallocate or invalidate captured graph pointers.
         const std::int32_t cap_M =
-            shape_matches ? alloc_max_nodes
-                          : std::max<std::int32_t>({alloc_max_nodes, M, dflash_tree_verify_max_nodes()});
+            shape_matches
+                ? alloc_max_nodes
+                : ((B > 1)
+                       ? std::max<std::int32_t>({alloc_max_nodes, M, std::int32_t{16}})
+                       : std::max<std::int32_t>(
+                             {alloc_max_nodes, M, ops::kSpeculativeTreeMaxNodes}));
+        const std::int32_t cap_B =
+            shape_matches
+                ? alloc_batch
+                : ((B > 1) ? std::max<std::int32_t>(alloc_batch, std::int32_t{8})
+                           : std::int32_t{1});
+        const std::size_t cap_cols =
+            static_cast<std::size_t>(cap_M) * static_cast<std::size_t>(cap_B);
+        const std::size_t cap_b_u = static_cast<std::size_t>(cap_B);
 
         const auto align256 = [](std::size_t n) -> std::size_t {
             return (n + 255U) & ~std::size_t{255U};
@@ -2233,45 +2289,50 @@ struct DFlashTreeVerifySlab {
         };
 
         const std::size_t off_logits =
-            reserve(static_cast<std::size_t>(o_r) * static_cast<std::size_t>(cap_M) * dtype_size(l_dt));
+            reserve(static_cast<std::size_t>(o_r) * cap_cols * dtype_size(l_dt));
         const std::size_t off_hidden =
-            reserve(static_cast<std::size_t>(h_r) * static_cast<std::size_t>(cap_M) * sizeof(std::uint16_t));
+            reserve(static_cast<std::size_t>(h_r) * cap_cols * sizeof(std::uint16_t));
         const std::size_t off_pending =
-            reserve(static_cast<std::size_t>(f_r) * static_cast<std::size_t>(cap_M) * sizeof(std::uint16_t));
+            reserve(static_cast<std::size_t>(f_r) * cap_cols * sizeof(std::uint16_t));
         const std::size_t off_qsa =
-            iq_d > 0 ? reserve(static_cast<std::size_t>(iq_d) * static_cast<std::size_t>(cap_M) *
+            iq_d > 0 ? reserve(static_cast<std::size_t>(iq_d) * cap_cols *
                                static_cast<std::size_t>(n_fl) * sizeof(std::uint16_t))
                      : 0U;
-        const std::size_t off_vids   = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_par    = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int8_t));
-        const std::size_t off_dep    = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int8_t));
-        const std::size_t off_zdep   = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int8_t));
-        const std::size_t off_msk    = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::uint32_t));
-        const std::size_t off_act    = reserve(sizeof(std::int32_t));
-        const std::size_t off_wout   = reserve(sizeof(std::int32_t));
-        const std::size_t off_ext    = reserve(sizeof(std::int32_t));
-        const std::size_t off_vcols  = reserve(sizeof(std::int32_t));
-        const std::size_t off_ncap   = reserve(sizeof(std::int32_t));
-        const std::size_t off_lzero  = reserve(sizeof(std::int32_t));
-        const std::size_t off_wnodes = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_wleaf  = reserve(sizeof(std::int32_t));
-        const std::size_t off_cpos   = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_rpos   = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_crpos  = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_dfrpos = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_qsapos = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_qsadum = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_ttok   = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
-        const std::size_t off_ltok   = reserve(static_cast<std::size_t>(cap_M) * sizeof(std::int32_t));
+        const std::size_t off_vids   = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_drafts = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_par    = reserve(cap_cols * sizeof(std::int8_t));
+        const std::size_t off_dep    = reserve(cap_cols * sizeof(std::int8_t));
+        const std::size_t off_zdep   = reserve(cap_cols * sizeof(std::int8_t));
+        const std::size_t off_msk    = reserve(cap_cols * sizeof(std::uint32_t));
+        const std::size_t off_act    = reserve(cap_b_u * sizeof(std::int32_t));
+        const std::size_t off_wout   = reserve(cap_b_u * sizeof(std::int32_t));
+        const std::size_t off_ext    = reserve(cap_b_u * sizeof(std::int32_t));
+        const std::size_t off_vcols  = reserve(cap_b_u * sizeof(std::int32_t));
+        const std::size_t off_ncap   = reserve(cap_b_u * sizeof(std::int32_t));
+        const std::size_t off_lids   = reserve(cap_b_u * sizeof(std::int32_t));
+        const std::size_t off_brope  = reserve(cap_b_u * sizeof(std::int32_t));
+        const std::size_t off_wnodes = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_wleaf  = reserve(cap_b_u * sizeof(std::int32_t));
+        const std::size_t off_cpos   = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_rpos   = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_crpos  = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_dfrpos = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_qsapos = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_qsadum = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_ttok   = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_ltok   = reserve(cap_cols * sizeof(std::int32_t));
         const std::size_t q_elems =
-            static_cast<std::size_t>(cap_M) * static_cast<std::size_t>(std::max<std::int32_t>(1, q_k));
-        const std::size_t off_qids   = reserve(q_elems * sizeof(std::int32_t));
-        const std::size_t off_qprobs = reserve(q_elems * sizeof(float));
+            cap_cols * static_cast<std::size_t>(std::max<std::int32_t>(1, q_k));
+        const std::size_t off_qids    = reserve(q_elems * sizeof(std::int32_t));
+        const std::size_t off_qprobs  = reserve(q_elems * sizeof(float));
+        const std::size_t off_sfx_tok = reserve(cap_cols * sizeof(std::int32_t));
+        const std::size_t off_sfx_len = reserve(cap_b_u * sizeof(std::int32_t));
 
         if (!shape_matches) {
             release();
             device_id        = dev;
             alloc_max_nodes  = cap_M;
+            alloc_batch      = cap_B;
             output_rows      = o_r;
             hidden_rows      = h_r;
             feature_rows     = f_r;
@@ -2284,6 +2345,13 @@ struct DFlashTreeVerifySlab {
             CUDA_CHECK(cudaMalloc(&backing, total));
             backing_bytes = total;
             CUDA_CHECK(cudaMemset(backing, 0, total));
+
+            std::vector<std::int32_t> h_lids(cap_b_u, 0);
+            for (std::size_t r = 0; r < cap_b_u; ++r) {
+                h_lids[r] = static_cast<std::int32_t>(r);
+            }
+            CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(backing) + off_lids, h_lids.data(),
+                                  cap_b_u * sizeof(std::int32_t), cudaMemcpyHostToDevice));
 
             qsa_captures.resize(static_cast<std::size_t>(n_fl));
             num_qsa_captures = 0;
@@ -2303,7 +2371,7 @@ struct DFlashTreeVerifySlab {
 
             const std::size_t accept_bytes =
                 ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                    g.token_domain, cap_M - 1, cap_M - 1, 1, 1,
+                    g.token_domain, cap_M - 1, cap_M - 1, cap_B, cap_B,
                     family::dspark_drafter<Variant>(g));
             const std::size_t wanted_work = accept_bytes + (64ULL << 20);
             if (state.execution.work.capacity() < wanted_work) {
@@ -2313,39 +2381,115 @@ struct DFlashTreeVerifySlab {
             }
         }
 
-        max_nodes = M;
+        max_nodes  = M;
+        batch_size = B;
         auto* base = static_cast<std::byte*>(backing);
-        target_logits         = Tensor(base + off_logits, l_dt, {o_r, M, 1});
-        target_hidden         = Tensor(base + off_hidden, DType::BF16, {h_r, M, 1});
-        pending_features      = Tensor(base + off_pending, DType::BF16, {f_r, M, 1});
+        target_logits         = Tensor(base + off_logits, l_dt, {o_r, M, B});
+        target_hidden         = Tensor(base + off_hidden, DType::BF16, {h_r, M, B});
+        pending_features      = Tensor(base + off_pending, DType::BF16, {f_r, M, B});
         qsa_raw_keys          = iq_d > 0 ? Tensor(base + off_qsa, DType::BF16, {iq_d, M, n_fl}) : Tensor{};
-        verify_ids            = Tensor(base + off_vids, DType::I32, {M, 1});
-        drafts                = Tensor(static_cast<std::int32_t*>(verify_ids.data) + 1, DType::I32,
-                                       {M - 1, 1});
-        parents               = Tensor(base + off_par, DType::I8, {M});
-        depths                = Tensor(base + off_dep, DType::I8, {M});
-        zero_depths           = Tensor(base + off_zdep, DType::I8, {M});
-        ancestor_masks        = Tensor(base + off_msk, DType::I32, {M}); // U32 backing
-        active                = Tensor(base + off_act, DType::I32, {1});
-        width_out             = Tensor(base + off_wout, DType::I32, {1});
-        policy_extents        = Tensor(base + off_ext, DType::I32, {1});
-        policy_valid_cols     = Tensor(base + off_vcols, DType::I32, {1});
-        node_cap              = Tensor(base + off_ncap, DType::I32, {1});
-        lane_zero             = Tensor(base + off_lzero, DType::I32, {1});
-        winning_nodes         = Tensor(base + off_wnodes, DType::I32, {M});
-        winning_leaf          = Tensor(base + off_wleaf, DType::I32, {1});
-        cache_positions        = Tensor(base + off_cpos, DType::I32, {M, 1});
-        rope_positions         = Tensor(base + off_rpos, DType::I32, {M, 1});
-        compact_rope_positions = Tensor(base + off_crpos, DType::I32, {M, 1});
-        dflash_rope_positions  = Tensor(base + off_dfrpos, DType::I32, {M, 1});
-        qsa_select_positions  = Tensor(base + off_qsapos, DType::I32, {M});
-        qsa_dummy_pos         = Tensor(base + off_qsadum, DType::I32, {M});
-        target_tokens         = Tensor(base + off_ttok, DType::I32, {M, 1});
-        licensed_tokens       = Tensor(base + off_ltok, DType::I32, {M, 1});
-        tree_q_ids            = q_k > 0 ? Tensor(base + off_qids, DType::I32, {q_k, M}) : Tensor{};
-        tree_q_probs          = q_k > 0 ? Tensor(base + off_qprobs, DType::FP32, {q_k, M}) : Tensor{};
+        verify_ids            = Tensor(base + off_vids, DType::I32, {M, B});
+        drafts                = Tensor(base + off_drafts, DType::I32, {M - 1, B});
+        parents               = Tensor(base + off_par, DType::I8, {M, B});
+        depths                = Tensor(base + off_dep, DType::I8, {M, B});
+        zero_depths           = Tensor(base + off_zdep, DType::I8, {M, B});
+        ancestor_masks        = Tensor(base + off_msk, DType::I32, {M, B}); // U32 backing
+        active                = Tensor(base + off_act, DType::I32, {B});
+        width_out             = Tensor(base + off_wout, DType::I32, {B});
+        policy_extents        = Tensor(base + off_ext, DType::I32, {B});
+        policy_valid_cols     = Tensor(base + off_vcols, DType::I32, {B});
+        node_cap              = Tensor(base + off_ncap, DType::I32, {B});
+        lane_ids              = Tensor(base + off_lids, DType::I32, {B});
+        lane_zero             = lane_ids.slice(0, 0, 1);
+        base_rope             = Tensor(base + off_brope, DType::I32, {B});
+        winning_nodes         = Tensor(base + off_wnodes, DType::I32, {M, B});
+        winning_leaf          = Tensor(base + off_wleaf, DType::I32, {B});
+        cache_positions        = Tensor(base + off_cpos, DType::I32, {M, B});
+        rope_positions         = Tensor(base + off_rpos, DType::I32, {M, B});
+        compact_rope_positions = Tensor(base + off_crpos, DType::I32, {M, B});
+        dflash_rope_positions  = Tensor(base + off_dfrpos, DType::I32, {M, B});
+        qsa_select_positions  = Tensor(base + off_qsapos, DType::I32, {M, B});
+        qsa_dummy_pos         = Tensor(base + off_qsadum, DType::I32, {M, B});
+        target_tokens         = Tensor(base + off_ttok, DType::I32, {M, B});
+        licensed_tokens       = Tensor(base + off_ltok, DType::I32, {M, B});
+        tree_q_ids            = q_k > 0 ? Tensor(base + off_qids, DType::I32, {q_k, M, B}) : Tensor{};
+        tree_q_probs          = q_k > 0 ? Tensor(base + off_qprobs, DType::FP32, {q_k, M, B}) : Tensor{};
+        suffix_branch_tokens  = Tensor(base + off_sfx_tok, DType::I32, {M, B});
+        suffix_branch_len     = Tensor(base + off_sfx_len, DType::I32, {B});
     }
 };
+
+struct DFlashBatchTreeState {
+    static constexpr std::int32_t kMaxBatch = 8;
+    int device_id                           = -1;
+    const void* key                         = nullptr;
+    std::int32_t* h_node_caps               = nullptr;
+    std::int32_t* h_node_caps_dev           = nullptr;
+    std::int32_t* h_base_rope               = nullptr;
+    std::int32_t* h_base_rope_dev           = nullptr;
+    std::unique_ptr<DFlashTreeVerifySlab> tree_slab;
+};
+
+struct DFlashBatchTreeRegistry {
+    std::mutex mu;
+    std::vector<std::unique_ptr<DFlashBatchTreeState>> entries;
+    ~DFlashBatchTreeRegistry() {
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess) { return; }
+        for (const auto& entry : entries) {
+            if (!entry) { continue; }
+            if (cur != entry->device_id && cudaSetDevice(entry->device_id) != cudaSuccess) {
+                continue;
+            }
+            if (entry->h_node_caps != nullptr) { (void)cudaFreeHost(entry->h_node_caps); }
+            if (entry->h_base_rope != nullptr) { (void)cudaFreeHost(entry->h_base_rope); }
+            entry->tree_slab.reset();
+            if (cur != entry->device_id) { (void)cudaSetDevice(cur); }
+        }
+    }
+};
+
+inline DFlashBatchTreeRegistry& dflash_batch_tree_registry() {
+    static DFlashBatchTreeRegistry* r = new DFlashBatchTreeRegistry();
+    return *r;
+}
+
+inline DFlashBatchTreeState* acquire_dflash_batch_tree_state(const DFlashBatchContext& state) {
+    int dev_id = 0;
+    CUDA_CHECK(cudaGetDevice(&dev_id));
+    const void* key = &state.dflash;
+    auto& reg       = dflash_batch_tree_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (const auto& entry : reg.entries) {
+        if (entry && entry->device_id == dev_id && entry->key == key) {
+            return entry.get();
+        }
+    }
+    auto entry       = std::make_unique<DFlashBatchTreeState>();
+    entry->device_id = dev_id;
+    entry->key       = key;
+    constexpr unsigned int kMapFlags = cudaHostAllocMapped | cudaHostAllocPortable;
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_node_caps),
+                             static_cast<std::size_t>(DFlashBatchTreeState::kMaxBatch) *
+                                 sizeof(std::int32_t),
+                             kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_node_caps_dev),
+                                        entry->h_node_caps, 0));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_base_rope),
+                             static_cast<std::size_t>(DFlashBatchTreeState::kMaxBatch) *
+                                 sizeof(std::int32_t),
+                             kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_base_rope_dev),
+                                        entry->h_base_rope, 0));
+    std::memset(entry->h_node_caps, 0,
+                static_cast<std::size_t>(DFlashBatchTreeState::kMaxBatch) * sizeof(std::int32_t));
+    std::memset(entry->h_base_rope, 0,
+                static_cast<std::size_t>(DFlashBatchTreeState::kMaxBatch) * sizeof(std::int32_t));
+    entry->tree_slab        = std::make_unique<DFlashTreeVerifySlab>();
+    DFlashBatchTreeState* p = entry.get();
+    reg.entries.push_back(std::move(entry));
+    return p;
+}
 
 struct DFlashSoloState {
     static constexpr std::size_t kMaxDrafts = kDFlashDecodeMaximumDrafts;
@@ -2364,6 +2508,11 @@ struct DFlashSoloState {
     cudaEvent_t ev_round_start              = nullptr;
     cudaEvent_t ev_round_end                = nullptr;
     family::SoloDraftPolicy policy;
+    family::SoloRoutePolicy route_policy;
+    bool prev_route_valid                             = false;
+    std::size_t prev_route_band                       = 0;
+    std::size_t prev_route_sclass                     = 0;
+    family::SoloRouteArm prev_route_arm               = family::SoloRouteArm::TreeModeA;
     family::DFlashDecodeIngress* h_verify_ingress     = nullptr;
     void* d_verify_ingress_mapped                     = nullptr;
     std::array<float, ops::detail::kDFlashSoloPolicyBins> gpu_c_ok{};
@@ -2374,6 +2523,10 @@ struct DFlashSoloState {
     bool prev_was_fused_block               = false;
     bool prev_was_cond                      = false;
     bool cond_disabled                      = false;
+    std::uint32_t cond_fail_count           = 0;
+    std::chrono::steady_clock::time_point cond_retry_after{};
+    std::uint32_t db_fail_count             = 0;
+    std::chrono::steady_clock::time_point db_retry_after{};
     bool last_round_valid                   = false;
     bool prev_was_tree                      = false;
     bool tree_mode_active                   = false;
@@ -2390,6 +2543,62 @@ struct DFlashSoloState {
     std::int32_t* h_tree_cap                = nullptr;
     std::int32_t* d_tree_active             = nullptr;
     std::int32_t* h_tree_active             = nullptr;
+    std::int32_t* h_sfx_branch_tokens       = nullptr;
+    std::int32_t* h_sfx_branch_tokens_dev   = nullptr;
+    std::int32_t* h_sfx_branch_len          = nullptr;
+    std::int32_t* h_sfx_branch_len_dev      = nullptr;
+    // Persistent While doorbell (eliminates per-round cudaGraphLaunch / event overhead on B=1).
+    struct DoorbellKey {
+        int dev_id                   = -1;
+        const void* base_exec        = nullptr;
+        const void* egress_ptr       = nullptr;
+        const void* ingress_ptr      = nullptr;
+        const void* host_egress_ptr  = nullptr;
+        const void* host_ingress_ptr = nullptr;
+        const void* dflash_ptr       = nullptr;
+        const void* work_ptr         = nullptr;
+        const void* constraints_ptr  = nullptr;
+        const void* replay_ptr       = nullptr;
+        const void* head_qdata       = nullptr;
+        int lora_active              = 0;
+        ProposalHead prop_head       = ProposalHead::Full;
+        int variant_key              = 0;
+        std::uint32_t k_eff          = 0;
+        std::uint32_t k_max          = 0;
+        std::uint32_t topo           = 0;
+        std::uint32_t local_min      = 0;
+        std::uint32_t local_max      = 0;
+        std::uint32_t full_min       = 0;
+        std::uint32_t full_max       = 0;
+        std::uint32_t target_min     = 0;
+        std::uint32_t target_max     = 0;
+
+        [[nodiscard]] bool operator==(const DoorbellKey&) const noexcept = default;
+    };
+    struct DoorbellCacheEntry {
+        DoorbellKey key{};
+        cudaGraphExec_t exec   = nullptr;
+        std::uint64_t last_use = 0;
+    };
+    static constexpr std::size_t kMaxDoorbellCacheEntries = 6U;
+
+    std::uint64_t* h_db_cmd                 = nullptr;
+    std::uint64_t* h_db_cmd_dev             = nullptr;
+    std::uint64_t* h_db_ack                 = nullptr;
+    std::uint64_t* h_db_ack_dev             = nullptr;
+    std::uint64_t* h_db_exited              = nullptr;
+    std::uint64_t* h_db_exited_dev          = nullptr;
+    std::uint64_t* d_db_expected_seq        = nullptr;
+    std::uint64_t db_seq                    = 0;
+    bool db_active                          = false;
+    bool db_failed                          = false;
+    bool db_logged                          = false;
+    cudaStream_t db_stream                  = nullptr;
+    cudaGraphExec_t db_active_exec          = nullptr;
+    DoorbellKey db_active_key{};
+    std::int32_t db_active_lane             = -1;
+    std::uint64_t db_cache_use_seq          = 0;
+    std::vector<DoorbellCacheEntry> db_cache;
     std::unique_ptr<DFlashTreeVerifySlab> tree_slab;
     std::array<float, kMaxDrafts> prev_conf{};
 
@@ -2407,6 +2616,83 @@ struct DFlashSoloState {
     }
 };
 
+inline std::atomic<std::int32_t>& dflash_active_doorbell_count() noexcept {
+    static std::atomic<std::int32_t> count{0};
+    return count;
+}
+
+inline bool dflash_doorbell_trace_enabled() noexcept {
+    static const bool enabled = (std::getenv("LUMENFOLD_DFLASH_GAP_TRACE") != nullptr);
+    return enabled;
+}
+
+inline void dflash_solo_disarm_doorbell(DFlashSoloState* solo, cudaStream_t stream = nullptr,
+                                        const char* reason = "unspecified") noexcept {
+    if (solo == nullptr || !solo->db_active) { return; }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (solo->h_db_cmd != nullptr) {
+        __atomic_store_n(solo->h_db_cmd, 0ULL, __ATOMIC_SEQ_CST);
+    }
+    bool timed_out = false;
+    if (solo->h_db_exited != nullptr) {
+        const auto deadline = t0 + std::chrono::milliseconds(1000);
+        while (__atomic_load_n(solo->h_db_exited, __ATOMIC_ACQUIRE) == 0ULL) {
+            if (std::chrono::steady_clock::now() >= deadline) { timed_out = true; break; }
+#if defined(__x86_64__)
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    cudaStream_t sync_stream = (stream != nullptr) ? stream : solo->db_stream;
+    if (sync_stream != nullptr) {
+        (void)cudaStreamSynchronize(sync_stream);
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    if (dflash_doorbell_trace_enabled()) {
+        static int n_log = 0;
+        if (n_log < 32 || timed_out) {
+            ++n_log;
+            const double wait_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double sync_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            const unsigned long long ev =
+                solo->h_db_exited != nullptr
+                    ? static_cast<unsigned long long>(__atomic_load_n(solo->h_db_exited, __ATOMIC_ACQUIRE))
+                    : 0ULL;
+            std::fprintf(stderr, "dflash-doorbell: disarm(%s) wait=%.2fms sync=%.2fms timeout=%d exited=%llu seq=%llu\n",
+                         reason, wait_ms, sync_ms, timed_out ? 1 : 0, ev,
+                         static_cast<unsigned long long>(solo->db_seq));
+        }
+    }
+    solo->db_active      = false;
+    solo->db_stream      = nullptr;
+    solo->db_active_exec = nullptr;
+    solo->db_active_lane = -1;
+    dflash_active_doorbell_count().fetch_sub(1, std::memory_order_acq_rel);
+}
+
+inline void dflash_solo_destroy_doorbell(DFlashSoloState* solo, cudaStream_t stream = nullptr) noexcept {
+    if (solo == nullptr) { return; }
+    dflash_solo_disarm_doorbell(solo, stream, "destroy");
+    if (!solo->db_cache.empty()) {
+        int cur = -1;
+        bool switched = false;
+        if (solo->device_id >= 0 && cudaGetDevice(&cur) == cudaSuccess && cur != solo->device_id) {
+            switched = (cudaSetDevice(solo->device_id) == cudaSuccess);
+        }
+        for (auto& item : solo->db_cache) {
+            if (item.exec != nullptr) {
+                (void)cudaGraphExecDestroy(item.exec);
+                item.exec = nullptr;
+            }
+        }
+        solo->db_cache.clear();
+        if (switched) { (void)cudaSetDevice(cur); }
+    }
+}
+
 struct DFlashSoloRegistry {
     std::mutex mu;
     std::atomic<std::uint64_t> epoch{1};
@@ -2420,6 +2706,7 @@ struct DFlashSoloRegistry {
             if (cur != entry->device_id && cudaSetDevice(entry->device_id) != cudaSuccess) {
                 continue;
             }
+            dflash_solo_destroy_doorbell(entry.get(), nullptr);
             if (entry->ev_round_start != nullptr) { (void)cudaEventDestroy(entry->ev_round_start); }
             if (entry->ev_round_end != nullptr) { (void)cudaEventDestroy(entry->ev_round_end); }
             if (entry->d_conf != nullptr) { (void)cudaFree(entry->d_conf); }
@@ -2430,6 +2717,12 @@ struct DFlashSoloRegistry {
             if (entry->h_chosen_t != nullptr) { (void)cudaFreeHost(entry->h_chosen_t); }
             if (entry->h_tree_cap != nullptr) { (void)cudaFreeHost(entry->h_tree_cap); }
             if (entry->h_verify_ingress != nullptr) { (void)cudaFreeHost(entry->h_verify_ingress); }
+            if (entry->h_sfx_branch_tokens != nullptr) { (void)cudaFreeHost(entry->h_sfx_branch_tokens); }
+            if (entry->h_sfx_branch_len != nullptr) { (void)cudaFreeHost(entry->h_sfx_branch_len); }
+            if (entry->h_db_cmd != nullptr) { (void)cudaFreeHost(entry->h_db_cmd); }
+            if (entry->h_db_ack != nullptr) { (void)cudaFreeHost(entry->h_db_ack); }
+            if (entry->h_db_exited != nullptr) { (void)cudaFreeHost(entry->h_db_exited); }
+            if (entry->d_db_expected_seq != nullptr) { (void)cudaFree(entry->d_db_expected_seq); }
             if (entry->d_tree_active != nullptr) { (void)cudaFree(entry->d_tree_active); }
             if (entry->h_tree_active != nullptr) { (void)cudaFreeHost(entry->h_tree_active); }
             entry->tree_slab.reset();
@@ -2483,6 +2776,36 @@ inline DFlashSoloState* acquire_dflash_solo_state(const DFlashBatchContext& stat
                              sizeof(family::DFlashDecodeIngress), kMapFlags));
     std::memset(entry->h_verify_ingress, 0, sizeof(family::DFlashDecodeIngress));
     CUDA_CHECK(cudaHostGetDevicePointer(&entry->d_verify_ingress_mapped, entry->h_verify_ingress, 0));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_sfx_branch_tokens),
+                             static_cast<std::size_t>(ops::kSpeculativeTreeMaxNodes) *
+                                 sizeof(std::int32_t),
+                             kMapFlags));
+    std::memset(entry->h_sfx_branch_tokens, 0,
+                static_cast<std::size_t>(ops::kSpeculativeTreeMaxNodes) * sizeof(std::int32_t));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_sfx_branch_tokens_dev),
+                                        entry->h_sfx_branch_tokens, 0));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_sfx_branch_len),
+                             sizeof(std::int32_t), kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_sfx_branch_len_dev),
+                                        entry->h_sfx_branch_len, 0));
+    *entry->h_sfx_branch_len = 0;
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_db_cmd), sizeof(std::uint64_t),
+                             kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_db_cmd_dev),
+                                        entry->h_db_cmd, 0));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_db_ack), sizeof(std::uint64_t),
+                             kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_db_ack_dev),
+                                        entry->h_db_ack, 0));
+    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&entry->h_db_exited), sizeof(std::uint64_t),
+                             kMapFlags));
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&entry->h_db_exited_dev),
+                                        entry->h_db_exited, 0));
+    CUDA_CHECK(cudaMalloc(&entry->d_db_expected_seq, sizeof(std::uint64_t)));
+    CUDA_CHECK(cudaMemset(entry->d_db_expected_seq, 0, sizeof(std::uint64_t)));
+    *entry->h_db_cmd    = 0ULL;
+    *entry->h_db_ack    = 0ULL;
+    *entry->h_db_exited = 1ULL;
     CUDA_CHECK(cudaMalloc(&entry->d_tree_active, sizeof(std::int32_t)));
     CUDA_CHECK(cudaMallocHost(&entry->h_tree_active, sizeof(std::int32_t)));
     *entry->h_chosen_t    = 0;
@@ -2503,21 +2826,29 @@ inline void clear_dflash_solo_pending(const DFlashBatchContext& state) noexcept 
         return;
     }
     const void* key = &state.dflash;
-    auto& reg       = dflash_solo_registry();
-    std::lock_guard<std::mutex> lock(reg.mu);
-    for (const auto& entry : reg.entries) {
-        if (entry && entry->device_id == dev_id && entry->key == key) {
-            entry->has_pending_obs    = false;
-            entry->prev_timing_valid  = false;
-            entry->prev_was_fused     = false;
-            entry->prev_was_fused_block = false;
-            entry->prev_was_cond      = false;
-            entry->last_round_valid   = false;
-            entry->prev_was_tree      = false;
-            entry->tree_mode_active   = false;
-            entry->tree_exit_streak   = 0;
-            entry->full_accept_streak = 0;
+    std::vector<DFlashSoloState*> to_disarm;
+    {
+        auto& reg = dflash_solo_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        for (const auto& entry : reg.entries) {
+            if (entry && entry->device_id == dev_id && entry->key == key) {
+                entry->has_pending_obs      = false;
+                entry->prev_route_valid     = false;
+                entry->prev_timing_valid    = false;
+                entry->prev_was_fused       = false;
+                entry->prev_was_fused_block = false;
+                entry->prev_was_cond        = false;
+                entry->last_round_valid     = false;
+                entry->prev_was_tree        = false;
+                entry->tree_mode_active     = false;
+                entry->tree_exit_streak     = 0;
+                entry->full_accept_streak   = 0;
+                if (entry->db_active) { to_disarm.push_back(entry.get()); }
+            }
         }
+    }
+    for (DFlashSoloState* solo : to_disarm) {
+        dflash_solo_disarm_doorbell(solo, state.execution.device.stream);
     }
 }
 
@@ -2820,24 +3151,33 @@ inline void invalidate_dflash_solo_caches(int dev_id, const DFlashBatchContext& 
     const void* host_egress_ptr  = &state.host_egress;
     const void* host_ingress_ptr = &state.host_ingress;
     {
-        auto& sreg = dflash_solo_registry();
-        std::lock_guard<std::mutex> lock(sreg.mu);
-        for (const auto& entry : sreg.entries) {
-            if (entry && entry->device_id == dev_id && entry->key == dflash_ptr) {
-                entry->has_pending_obs    = false;
-                entry->prev_timing_valid  = false;
-                entry->prev_was_fused     = false;
-                entry->prev_was_fused_block = false;
-                entry->prev_was_cond      = false;
-                entry->last_round_valid   = false;
-                entry->prev_was_tree      = false;
-                entry->tree_mode_active   = false;
-                entry->tree_exit_streak   = 0;
-                entry->full_accept_streak = 0;
-                entry->gpu_c_ok.fill(0.0f);
-                entry->gpu_c_n.fill(0.0f);
-                entry->policy.reset();
+        std::vector<DFlashSoloState*> to_destroy;
+        {
+            auto& sreg = dflash_solo_registry();
+            std::lock_guard<std::mutex> lock(sreg.mu);
+            for (const auto& entry : sreg.entries) {
+                if (entry && entry->device_id == dev_id && entry->key == dflash_ptr) {
+                    entry->has_pending_obs      = false;
+                    entry->prev_timing_valid    = false;
+                    entry->prev_was_fused       = false;
+                    entry->prev_was_fused_block = false;
+                    entry->prev_was_cond        = false;
+                    entry->last_round_valid     = false;
+                    entry->prev_was_tree        = false;
+                    entry->tree_mode_active     = false;
+                    entry->tree_exit_streak     = 0;
+                    entry->full_accept_streak   = 0;
+                    entry->gpu_c_ok.fill(0.0f);
+                    entry->gpu_c_n.fill(0.0f);
+                    entry->policy.reset();
+                    if (entry->db_active || !entry->db_cache.empty()) {
+                        to_destroy.push_back(entry.get());
+                    }
+                }
             }
+        }
+        for (DFlashSoloState* solo : to_destroy) {
+            dflash_solo_destroy_doorbell(solo, nullptr);
         }
     }
     {
@@ -3052,7 +3392,7 @@ bool launch_or_update_solo_graph(DFlashBatchContext& state, DecodeGraphExecutabl
 
     if (solo_stage == DFlashSoloStage::FusedBlock) {
         // Strict 2-slot LRU cap so adaptive k_eff switching bounds FusedBlock VRAM.
-        constexpr std::size_t kMaxFusedBlockSlots = 2U;
+        constexpr std::size_t kMaxFusedBlockSlots = 6U;
         while (fused_slots_for_base >= kMaxFusedBlockSlots) {
             auto victim = reg.entries.end();
             for (auto it = reg.entries.begin(); it != reg.entries.end(); ++it) {
@@ -3105,6 +3445,13 @@ bool launch_or_update_solo_graph(DFlashBatchContext& state, DecodeGraphExecutabl
         free_bytes = dflash_available_device_bytes(dev_id);
     }
     if (free_bytes < kSoloGraphHardFloorBytes) {
+        const auto fb = dflash_eager_fallback_count().fetch_add(1, std::memory_order_relaxed) + 1;
+        if (fb == 1 || (fb % 32 == 0)) {
+            std::fprintf(stderr, "dflash: solo graph eager fallback #%llu (avail=%.1f MiB < floor=%.1f MiB)\n",
+                         static_cast<unsigned long long>(fb),
+                         static_cast<double>(free_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(kSoloGraphHardFloorBytes) / (1024.0 * 1024.0));
+        }
         run_with_frame_width([&] {
             state.execution.work.reset();
             body();
@@ -3165,7 +3512,7 @@ void execute_dflash_verify_and_commit(
     bool include_logprobs, DFlashTreeVerifySlab* tree_slab = nullptr,
     const Tensor* frame_licensed_tokens = nullptr, std::uint32_t frame_commit_width = 0U,
     const float* solo_d_conf = nullptr, float* solo_h_conf_mapped_dev = nullptr,
-    std::int32_t solo_k_eff = 0) {
+    std::int32_t solo_k_eff = 0, int tree_sequoia_override = -1) {
     family::DFlashDecodeState& frame = state.frame;
     const auto& stage                = state.execution.stage;
     const auto stream                = state.execution.device.stream;
@@ -3208,10 +3555,10 @@ void execute_dflash_verify_and_commit(
         tree_slab != nullptr
             ? DFlashFeatureSink{
                   .batch_features      = &tree_slab->pending_features,
-                  .batch_lanes         = &tree_slab->lane_zero,
+                  .batch_lanes         = (batch_size == 1 ? &tree_slab->lane_zero : &tree_slab->lane_ids),
                   .batch_valid_columns = &valid_columns,
                   .batch_width         = tree_slab->max_nodes,
-                  .batch_size          = 1,
+                  .batch_size          = batch_size,
                   .layers              = state.execution.model.geometry.dflash.target_layers(),
                   .stage               = state.execution.stage,
                   .stream              = stream,
@@ -3219,9 +3566,13 @@ void execute_dflash_verify_and_commit(
             : batch_feature_sink_impl<V>(state, lanes, valid_columns, width, batch_size);
     Tensor adapter_columns =
         ops::speculative_lora_columns(frame.lora_slots, frame.lora_columns, width, batch_size, stream);
+    // Multi-lane packed tree (batch_size > 1) compacts features per lane first, then runs
+    // non-overlapped side-stream KV commit because kv_cache_append_prefix is 1D in winning_nodes.
+    const std::int32_t commit_check_cols =
+        (tree_slab != nullptr ? tree_slab->max_nodes : width) * batch_size;
     const bool will_overlap_commit =
-        commit_dev != nullptr &&
-        can_overlap_dflash_commit_with_head<V>(state, width * batch_size);
+        commit_dev != nullptr && !(tree_slab != nullptr && batch_size > 1) &&
+        can_overlap_dflash_commit_with_head<V>(state, commit_check_cols);
     DFlashSideCommitPlan side_commit{};
     if (commit_dev != nullptr) {
         // Always snapshot pre-verify frontiers: speculative_accept_greedy_drafts_kernel mutates
@@ -3274,7 +3625,9 @@ void execute_dflash_verify_and_commit(
             tree_spec.max_nodes     = tree_slab->max_nodes;
             tree_spec.winning_nodes = static_cast<std::int32_t*>(tree_slab->winning_nodes.data);
             tree_spec.winning_leaf  = static_cast<std::int32_t*>(tree_slab->winning_leaf.data);
-            const bool want_seq     = dflash_tree_use_sequoia();
+            const bool want_seq     = (tree_sequoia_override >= 0)
+                                          ? (tree_sequoia_override != 0)
+                                          : dflash_tree_use_sequoia();
             tree_spec.tree_q_ids    = want_seq ? static_cast<const std::int32_t*>(tree_slab->tree_q_ids.data) : nullptr;
             tree_spec.tree_q_probs  = want_seq ? static_cast<const float*>(tree_slab->tree_q_probs.data) : nullptr;
             tree_spec.tree_q_top_k  = want_seq ? tree_slab->q_top_k : 0;
@@ -3495,7 +3848,8 @@ void execute_dflash_verify_and_commit(
             frame_licensed_tokens != nullptr
                 ? static_cast<std::int32_t*>(frame_licensed_tokens->data)
                 : nullptr,
-            frame_licensed_tokens != nullptr ? frame_licensed_tokens->ne[0] : 0, stream);
+            frame_licensed_tokens != nullptr ? frame_licensed_tokens->ne[0] : 0, stream,
+            batch_size, tree_slab->max_nodes);
 
         if (commit_dev != nullptr && !side_commit.started) {
             launch_dflash_side_stream_commit<V>(&side_commit, stream);
@@ -3609,6 +3963,9 @@ void execute_dflash_verify_and_commit(
             dflash_shortlist_base_ids(state.execution.proposal_head, state.execution.model),
             shortlist_tokens, &licensed_counts, stream);
     }
+    // Ensure overlapped side-stream DFlash KV append finishes before publishing host egress/epoch
+    // so host wakeup on mapped egress observes full round completion (main + side stream) with
+    // zero cross-round race under both regular graphs and persistent While doorbell.
     if (side_commit.started) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, commit_dev->commit_done, 0));
     }
@@ -3634,9 +3991,11 @@ void execute_dflash_verify_and_commit(
 auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                               DFlashEnvelopes envelopes,
                               ops::GqaExecutionEnvelope target_envelope,
-                              int speculative_tier, bool include_logprobs) {
+                              int speculative_tier, bool include_logprobs,
+                              DFlashBatchTreeState* batch_tree = nullptr,
+                              bool batch_tree_sequoia          = false) {
     return [&state, batch_size, k, envelopes, target_envelope, speculative_tier,
-            include_logprobs] {
+            include_logprobs, batch_tree, batch_tree_sequoia] {
         if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumBatchColumns) ||
             k > kDFlashDecodeMaximumDrafts) {
             throw std::logic_error("DFlash decode batch state is incomplete");
@@ -3745,11 +4104,72 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                     dflash_shortlist_base_ids(state.execution.proposal_head, state.execution.model),
                     anchors, nullptr, stream);
             }
-            if (!propose_batch_impl<Variant>(state, frame, batch_size, k, envelopes,
-                                             &draft_dist_ids, &draft_dist_probs, &draft_chosen_prob)) {
+            DFlashTreeVerifySlab* const tree_slab =
+                batch_tree != nullptr ? batch_tree->tree_slab.get() : nullptr;
+            ops::detail::DFlashTreeLaunchArgs tree_args{};
+            if (tree_slab != nullptr) {
+                const std::size_t b_bytes =
+                    static_cast<std::size_t>(batch_size) * sizeof(std::int32_t);
+                if (batch_tree->h_node_caps_dev != nullptr && dflash_mapped_ingress_enabled()) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                    ops::detail::dflash_copy_bytes_mapped_launch(
+                        tree_slab->node_cap.data, batch_tree->h_node_caps_dev, b_bytes, stream);
+                    ops::detail::dflash_copy_bytes_mapped_launch(
+                        tree_slab->base_rope.data, batch_tree->h_base_rope_dev, b_bytes, stream);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(tree_slab->node_cap.data, batch_tree->h_node_caps,
+                                               b_bytes, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(tree_slab->base_rope.data, batch_tree->h_base_rope,
+                                               b_bytes, cudaMemcpyHostToDevice, stream));
+                }
+                tree_args.verify_ids     = static_cast<std::int32_t*>(tree_slab->verify_ids.data);
+                tree_args.parents        = static_cast<std::int8_t*>(tree_slab->parents.data);
+                tree_args.depths         = static_cast<std::int8_t*>(tree_slab->depths.data);
+                tree_args.ancestor_masks = static_cast<std::uint32_t*>(tree_slab->ancestor_masks.data);
+                tree_args.active         = static_cast<std::int32_t*>(tree_slab->active.data);
+                tree_args.width_out      = static_cast<std::int32_t*>(tree_slab->width_out.data);
+                tree_args.policy_extents = static_cast<std::int32_t*>(tree_slab->policy_extents.data);
+                tree_args.policy_valid_cols =
+                    static_cast<std::int32_t*>(tree_slab->policy_valid_cols.data);
+                tree_args.node_cap       = static_cast<const std::int32_t*>(tree_slab->node_cap.data);
+                tree_args.q_ids =
+                    batch_tree_sequoia ? static_cast<std::int32_t*>(tree_slab->tree_q_ids.data)
+                                       : nullptr;
+                tree_args.q_probs =
+                    batch_tree_sequoia ? static_cast<float*>(tree_slab->tree_q_probs.data)
+                                       : nullptr;
+                tree_args.q_top_k              = batch_tree_sequoia ? tree_slab->q_top_k : 0;
+                tree_args.max_nodes            = tree_slab->max_nodes;
+                tree_args.conf_threshold       = dflash_tree_verify_conf_threshold();
+                tree_args.edge_scale           = dflash_tree_edge_scale();
+                tree_args.suffix_branch_tokens = nullptr;
+                tree_args.suffix_branch_len    = nullptr;
+                tree_args.force_tree           = false;
+            }
+            if (!propose_batch_impl<Variant>(
+                    state, frame, batch_size, k, envelopes, &draft_dist_ids, &draft_dist_probs,
+                    &draft_chosen_prob, nullptr, tree_slab != nullptr ? &tree_args : nullptr)) {
                 draft_dist_ids    = Tensor{};
                 draft_dist_probs  = Tensor{};
                 draft_chosen_prob = Tensor{};
+            }
+            if (tree_slab != nullptr) {
+                ops::speculative_prepare_tree_positions(
+                    tree_slab->depths, frontiers, tree_slab->cache_positions,
+                    tree_slab->rope_positions, stream, &tree_slab->base_rope,
+                    &tree_slab->compact_rope_positions, &tree_slab->width_out,
+                    &tree_slab->dflash_rope_positions);
+                execute_dflash_verify_and_commit<Variant>(
+                    state, anchors, frontiers, tree_slab->policy_valid_cols, text_rows, dflash_rows,
+                    lanes, tree_slab->policy_extents, tree_slab->drafts, tree_slab->verify_ids,
+                    tree_slab->cache_positions, tree_slab->rope_positions, tree_slab->target_tokens,
+                    tree_slab->target_logits, tree_slab->target_hidden, selected_hidden,
+                    tree_slab->licensed_tokens, licensed_counts, accepted, Tensor{}, Tensor{},
+                    Tensor{}, commit_dev, batch_size,
+                    static_cast<std::uint32_t>(tree_slab->max_nodes - 1), k, target_envelope,
+                    speculative_tier, include_logprobs, tree_slab, &licensed_tokens, k + 1U,
+                    nullptr, nullptr, 0, batch_tree_sequoia ? 1 : 0);
+                return;
             }
             if (k > 0 && family::detail::dflash_suffix_spec_enabled() &&
                 family::detail::dflash_suffix_override_enabled()) {
@@ -3798,10 +4218,15 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     std::int32_t prev_round_accept  = -1;
     if (solo->has_pending_obs) {
         solo->has_pending_obs = false;
-        const bool was_fused_block = solo->prev_was_fused_block;
-        const bool was_tree        = solo->prev_was_tree;
-        solo->prev_was_fused_block = false;
-        solo->prev_was_tree        = false;
+        const bool was_fused_block   = solo->prev_was_fused_block;
+        const bool was_tree          = solo->prev_was_tree;
+        const bool had_route         = solo->prev_route_valid;
+        const std::size_t obs_band   = solo->prev_route_band;
+        const std::size_t obs_sclass = solo->prev_route_sclass;
+        const family::SoloRouteArm obs_arm = solo->prev_route_arm;
+        solo->prev_was_fused_block   = false;
+        solo->prev_was_tree          = false;
+        solo->prev_route_valid       = false;
         if (solo->prev_was_cond) {
             solo->prev_was_cond = false;
             if (*solo->h_chosen_t >= 2 &&
@@ -3841,9 +4266,17 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     obs_k = std::min<int>(solo->prev_eff_k, static_cast<int>(solo->prev_k));
                 }
             }
+            if (!same_sequence) {
+                solo->route_policy.clear_sequence();
+            } else if (had_route) {
+                solo->route_policy.observe(obs_band, obs_sclass, obs_arm, accepted, elapsed_ms,
+                                           solo->prev_timing_valid && elapsed_ms > 0.0);
+            }
             if (!was_tree) {
-                solo->policy.observe_window(solo->prev_t, same_sequence ? accepted : -1, obs_conf,
-                                            obs_k, elapsed_ms);
+                if (solo->prev_timing_valid && elapsed_ms > 0.0) {
+                    solo->policy.observe_window(solo->prev_t, same_sequence ? accepted : -1, obs_conf,
+                                                obs_k, elapsed_ms);
+                }
                 if (same_sequence) {
                     solo->observe_chance_bins(solo->prev_t, accepted, obs_conf, obs_k);
                 }
@@ -3881,41 +4314,28 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     // Compare against live sequence frontier (not target_envelope.max_visible_keys, whose
     // coarse profile ceiling jumps 32768 -> 65551 at 32753t and prematurely disabled M=16
     // PackedTree on 32K..48K prompts; fused_variant_key encodes both use_tree_verify and M).
-    const std::int32_t tree_max_nodes_cfg = dflash_tree_verify_long_ctx_max_nodes(
-        frontier_u, dflash_tree_verify_max_nodes());
-    const std::uint32_t orig_ext_u =
-        static_cast<std::uint32_t>(std::max<std::int32_t>(0, state.host_ingress.proposal_extents[0]));
-    const std::uint32_t mapped_end_inc = (frontier_u + orig_ext_u) | 63U;
-    const std::uint32_t mapped_room_u =
-        mapped_end_inc >= frontier_u ? (mapped_end_inc - frontier_u + 1U) : 1U;
-    const std::int32_t tree_eff_cap =
-        std::min<std::int32_t>(tree_max_nodes_cfg, static_cast<std::int32_t>(mapped_room_u));
     const auto& scfg = state.host_ingress.sampling[0];
     const bool tree_is_greedy = (scfg.temperature == 0.0F || scfg.top_k == 1);
     const auto& model_geom = state.execution.model.geometry;
     const bool is_dense_global_kv =
         (model_geom.indexer_head_dim <= 0) && state.execution.model.gdn_layers.empty() &&
         !state.execution.model.full_layers.empty();
+    const std::int32_t tree_max_nodes_cfg = dflash_tree_verify_long_ctx_max_nodes(
+        frontier_u, dflash_tree_verify_max_nodes(), is_dense_global_kv);
+    const std::uint32_t orig_ext_u =
+        static_cast<std::uint32_t>(std::max<std::int32_t>(0, state.host_ingress.proposal_extents[0]));
+    const std::uint32_t mapped_end_inc = (frontier_u + orig_ext_u) | 63U;
+    const std::uint32_t mapped_room_u =
+        mapped_end_inc >= frontier_u ? (mapped_end_inc - frontier_u + 1U) : 1U;
     const std::uint32_t tree_max_ctx = dflash_tree_verify_max_ctx(is_dense_global_kv);
     const bool tree_ctx_ok = (tree_max_ctx == 0U || frontier_u < tree_max_ctx);
-    // Sparse-MoE + GDN hybrids with block_size <= 8 (e.g. Qwen4-35B-A3B) trip 5 T<=8
-    // MoE/GDN/QSA cliffs under M=16 tree verify; default OFF so they stay on 5-arm SoloCond
-    // (T=4..8) while dense block_size=16 targets (Muse-Glimmer) keep M=16 PackedTree.
     const bool is_gdn_small_block =
         !state.execution.model.gdn_layers.empty() && model_geom.dflash.block_size <= 8;
-    // At T > 0 when sampled drafts are enabled and Sequoia tree sampling is off, do NOT
-    // override into uncoupled greedy PackedTree (which drops draft-target distribution coupling
-    // on < 48K contexts while >= 48K SoloCond keeps it); route directly to coupled 5-arm SoloCond
-    // unless LUMENFOLD_DFLASH_TREE_ALLOW_UNCOUPLED_T=1 is explicitly requested.
-    const bool tree_sampling_ok =
-        tree_is_greedy ||
-        (dflash_tree_use_sequoia() && dflash_sampled_drafts_enabled() &&
-         dflash_runtime_draw_temp_scale() > 0.0F) ||
-        (!dflash_tree_use_sequoia() &&
-         (!dflash_sampled_drafts_enabled() || dflash_tree_allow_uncoupled_t()));
-    const bool tree_eligible =
+    // Guard against PLE n-gram models (e.g. Qwen4): ngram_ple.cu has no tree_parents / winning-path
+    // compaction yet, so forcing TREE_VERIFY=1 on ple_ngram > 0 would silently corrupt Layer 1 PLE.
+    const bool tree_base_ok =
+        model_geom.ple_ngram == 0 &&
         dflash_tree_verify_enabled(!is_gdn_small_block) && tree_ctx_ok &&
-        tree_sampling_ok &&
         state.execution.model.geometry.dflash.selector_top_k > 0 &&
         tree_max_nodes_cfg >= 4 && tree_max_nodes_cfg <= ops::kSpeculativeTreeMaxNodes &&
         k >= 2U && orig_ext_u >= 2U &&
@@ -3927,6 +4347,12 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         executable != nullptr &&
         target_envelope.max_visible_keys + static_cast<std::uint32_t>(tree_max_nodes_cfg) <=
             ops::kGqaAttentionMaximumVisibleKeys;
+    const bool mode_a_ok =
+        tree_base_ok &&
+        (tree_is_greedy || !dflash_sampled_drafts_enabled() || dflash_tree_allow_uncoupled_t());
+    const bool sequoia_ok =
+        tree_base_ok && !tree_is_greedy && dflash_sampled_drafts_enabled() &&
+        dflash_runtime_draw_temp_scale() > 0.0F;
 
     family::detail::SuffixRowResult sfx_r0{};
     if (use_suffix) {
@@ -3936,29 +4362,128 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     }
     const std::int32_t full_k_req =
         static_cast<std::int32_t>(std::min<std::uint32_t>(k, orig_ext_u));
-    // Conservative verbatim pre-launch drafter skip: requires match >= 20, full block fill
-    // (no partial truncation), and either >= 1 verified observation with >= 92% acceptance
-    // under conservative Beta priors OR first-shot verbatim copy (match >= 32). Never
-    // overwrites DFlash-2 after executing the GPU drafter.
+    const bool non_tree_small_k = (!mode_a_ok && !sequoia_ok && k <= 8U);
+    const std::int32_t eff_skip_min_match =
+        non_tree_small_k
+            ? std::min<std::int32_t>(family::detail::dflash_suffix_skip_min_match(), 10)
+            : family::detail::dflash_suffix_skip_min_match();
+    const std::int32_t eff_first_hit_match = non_tree_small_k ? 16 : 20;
     const bool suffix_skip_trusted =
         (sfx_r0.empirical_obs >= 1.0F && sfx_r0.empirical_accept_rate >= 0.92F) ||
-        (sfx_r0.match_len >= 32 && sfx_r0.empirical_obs < 1.0F);
+        (sfx_r0.match_len >= eff_first_hit_match && sfx_r0.empirical_obs < 1.0F);
     const bool suffix_skip_drafter =
         use_suffix && family::detail::dflash_suffix_skip_enabled() &&
-        sfx_r0.match_len >= family::detail::dflash_suffix_skip_min_match() &&
+        sfx_r0.match_len >= eff_skip_min_match &&
         full_k_req >= 1 && sfx_r0.proposed_count >= full_k_req &&
         suffix_skip_trusted &&
         !state.execution.stage.features && state.execution.constraints == nullptr &&
         scfg.token_bitmask == nullptr && scfg.speculative_coupled == 0 &&
         executable != nullptr;
 
-    solo->tree_mode_active = tree_eligible && !suffix_skip_drafter;
+    const std::size_t route_band   = family::SoloRoutePolicy::ctx_band(frontier_u);
+    const std::size_t route_sclass = family::SoloRoutePolicy::sampling_class(scfg.temperature, scfg.top_k);
+    const std::int32_t tree_m_override = dflash_tree_verify_max_nodes_override();
+    const std::int32_t m32_cap =
+        (tree_m_override >= 4) ? tree_m_override : std::int32_t{24};
+    // Do NOT gate on `mapped_room_u >= 17U`: at `frontier % 64 == 48` (every 64 tokens),
+    // `mapped_room_u == 16` caused TreeModeA32 (M=24) to be evicted from `route_mask`, resetting
+    // SoloRoutePolicy dwell and thrashing back to M=16. `h_tree_cap` dynamically clamps emitted
+    // tree nodes to `mapped_room_u` inside the same M=24 graph with zero OOB KV writes.
+    const bool tree32_geom_ok =
+        is_dense_global_kv && model_geom.head_dim == 128 && model_geom.query_heads == 32 &&
+        model_geom.kv_heads == 2 && m32_cap >= 24 && m32_cap > tree_max_nodes_cfg &&
+        frontier_u < 49152U &&
+        target_envelope.max_visible_keys + static_cast<std::uint32_t>(m32_cap) <=
+            ops::kGqaAttentionMaximumVisibleKeys;
+    const bool mode_a8_ok =
+        mode_a_ok && is_dense_global_kv && frontier_u >= 49152U && tree_max_nodes_cfg >= 8;
+    const bool mode_a32_ok  = mode_a_ok && tree32_geom_ok;
+    const bool sequoia32_ok = sequoia_ok && tree32_geom_ok;
+    std::uint32_t route_mask       = family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::SoloCond);
+    if (mode_a_ok)    { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeModeA); }
+    if (mode_a8_ok)   { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeModeA8); }
+    if (sequoia_ok)   { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeSequoia); }
+    if (mode_a32_ok)  { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeModeA32); }
+    if (sequoia32_ok) { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeSequoia32); }
+    const family::SoloRouteArm forced_seq_arm =
+        (sequoia32_ok && (tree_m_override < 0 || tree_m_override >= 24))
+            ? family::SoloRouteArm::TreeSequoia32
+            : family::SoloRouteArm::TreeSequoia;
+    const family::SoloRouteArm route_arm =
+        (dflash_tree_use_sequoia() && sequoia_ok)
+            ? forced_seq_arm
+            : solo->route_policy.select(route_band, route_sclass, route_mask,
+                                        /*can_probe_unwarm=*/!suffix_skip_drafter,
+                                        is_dense_global_kv, frontier_u);
+    const bool use_tree_verify  = (route_arm != family::SoloRouteArm::SoloCond) && !suffix_skip_drafter;
+    const bool use_tree_sequoia = use_tree_verify &&
+        (route_arm == family::SoloRouteArm::TreeSequoia ||
+         route_arm == family::SoloRouteArm::TreeSequoia32);
+    const std::int32_t eff_tree_m =
+        (route_arm == family::SoloRouteArm::TreeModeA8)
+            ? std::min<std::int32_t>(8, tree_max_nodes_cfg)
+            : ((route_arm == family::SoloRouteArm::TreeModeA32 ||
+                route_arm == family::SoloRouteArm::TreeSequoia32)
+                   ? m32_cap
+                   : tree_max_nodes_cfg);
+    const std::int32_t eff_tree_cap_arm =
+        std::min<std::int32_t>(eff_tree_m, static_cast<std::int32_t>(mapped_room_u));
+    solo->tree_mode_active = use_tree_verify;
     solo->tree_exit_streak = 0;
-    const bool use_tree_verify = solo->tree_mode_active;
     if (use_tree_verify) {
+        const bool want_tree_replay = (state.execution.replay_records != nullptr);
+        if (solo->db_active &&
+            (!solo->tree_slab || solo->tree_slab->backing == nullptr ||
+             solo->tree_slab->alloc_max_nodes < eff_tree_m ||
+             solo->tree_slab->has_replay != want_tree_replay)) {
+            dflash_solo_disarm_doorbell(solo, stream, "tree_slab_alloc");
+        }
         if (!solo->tree_slab) { solo->tree_slab = std::make_unique<DFlashTreeVerifySlab>(); }
-        solo->tree_slab->ensure(state, tree_max_nodes_cfg);
-        *solo->h_tree_cap = std::max<std::int32_t>(2, tree_eff_cap);
+        solo->tree_slab->ensure(state, eff_tree_m, 1);
+        *solo->h_tree_cap = std::max<std::int32_t>(2, eff_tree_cap_arm);
+        std::int32_t sfx_packed = 0;
+        if (use_suffix && sfx_r0.match_len >= family::detail::dflash_suffix_min_match() &&
+            sfx_r0.proposed_count >= 2 && eff_tree_cap_arm >= 3 &&
+            solo->h_sfx_branch_tokens != nullptr) {
+            if (const SuffixRuntimeSlab* suffix = ensure_suffix_slab(state, false)) {
+                const std::int32_t max_sfx =
+                    std::min<std::int32_t>(solo->tree_slab->max_nodes, eff_tree_cap_arm) - 1;
+                const std::int32_t sfx_n =
+                    std::min<std::int32_t>(sfx_r0.proposed_count, std::max<std::int32_t>(0, max_sfx));
+                if (sfx_n >= 2) {
+                    const std::int32_t* src_tok =
+                        allow_suffix_override ? suffix->h_tokens : suffix->staged_row0_tokens.data();
+                    std::memcpy(solo->h_sfx_branch_tokens, src_tok,
+                                static_cast<std::size_t>(sfx_n) * sizeof(std::int32_t));
+                    // Continuous Bayesian posterior + 3-way agreement posteriors (packed into unused
+                    // tail slot max_nodes - 1 of h_sfx_branch_tokens so ABI stays unchanged).
+                    const float prior =
+                        std::clamp(static_cast<float>(sfx_r0.match_len) / 12.0F, 0.20F, 0.85F);
+                    const float obs  = std::max(0.0F, sfx_r0.empirical_obs);
+                    const float emp  = std::clamp(sfx_r0.empirical_accept_rate, 0.0F, 1.0F);
+                    const float post = std::clamp((obs * emp + 2.0F * prior) / (obs + 2.0F), 0.05F, 0.98F);
+                    const std::int32_t post_q10 = std::clamp<std::int32_t>(
+                        static_cast<std::int32_t>(std::lround(post * 1024.0F)), 1, 1024);
+                    const auto q10_u = [](float p) -> std::uint32_t {
+                        return static_cast<std::uint32_t>(
+                            std::clamp<long>(std::lround(std::clamp(p, 0.02F, 0.99F) * 1023.0F), 1L, 1023L));
+                    };
+                    const float p_ag0 = (sfx_r0.accept_ag0 > 0.0F) ? sfx_r0.accept_ag0
+                                                                 : std::clamp(0.65F + 0.30F * post, 0.70F, 0.96F);
+                    const float p_ag1 = (sfx_r0.accept_ag1 > 0.0F) ? sfx_r0.accept_ag1
+                                                                 : std::clamp(0.30F + 0.50F * post, 0.35F, 0.88F);
+                    const float p_ag2 = (sfx_r0.accept_ag2 > 0.0F) ? sfx_r0.accept_ag2 : post;
+                    if (solo->tree_slab->max_nodes >= 2) {
+                        const std::uint32_t ag_pack =
+                            (1U << 30) | q10_u(p_ag0) | (q10_u(p_ag1) << 10) | (q10_u(p_ag2) << 20);
+                        solo->h_sfx_branch_tokens[solo->tree_slab->max_nodes - 1] =
+                            static_cast<std::int32_t>(ag_pack);
+                    }
+                    sfx_packed = (post_q10 << 16) | sfx_n;
+                }
+            }
+        }
+        if (solo->h_sfx_branch_len != nullptr) { *solo->h_sfx_branch_len = sfx_packed; }
     }
     DFlashTreeVerifySlab* const tree_slab = use_tree_verify ? solo->tree_slab.get() : nullptr;
 
@@ -3969,10 +4494,14 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         if (can_adapt_inter_round && !use_tree_verify && !suffix_skip_drafter &&
             scfg.temperature > 0.0F && scfg.top_k != 1) {
             const int prev_eff = std::clamp<int>(solo->prev_eff_k, 1, static_cast<int>(k));
-            std::copy_n(solo->h_conf, static_cast<std::size_t>(prev_eff), solo->prev_conf.data());
+            for (int idx = 0; idx < prev_eff; ++idx) {
+                float c = solo->h_conf[static_cast<std::size_t>(idx)];
+                if (c >= 2.0F && c < 8.0F) { c -= 2.0F * std::floor(c * 0.5F); }
+                solo->prev_conf[static_cast<std::size_t>(idx)] = std::clamp(c, 0.0F, 1.0F);
+            }
             if (prev_eff < extent_cap) {
                 const bool full_or_near = (prev_round_accept >= prev_eff - 1);
-                const float tail_base   = solo->h_conf[static_cast<std::size_t>(prev_eff - 1)];
+                const float tail_base   = solo->prev_conf[static_cast<std::size_t>(prev_eff - 1)];
                 const float tail_conf   = full_or_near
                                               ? std::max(0.88f, tail_base)
                                               : std::clamp(tail_base * 0.85f, 0.10f, 0.80f);
@@ -3997,6 +4526,7 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     if (cudaEventQuery(suffix->egress_done) != cudaSuccess) {
                         CUDA_CHECK(cudaEventSynchronize(suffix->egress_done));
                     }
+                    suffix->egress_recorded = false;
                 }
                 if (!allow_suffix_override) {
                     std::memcpy(suffix->h_tokens, suffix->staged_row0_tokens.data(),
@@ -4009,8 +4539,11 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
         solo->h_verify_ingress->proposal_extents[0]     = eff_extent;
         solo->h_verify_ingress->target_valid_columns[0] = eff_extent + 1;
 
+        const std::int32_t commit_slot_w = std::max<std::int32_t>(
+            {ops::kSpeculativeTreeMaxNodes, state.frame.append_positions.ne[0],
+             static_cast<std::int32_t>(k) + 1});
         const std::int32_t commit_b_cols = use_tree_verify
-            ? std::max<std::int32_t>(1, (tree_slab->max_nodes + static_cast<std::int32_t>(k)) / (static_cast<std::int32_t>(k) + 1))
+            ? std::max<std::int32_t>(1, (tree_slab->max_nodes + commit_slot_w - 1) / commit_slot_w)
             : 1;
         const std::int32_t commit_width_eff = use_tree_verify ? tree_slab->max_nodes : width_eff;
         DFlashCommitDevice* verify_commit_dev =
@@ -4047,11 +4580,12 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                                       (include_logprobs ? 64 : 0) |
                                       (verify_overlap ? 128 : 0) |
                                       (use_tree_verify ? (256 | (tree_slab->max_nodes << 9)) : 0) |
-                                      (suffix_skip_drafter ? (1 << 16) : 0);
+                                      (suffix_skip_drafter ? (1 << 16) : 0) |
+                                      (use_tree_sequoia ? (1 << 17) : 0);
 
         auto fused_body = [&state, solo, tree_slab, k, k_eff, envelopes, graph_target_env,
                            draft_needs_append, draft_shortlist, eff_suffix, suffix_skip_drafter,
-                           verify_commit_dev, speculative_tier, include_logprobs,
+                           use_tree_sequoia, verify_commit_dev, speculative_tier, include_logprobs,
                            d_conf = solo->d_conf, h_conf = solo->h_conf] {
             family::DFlashDecodeState& frame = state.frame;
             const auto s                     = state.execution.device.stream;
@@ -4063,9 +4597,27 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     std::atomic_thread_fence(std::memory_order_release);
                     ops::detail::dflash_copy_bytes_mapped_launch(
                         tree_slab->node_cap.data, solo->h_tree_cap_dev, sizeof(std::int32_t), s);
+                    if (solo->h_sfx_branch_tokens_dev != nullptr &&
+                        solo->h_sfx_branch_len_dev != nullptr) {
+                        ops::detail::dflash_copy_bytes_mapped_launch(
+                            tree_slab->suffix_branch_tokens.data, solo->h_sfx_branch_tokens_dev,
+                            static_cast<std::size_t>(tree_slab->max_nodes) * sizeof(std::int32_t), s);
+                        ops::detail::dflash_copy_bytes_mapped_launch(
+                            tree_slab->suffix_branch_len.data, solo->h_sfx_branch_len_dev,
+                            sizeof(std::int32_t), s);
+                    }
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(tree_slab->node_cap.data, solo->h_tree_cap,
                                                sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
+                    if (solo->h_sfx_branch_tokens != nullptr && solo->h_sfx_branch_len != nullptr) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            tree_slab->suffix_branch_tokens.data, solo->h_sfx_branch_tokens,
+                            static_cast<std::size_t>(tree_slab->max_nodes) * sizeof(std::int32_t),
+                            cudaMemcpyHostToDevice, s));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            tree_slab->suffix_branch_len.data, solo->h_sfx_branch_len,
+                            sizeof(std::int32_t), cudaMemcpyHostToDevice, s));
+                    }
                 }
             }
             Tensor anchors          = frame.anchors.slice(0, 0, 1);
@@ -4135,14 +4687,18 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     tree_args.policy_valid_cols =
                         static_cast<std::int32_t*>(tree_slab->policy_valid_cols.data);
                     tree_args.node_cap       = static_cast<const std::int32_t*>(tree_slab->node_cap.data);
-                    const bool want_seq      = dflash_tree_use_sequoia();
-                    tree_args.q_ids          = want_seq ? static_cast<std::int32_t*>(tree_slab->tree_q_ids.data) : nullptr;
-                    tree_args.q_probs        = want_seq ? static_cast<float*>(tree_slab->tree_q_probs.data) : nullptr;
-                    tree_args.q_top_k        = want_seq ? tree_slab->q_top_k : 0;
-                    tree_args.max_nodes      = tree_slab->max_nodes;
-                    tree_args.conf_threshold = dflash_tree_verify_conf_threshold();
-                    tree_args.edge_scale     = dflash_tree_edge_scale();
-                    tree_args.force_tree     = false;
+                    const bool want_seq            = use_tree_sequoia;
+                    tree_args.q_ids                = want_seq ? static_cast<std::int32_t*>(tree_slab->tree_q_ids.data) : nullptr;
+                    tree_args.q_probs              = want_seq ? static_cast<float*>(tree_slab->tree_q_probs.data) : nullptr;
+                    tree_args.q_top_k              = want_seq ? tree_slab->q_top_k : 0;
+                    tree_args.max_nodes            = tree_slab->max_nodes;
+                    tree_args.conf_threshold       = dflash_tree_verify_conf_threshold();
+                    tree_args.edge_scale           = dflash_tree_edge_scale();
+                    tree_args.suffix_branch_tokens =
+                        static_cast<const std::int32_t*>(tree_slab->suffix_branch_tokens.data);
+                    tree_args.suffix_branch_len    =
+                        static_cast<const std::int32_t*>(tree_slab->suffix_branch_len.data);
+                    tree_args.force_tree           = false;
                 }
                 if (!propose_batch_impl<Variant>(state, frame, 1, k_eff, envelopes, &dist_ids,
                                                  &dist_probs, &chosen_prob, &conf_tensor,
@@ -4176,10 +4732,12 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     tree_slab->depths, frontiers, tree_slab->cache_positions,
                     tree_slab->rope_positions, s, &base_rope, &tree_slab->compact_rope_positions,
                     &tree_slab->width_out, &tree_slab->dflash_rope_positions);
-                ops::speculative_prepare_tree_positions(
-                    tree_slab->zero_depths, frontiers, tree_slab->qsa_dummy_pos,
-                    tree_slab->qsa_select_positions, s, nullptr, nullptr,
-                    &tree_slab->width_out, nullptr);
+                if (tree_slab->qsa_raw_keys.data != nullptr) {
+                    ops::speculative_prepare_tree_positions(
+                        tree_slab->zero_depths, frontiers, tree_slab->qsa_dummy_pos,
+                        tree_slab->qsa_select_positions, s, nullptr, nullptr,
+                        &tree_slab->width_out, nullptr);
+                }
                 const bool mapped_eg =
                     state.mapped_egress_dev != nullptr && !state.execution.stage.features &&
                     dflash_mapped_egress_enabled();
@@ -4194,7 +4752,8 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     speculative_tier, include_logprobs, tree_slab, &licensed_tokens, k + 1U,
                     mapped_eg ? d_conf : nullptr,
                     mapped_eg ? solo->h_conf_mapped_dev : nullptr,
-                    mapped_eg ? static_cast<std::int32_t>(k_eff) : 0);
+                    mapped_eg ? static_cast<std::int32_t>(k_eff) : 0,
+                    use_tree_sequoia ? 1 : 0);
             } else {
                 const bool mapped_eg =
                     state.mapped_egress_dev != nullptr && !state.execution.stage.features &&
@@ -4222,18 +4781,300 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
             state.execution.work.reset();
         };
 
-        CUDA_CHECK(cudaEventRecord(solo->ev_round_start, stream));
-        const bool warm_fused_hit = launch_or_update_solo_graph(
-            state, executable, DFlashSoloStage::FusedBlock, fused_variant_key, k_eff, k, fused_topo,
-            envelopes, graph_target_env, width_eff, fused_body);
-        CUDA_CHECK(cudaEventRecord(solo->ev_round_end, stream));
+        const bool want_timing = solo->route_policy.needs_timing(
+            route_band, route_sclass, route_arm, use_tree_verify, solo->db_active);
+        const bool can_doorbell =
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            dflash_doorbell_enabled() && (!solo->db_failed || std::chrono::steady_clock::now() >= solo->db_retry_after) && !suffix_skip_drafter &&
+            !eff_suffix && !want_timing && k_eff == k && executable != nullptr &&
+            state.mapped_egress_dev != nullptr && !state.execution.stage.features &&
+            dflash_mapped_egress_enabled() && dflash_mapped_ingress_enabled() &&
+            solo->h_db_cmd != nullptr && solo->h_db_ack != nullptr &&
+            solo->h_db_exited != nullptr && solo->d_db_expected_seq != nullptr;
+#else
+            false;
+#endif
+        int db_dev_id = 0;
+        cudaStreamCaptureStatus db_cap_st = cudaStreamCaptureStatusNone;
+        const bool db_stream_idle =
+            can_doorbell && cudaGetDevice(&db_dev_id) == cudaSuccess &&
+            cudaStreamIsCapturing(stream, &db_cap_st) == cudaSuccess &&
+            db_cap_st == cudaStreamCaptureStatusNone;
+        const int lora_flag          = ops::lora_active() ? 1 : 0;
+        const ProposalHead prop_head = state.execution.proposal_head;
+        const std::int32_t lane0     = state.host_ingress.lanes[0];
+        const DFlashSoloState::DoorbellKey cur_db_key{
+            .dev_id           = db_dev_id,
+            .base_exec        = executable,
+            .egress_ptr       = state.frame.egress.data,
+            .ingress_ptr      = state.frame.ingress.data,
+            .host_egress_ptr  = &state.host_egress,
+            .host_ingress_ptr = &state.host_ingress,
+            .dflash_ptr       = &state.dflash,
+            .work_ptr         = &state.execution.work,
+            .constraints_ptr  = state.execution.constraints,
+            .replay_ptr       = state.execution.replay_records,
+            .head_qdata       = state.execution.model.output_head.qdata,
+            .lora_active      = lora_flag,
+            .prop_head        = prop_head,
+            .variant_key      = fused_variant_key,
+            .k_eff            = k_eff,
+            .k_max            = k,
+            .topo             = fused_topo,
+            .local_min        = envelopes.local.min_context,
+            .local_max        = envelopes.local.max_context,
+            .full_min         = envelopes.full.min_context,
+            .full_max         = envelopes.full.max_context,
+            .target_min       = graph_target_env.min_visible_keys,
+            .target_max       = graph_target_env.max_visible_keys,
+        };
+        const bool db_exited_now =
+            solo->h_db_exited != nullptr &&
+            __atomic_load_n(solo->h_db_exited, __ATOMIC_ACQUIRE) != 0ULL;
+        const bool same_db_running =
+            db_stream_idle && solo->db_active && !db_exited_now &&
+            solo->db_stream == stream && solo->db_active_exec != nullptr &&
+            solo->db_active_key == cur_db_key && solo->db_active_lane == lane0;
+
+        bool warm_fused_hit = false;
+        bool doorbell_ran   = false;
+        if (same_db_running) {
+            const std::uint64_t next_s = ++solo->db_seq;
+            std::atomic_thread_fence(std::memory_order_release);
+            __atomic_store_n(solo->h_db_cmd, next_s, __ATOMIC_SEQ_CST);
+            // Wait for GPU Ack (cmd accepted) or Exited (timeout TOCTOU) so we never consume
+            // stale egress if the GPU timed out in the exact window before seeing `next_s`.
+            bool acked = false;
+            const auto ack_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+            while (true) {
+                if (__atomic_load_n(solo->h_db_ack, __ATOMIC_ACQUIRE) >= next_s) {
+                    acked = true;
+                    break;
+                }
+                if (__atomic_load_n(solo->h_db_exited, __ATOMIC_ACQUIRE) != 0ULL) {
+                    acked = (__atomic_load_n(solo->h_db_ack, __ATOMIC_ACQUIRE) >= next_s);
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= ack_deadline) { break; }
+#if defined(__x86_64__)
+                _mm_pause();
+#else
+                std::this_thread::yield();
+#endif
+            }
+            if (acked) {
+                if (dflash_doorbell_trace_enabled() && next_s <= 6ULL) {
+                    std::fprintf(stderr, "dflash-doorbell: RING seq=%llu\n",
+                                 static_cast<unsigned long long>(next_s));
+                }
+                warm_fused_hit = true;
+                doorbell_ran   = true;
+            } else {
+                dflash_solo_disarm_doorbell(solo, stream, "ack_missed");
+            }
+        }
+        if (!doorbell_ran) {
+            if (solo->db_active) {
+                const char* why = db_exited_now ? "exited_now"
+                                  : (!can_doorbell ? (want_timing ? "want_timing" : "cannot_db")
+                                                   : (solo->db_active_key.variant_key != fused_variant_key ? "vkey"
+                                                      : (solo->db_active_key.k_eff != k_eff ? "k_eff"
+                                                         : (solo->db_active_key.topo != fused_topo ? "topo"
+                                                            : (solo->db_active_lane != lane0 ? "lane"
+                                                               : "env_or_ptr")))));
+                dflash_solo_disarm_doorbell(solo, stream, why);
+            }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            if (db_stream_idle) {
+                const auto launch_cached_doorbell = [&](DFlashSoloState::DoorbellCacheEntry& ent,
+                                                        bool was_warm) {
+                    static const std::uint64_t init_expected = 2ULL;
+                    CUDA_CHECK(cudaMemcpyAsync(solo->d_db_expected_seq, &init_expected,
+                                               sizeof(std::uint64_t), cudaMemcpyHostToDevice,
+                                               stream));
+                    __atomic_store_n(solo->h_db_ack, 1ULL, __ATOMIC_SEQ_CST);
+                    __atomic_store_n(solo->h_db_exited, 0ULL, __ATOMIC_SEQ_CST);
+                    solo->db_seq = 1ULL;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    __atomic_store_n(solo->h_db_cmd, 1ULL, __ATOMIC_SEQ_CST);
+                    CUDA_CHECK(cudaGraphLaunch(ent.exec, stream));
+                    ent.last_use         = ++solo->db_cache_use_seq;
+                    solo->db_active      = true;
+                    solo->db_stream      = stream;
+                    solo->db_active_exec = ent.exec;
+                    solo->db_active_key  = ent.key;
+                    solo->db_active_lane = lane0;
+                    dflash_active_doorbell_count().fetch_add(1, std::memory_order_release);
+                    warm_fused_hit = was_warm;
+                    doorbell_ran   = true;
+                    if (dflash_doorbell_trace_enabled()) {
+                        static int n_launch = 0;
+                        if (n_launch < 16) {
+                            ++n_launch;
+                            const double ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+                            std::fprintf(stderr, "dflash-doorbell: %s t=%.1fms seq=1 M=%d cache=%zu\n",
+                                         was_warm ? "RELAUNCH" : "CAPTURE+LAUNCH", ms,
+                                         tree_slab != nullptr ? tree_slab->max_nodes : width_eff,
+                                         solo->db_cache.size());
+                        }
+                    }
+                    if (!solo->db_logged) {
+                        solo->db_logged = true;
+                        std::fprintf(stderr,
+                                     "dflash-doorbell: While graph active (M=%d, vkey=0x%x)\n",
+                                     tree_slab != nullptr ? tree_slab->max_nodes : width_eff,
+                                     fused_variant_key);
+                    }
+                };
+
+                // Fast path: reuse an already-instantiated While graph (zero re-capture after
+                // KV page-boundary disarm, SoloRoutePolicy probe, or across requests!).
+                DFlashSoloState::DoorbellCacheEntry* cached_hit = nullptr;
+                for (auto& ent : solo->db_cache) {
+                    if (ent.exec != nullptr && ent.key == cur_db_key) {
+                        cached_hit = &ent;
+                        break;
+                    }
+                }
+                if (cached_hit != nullptr) {
+                    launch_cached_doorbell(*cached_hit, /*was_warm=*/true);
+                } else {
+                    constexpr std::size_t kDoorbellMinFreeBytes = 192ULL * 1024ULL * 1024ULL;
+                    if (solo->db_cache.size() >= DFlashSoloState::kMaxDoorbellCacheEntries) {
+                        auto victim = solo->db_cache.begin();
+                        for (auto it = solo->db_cache.begin(); it != solo->db_cache.end(); ++it) {
+                            if (it->last_use < victim->last_use) { victim = it; }
+                        }
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        if (victim->exec != nullptr) { (void)cudaGraphExecDestroy(victim->exec); }
+                        solo->db_cache.erase(victim);
+                    }
+                    if (dflash_available_device_bytes(db_dev_id) >= kDoorbellMinFreeBytes) {
+                        cudaGraph_t db_top    = nullptr;
+                        cudaGraphExec_t db_ex = nullptr;
+                        cudaError_t db_err    = cudaSuccess;
+                        const auto fail_db = [&](const char* stage_name, cudaError_t err) {
+                            if (err != cudaSuccess) {
+                                std::fprintf(stderr, "dflash-doorbell: %s failed: %s (%s); falling back\n",
+                                             stage_name, cudaGetErrorName(err), cudaGetErrorString(err));
+                            }
+                            (void)cudaGetLastError();
+                            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                            if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess &&
+                                cs != cudaStreamCaptureStatusNone) {
+                                cudaGraph_t tmp = nullptr;
+                                (void)cudaStreamEndCapture(stream, &tmp);
+                                if (tmp != nullptr) { (void)cudaGraphDestroy(tmp); }
+                            }
+                            if (db_ex != nullptr) { (void)cudaGraphExecDestroy(db_ex); }
+                            if (db_top != nullptr) { (void)cudaGraphDestroy(db_top); }
+                            const bool fatal_err = (err == cudaErrorNotSupported || err == cudaErrorInvalidDeviceFunction);
+                            ++solo->db_fail_count;
+                            if (fatal_err) {
+                                solo->db_failed = true;
+                                solo->db_retry_after = std::chrono::steady_clock::time_point::max();
+                                std::fprintf(stderr, "dflash-doorbell: %s unsupported (%s); permanently disabled\n",
+                                             stage_name, cudaGetErrorName(err));
+                            } else {
+                                const int shift = std::min<int>(static_cast<int>(solo->db_fail_count), 6);
+                                solo->db_failed = true;
+                                solo->db_retry_after = std::chrono::steady_clock::now() + std::chrono::seconds(1 << shift);
+                                std::fprintf(stderr, "dflash-doorbell: %s failed (#%u, avail=%.1f MiB); retrying in %ds\n",
+                                             stage_name, solo->db_fail_count,
+                                             static_cast<double>(dflash_available_device_bytes(db_dev_id)) / (1024.0 * 1024.0),
+                                             1 << shift);
+                            }
+                        };
+                        if ((db_err = cudaGraphCreate(&db_top, 0)) != cudaSuccess) {
+                            fail_db("cudaGraphCreate", db_err);
+                        } else {
+                            cudaGraphConditionalHandle db_h{};
+                            if ((db_err = cudaGraphConditionalHandleCreate(
+                                     &db_h, db_top, 1U, cudaGraphCondAssignDefault)) != cudaSuccess) {
+                                fail_db("cudaGraphConditionalHandleCreate", db_err);
+                            } else {
+                                cudaGraphNodeParams np{};
+                                np.type               = cudaGraphNodeTypeConditional;
+                                np.conditional.handle = db_h;
+                                np.conditional.type   = cudaGraphCondTypeWhile;
+                                np.conditional.size   = 1;
+                                cudaGraphNode_t wnode = nullptr;
+                                if ((db_err = cudaGraphAddNode(&wnode, db_top, nullptr, nullptr, 0, &np)) !=
+                                    cudaSuccess) {
+                                    fail_db("cudaGraphAddNode(While)", db_err);
+                                } else {
+                                    cudaGraph_t body_g = np.conditional.phGraph_out[0];
+                                    const std::int32_t restore_w = static_cast<std::int32_t>(k) + 1;
+                                    const bool need_w = width_eff > 0 && state.frame.verify_ids.ne[0] != width_eff;
+                                    if (need_w) { state.frame.set_width(static_cast<std::uint32_t>(width_eff)); }
+                                    bool cap_ok = false;
+                                    if ((db_err = cudaStreamBeginCaptureToGraph(
+                                             stream, body_g, nullptr, nullptr, 0,
+                                             cudaStreamCaptureModeThreadLocal)) != cudaSuccess) {
+                                        if (need_w) { state.frame.set_width(static_cast<std::uint32_t>(restore_w)); }
+                                        fail_db("cudaStreamBeginCaptureToGraph", db_err);
+                                    } else {
+                                        try {
+                                            state.execution.work.reset();
+                                            fused_body();
+                                            ops::detail::dflash_doorbell_set_cond_launch(
+                                                solo->h_db_cmd_dev, solo->h_db_ack_dev,
+                                                solo->h_db_exited_dev, solo->d_db_expected_seq,
+                                                static_cast<unsigned long long>(db_h), stream);
+                                            state.execution.work.reset();
+                                            cap_ok = true;
+                                        } catch (const std::exception& ex) {
+                                            std::fprintf(stderr, "dflash-doorbell: capture threw: %s\n", ex.what());
+                                            cap_ok = false;
+                                        }
+                                        if (need_w) { state.frame.set_width(static_cast<std::uint32_t>(restore_w)); }
+                                        cudaGraph_t out_g = nullptr;
+                                        const cudaError_t end_err = cudaStreamEndCapture(stream, &out_g);
+                                        if (!cap_ok || end_err != cudaSuccess) {
+                                            fail_db("cudaStreamEndCapture", end_err);
+                                        } else if ((db_err = cudaGraphInstantiate(&db_ex, db_top, 0)) !=
+                                                   cudaSuccess) {
+                                            fail_db("cudaGraphInstantiate", db_err);
+                                        } else {
+                                            (void)cudaGraphDestroy(db_top);
+                                            db_top = nullptr;
+                                            (void)cudaGraphUpload(db_ex, stream);
+                                            solo->db_cache.push_back(DFlashSoloState::DoorbellCacheEntry{
+                                                .key      = cur_db_key,
+                                                .exec     = db_ex,
+                                                .last_use = 0,
+                                            });
+                                            launch_cached_doorbell(solo->db_cache.back(), /*was_warm=*/false);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+            if (!doorbell_ran) {
+                if (want_timing) { CUDA_CHECK(cudaEventRecord(solo->ev_round_start, stream)); }
+                warm_fused_hit = launch_or_update_solo_graph(
+                    state, executable, DFlashSoloStage::FusedBlock, fused_variant_key, k_eff, k,
+                    fused_topo, envelopes, graph_target_env, width_eff, fused_body);
+                if (want_timing) { CUDA_CHECK(cudaEventRecord(solo->ev_round_end, stream)); }
+            }
+        }
 
         solo->has_pending_obs       = !suffix_skip_drafter;
+        solo->prev_route_valid      = !suffix_skip_drafter;
+        solo->prev_route_band       = route_band;
+        solo->prev_route_sclass     = route_sclass;
+        solo->prev_route_arm        = route_arm;
         solo->prev_was_fused        = false;
         solo->prev_was_fused_block  = true;
         solo->prev_was_tree         = use_tree_verify;
         solo->prev_was_cond         = false;
-        solo->prev_timing_valid     = warm_fused_hit && !suffix_skip_drafter;
+        solo->prev_timing_valid     = !doorbell_ran && want_timing && warm_fused_hit && !suffix_skip_drafter;
         solo->prev_lane             = state.host_ingress.lanes[0];
         solo->prev_frontier         = state.host_ingress.execution_frontiers[0];
         solo->prev_k                = k;
@@ -4268,7 +5109,7 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     }
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
-    if (dflash_solo_cond_enabled() && !solo->cond_disabled && executable != nullptr && k >= 2U &&
+    if (dflash_solo_cond_enabled() && (!solo->cond_disabled || std::chrono::steady_clock::now() >= solo->cond_retry_after) && executable != nullptr && k >= 2U &&
         state.host_ingress.proposal_extents[0] >= 1) {
         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
@@ -4675,11 +5516,26 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
                     solo->prev_t            = static_cast<int>(k) + 1;
                     return true;
                 }
+                const cudaError_t last_err = cudaPeekAtLastError();
                 if (built->exec != nullptr) {
                     destroy_solo_cond_exec(dev_id, built->exec);
                 }
                 abort_capture_if_active();
+                const bool fatal_err = (last_err == cudaErrorNotSupported || last_err == cudaErrorInvalidDeviceFunction);
+                ++solo->cond_fail_count;
                 solo->cond_disabled = true;
+                if (fatal_err) {
+                    solo->cond_retry_after = std::chrono::steady_clock::time_point::max();
+                    std::fprintf(stderr, "dflash: SoloCond unsupported (%s: %s); permanently disabled\n",
+                                 cudaGetErrorName(last_err), cudaGetErrorString(last_err));
+                } else {
+                    const int shift = std::min<int>(static_cast<int>(solo->cond_fail_count), 6);
+                    solo->cond_retry_after = std::chrono::steady_clock::now() + std::chrono::seconds(1 << shift);
+                    std::fprintf(stderr, "dflash: SoloCond capture failed (#%u, err=%s: %s, avail=%.1f MiB); retrying in %ds\n",
+                                 solo->cond_fail_count, cudaGetErrorName(last_err), cudaGetErrorString(last_err),
+                                 static_cast<double>(dflash_available_device_bytes(dev_id)) / (1024.0 * 1024.0),
+                                 1 << shift);
+                }
                 state.execution.work.reset();
             }
         }
@@ -4849,6 +5705,9 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
 
 } // namespace
 
+inline void dflash_disarm_doorbell_for_frame(const family::DFlashDecodeState& frame,
+                                             const char* reason = "frame") noexcept;
+
 inline bool consume_dflash_round_cold() noexcept {
     bool& cold = dflash_round_cold_flag();
     const bool was_cold = cold;
@@ -4970,23 +5829,53 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
             : nullptr;
     const SuffixStagedLedgers staged_ledgers =
         suffix != nullptr ? take_staged_ledgers(&state.frame) : SuffixStagedLedgers{};
+    const auto is_frame_doorbell_active = [&]() noexcept -> bool {
+        int dev_id = 0;
+        if (cudaGetDevice(&dev_id) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        auto& sreg = dflash_solo_registry();
+        std::lock_guard<std::mutex> lock(sreg.mu);
+        for (const auto& entry : sreg.entries) {
+            if (entry && entry->device_id == dev_id && entry->frame_key == &state.frame &&
+                entry->db_active) {
+                return true;
+            }
+        }
+        return false;
+    };
     struct SuffixRoundExitGuard {
         SuffixRuntimeSlab* slab = nullptr;
         cudaStream_t stream     = nullptr;
+        const family::DFlashDecodeState* frame = nullptr;
         bool record             = false;
         ~SuffixRoundExitGuard() {
-            if (slab == nullptr) { return; }
-            std::lock_guard<std::mutex> slab_lock(slab->step_mu);
-            if (record && slab->egress_done != nullptr) {
-                if (cudaEventRecord(slab->egress_done, stream) == cudaSuccess) {
-                    slab->egress_recorded = true;
-                } else {
-                    (void)cudaGetLastError();
-                    slab->egress_recorded = false;
+            if (slab == nullptr || !record || slab->egress_done == nullptr) { return; }
+            bool db_live = false;
+            int dev_id   = 0;
+            if (frame != nullptr && cudaGetDevice(&dev_id) == cudaSuccess) {
+                auto& sreg = dflash_solo_registry();
+                std::lock_guard<std::mutex> lock(sreg.mu);
+                for (const auto& entry : sreg.entries) {
+                    if (entry && entry->device_id == dev_id && entry->frame_key == frame &&
+                        entry->db_active) {
+                        db_live = true;
+                        break;
+                    }
                 }
             }
+            if (db_live) { return; }
+            std::lock_guard<std::mutex> slab_lock(slab->step_mu);
+            if (cudaEventRecord(slab->egress_done, stream) == cudaSuccess) {
+                slab->egress_recorded = true;
+            } else {
+                (void)cudaGetLastError();
+                slab->egress_recorded = false;
+            }
         }
-    } suffix_exit_guard{suffix, state.execution.device.stream, false};
+    } suffix_exit_guard{suffix, state.execution.device.stream, &state.frame, false};
+    (void)is_frame_doorbell_active;
     if (suffix != nullptr && batch_size > 0 &&
         batch_size <= static_cast<std::int32_t>(kMaximumBatchColumns) &&
         k <= kDFlashDecodeMaximumDrafts) {
@@ -4997,13 +5886,24 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
             const cudaError_t q = cudaEventQuery(suffix->egress_done);
             if (q == cudaSuccess) {
                 suffix->host_valid_dirty = false;
-            } else {
-                if (q != cudaErrorNotReady) { (void)cudaGetLastError(); }
-                if (override_enabled && suffix->host_valid_dirty) {
+                suffix->egress_recorded  = false;
+            } else if (q == cudaErrorNotReady) {
+                if (override_enabled) {
+                    // Override mode writes GPU-visible pinned h_tokens/h_valid below; wait for
+                    // the previous stream's H2D copy to complete before overwriting them.
                     CUDA_CHECK(cudaEventSynchronize(suffix->egress_done));
                     suffix->host_valid_dirty = false;
-                    host_idle                = true;
-                } else {
+                    suffix->egress_recorded  = false;
+                }
+                // In default (!override_enabled) mode we only mutate CPU-private staged_row0_tokens
+                // here. Under mapped egress (WSL2 WDDM2), host_egress is already acquire-visible
+                // even while cudaEventQuery(egress_done) reports NotReady; never cancel_pending()
+                // or wipe row0_result! suffix_skip_drafter synchronizes egress_done before writing
+                // pinned h_tokens if host_valid_dirty is still set.
+            } else {
+                (void)cudaGetLastError();
+                suffix->egress_recorded = false;
+                if (override_enabled) {
                     host_idle = false;
                     suffix->tracker.cancel_pending();
                     suffix->row0_result = {};
@@ -5019,9 +5919,44 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                 }
             }
             if (any_real_row) {
+                std::array<std::int8_t, kDFlashDecodeMaximumDrafts> prev_ag{};
+                std::int32_t prev_ag_count = 0;
+                if (batch_size == 1) {
+                    int dev_id = 0;
+                    if (cudaGetDevice(&dev_id) == cudaSuccess) {
+                        auto& sreg = dflash_solo_registry();
+                        std::lock_guard<std::mutex> slock(sreg.mu);
+                        for (const auto& entry : sreg.entries) {
+                            if (entry && entry->device_id == dev_id &&
+                                entry->frame_key == &state.frame && entry->tree_mode_active &&
+                                entry->h_conf != nullptr) {
+                                const std::int32_t n = std::min<std::int32_t>(
+                                    static_cast<std::int32_t>(kDFlashDecodeMaximumDrafts),
+                                    entry->prev_eff_k > 0 ? entry->prev_eff_k
+                                                          : static_cast<std::int32_t>(k));
+                                for (std::int32_t c = 0; c < n; ++c) {
+                                    const float v = entry->h_conf[static_cast<std::size_t>(c)];
+                                    if (v >= 2.0F && v < 8.0F) {
+                                        const int tag = static_cast<int>(std::floor(v * 0.5F)) - 1;
+                                        prev_ag[static_cast<std::size_t>(c)] =
+                                            (tag >= 0 && tag <= 2) ? static_cast<std::int8_t>(tag)
+                                                                   : std::int8_t{-1};
+                                    } else {
+                                        prev_ag[static_cast<std::size_t>(c)] = -1;
+                                    }
+                                }
+                                prev_ag_count = n;
+                                break;
+                            }
+                        }
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
                 suffix->tracker.commit_previous_egress(
                     state.host_egress.licensed_counts.data(),
-                    state.host_egress.licensed_tokens.data());
+                    state.host_egress.licensed_tokens.data(),
+                    prev_ag_count > 0 ? prev_ag.data() : nullptr, prev_ag_count);
                 const std::int32_t active_rows =
                     (staged_ledgers.count > 0 && staged_ledgers.count <= batch_size)
                         ? staged_ledgers.count
@@ -5048,6 +5983,12 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                     }
                     return false;
                 };
+                std::array<std::uint8_t, kMaximumBatchColumns> row_samp_modes{};
+                for (std::int32_t r = 0; r < batch_size; ++r) {
+                    const ops::SamplingConfig& rcfg = sampling[static_cast<std::size_t>(r)];
+                    row_samp_modes[static_cast<std::size_t>(r)] =
+                        (rcfg.temperature > 0.0F && rcfg.top_k != 1) ? 1U : 0U;
+                }
                 std::array<family::detail::SuffixRowResult, kMaximumBatchColumns> row_results{};
                 if (override_enabled) {
                     if (suffix->host_valid_dirty) {
@@ -5061,7 +6002,8 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                         state.host_ingress.anchors.data(),
                         state.host_ingress.proposal_extents.data(),
                         family::detail::dflash_suffix_min_match(), is_suppressed, suffix->h_tokens,
-                        suffix->h_valid, row_results.data(), active_rows);
+                        suffix->h_valid, row_results.data(), active_rows, nullptr, 0U,
+                        row_samp_modes.data());
                     suffix->row0_result      = row_results[0];
                     suffix->host_valid_dirty = any_override;
                 } else {
@@ -5069,14 +6011,25 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                     // h_valid are untouched and host_valid_dirty stays false on all normal rounds.
                     std::int32_t* tok_dst =
                         (batch_size == 1) ? suffix->staged_row0_tokens.data() : nullptr;
+                    const std::int32_t skip_min_match = std::min<std::int32_t>(
+                        family::detail::dflash_suffix_min_match(),
+                        family::detail::dflash_suffix_skip_min_match());
+                    const std::int32_t* row0_ledger_ptr =
+                        (batch_size == 1 && staged_ledgers.count >= 1)
+                            ? staged_ledgers.ledgers[0].first
+                            : nullptr;
+                    const std::size_t row0_ledger_cnt =
+                        (batch_size == 1 && staged_ledgers.count >= 1)
+                            ? staged_ledgers.ledgers[0].second
+                            : 0U;
                     (void)suffix->tracker.prepare_round(
                         batch_size, static_cast<std::int32_t>(k), state.host_ingress.lanes.data(),
                         state.host_ingress.execution_frontiers.data(),
                         state.host_ingress.context_frontiers.data(),
                         state.host_ingress.anchors.data(),
                         state.host_ingress.proposal_extents.data(),
-                        family::detail::dflash_suffix_skip_min_match(), is_suppressed, tok_dst,
-                        nullptr, row_results.data(), active_rows);
+                        skip_min_match, is_suppressed, tok_dst, nullptr, row_results.data(),
+                        active_rows, row0_ledger_ptr, row0_ledger_cnt, row_samp_modes.data());
                     suffix->row0_result = row_results[0];
                 }
             } else {
@@ -5102,6 +6055,7 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
             }
         }
         if (has_pending_context) {
+            dflash_disarm_doorbell_for_frame(state.frame, "pending_ctx");
             family::DFlashDecodeState& frame = state.frame;
             upload_dflash_ingress(frame, state.host_ingress, state.mapped_ingress_dev,
                                   batch_size, static_cast<std::int32_t>(k) + 1,
@@ -5166,11 +6120,92 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
     } else {
         clear_dflash_solo_pending(state);
     }
-    auto body = dflash_decode_batch_body(state, batch_size, k, envelopes, target_envelope, tier,
-                                         include_logprobs);
-    if (executable != nullptr && variant_key != 1) {
-        run_dflash_variant_graph(state, executable, variant_key, batch_size, k, envelopes,
-                                 target_envelope, body);
+    DFlashBatchTreeState* batch_tree      = nullptr;
+    bool batch_tree_sequoia               = false;
+    ops::GqaExecutionEnvelope graph_t_env = target_envelope;
+    int eff_variant_key                   = variant_key;
+
+    const auto& batch_geom = state.execution.model.geometry;
+    const bool batch_dense_global_kv =
+        batch_geom.indexer_head_dim <= 0 && state.execution.model.gdn_layers.empty() &&
+        !state.execution.model.full_layers.empty();
+    if (!use_solo_policy && Variant::supports_dflash && executable != nullptr &&
+        batch_size >= 2 && batch_size <= DFlashBatchTreeState::kMaxBatch &&
+        !dspark_split && !stage.features &&
+        !family::dspark_drafter<Variant>(batch_geom) &&
+        state.execution.model.dflash.has_value() &&
+        batch_geom.dflash.has_selector() && dflash_selector_enabled() &&
+        dflash_tree_verify_enabled(true) && dflash_batch_tree_enabled() &&
+        state.execution.replay_records == nullptr && batch_dense_global_kv &&
+        batch_geom.head_dim == 128 && batch_geom.query_heads == 32 &&
+        batch_geom.kv_heads == 2 && !include_logprobs && !has_constraints &&
+        !state.mixed_target && k >= 7U && k <= kDFlashDecodeMaximumDrafts) {
+        bool rows_eligible  = true;
+        bool any_stochastic = false;
+        for (std::int32_t r = 0; r < batch_size; ++r) {
+            const auto& rcfg = state.host_ingress.sampling[static_cast<std::size_t>(r)];
+            const std::int32_t rext =
+                state.host_ingress.proposal_extents[static_cast<std::size_t>(r)];
+            const std::int32_t rf =
+                state.host_ingress.execution_frontiers[static_cast<std::size_t>(r)];
+            if (rf <= 0 || rext < 2 || rcfg.speculative_coupled != 0 ||
+                rcfg.phase_switch_armed != 0 || rcfg.repetition_penalty != 1.0F ||
+                rcfg.frequency_penalty != 0.0F || rcfg.presence_penalty != 0.0F ||
+                rcfg.logit_bias != nullptr || rcfg.token_bitmask != nullptr) {
+                rows_eligible = false;
+                break;
+            }
+            if (rcfg.temperature > 0.0F && rcfg.top_k != 1) { any_stochastic = true; }
+        }
+        if (rows_eligible && any_stochastic && !dflash_sampled_drafts_enabled() &&
+            !dflash_tree_allow_uncoupled_t()) {
+            rows_eligible = false;
+        }
+        std::int32_t batch_tree_m =
+            (batch_size == 2)
+                ? 16
+                : ((batch_size <= 4 && target_envelope.max_visible_keys < 16384U) ? 16 : 8);
+        if (const std::int32_t m_ov = dflash_tree_verify_max_nodes_override(); m_ov >= 4) {
+            batch_tree_m = std::min<std::int32_t>(batch_tree_m, m_ov);
+        }
+        batch_tree_m =
+            std::min<std::int32_t>({batch_tree_m, std::int32_t{16}, static_cast<std::int32_t>(k) + 1});
+        if (rows_eligible && batch_tree_m >= 4 &&
+            target_envelope.max_visible_keys + static_cast<std::uint32_t>(batch_tree_m) <=
+                ops::kGqaAttentionMaximumVisibleKeys) {
+            batch_tree = acquire_dflash_batch_tree_state(state);
+            batch_tree->tree_slab->ensure(state, batch_tree_m, batch_size);
+            batch_tree_sequoia =
+                any_stochastic && dflash_sampled_drafts_enabled() &&
+                dflash_runtime_draw_temp_scale() > 0.0F && dflash_tree_use_sequoia();
+            const std::int32_t stride_w = static_cast<std::int32_t>(k) + 1;
+            for (std::int32_t r = 0; r < batch_size; ++r) {
+                const std::uint32_t rf = static_cast<std::uint32_t>(
+                    std::max<std::int32_t>(0, state.host_ingress.execution_frontiers[r]));
+                const std::uint32_t re = static_cast<std::uint32_t>(
+                    std::max<std::int32_t>(0, state.host_ingress.proposal_extents[r]));
+                const std::uint32_t mapped_end        = (rf + re) | 63U;
+                const std::uint32_t mapped_room       = mapped_end >= rf ? (mapped_end - rf + 1U) : 1U;
+                const std::uint32_t max_nodes_for_ext = std::min<std::uint32_t>(mapped_room, re + 1U);
+                batch_tree->h_node_caps[r] = std::clamp<std::int32_t>(
+                    static_cast<std::int32_t>(max_nodes_for_ext), 2, batch_tree_m);
+                batch_tree->h_base_rope[r] =
+                    state.host_ingress.target_rope_positions[r * stride_w];
+            }
+            graph_t_env = ops::GqaExecutionEnvelope{
+                target_envelope.min_visible_keys,
+                target_envelope.max_visible_keys + static_cast<std::uint32_t>(batch_tree_m),
+                target_envelope.sliding_window};
+            eff_variant_key = variant_key | (1 << 8) | (batch_tree_m << 9) |
+                              (batch_tree_sequoia ? (1 << 15) : 0);
+        }
+    }
+
+    auto body = dflash_decode_batch_body(state, batch_size, k, envelopes, graph_t_env, tier,
+                                         include_logprobs, batch_tree, batch_tree_sequoia);
+    if (executable != nullptr && eff_variant_key != 1) {
+        run_dflash_variant_graph(state, executable, eff_variant_key, batch_size, k, envelopes,
+                                 graph_t_env, body);
     } else {
         run_prepared(state, executable, body);
     }
@@ -5182,6 +6217,47 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
 
 void invalidate_dflash_graphs_for_base_exec(const void* base_exec) {
     if (base_exec == nullptr) { return; }
+    {
+        std::vector<DFlashSoloState*> to_destroy;
+        {
+            auto& sreg = dflash_solo_registry();
+            std::lock_guard<std::mutex> lock(sreg.mu);
+            for (const auto& entry : sreg.entries) {
+                if (!entry) { continue; }
+                bool hit = (entry->db_active && entry->db_active_key.base_exec == base_exec);
+                if (!hit) {
+                    for (const auto& c : entry->db_cache) {
+                        if (c.key.base_exec == base_exec) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (hit) { to_destroy.push_back(entry.get()); }
+            }
+        }
+        for (DFlashSoloState* solo : to_destroy) {
+            if (solo->db_active && solo->db_active_key.base_exec == base_exec) {
+                dflash_solo_disarm_doorbell(solo, nullptr, "invalidate_base_exec");
+            }
+            int cur = -1;
+            bool switched = false;
+            if (solo->device_id >= 0 && cudaGetDevice(&cur) == cudaSuccess && cur != solo->device_id) {
+                switched = (cudaSetDevice(solo->device_id) == cudaSuccess);
+            }
+            solo->db_cache.erase(
+                std::remove_if(solo->db_cache.begin(), solo->db_cache.end(),
+                               [&](DFlashSoloState::DoorbellCacheEntry& c) {
+                                   if (c.key.base_exec == base_exec) {
+                                       if (c.exec != nullptr) { (void)cudaGraphExecDestroy(c.exec); }
+                                       return true;
+                                   }
+                                   return false;
+                               }),
+                solo->db_cache.end());
+            if (switched) { (void)cudaSetDevice(cur); }
+        }
+    }
     {
         auto& tls_var = dflash_tls_variant_cache();
         if (tls_var.base_exec == base_exec) { tls_var = {}; }
@@ -5306,8 +6382,29 @@ void evict_dflash_graphs_under_pressure(int dev_id, std::size_t target_headroom_
         creg.epoch.fetch_add(1, std::memory_order_acq_rel);
         return true;
     };
+    const auto evict_doorbell_idle = [&]() {
+        auto& sreg = dflash_solo_registry();
+        std::lock_guard<std::mutex> lock(sreg.mu);
+        for (const auto& entry : sreg.entries) {
+            if (!entry || entry->device_id != dev_id || entry->db_cache.empty()) { continue; }
+            auto victim = entry->db_cache.end();
+            for (auto it = entry->db_cache.begin(); it != entry->db_cache.end(); ++it) {
+                if (entry->db_active && it->exec == entry->db_active_exec) { continue; }
+                if (victim == entry->db_cache.end() || it->last_use < victim->last_use) {
+                    victim = it;
+                }
+            }
+            if (victim != entry->db_cache.end()) {
+                if (victim->exec != nullptr) { (void)cudaGraphExecDestroy(victim->exec); }
+                entry->db_cache.erase(victim);
+                return true;
+            }
+        }
+        return false;
+    };
     while (dflash_available_device_bytes(dev_id) < target_headroom_bytes) {
         bool evicted = evict_variant(/*only_wide=*/true, /*cold_only=*/false);
+        if (!evicted) { evicted = evict_doorbell_idle(); }
         if (!evicted) { evicted = evict_cond(/*cold_only=*/true); }
         if (!evicted) { evicted = evict_solo(/*cold_only=*/true); }
         if (!evicted) { evicted = evict_variant(/*only_wide=*/false, /*cold_only=*/true); }
@@ -5469,8 +6566,33 @@ inline void dflash_stage_suffix_ledger(const family::DFlashDecodeState& frame, s
     target->count                                  = batch_size;
 }
 
+inline void dflash_disarm_doorbell_for_frame(const family::DFlashDecodeState& frame,
+                                             const char* reason) noexcept {
+    if (dflash_active_doorbell_count().load(std::memory_order_acquire) <= 0) { return; }
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    std::vector<DFlashSoloState*> to_disarm;
+    {
+        auto& sreg = dflash_solo_registry();
+        std::lock_guard<std::mutex> lock(sreg.mu);
+        for (const auto& entry : sreg.entries) {
+            if (entry && entry->device_id == dev_id && entry->frame_key == &frame &&
+                entry->db_active) {
+                to_disarm.push_back(entry.get());
+            }
+        }
+    }
+    for (DFlashSoloState* solo : to_disarm) {
+        dflash_solo_disarm_doorbell(solo, nullptr, reason);
+    }
+}
+
 inline void dflash_reset_suffix_lane(const family::DFlashDecodeState& frame,
                                      std::int32_t lane) noexcept {
+    dflash_disarm_doorbell_for_frame(frame);
     if (SuffixRuntimeSlab* slab = lookup_suffix_slab_by_frame(&frame)) {
         std::lock_guard<std::mutex> slab_lock(slab->step_mu);
         slab->tracker.reset_lane(lane);
@@ -5493,12 +6615,14 @@ inline void dflash_invalidate_suffix_lane(const family::DFlashDecodeState& frame
         if (entry && entry->device_id == dev_id && entry->frame_key == &frame &&
             entry->prev_lane == static_cast<std::int32_t>(lane)) {
             entry->has_pending_obs      = false;
+            entry->prev_route_valid     = false;
             entry->prev_timing_valid    = false;
             entry->prev_was_fused       = false;
             entry->prev_was_fused_block = false;
             entry->prev_was_cond        = false;
             entry->last_round_valid     = false;
             entry->full_accept_streak   = 0;
+            entry->route_policy.clear_sequence();
         }
     }
 }
