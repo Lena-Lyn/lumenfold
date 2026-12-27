@@ -593,7 +593,16 @@ SharedSideStreamState shared_side_stream_for_current_device(cudaStream_t capture
         return {};
     }
     SharedSideStreamState state;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking));
+    {
+        int prio_lo = 0, prio_hi = 0;
+        const bool has_prio =
+            (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) &&
+            (prio_lo != prio_hi);
+        if (!has_prio) { (void)cudaGetLastError(); }
+        CUDA_CHECK(has_prio
+                       ? cudaStreamCreateWithPriority(&state.stream, cudaStreamNonBlocking, prio_hi)
+                       : cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking));
+    }
     CUDA_CHECK(cudaEventCreateWithFlags(&state.fork_event, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&state.join_event, cudaEventDisableTiming));
     states.emplace(device, state);

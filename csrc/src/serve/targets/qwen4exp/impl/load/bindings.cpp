@@ -819,6 +819,36 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     if (full_index != runtime.full_layers.size() || gdn_index != runtime.gdn_layers.size()) {
         throw std::logic_error("qwen4exp text topology binding is incomplete");
     }
+    {
+        // Wire each layer's MoE side-stream L2 preload hint to the next layer's dense input projection.
+        constexpr std::size_t kMaxMoeL2PreloadBytes = std::size_t{8} << 20;
+        std::size_t fi = 0, gi = 0;
+        SparseMoePayload* prev_pm = nullptr;
+        for (const TextLayerPlan& source : plan.text_layers) {
+            if (!source.resident) {
+                if (source.is_full_attention) { ++fi; } else { ++gi; }
+                continue;
+            }
+            SparseMoePayload* cur_pm = nullptr;
+            const Weight* cur_in     = nullptr;
+            if (source.is_full_attention) {
+                FullAttentionWeights& lw = runtime.full_layers.at(fi++);
+                cur_pm = &lw.post_mixer;
+                cur_in = &lw.projection.query_key_gate_value;
+            } else {
+                GdnWeights& lw = runtime.gdn_layers.at(gi++);
+                cur_pm = &lw.post_mixer;
+                cur_in = &lw.projection.query_key_value_z;
+            }
+            if (prev_pm != nullptr && cur_in != nullptr && cur_in->payload != nullptr &&
+                cur_in->payload_bytes >= 65536U) {
+                prev_pm->next_preload_ptr   = cur_in->payload;
+                prev_pm->next_preload_bytes = std::min<std::size_t>(
+                    static_cast<std::size_t>(cur_in->payload_bytes), kMaxMoeL2PreloadBytes);
+            }
+            prev_pm = cur_pm;
+        }
+    }
 
     // The NextN draft head. Its block loads through the trunk's own loader, because it is a
     // trunk block; only the fold on the way in and the mixer on the way out are its own.

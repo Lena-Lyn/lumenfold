@@ -2861,6 +2861,28 @@ void GenerationService::warmup() {
         request.max_tokens_set   = true;
         PreparedRequest prepared = prepare(request);
         run(prepared, nullptr);
+        // Pre-capture the sampled speculative tree graph and persistent While doorbell graph
+        // before /health reports ready so the first real chat request pays zero lazy capture tax.
+        if (options_.speculative.backend != SpeculativeBackend::None) {
+            GenerationRequest sampled_req;
+            sampled_req.disable_prefix_cache = true;
+            sampled_req.ignore_eos           = true;
+            sampled_req.max_tokens           = 64;
+            sampled_req.max_tokens_set       = true;
+            sampled_req.sampling.temperature = 1.0;
+            sampled_req.sampling.top_p       = 0.95;
+            sampled_req.sampling.top_k       = 64;
+            ChatTurn turn2;
+            turn2.role = ChatRole::User;
+            ContentPart content2;
+            content2.kind     = ContentKind::Text;
+            content2.text     = "hi";
+            content2.type_raw = "text";
+            turn2.content.push_back(std::move(content2));
+            sampled_req.messages.push_back(std::move(turn2));
+            PreparedRequest sampled_prepared = prepare(sampled_req);
+            run(sampled_prepared, nullptr);
+        }
         runtime::control::reclaim_idle_transient_vram(*engine_);
     } catch (const std::exception& exception) {
         write_console_log(ConsoleLogLevel::Warning,

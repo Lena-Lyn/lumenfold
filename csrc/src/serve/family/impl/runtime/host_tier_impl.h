@@ -29,8 +29,12 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <mutex>
+#include <unistd.h>
 #include <functional>
 #include <thread>
 #include <unordered_set>
@@ -54,6 +58,411 @@ inline void append_u32_le(std::vector<std::uint8_t>& out, std::uint32_t value) {
 inline void append_u64_le(std::vector<std::uint8_t>& out, std::uint64_t value) {
     for (int i = 0; i < 8; ++i) { out.push_back(static_cast<std::uint8_t>(value >> (8 * i))); }
 }
+struct DiskManifestMeta {
+    std::filesystem::path path;
+    std::vector<std::uint8_t> model_sig;
+    std::uint64_t block_bytes    = 0;
+    std::uint32_t window_planes  = 0;
+    std::chrono::steady_clock::time_point last_save{};
+    bool dirty = false;
+};
+
+inline std::mutex& manifest_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+inline std::map<const ProgramImplCore::HostTier*, DiskManifestMeta>& manifest_registry() {
+    static std::map<const ProgramImplCore::HostTier*, DiskManifestMeta> reg;
+    return reg;
+}
+
+inline constexpr std::array<std::uint8_t, 8> kManifestMagic{'L', 'F', 'P', 'I', 1, 0, 0, 0};
+
+inline std::uint64_t fnv1a64(const std::uint8_t* data, std::size_t n) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < n; ++i) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct BinWriter {
+    std::vector<std::uint8_t> buf;
+    void u8(std::uint8_t v) { buf.push_back(v); }
+    void b(bool v) { buf.push_back(v ? 1U : 0U); }
+    void u32(std::uint32_t v) { append_u32_le(buf, v); }
+    void i32(std::int32_t v) { append_u32_le(buf, static_cast<std::uint32_t>(v)); }
+    void u64(std::uint64_t v) { append_u64_le(buf, v); }
+    void bytes(const void* p, std::size_t n) {
+        const auto* c = static_cast<const std::uint8_t*>(p);
+        buf.insert(buf.end(), c, c + n);
+    }
+    void pieces(const std::vector<HostSnapshot::Piece>& v) {
+        u32(static_cast<std::uint32_t>(v.size()));
+        for (const auto& x : v) {
+            u32(x.block);
+            u64(static_cast<std::uint64_t>(x.offset));
+            u64(static_cast<std::uint64_t>(x.bytes));
+        }
+    }
+    void u32vec(const std::vector<std::uint32_t>& v) {
+        u32(static_cast<std::uint32_t>(v.size()));
+        for (const auto x : v) { u32(x); }
+    }
+    void i32vec(const std::vector<std::int32_t>& v) {
+        u32(static_cast<std::uint32_t>(v.size()));
+        for (const auto x : v) { i32(x); }
+    }
+};
+
+struct BinReader {
+    const std::uint8_t* data = nullptr;
+    std::size_t size         = 0;
+    std::size_t pos          = 0;
+    bool ok                  = true;
+    bool take(void* dst, std::size_t n) {
+        if (!ok || n > size - pos) {
+            ok = false;
+            return false;
+        }
+        std::memcpy(dst, data + pos, n);
+        pos += n;
+        return true;
+    }
+    std::uint8_t u8() { std::uint8_t v = 0; (void)take(&v, 1); return v; }
+    bool b() { return u8() != 0; }
+    std::uint32_t u32() {
+        std::uint8_t raw[4]{};
+        if (!take(raw, 4)) { return 0; }
+        return static_cast<std::uint32_t>(raw[0]) |
+               (static_cast<std::uint32_t>(raw[1]) << 8) |
+               (static_cast<std::uint32_t>(raw[2]) << 16) |
+               (static_cast<std::uint32_t>(raw[3]) << 24);
+    }
+    std::int32_t i32() { return static_cast<std::int32_t>(u32()); }
+    std::uint64_t u64() {
+        std::uint8_t raw[8]{};
+        if (!take(raw, 8)) { return 0; }
+        std::uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) { v |= static_cast<std::uint64_t>(raw[i]) << (8 * i); }
+        return v;
+    }
+    bool pieces(std::vector<HostSnapshot::Piece>& out, std::uint32_t max_n = 65536U) {
+        const std::uint32_t n = u32();
+        if (!ok || n > max_n) { ok = false; return false; }
+        out.resize(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            out[i].block  = u32();
+            out[i].offset = static_cast<std::size_t>(u64());
+            out[i].bytes  = static_cast<std::size_t>(u64());
+        }
+        return ok;
+    }
+    bool u32vec(std::vector<std::uint32_t>& out, std::uint32_t max_n = 4194304U) {
+        const std::uint32_t n = u32();
+        if (!ok || n > max_n) { ok = false; return false; }
+        out.resize(n);
+        for (std::uint32_t i = 0; i < n; ++i) { out[i] = u32(); }
+        return ok;
+    }
+    bool i32vec(std::vector<std::int32_t>& out, std::uint32_t max_n = 4194304U) {
+        const std::uint32_t n = u32();
+        if (!ok || n > max_n) { ok = false; return false; }
+        out.resize(n);
+        for (std::uint32_t i = 0; i < n; ++i) { out[i] = i32(); }
+        return ok;
+    }
+};
+
+inline void mark_disk_manifest_dirty(const ProgramImplCore::HostTier* tier) noexcept {
+    std::lock_guard<std::mutex> lock(manifest_mutex());
+    const auto it = manifest_registry().find(tier);
+    if (it != manifest_registry().end()) { it->second.dirty = true; }
+}
+
+inline void save_disk_prefix_manifest(ProgramImplCore& core,
+                                      const ProgramImplCore::HostTier& tier,
+                                      bool force) noexcept {
+    if (!tier.disk_store) { return; }
+    DiskManifestMeta meta;
+    {
+        std::lock_guard<std::mutex> lock(manifest_mutex());
+        const auto it = manifest_registry().find(&tier);
+        if (it == manifest_registry().end() || (!it->second.dirty && !force)) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && it->second.last_save.time_since_epoch().count() != 0 &&
+            now - it->second.last_save < std::chrono::seconds(2)) {
+            return;
+        }
+        meta = it->second;
+    }
+    try {
+        std::vector<const ArchivedSequence*> entries;
+        (void)core.archived_prefixes.erase_if([&](const ArchivedSequence& val) {
+            if (val.tier != nullptr && !val.tier->disk_objects.empty() &&
+                val.state.session_id.empty() && val.state.prefix_identity.text_only() &&
+                val.state.prefix_identity.lora_slot() == -1 &&
+                val.state.rope_delta == 0 && val.state.execution_frontier > 0 &&
+                !val.state.ledger.empty() &&
+                val.state.execution_frontier <= val.state.ledger.size()) {
+                entries.push_back(&val);
+            }
+            return false;
+        });
+
+        BinWriter w;
+        w.buf.reserve(4096 + entries.size() * 4096);
+        w.bytes(kManifestMagic.data(), kManifestMagic.size());
+        w.u32(static_cast<std::uint32_t>(meta.model_sig.size()));
+        if (!meta.model_sig.empty()) { w.bytes(meta.model_sig.data(), meta.model_sig.size()); }
+        w.u64(meta.block_bytes);
+        w.u32(meta.window_planes);
+        w.u32(static_cast<std::uint32_t>(entries.size()));
+
+        for (const ArchivedSequence* val : entries) {
+            const auto& st   = val->state;
+            const auto& snap = *val->tier;
+            w.u32(st.execution_frontier);
+            w.u32(st.ledger_frontier);
+            w.i32(st.rope_delta);
+            w.u32(st.text_kv_valid);
+            w.u32(st.mtp_kv_valid);
+            w.u32(st.dflash_context_frontier);
+            w.b(st.tail_hidden_valid);
+            w.b(st.rewrite_checkpoint.valid);
+            w.u8(static_cast<std::uint8_t>(st.rewrite_checkpoint.kind));
+            w.u32(st.rewrite_checkpoint.frontier);
+            w.i32vec(st.ledger);
+
+            w.u32(val->text_pages);
+            w.u32(val->backend_pages);
+
+            w.u32(snap.chunks);
+            w.u32(snap.text_pages);
+            w.u32(snap.backend_pages);
+            w.b(snap.has_checkpoint);
+            w.b(snap.state_has_draft);
+            w.b(snap.state_has_hidden);
+            w.u64(snap.bytes);
+            w.u32(snap.disk_boundary_blocks);
+            w.u32(snap.disk_checkpoint_blocks);
+            w.pieces(snap.tail_text);
+            w.pieces(snap.tail_backend);
+            w.pieces(snap.state);
+            w.pieces(snap.checkpoint_state);
+            w.u32vec(snap.window_logical);
+            w.u32vec(snap.checkpoint_window_logical);
+            w.pieces(snap.window);
+            w.pieces(snap.checkpoint_window);
+            w.u32vec(snap.disk_chunk_blocks);
+            w.u32(static_cast<std::uint32_t>(snap.disk_objects.size()));
+            for (const auto& obj : snap.disk_objects) {
+                w.bytes(obj.key.bytes.data(), obj.key.bytes.size());
+                w.u8(static_cast<std::uint8_t>(obj.kind));
+                w.u32(obj.first_token);
+                w.u32(obj.tokens);
+                w.u64(obj.bytes);
+            }
+        }
+        const std::uint64_t sum = fnv1a64(w.buf.data(), w.buf.size());
+        w.u64(sum);
+
+        std::error_code ec;
+        std::filesystem::create_directories(meta.path.parent_path(), ec);
+        std::filesystem::path tmp = meta.path;
+        tmp += ".tmp";
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) { return; }
+        std::size_t off = 0;
+        bool write_ok   = true;
+        while (off < w.buf.size()) {
+            const ssize_t n = ::write(fd, w.buf.data() + off, w.buf.size() - off);
+            if (n <= 0) {
+                write_ok = false;
+                break;
+            }
+            off += static_cast<std::size_t>(n);
+        }
+        if (write_ok && ::fsync(fd) != 0) { write_ok = false; }
+        (void)::close(fd);
+        if (!write_ok) {
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+        std::filesystem::rename(tmp, meta.path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(manifest_mutex());
+        const auto it = manifest_registry().find(&tier);
+        if (it != manifest_registry().end()) {
+            it->second.dirty     = false;
+            it->second.last_save = std::chrono::steady_clock::now();
+        }
+    } catch (...) {}
+}
+
+inline void load_disk_prefix_manifest(ProgramImplCore& core,
+                                      ProgramImplCore::HostTier& tier,
+                                      const std::filesystem::path& path,
+                                      std::uint32_t window_planes) noexcept {
+    if (!tier.disk_store || !tier.pool) { return; }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) { return; }
+    try {
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) { return; }
+        const std::streamsize fsize = in.tellg();
+        if (fsize < static_cast<std::streamsize>(kManifestMagic.size() + 24)) { return; }
+        if (static_cast<std::uint64_t>(fsize) > (std::uint64_t{256} << 20)) { return; }
+        std::vector<std::uint8_t> buf(static_cast<std::size_t>(fsize));
+        in.seekg(0, std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(buf.data()), fsize)) { return; }
+
+        const std::size_t body_len = buf.size() - 8;
+        BinReader sum_r{buf.data() + body_len, 8, 0, true};
+        const std::uint64_t stored_sum = sum_r.u64();
+        if (!sum_r.ok || stored_sum != fnv1a64(buf.data(), body_len)) {
+            std::fprintf(stderr, "disk prefix cache: manifest %s checksum mismatch; ignoring\n",
+                         path.c_str());
+            return;
+        }
+        BinReader r{buf.data(), body_len, 0, true};
+        std::array<std::uint8_t, 8> magic{};
+        if (!r.take(magic.data(), magic.size()) || magic != kManifestMagic) { return; }
+        const std::uint32_t sig_len = r.u32();
+        if (!r.ok || sig_len > 65536U || sig_len > r.size - r.pos) { return; }
+        std::vector<std::uint8_t> sig(sig_len);
+        if (sig_len > 0 && !r.take(sig.data(), sig_len)) { return; }
+        const std::uint64_t block_bytes   = r.u64();
+        const std::uint32_t file_win_pl   = r.u32();
+        const std::uint32_t entry_count   = r.u32();
+        if (!r.ok || sig != tier.model || block_bytes != tier.block_bytes ||
+            file_win_pl != window_planes || entry_count > 100000U) {
+            std::fprintf(stderr,
+                         "disk prefix cache: manifest %s layout/model changed; ignoring\n",
+                         path.c_str());
+            return;
+        }
+
+        std::size_t restored = 0;
+        std::size_t skipped  = 0;
+        std::unordered_set<kvtier::Key, kvtier::KeyHash> unique_keys;
+        std::uint64_t unique_bytes = 0;
+
+        for (std::uint32_t e = 0; e < entry_count && r.ok; ++e) {
+            auto image = std::make_shared<ArchivedSequence>();
+            auto snap  = std::make_unique<HostSnapshot>();
+            auto& st   = image->state;
+
+            st.execution_frontier         = r.u32();
+            st.ledger_frontier            = r.u32();
+            st.rope_delta                 = r.i32();
+            st.text_kv_valid              = r.u32();
+            st.mtp_kv_valid               = r.u32();
+            st.dflash_context_frontier    = r.u32();
+            st.tail_hidden_valid          = r.b();
+            st.rewrite_checkpoint.valid   = r.b();
+            st.rewrite_checkpoint.kind    = static_cast<RewriteCheckpointKind>(r.u8());
+            st.rewrite_checkpoint.frontier = r.u32();
+            if (!r.i32vec(st.ledger)) { break; }
+
+            image->text_pages    = r.u32();
+            image->backend_pages = r.u32();
+
+            snap->chunks                 = r.u32();
+            snap->text_pages             = r.u32();
+            snap->backend_pages          = r.u32();
+            snap->has_checkpoint         = r.b();
+            snap->state_has_draft        = r.b();
+            snap->state_has_hidden       = r.b();
+            snap->bytes                  = r.u64();
+            snap->disk_boundary_blocks   = r.u32();
+            snap->disk_checkpoint_blocks = r.u32();
+            if (!r.pieces(snap->tail_text) || !r.pieces(snap->tail_backend) ||
+                !r.pieces(snap->state) || !r.pieces(snap->checkpoint_state) ||
+                !r.u32vec(snap->window_logical) || !r.u32vec(snap->checkpoint_window_logical) ||
+                !r.pieces(snap->window) || !r.pieces(snap->checkpoint_window) ||
+                !r.u32vec(snap->disk_chunk_blocks)) {
+                break;
+            }
+            const std::uint32_t obj_n = r.u32();
+            if (!r.ok || obj_n > 65536U) { break; }
+            snap->disk_objects.resize(obj_n);
+            for (std::uint32_t i = 0; i < obj_n && r.ok; ++i) {
+                auto& obj = snap->disk_objects[i];
+                (void)r.take(obj.key.bytes.data(), obj.key.bytes.size());
+                obj.kind        = static_cast<kvtier::Kind>(r.u8());
+                obj.first_token = r.u32();
+                obj.tokens      = r.u32();
+                obj.bytes       = r.u64();
+            }
+            if (!r.ok) { break; }
+
+            const std::size_t expected_objs =
+                static_cast<std::size_t>(snap->chunks) + 1U + (snap->has_checkpoint ? 1U : 0U);
+            if (st.rope_delta != 0 || st.execution_frontier == 0 || st.ledger.empty() ||
+                st.execution_frontier > st.ledger.size() ||
+                snap->disk_objects.size() != expected_objs) {
+                ++skipped;
+                continue;
+            }
+            std::vector<std::uint8_t> present(snap->disk_objects.size(), 0);
+            tier.disk_store->contains(snap->disk_objects, present);
+            bool all_present = true;
+            for (const std::uint8_t pflag : present) {
+                if (pflag == 0) {
+                    all_present = false;
+                    break;
+                }
+            }
+            if (!all_present) {
+                ++skipped;
+                continue;
+            }
+
+            snap->pool               = tier.pool;
+            snap->entry              = 0;
+            snap->resident_in_ram    = false;
+            snap->shared_prefix_hash = 0;
+            st.prefix_identity.clear();
+            st.prefix_identity.append_generated(st.ledger.size(), 0);
+            st.retained  = true;
+            st.cacheable = true;
+
+            const std::uint32_t frontier      = st.execution_frontier;
+            const std::uint32_t ckpt_frontier = st.rewrite_checkpoint.frontier;
+            const bool has_ckpt = snap->has_checkpoint && st.rewrite_checkpoint.valid;
+            image->tier = std::move(snap);
+
+            std::vector<std::uint32_t> boundaries{frontier};
+            if (has_ckpt && ckpt_frontier != 0 && ckpt_frontier != frontier &&
+                ckpt_frontier <= st.ledger.size()) {
+                boundaries.push_back(ckpt_frontier);
+            }
+            const std::size_t index_bytes =
+                sizeof(ArchivedSequence) + st.ledger.size() * (9 * sizeof(TokenId) + 1);
+            if (core.archived_prefixes.insert(st.ledger, boundaries, image, index_bytes)) {
+                ++restored;
+                for (const auto& obj : image->tier->disk_objects) {
+                    if (unique_keys.insert(obj.key).second) { unique_bytes += obj.bytes; }
+                }
+            } else {
+                ++skipped;
+            }
+        }
+        std::fprintf(stderr,
+                     "disk prefix cache: restored %zu indexed prefixes (%zu skipped, %.2f GiB on NVMe) across restart\n",
+                     restored, skipped, static_cast<double>(unique_bytes) / (1ULL << 30));
+    } catch (const std::exception& err) {
+        std::fprintf(stderr, "disk prefix cache: failed loading manifest %s: %s\n",
+                     path.c_str(), err.what());
+    }
+}
+
 
 /// Computes an optional per-range SHA-256 salt binding multimodal token types, 3D MRoPE positions,
 /// and overlapping VisionItem identities. Returns std::nullopt on pure-text ranges so text-only
@@ -493,6 +902,10 @@ ProgramImplCore::HostTier::~HostTier() {
         disk_stage_thread.join();
     }
     host_tier_detail::splice_staged_disk_puts(*this);
+    {
+        std::lock_guard<std::mutex> lock(host_tier_detail::manifest_mutex());
+        host_tier_detail::manifest_registry().erase(this);
+    }
     if (disk_store) {
         disk_store->set_listener({});
         while (!disk_puts.empty()) {
@@ -592,7 +1005,16 @@ void ProgramImplCore::configure_host_tier(const std::optional<std::size_t>& budg
         } else {
             tier->budget = tier->pool->capacity_bytes();
             tier->owner  = tier->pool->add_owner();
-            CUDA_CHECK(cudaStreamCreateWithFlags(&tier->copy_stream, cudaStreamNonBlocking));
+            {
+                int prio_lo = 0, prio_hi = 0;
+                const bool has_prio =
+                    (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) &&
+                    (prio_lo != prio_hi);
+                if (!has_prio) { (void)cudaGetLastError(); }
+                CUDA_CHECK(has_prio
+                               ? cudaStreamCreateWithPriority(&tier->copy_stream, cudaStreamNonBlocking, prio_lo)
+                               : cudaStreamCreateWithFlags(&tier->copy_stream, cudaStreamNonBlocking));
+            }
             std::fprintf(stderr,
                          "host prefix cache: %.1f GiB page-locked for GPU %d in %.1f s (%.1f MiB blocks, "
                          "process pool %.1f GiB)\n",
@@ -650,7 +1072,16 @@ void ProgramImplCore::configure_host_tier(const std::optional<std::size_t>& budg
                 tier->pool   = family::detail::HostKvPool::create_unpinned(tier->block_bytes, stage_blocks);
                 tier->budget = 0;
                 tier->owner  = tier->pool->add_owner();
-                CUDA_CHECK(cudaStreamCreateWithFlags(&tier->copy_stream, cudaStreamNonBlocking));
+                {
+                int prio_lo = 0, prio_hi = 0;
+                const bool has_prio =
+                    (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) &&
+                    (prio_lo != prio_hi);
+                if (!has_prio) { (void)cudaGetLastError(); }
+                CUDA_CHECK(has_prio
+                               ? cudaStreamCreateWithPriority(&tier->copy_stream, cudaStreamNonBlocking, prio_lo)
+                               : cudaStreamCreateWithFlags(&tier->copy_stream, cudaStreamNonBlocking));
+            }
                 std::fprintf(stderr,
                              "host prefix cache: using %.1f MiB pageable staging pool (%zu blocks) "
                              "to keep NVMe disk tier active without page-locked RAM\n",
@@ -665,6 +1096,17 @@ void ProgramImplCore::configure_host_tier(const std::optional<std::size_t>& budg
                          static_cast<unsigned long long>(tier->disk_store->corrupt_removed()),
                          tier->disk_store->entry_count(),
                          static_cast<double>(tier->disk_store->used_bytes()) / (1ULL << 30));
+            const std::filesystem::path manifest_path =
+                std::filesystem::path(dir) / "prefix_index.v1.bin";
+            const std::uint32_t win_planes =
+                static_cast<std::uint32_t>(text_pool.window_plane_count());
+            {
+                std::lock_guard<std::mutex> lock(host_tier_detail::manifest_mutex());
+                host_tier_detail::manifest_registry()[tier.get()] =
+                    host_tier_detail::DiskManifestMeta{
+                        manifest_path, tier->model, tier->block_bytes, win_planes, {}, false};
+            }
+            host_tier_detail::load_disk_prefix_manifest(*this, *tier, manifest_path, win_planes);
             tier->disk_stage_thread =
                 std::thread(host_tier_detail::run_disk_stage_worker, tier.get());
         } catch (const std::exception& err) {
@@ -770,14 +1212,21 @@ void ProgramImplCore::poll_host_copies() noexcept {
     }
     if (tier.disk_store) {
         host_tier_detail::splice_staged_disk_puts(tier);
+        bool any_finished = false;
         for (auto it = tier.disk_puts.begin(); it != tier.disk_puts.end();) {
-            if (tier.disk_store->poll(it->ticket) == SINFER_KVTIER_PENDING) {
+            const int st = tier.disk_store->poll(it->ticket);
+            if (st == SINFER_KVTIER_PENDING) {
                 ++it;
             } else {
+                if (st == SINFER_KVTIER_DONE) { any_finished = true; }
                 it = tier.disk_puts.erase(it);
             }
         }
+        if (any_finished) { host_tier_detail::mark_disk_manifest_dirty(&tier); }
         flush_pending_disk_erases();
+        if (any_finished || !tier.disk_puts.empty()) {
+            host_tier_detail::save_disk_prefix_manifest(*this, tier, tier.disk_puts.empty() && any_finished);
+        }
     }
 }
 
@@ -3750,6 +4199,7 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
                 host_tier_detail::disk_keys_less_sorted(std::move(to_erase));
             tier.disk_store->erase(sorted_erased);
             res.cleared_disk_entries = static_cast<std::uint64_t>(sorted_erased.size());
+            host_tier_detail::mark_disk_manifest_dirty(&tier);
             tier.pending_disk_erases.erase(
                 std::remove_if(tier.pending_disk_erases.begin(), tier.pending_disk_erases.end(),
                                [&](const kvtier::Key& k) {
@@ -3785,6 +4235,9 @@ family::ControlPrefixClearResult ProgramImplCore::control_clear_prefix_cache(
         }
     }
 
+    if (clear_disk && host_tier_state && host_tier_state->disk_store) {
+        host_tier_detail::save_disk_prefix_manifest(*this, *host_tier_state, true);
+    }
     return res;
 }
 

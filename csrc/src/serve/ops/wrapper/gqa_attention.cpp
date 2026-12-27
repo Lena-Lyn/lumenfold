@@ -1372,6 +1372,19 @@ detail::GqaAttentionRoute resolve_tree_route_for(std::int32_t head_dim, std::int
     return detail::GqaAttentionRoute::ChunkedSmallT;
 }
 
+std::int32_t gqa_nvfp4_long_split_max_width() noexcept {
+    static const std::int32_t value = [] {
+        const char* raw = std::getenv("LUMENFOLD_GQA_NVFP4_LONG_SPLIT_MAX_WIDTH");
+        if (raw == nullptr || *raw == '\0') { return std::int32_t{320}; }
+        char* end         = nullptr;
+        const long parsed = std::strtol(raw, &end, 10);
+        return (end != nullptr && *end == '\0' && parsed >= 0 && parsed <= 2048)
+                   ? static_cast<std::int32_t>(parsed)
+                   : std::int32_t{320};
+    }();
+    return value;
+}
+
 bool nvfp4_tuned_small_t(std::int32_t head_dim, std::int32_t q_heads, std::int32_t kv_heads,
                          std::int32_t width, std::int32_t batch, GqaExecutionEnvelope envelope,
                          const GqaBlockMask& selection) {
@@ -1388,8 +1401,11 @@ bool nvfp4_tuned_small_t(std::int32_t head_dim, std::int32_t q_heads, std::int32
     }
     const auto route =
         resolve_route_for(head_dim, q_heads, kv_heads, width, batch, DType::NVFP4, envelope);
+    const std::int32_t long_split_max = gqa_nvfp4_long_split_max_width();
     if (route == detail::GqaAttentionRoute::Prompt && batch == 1 && head_dim == 128 &&
-        q_heads == 32 && kv_heads == 2 && width <= 32) {
+        q_heads == 32 && kv_heads == 2 &&
+        (width <= 32 || (long_split_max > 32 && envelope.max_visible_keys >= 32768U &&
+                         width <= long_split_max && !selection.has_tree_mask()))) {
         return true;
     }
     return route == detail::GqaAttentionRoute::SmallT ||

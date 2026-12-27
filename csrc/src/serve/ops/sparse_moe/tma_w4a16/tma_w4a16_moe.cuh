@@ -517,4 +517,27 @@ struct Nvfp4MmaStageConfig {
     static_assert(kSmemBytes <= 96 * 1024);
 };
 
+__device__ __forceinline__ std::uint64_t evict_first_l2_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    std::uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    return policy;
+#else
+    return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ void cp_async16_cg_ef(void* smem_dst, const void* gmem_src,
+                                                 std::uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :
+                 : "r"(smem_addr(smem_dst)), "l"(gmem_src), "l"(policy)
+                 : "memory");
+#else
+    (void)policy;
+    cp_async<16, Cache::cg>(smem_dst, gmem_src);
+#endif
+}
+
 } // namespace sinfer::ops::detail::tma_w4a16

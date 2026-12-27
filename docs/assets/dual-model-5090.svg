@@ -4,7 +4,7 @@
     .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
   </style>
   <rect x="0" y="0" width="1120" height="796" rx="12" fill="#ffffff"/>
-  <text x="560" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">RTX 5090 Dual-Flagship Benchmark — Muse-Glimmer-1.5-30B vs Qwen4-35B-A3B (v5 RC · 43f08f09)</text>
+  <text x="560" y="33" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">RTX 5090 Dual-Flagship Chart Baseline — Muse-Glimmer-1.5 vs Qwen4-35B (v5 RC · 43f08f09)</text>
   <text x="560" y="51" font-size="10.5" fill="#475569" text-anchor="middle">Single RTX 5090 (32 GiB GDDR7, CUDA 13.0+) · 100% Default Flags · --max-num-seqs auto · --kv-cache-dtype nvfp4 · cache=0 verified</text>
   <rect x="164" y="65" width="12" height="12" rx="2" fill="#2563eb"/>
   <text x="182" y="75" font-size="9.6" font-weight="600" fill="#1e293b">Muse-Glimmer-1.5-30B-Uncensored-NVFP4 (52L Dense SWA, 104 Ablation ON, 16.15 GiB)</text>
@@ -172,7 +172,7 @@
   <text x="306" y="644" font-size="8.3" fill="#334155">C=64 freeMin: 1,243 MiB (3.3× vs v4)</text>
   <text x="306" y="661" font-size="8.3" fill="#334155">CHECKPOINT_MAX_CONC=16 active</text>
   <text x="306" y="678" font-size="7.8" fill="#64748b">Idle mapped_slot=0 (boot &amp; post)</text>
-  <text x="285" y="709" font-size="7.9" fill="#64748b" text-anchor="middle">100% default flags · --offload-vision (0 idle ViT VRAM) · 0 failures &amp; 0 CUDA/OOM/segfault errors.</text>
+  <text x="285" y="709" font-size="7.9" fill="#64748b" text-anchor="middle">v5 baseline used --offload-vision; v8 (2026-12-27) defaults to resident --vision-fp8 · 0 errors.</text>
   <rect x="574" y="536" width="522" height="184" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="590" y="558" font-size="11.5" font-weight="700" fill="#0f172a">6. 3-Tier Prefix Cache Speedup (Server TTFT ms, lower = faster)</text>
   <rect x="1010.1" y="545.0" width="71.9" height="17.0" rx="8.5" fill="#d1fae5" stroke="#16a34a" stroke-width="0.95"/>
@@ -206,7 +206,7 @@
   <rect x="730.0" y="658.5" width="4.5" height="11.5" rx="2.5" fill="#b45309"/>
   <text x="740.5" y="667.8" font-size="8.0" font-weight="700" fill="#b45309">5–6 ms (cli 7.0/6.3) · f6388940</text>
   <text x="835" y="709" font-size="7.7" fill="#64748b" text-anchor="middle">†Qwen4 B4 (--spec off, PREFILL_GRAPH=1) 6/6 SHA-256 bit-exact; host thaw 5.2 ms / disk thaw 74.2 ms.</text>
-  <text x="560" y="742" font-size="8.8" fill="#64748b" text-anchor="middle">100% verbatim v5 RC (liblumenfold.so 43f08f09 · engine 5b5110af) measurements on single RTX 5090 (32 GiB) · OVERALL: PASS · 0 failures · 0 CUDA/OOM errors.</text>
+  <text x="560" y="742" font-size="8.8" fill="#64748b" text-anchor="middle">Plotted bars: verbatim v5 RC (43f08f09 · 5b5110af) on RTX 5090 (32 GiB) · OVERALL: PASS · see README for v8 (2026-12-27).</text>
   <text x="560" y="758" font-size="8.8" fill="#64748b" text-anchor="middle">Zero cache cheating (prefix-cache cleared + cache=0 asserted before every cold probe) · boot_idle &amp; post_run_idle mapped_slot_vram_bytes = 0 on 3/3 launches.</text>
-  <text x="560" y="774" font-size="8.8" fill="#64748b" text-anchor="middle">Zero k=0 headlines · FileKvStore does not auto-hydrate across cold restarts · Glimmer struct 893.6 (12.48 tpr, 13.97 ms/r) disclosed transparently vs v3 1,018.3.</text>
+  <text x="560" y="774" font-size="8.8" fill="#64748b" text-anchor="middle">Zero k=0 headlines · v5 lacked cold-restart index (added in v8: prefix_index.v1.bin) · Glimmer v5 struct 893.6 vs v3 1,018.3.</text>
 </svg>

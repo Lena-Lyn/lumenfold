@@ -66,17 +66,25 @@ DeviceContext::DeviceContext(int device_id) : device(device_id) {
 
     cudaStream_t compute = nullptr;
     cudaStream_t load    = nullptr;
-    err                  = cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking);
+    int prio_lo          = 0;
+    int prio_hi          = 0;
+    const bool has_prio =
+        (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) &&
+        (prio_lo != prio_hi);
+    if (!has_prio) { (void)cudaGetLastError(); }
+    err = has_prio ? cudaStreamCreateWithPriority(&compute, cudaStreamNonBlocking, prio_hi)
+                   : cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking);
     if (err != cudaSuccess) {
         throw std::runtime_error(
-            cuda_error_message("cudaStreamCreateWithFlags(stream) failed", err));
+            cuda_error_message("cudaStreamCreateWithPriority(stream) failed", err));
     }
 
-    err = cudaStreamCreateWithFlags(&load, cudaStreamNonBlocking);
+    err = has_prio ? cudaStreamCreateWithPriority(&load, cudaStreamNonBlocking, prio_lo)
+                   : cudaStreamCreateWithFlags(&load, cudaStreamNonBlocking);
     if (err != cudaSuccess) {
         destroy_stream(compute);
         throw std::runtime_error(
-            cuda_error_message("cudaStreamCreateWithFlags(load_stream) failed", err));
+            cuda_error_message("cudaStreamCreateWithPriority(load_stream) failed", err));
     }
 
     stream      = compute;

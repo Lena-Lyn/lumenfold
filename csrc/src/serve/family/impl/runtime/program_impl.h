@@ -3316,7 +3316,24 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                                                               : pending.base_E;
             }
 
-            trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+            if (terminal[row] || speculative_backend != SpeculativeBackend::DFlash) {
+                trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+            } else {
+                // Keep up to 1 speculative lookahead KV page (+64 tokens) mapped during active
+                // DFlash decode so crossing every 64-token page boundary does not free/re-map the
+                // same page and disarm the persistent While doorbell on consecutive rounds.
+                const std::uint32_t mapped_tokens =
+                    sequence.kv
+                        ? static_cast<std::uint32_t>(sequence.kv->text.mapped_page_count()) *
+                              static_cast<std::uint32_t>(kPagedKVPageSize)
+                        : sequence.text_kv_valid;
+                const std::uint32_t keep_main = std::min<std::uint32_t>(
+                    std::min<std::uint32_t>(capacity, mapped_tokens),
+                    sequence.text_kv_valid + static_cast<std::uint32_t>(kPagedKVPageSize));
+                trim_sequence_kv(sequence,
+                                 std::max<std::uint32_t>(sequence.text_kv_valid, keep_main),
+                                 backend_kv_valid(sequence));
+            }
             if (terminal[row]) {
                 finish_terminal_sequence(sequence, request);
                 request.lifecycle = Lifecycle::Complete;

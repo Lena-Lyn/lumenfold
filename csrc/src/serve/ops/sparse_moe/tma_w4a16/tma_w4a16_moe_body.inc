@@ -1858,6 +1858,7 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
         const int p_tid  = tid - Cfg::kCW * 32;
         const int p_lane = p_tid & 31;
         int fill_step    = 0;
+        const std::uint64_t w_l2_policy = tma_w4a16::evict_first_l2_policy();
 
         for (int item = static_cast<int>(blockIdx.x); item < total_work;
              item += static_cast<int>(gridDim.x)) {
@@ -1916,8 +1917,12 @@ __global__ __launch_bounds__(Cfg::kThreads) void persistent_w4a16_kernel(
                     const bool ok_k = (Cfg::kK % 128 == 0) || (k0 < Cfg::kK);
                     const auto* src = codes + static_cast<std::int64_t>(gr) * (Cfg::kK / 2) +
                                       (ok_k ? (k0 / 2) : 0);
-                    cp_async_zfill<16, Cache::cg>(W_s + r * Cfg::kWRowStride + chunk16 * 16, src,
-                                                  ok_k ? 16 : 0);
+                    void* dst = W_s + r * Cfg::kWRowStride + chunk16 * 16;
+                    if (ok_k) {
+                        tma_w4a16::cp_async16_cg_ef(dst, src, w_l2_policy);
+                    } else {
+                        cp_async_zfill<16, Cache::cg>(dst, src, 0);
+                    }
                 }
 
                 // 2. Stage Weight Scales (`Cfg::kRows` * 2 x 4B = 2 ops/thread)

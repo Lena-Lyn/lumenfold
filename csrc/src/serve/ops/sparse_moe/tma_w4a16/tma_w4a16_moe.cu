@@ -178,4 +178,41 @@ bool sparse_moe_launch_w8_shared_expert(const SparseMoeGeometry& geometry, const
     return false;
 }
 
+namespace {
+
+__global__ void __launch_bounds__(256) l2_preload_kernel(const uint4* __restrict__ base,
+                                                         std::uint64_t vectors,
+                                                         std::uint32_t* sink) {
+    const std::uint64_t worker  = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::uint64_t workers = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+    std::uint32_t folded        = 0U;
+    for (std::uint64_t v = worker; v < vectors; v += workers * 8ULL) {
+        uint4 loaded[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const std::uint64_t i = v + static_cast<std::uint64_t>(u) * workers;
+            loaded[u]             = i < vectors ? __ldcg(base + i) : make_uint4(0U, 0U, 0U, 0U);
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            folded ^= loaded[u].x ^ loaded[u].y ^ loaded[u].z ^ loaded[u].w;
+        }
+    }
+    if (sink != nullptr) { sink[worker] = folded; }
+}
+
+} // namespace
+
+void l2_preload_launch(const void* data, std::size_t bytes, int blocks, cudaStream_t stream) {
+    if (data == nullptr || bytes < 64U || blocks <= 0) { return; }
+    const auto begin           = reinterpret_cast<std::uintptr_t>(data);
+    const std::uintptr_t first = (begin + 15U) & ~std::uintptr_t{15U};
+    const std::uintptr_t last  = (begin + bytes) & ~std::uintptr_t{15U};
+    if (last <= first) { return; }
+    const std::uint64_t vectors = static_cast<std::uint64_t>((last - first) / 16U);
+    l2_preload_kernel<<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(first), vectors, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace sinfer::ops::detail

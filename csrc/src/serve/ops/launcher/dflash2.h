@@ -18,6 +18,12 @@ void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, cons
                                 std::int32_t width, Tensor& residual, Tensor& norm_out,
                                 std::int32_t groups, cudaStream_t stream);
 
+void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, const Tensor& base,
+                                const Tensor& norm_weight, float rms_eps, std::int32_t stage,
+                                std::int32_t width, Tensor& residual, Tensor& norm_out,
+                                std::int32_t groups, cudaStream_t stream,
+                                const Tensor* abl_vec, float abl_strength);
+
 /// Runtime toggle for fused DFlash2 Split-K reduction + dynamic conv + residual add + RMSNorm
 /// (`LUMENFOLD_DFLASH_FUSED_REDUCE_KS_CONV`, default ON; set to "0" to fall back).
 [[nodiscard]] bool dflash_reduce_ks_conv_rmsnorm_enabled() noexcept;

@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <vector>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -188,6 +190,53 @@ void copy_host(const void* src, Tensor& dst, cudaStream_t stream) {
     if (dst.bytes() == 0) { return; }
     CUDA_CHECK(cudaMemcpyAsync(dst.data, src, dst.bytes(), cudaMemcpyHostToDevice, stream));
 }
+
+struct VisionTowerGridCache {
+    int device_id          = -1;
+    void* d_pos            = nullptr;
+    std::size_t cap_pos    = 0;
+    void* d_cu             = nullptr;
+    std::size_t cap_cu     = 0;
+    std::vector<std::uint8_t> last_pos;
+    std::vector<std::uint8_t> last_cu;
+
+    void free_all() noexcept {
+        if (d_pos != nullptr) { (void)cudaFree(d_pos); d_pos = nullptr; }
+        if (d_cu != nullptr) { (void)cudaFree(d_cu); d_cu = nullptr; }
+        cap_pos = cap_cu = 0;
+        last_pos.clear();
+        last_cu.clear();
+    }
+
+    ~VisionTowerGridCache() { free_all(); }
+
+    void ensure(const void* pos_src, std::size_t pos_bytes,
+                const void* cu_src, std::size_t cu_bytes,
+                cudaStream_t stream) {
+        int cur_dev = 0;
+        CUDA_CHECK(cudaGetDevice(&cur_dev));
+        if (device_id != cur_dev) {
+            free_all();
+            device_id = cur_dev;
+        }
+        auto sync_buf = [&](const void* src, std::size_t bytes, void*& d_buf, std::size_t& cap,
+                            std::vector<std::uint8_t>& shadow) {
+            if (bytes == 0) { return; }
+            if (cap < bytes) {
+                if (d_buf != nullptr) { (void)cudaFree(d_buf); d_buf = nullptr; }
+                CUDA_CHECK(cudaMalloc(&d_buf, bytes));
+                cap = bytes;
+                shadow.clear();
+            }
+            if (shadow.size() == bytes && std::memcmp(shadow.data(), src, bytes) == 0) { return; }
+            CUDA_CHECK(cudaMemcpyAsync(d_buf, src, bytes, cudaMemcpyHostToDevice, stream));
+            shadow.resize(bytes);
+            std::memcpy(shadow.data(), src, bytes);
+        };
+        sync_buf(pos_src, pos_bytes, d_pos, cap_pos, last_pos);
+        sync_buf(cu_src, cu_bytes, d_cu, cap_cu, last_cu);
+    }
+};
 
 } // namespace
 
@@ -364,12 +413,17 @@ bool VisionContext::encode_step(const VisionItemView& item, Tensor& output,
     workspace.reset();
     const DeviceSpan backing = workspace.alloc_bytes(layout.bytes, kWorkspaceAlignment);
 
-    Tensor position_ids = layout.position_ids.bind(backing);
-    Tensor cu_seqlens   = layout.cu_seqlens.bind(backing);
     Tensor pos_indices  = layout.pos_indices.bind(backing);
     Tensor pos_weights  = layout.pos_weights.bind(backing);
-    copy_host(control.position_ids.data(), position_ids, stream);
-    copy_host(control.cu_seqlens.data(), cu_seqlens, stream);
+    Tensor position_ids = layout.position_ids.bind(backing);
+    Tensor cu_seqlens   = layout.cu_seqlens.bind(backing);
+    if (state.phase == VisionEncodeState::Phase::Blocks) {
+        thread_local VisionTowerGridCache grid_cache;
+        grid_cache.ensure(control.position_ids.data(), position_ids.bytes(),
+                          control.cu_seqlens.data(), cu_seqlens.bytes(), stream);
+        position_ids.data = grid_cache.d_pos;
+        cu_seqlens.data   = grid_cache.d_cu;
+    }
 
     Tensor x = state.residual.data ? state.residual : layout.x.bind(backing);
     if (state.phase == VisionEncodeState::Phase::Embedding) {

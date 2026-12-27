@@ -98,11 +98,13 @@ __global__ void dflash_conv_kernel(const __nv_bfloat16* __restrict__ input,
 // normalized hidden buffer. One 256-thread CTA owns one column across all `hidden` channels:
 // writes the bit-exact BF16-rounded `residual` update, reduces sum-of-squares in SMEM with
 // uniform warp collectives, and emits `norm_out` directly from registers when `hidden <= 2048`.
+template <bool DoAblate>
 __global__ __launch_bounds__(256) void dflash_conv_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ dynamic,
     const __nv_bfloat16* __restrict__ base, const __nv_bfloat16* __restrict__ norm_weight,
     float rms_eps, __nv_bfloat16* __restrict__ residual, __nv_bfloat16* __restrict__ norm_out,
-    int hidden, int columns, int groups, int stage, int width) {
+    int hidden, int columns, int groups, int stage, int width,
+    const float* __restrict__ abl_vec = nullptr, float abl_strength = 0.0F) {
     const int tid          = static_cast<int>(threadIdx.x);
     const int lane         = tid & 31;
     const int warp         = tid >> 5;
@@ -112,7 +114,10 @@ __global__ __launch_bounds__(256) void dflash_conv_rmsnorm_kernel(
     const int row          = column % width;
 
     __shared__ float warp_sums[8];
+    __shared__ float warp_dot[DoAblate ? 8 : 1];
+    __shared__ float warp_vv[DoAblate ? 8 : 1];
     __shared__ float inv_rms_sh;
+    __shared__ float abl_coeff_sh;
 
     const auto load_f8 = [](const __nv_bfloat16* source, float (&values)[8]) {
         const uint4 packed = *reinterpret_cast<const uint4*>(source);
@@ -136,6 +141,8 @@ __global__ __launch_bounds__(256) void dflash_conv_rmsnorm_kernel(
     pdl::wait_for_dependencies();
 
     float sum_sq                 = 0.0F;
+    float dot_xv                 = 0.0F;
+    float sum_vv                 = 0.0F;
     uint4 cached_r               = {0U, 0U, 0U, 0U};
     const __nv_bfloat16* weights = dynamic + static_cast<long long>(column) * 4 * groups;
     if (column < columns) {
@@ -185,10 +192,25 @@ __global__ __launch_bounds__(256) void dflash_conv_rmsnorm_kernel(
             }
             *reinterpret_cast<uint4*>(residual + off) = packed_res;
             if (vec == tid) { cached_r = packed_res; }
+            if constexpr (DoAblate) {
+                const float4 va = *reinterpret_cast<const float4*>(abl_vec + channel);
+                const float4 vb = *reinterpret_cast<const float4*>(abl_vec + channel + 4);
+                const float vx[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 rp = __bfloat1622float2(res_pairs[i]);
-                sum_sq += rp.x * rp.x + rp.y * rp.y;
+                for (int i = 0; i < 4; ++i) {
+                    const float2 rp = __bfloat1622float2(res_pairs[i]);
+                    const float v0  = vx[2 * i];
+                    const float v1  = vx[2 * i + 1];
+                    sum_sq += rp.x * rp.x + rp.y * rp.y;
+                    dot_xv += rp.x * v0 + rp.y * v1;
+                    sum_vv += v0 * v0 + v1 * v1;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 rp = __bfloat1622float2(res_pairs[i]);
+                    sum_sq += rp.x * rp.x + rp.y * rp.y;
+                }
             }
         }
     }
@@ -199,17 +221,47 @@ __global__ __launch_bounds__(256) void dflash_conv_rmsnorm_kernel(
         wsum += __shfl_xor_sync(0xffffffffU, wsum, off);
     }
     if (lane == 0) { warp_sums[warp] = wsum; }
+    if constexpr (DoAblate) {
+        float wdot = dot_xv;
+        float wvv  = sum_vv;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            wdot += __shfl_xor_sync(0xffffffffU, wdot, off);
+            wvv  += __shfl_xor_sync(0xffffffffU, wvv, off);
+        }
+        if (lane == 0) {
+            warp_dot[warp] = wdot;
+            warp_vv[warp]  = wvv;
+        }
+    }
     __syncthreads();
     if (tid == 0) {
-        float total = 0.0F;
+        float total_sq = 0.0F;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) { total += warp_sums[w]; }
-        inv_rms_sh = rsqrtf(total / static_cast<float>(hidden) + rms_eps);
+        for (int w = 0; w < 8; ++w) { total_sq += warp_sums[w]; }
+        if constexpr (DoAblate) {
+            float total_dot = 0.0F;
+            float total_vv  = 0.0F;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                total_dot += warp_dot[w];
+                total_vv  += warp_vv[w];
+            }
+            const float coeff = abl_strength * total_dot;
+            const float total_abl_sq =
+                fmaxf(0.0F, total_sq - 2.0F * coeff * total_dot + coeff * coeff * total_vv);
+            inv_rms_sh   = rsqrtf(total_abl_sq / static_cast<float>(hidden) + rms_eps);
+            abl_coeff_sh = coeff;
+        } else {
+            inv_rms_sh   = rsqrtf(total_sq / static_cast<float>(hidden) + rms_eps);
+            abl_coeff_sh = 0.0F;
+        }
     }
     __syncthreads();
 
     if (column < columns) {
         const float inv_rms = inv_rms_sh;
+        const float coeff   = abl_coeff_sh;
         for (int vec = tid; vec < vectors; vec += 256) {
             const int channel   = vec * 8;
             const long long off = static_cast<long long>(column) * hidden + channel;
@@ -220,12 +272,27 @@ __global__ __launch_bounds__(256) void dflash_conv_rmsnorm_kernel(
             const auto* nw_pairs  = reinterpret_cast<const __nv_bfloat162*>(&nw_vec);
             uint4 out_vec;
             auto* out_pairs = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+            if constexpr (DoAblate) {
+                const float4 va = *reinterpret_cast<const float4*>(abl_vec + channel);
+                const float4 vb = *reinterpret_cast<const float4*>(abl_vec + channel + 4);
+                const float vx[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 rp = __bfloat1622float2(res_pairs[i]);
-                const float2 np = __bfloat1622float2(nw_pairs[i]);
-                out_pairs[i] =
-                    __floats2bfloat162_rn(rp.x * inv_rms * np.x, rp.y * inv_rms * np.y);
+                for (int i = 0; i < 4; ++i) {
+                    const float2 rp = __bfloat1622float2(res_pairs[i]);
+                    const float2 np = __bfloat1622float2(nw_pairs[i]);
+                    const float ax  = __fmaf_rn(-coeff, vx[2 * i], rp.x);
+                    const float ay  = __fmaf_rn(-coeff, vx[2 * i + 1], rp.y);
+                    out_pairs[i] =
+                        __floats2bfloat162_rn(ax * inv_rms * np.x, ay * inv_rms * np.y);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 rp = __bfloat1622float2(res_pairs[i]);
+                    const float2 np = __bfloat1622float2(nw_pairs[i]);
+                    out_pairs[i] =
+                        __floats2bfloat162_rn(rp.x * inv_rms * np.x, rp.y * inv_rms * np.y);
+                }
             }
             *reinterpret_cast<uint4*>(norm_out + off) = out_vec;
         }

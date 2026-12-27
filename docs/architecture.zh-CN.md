@@ -20,7 +20,8 @@
   - 逐轮 / 逐批动态缓冲——`gdn_replay_pool_`、`round_prefix_pool_`（`RoundState` logits/hidden/bitmask）、`workspace_prefix_pool_`（`workspace_storage`）与 `DFlashCommitDevice`（`ensure_draft_dist_buffers`、`ensure_dflash_shortlist`、`ensure_dflash_commit_device`，并共享 `.engine_scope = kv_region->engine_scope()` 以避免 `--vision` 下重复计入 `text_kv` 未映射池）均按活跃批宽 `B` 动态映射 `2 MiB` 前缀颗粒。回收采用**两级空闲回收策略**：活跃流量期间，无状态请求完成时立即清零 KV（`kv_used_tokens == 0`，零漂移）并异步回收辅助槽位（`1..127`），同时保持热槽位 `0`、执行 scratch、热 KV 物理颗粒与已捕获 CUDA Graph 驻留，避免逐请求触发 WDDM2 VMM 重映射抖动；而在启动预热收尾、显存压力或持续空闲冷却（`LUMENFOLD_IDLE_RECLAIM_SECONDS`，默认 `15 s`）后，`reclaim_idle_transient_vram()` 执行 `release_transient_elastic_pools_if_idle(/*release_empty_lanes=*/true)` 与 `trim_default_cuda_mem_pool()` 将 `mapped_slot_vram_bytes` 归零至 `0 B`，而 KV 物理颗粒归还（`reclaim_kv_reserves_for(*decoder)`）与多批 CUDA Graph 淘汰仅在真实显存压力下触发。
   - 准入判定通过 `required_admission_headroom_bytes()` 提前把未映射工作区/回放/轮次缓冲与 `192 MiB` 裕量计入门槛，借助基于 `elastic_release_epoch_` 节流的一次性回收与 `O(1)` 空白槽位选择（`find_admission_lane`、`slot_headroom_exhausted` 早退）消除 128 路突发排队抖动，并在极端压力下抛出可恢复的 `DeviceOutOfMemory` 退让而非进程崩溃。
   - 在 `--elastic-kv` 下，`prepare_graphs()` 将预捕获上限设为 `eager_decode_graph_batch_limit_ = 1`，移除按最大并发数静态预扣的多批图显存；`batch_size >= 2` 在运行中首次遇到时预热（`lazy_warmed_batches_`）并由 `prepare_decode_graph_for_round()` 懒捕获实例化，在 `192 MiB` 显存保护线（`kLazyDecodeGraphHardFloorBytes`）之上按 LRU 动态淘汰冷图。
-  - **实测结果（commit `b652922`）**：`--max-num-seqs auto` 提供 **`128` 个虚拟槽位**（`kMaximumBatchColumns = 128`），在 `--max-num-seqs 1`（剩余 `8,501 MiB`）、`32`（剩余 `8,499 MiB`）与 `auto`（剩余 `8,493 MiB`）之间空闲剩余显存（free VRAM）最大差值仅 **`8.0 MiB`**，空闲时 `mapped_slot_vram_bytes = 0.0 MiB`。
+  - **当前构建（`perf/dignity-v8`, `2026-12-27`）**：新增惰性零保底 `GpuPrefixStorage` 与基于真实空闲显存动态增长/驱逐的 `PrefillGraphFamily`（`0b16c18`/`3e38b82`）、双旗舰默认常驻 MXFP8 ViT（`--vision-fp8`、`MuseGridCache`、SM120 FP8 `D=96` ViT 注意力 `>=6144` patches；Qwen4 `VisionTowerGridCache` 消除每图 28 次 H2D 拷贝）、按 `MemAvailable` 自动钳制的 DDR5 主机缓存（35 GiB WSL2 为 `8.60 GiB`）、跨重启持久化 NVMe **`prefix_index.v1.bin`**（Glimmer `29` 条 / Qwen4 `14` 条恢复，`0 skipped`）、`SoloRoutePolicy` 7 臂 `M=16` 默认锚点（`4.2/4.8` tpr 晋升 `M=24/32`）与非树计时开销移除、`+1` 前瞻 KV 页（`818` 轮 `0` 次 `disarm(trim_kv)`）、`warmup()` 预捕获 `While` 门铃、融合 `dflash_conv_rmsnorm_kernel<DoAblate>` + `LUMENFOLD_DFLASH_ABLATION_ALIGN=1`，Basalt `714ed48fb6` SM120 路由 W4A16 `L2::evict_first`，以及 **Wave 4**：`capy-flash v0.21.0` 长上下文短消息 Split-KV 路由（`LUMENFOLD_GQA_NVFP4_LONG_SPLIT_MAX_WIDTH=320`，`>=32K` 下 `width=33..320` TTFT 提速 `1.42–2.54×`）、Basalt `dab75a331d` CUDA 流优先级（计算/DFlash/MoE 高优先，`load_stream`/`copy_stream` 低优先）、Basalt `fb960fa5ed` 分歧保留树（`LUMENFOLD_DFLASH_KEEP_TREE_ON_DIVERGE=1`）及默认关闭的 `LUMENFOLD_QWEN4_L2_PRELOAD=0`。
+  - **历史 VMM 尺寸基线（commit `b652922`）**：`--max-num-seqs auto` 提供 **`128` 个虚拟槽位**（`kMaximumBatchColumns = 128`），在 `--max-num-seqs 1`（剩余 `8,501 MiB`）、`32`（剩余 `8,499 MiB`）与 `auto`（剩余 `8,493 MiB`）之间空闲剩余显存（free VRAM）最大差值仅 **`8.0 MiB`**，空闲时 `mapped_slot_vram_bytes = 0.0 MiB`。
 - **原生 1M 零 YaRN 与前后端一致 Headroom**：
   - 在 `--max-model-len auto` 下，`targets/registry.cpp` 严格将单路 `max_context` 钳位至模型原生上限 **`1,048,576`（1M，`yarn_enabled = false`，`rope_scaling_factor = 1.0`）**，绝不在弹性 KV 池（`1,343,488` tokens）大于 1M 时自动开启虚假静态 YaRN 拉伸——富余 KV 池留给并发共享。
   - 规划期与运行时 `PagedKVPool` 保护阈值统一至同一标准（`512 MiB`）；在统一 `--max-num-seqs auto + 视觉常开` 进程上实跑真实 **`1,048,576`-token 纯显存请求**，冷预填充 **`15,730 tok/s`**、解码 **`279.9 tok/s`**，跑完仍余 **`1,274 MiB` 物理显存**（严格高于运行时保护阈值）。
@@ -63,7 +64,7 @@ Lumenfold 严格克制“在 C++ 引擎内部写智能调度/隐式驱逐启发�
 
 结合 RTX 5090 **`~28.3K tok/s`** 冷预填充峰值算力，外部编排器拥有清晰的物理决策边界：
 
-| 会话长度 / 状态 | 推荐控制面操作 | 物理耗时实测依据（`b652922`） |
+| 会话长度 / 状态 | 推荐控制面操作 | 历史物理耗时实测依据（`b652922`） |
 |---|---|---|
 | **短会话闲置（`< 2K` tokens）** | **`DELETE` 直接销毁 + 需要时冷重算** | 冷预填充 `2K` 纯计算约 `~72 ms`，比序列化 GDN 状态更快且零 SSD 磨损 |
 | **中等会话等工具回调（`2K–8K`）** | **`POST /park` (`target="host"`)** | 驻留锁页 DDR5，场景 2 实测 `DDR5 → VRAM` 恢复 **`8.33 ms`**（净快 `8.31×`） |
@@ -89,7 +90,7 @@ Lumenfold 围绕 Blackwell（`sm_120a`）+ CUDA 13.0 对四条核心热点链路
 
 ![真实生产压测实录：24 租户混跑 + 显式控制面全周期](assets/multi-tenant-dogfood.zh-CN.svg)
 
-全部实测来自同一提交 `b652922`：
+以下回归数据采集自历史提交 `b652922`（最新 `perf/dignity-v8` `2026-12-27` 实测吞吐、常驻 MXFP8 视觉与跨重启 `prefix_index.v1.bin` 数据见 [`README.zh-CN.md`](../README.zh-CN.md)）：
 - **CTest 回归实况**：**`223` 通过 / `36` 跳过 / `9` 失败**（总计 `268` 项；跳过原因：36 项缺少可选硬件或外部模型权重的跳过项（多卡、SM90、LoRA、Inkling/Qwen3.5/Gemma 等）；非引擎源码失败（`engine_code_failures=0`）：8 项依赖未随仓附带外部解析/前端语料夹的测试、1 项 WSL2 WDDM 下 `cudaMallocAsync` 填满 0 KiB 后无粘滞 CUDA 报错的特性差异（`sinfer_sampled_logprob_oom_test`））。 核心实测通过项含 `sinfer_control_plane_test`, `sinfer_file_kv_store_test`, `sinfer_host_kv_tier_test`, `sinfer_bounded_expert_cache_test`, `sinfer_gdn_input_proj_conv_record_test`, `sinfer_derived_plane_lifetime_test`, `sinfer_gqa_attention_test`, `sinfer_sigmoid_mul_test` 等 9 项核心测试。
 - **生产混跑自测 [`bench/dogfood_suite.py`](../bench/dogfood_suite.py)**（`86.2 s`，5/5 场景通过，24 租户全 17/17 项检查全过，峰值 `75.4 °C`）：验证 1A 一次性生成 585 行 Python LSM-Tree 存储引擎（`10.29 s`，`681.13 tok/s`，本地 `python3` 实跑通过（`exit=0`，`1.06 s`））、1B 5 个 C++ 源码文件 107K 精读（`3/3` 全中，第 2/3 轮 TTFT 降至 `56.1 / 65.3 ms`）、1C `5/5` 严格 JSON Schema（`491.1–673.0 tok/s`）与 24 租户全周期控制面。
 - **全链路 VIP QoS 隔离 + 200 轮混沌浸泡 [`bench/soak_suite.py`](../bench/soak_suite.py)**：验证满载 VIP 解码 **`60.8 → 360.6 tok/s`**（`isolate+defer+cap` **`5.93×`**；单 `isolate` `124.9`、`stride+cap` `158.5`，`zero_starvation=True`）、VIP Prefill 保护（`120.5 → 79.8 ms`）、`--control-port 5095` P99 **`8.7 ms`**、严格 **`kv_delta_tokens == 0`**、**`0` 具名驱逐**与 `0` 残留/孤儿/`.tmp` 文件。

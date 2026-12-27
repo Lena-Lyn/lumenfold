@@ -232,6 +232,55 @@ struct PlePrefetchRegistry {
     std::unordered_map<int, std::unique_ptr<PlePrefetchDevice>> devices;
 };
 
+bool qwen4_l2_preload_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_QWEN4_L2_PRELOAD");
+        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+    }();
+    return enabled;
+}
+
+struct MoeL2PreloadDevice {
+    std::mutex mutex;
+    cudaStream_t stream    = nullptr;
+    cudaEvent_t fork_event = nullptr;
+    cudaEvent_t join_event = nullptr;
+    bool initialized       = false;
+
+    ~MoeL2PreloadDevice() {
+        if (join_event != nullptr) { (void)cudaEventDestroy(join_event); }
+        if (fork_event != nullptr) { (void)cudaEventDestroy(fork_event); }
+        if (stream != nullptr) { (void)cudaStreamDestroy(stream); }
+    }
+};
+
+MoeL2PreloadDevice& moe_l2_preload_device() {
+    static std::mutex reg_mutex;
+    static std::unordered_map<int, std::unique_ptr<MoeL2PreloadDevice>> devices;
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const std::lock_guard<std::mutex> lock(reg_mutex);
+    auto& slot = devices[dev];
+    if (!slot) { slot = std::make_unique<MoeL2PreloadDevice>(); }
+    return *slot;
+}
+
+void ensure_moe_l2_preload_device(MoeL2PreloadDevice& dev) {
+    const std::lock_guard<std::mutex> lock(dev.mutex);
+    if (dev.initialized) { return; }
+    int prio_lo = 0, prio_hi = 0;
+    const bool has_prio =
+        (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) &&
+        (prio_lo != prio_hi);
+    if (!has_prio) { (void)cudaGetLastError(); }
+    CUDA_CHECK(has_prio
+                   ? cudaStreamCreateWithPriority(&dev.stream, cudaStreamNonBlocking, prio_hi)
+                   : cudaStreamCreateWithFlags(&dev.stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&dev.fork_event, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&dev.join_event, cudaEventDisableTiming));
+    dev.initialized = true;
+}
+
 struct PlePrefetchFlight {
     int device             = -1;
     std::int32_t tokens    = 0;
@@ -269,7 +318,16 @@ void ensure_ple_prefetch_device(PlePrefetchDevice& dev, std::int32_t heads, std:
     dev.capacity_tokens = kPlePrewarmTokens;
     dev.heads           = heads;
     dev.head_dim        = head_dim;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&dev.stream, cudaStreamNonBlocking));
+    {
+        int prio_lo = 0, prio_hi = 0;
+        const bool has_prio =
+            (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) &&
+            (prio_lo != prio_hi);
+        if (!has_prio) { (void)cudaGetLastError(); }
+        CUDA_CHECK(has_prio
+                       ? cudaStreamCreateWithPriority(&dev.stream, cudaStreamNonBlocking, prio_hi)
+                       : cudaStreamCreateWithFlags(&dev.stream, cudaStreamNonBlocking));
+    }
     CUDA_CHECK(cudaEventCreateWithFlags(&dev.fork_event, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&dev.join_event, cudaEventDisableTiming));
     dev.initialized = true;
@@ -700,6 +758,9 @@ void Variant::prewarm_device_scratch(const family::TextGeometry& g) {
         CUDA_CHECK(cudaGetDevice(&device));
         PlePrefetchDevice& dev = ple_prefetch_for_device(device);
         ensure_ple_prefetch_device(dev, g.ple_heads(), g.ple_head_dim);
+    }
+    if (qwen4_l2_preload_enabled()) {
+        ensure_moe_l2_preload_device(moe_l2_preload_device());
     }
     if (family::ExpertCache::pool_floor() != 0) {
         (void)family::ExpertCache::for_current_device(moe_geometry(g), g.layers + g.mtp_layers);
@@ -1178,8 +1239,34 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
             ops::sparse_moe_geometry(weights.op), weights.op.routed_gate_up.qtype,
             weights.op.routed_down.qtype, tokens, tokens, routing, ops::detail::native_shared(weights.op)));
         WorkspaceArena leaf(storage);
-        ops::sparse_moe(hidden, weights.op, ops::SparseMoeEpilogue::Overwrite, output, leaf,
-                        stream, ops::SparseMoeRoundHook{}, routing);
+        bool preload_forked          = false;
+        MoeL2PreloadDevice* l2_dev   = nullptr;
+        if (qwen4_l2_preload_enabled() && tokens <= 8 &&
+            weights.next_preload_ptr != nullptr && weights.next_preload_bytes >= 65536U) {
+            MoeL2PreloadDevice& cand = moe_l2_preload_device();
+            if (cand.initialized) {
+                l2_dev = &cand;
+                CUDA_CHECK(cudaEventRecord(l2_dev->fork_event, stream));
+                CUDA_CHECK(cudaStreamWaitEvent(l2_dev->stream, l2_dev->fork_event, 0));
+                ops::detail::l2_preload_launch(weights.next_preload_ptr, weights.next_preload_bytes,
+                                               8, l2_dev->stream);
+                preload_forked = true;
+            }
+        }
+        try {
+            ops::sparse_moe(hidden, weights.op, ops::SparseMoeEpilogue::Overwrite, output, leaf,
+                            stream, ops::SparseMoeRoundHook{}, routing);
+        } catch (...) {
+            if (preload_forked && l2_dev != nullptr) {
+                (void)cudaEventRecord(l2_dev->join_event, l2_dev->stream);
+                (void)cudaStreamWaitEvent(stream, l2_dev->join_event, 0);
+            }
+            throw;
+        }
+        if (preload_forked && l2_dev != nullptr) {
+            CUDA_CHECK(cudaEventRecord(l2_dev->join_event, l2_dev->stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, l2_dev->join_event, 0));
+        }
     }
     combine_into(output, residual, stream, deferred);
 }

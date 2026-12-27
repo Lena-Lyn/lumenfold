@@ -1239,13 +1239,14 @@ enum class SoloRouteArm : std::uint8_t {
     TreeModeA     = 1, // PackedTree Mode A, M=16
     TreeSequoia   = 2, // PackedTree Sequoia, M=16
     TreeModeA8    = 3, // PackedTree Mode A, M=8 (long-ctx fallback)
-    TreeModeA32   = 4, // PackedTree Mode A, M=24 (default) or M=32 override
+    TreeModeA32   = 4, // PackedTree Mode A, M=32 (promoted for high-TPR sequences)
     TreeSequoia32 = 5, // PackedTree Sequoia, M=24 (default) or M=32 override
+    TreeModeA24   = 6, // PackedTree Mode A, M=24 (default high-T solo arm)
 };
 
 class SoloRoutePolicy {
 public:
-    static constexpr std::size_t kArms              = 6;
+    static constexpr std::size_t kArms              = 7;
     static constexpr std::size_t kSamplingClasses   = 3; // 0=greedy, 1=low-T, 2=high-T
     static constexpr std::size_t kCtxBands          = 9;
     static constexpr std::uint32_t kMinWarmSamples  = 3;
@@ -1264,6 +1265,7 @@ public:
         SoloRouteArm::TreeModeA32,
         SoloRouteArm::TreeSequoia,
         SoloRouteArm::TreeSequoia32,
+        SoloRouteArm::TreeModeA24,
     };
 
     static constexpr std::size_t ctx_band(std::uint32_t frontier) noexcept {
@@ -1389,13 +1391,12 @@ public:
     // (avoids 3 WDDM2 driver calls per steady-state round on WSL2).
     [[nodiscard]] bool needs_timing(std::size_t band, std::size_t sclass, SoloRouteArm arm,
                                     bool is_tree, bool suppress_periodic = false) const noexcept {
-        if (!is_tree) { return true; }
+        (void)is_tree;
         if (band >= kCtxBands || sclass >= kSamplingClasses) { return false; }
         const std::size_t ai = static_cast<std::size_t>(arm);
         if (ai >= kArms) { return false; }
         if (probing_) { return true; }
         if (!initialized_ || band != cur_band_ || sclass != cur_sclass_) { return true; }
-        if (seq_stats_[ai].samples < kMinWarmSamples) { return true; }
         if (band_stats_[band][sclass][ai].samples < kMinWarmSamples) { return true; }
         if (suppress_periodic) { return false; }
         return ((round_ % kTimingRefresh) == 0ULL);
@@ -1408,21 +1409,24 @@ public:
         auto pick_default = [&]() noexcept -> SoloRouteArm {
             if (is_dense_global_kv && frontier_u >= 49152U) {
                 for (SoloRouteArm a : {SoloRouteArm::TreeModeA8, SoloRouteArm::TreeModeA,
-                                       SoloRouteArm::TreeModeA32, SoloRouteArm::SoloCond,
-                                       SoloRouteArm::TreeSequoia, SoloRouteArm::TreeSequoia32}) {
+                                       SoloRouteArm::TreeModeA24, SoloRouteArm::TreeModeA32,
+                                       SoloRouteArm::SoloCond, SoloRouteArm::TreeSequoia,
+                                       SoloRouteArm::TreeSequoia32}) {
                     if ((eligible_mask & arm_bit(a)) != 0U) { return a; }
                 }
             }
             if (sclass == 2U && frontier_u < 49152U) {
-                for (SoloRouteArm a : {SoloRouteArm::TreeModeA32, SoloRouteArm::TreeModeA,
-                                       SoloRouteArm::TreeSequoia32, SoloRouteArm::TreeSequoia,
-                                       SoloRouteArm::TreeModeA8, SoloRouteArm::SoloCond}) {
+                for (SoloRouteArm a : {SoloRouteArm::TreeModeA, SoloRouteArm::TreeModeA24,
+                                       SoloRouteArm::TreeModeA32, SoloRouteArm::TreeSequoia32,
+                                       SoloRouteArm::TreeSequoia, SoloRouteArm::TreeModeA8,
+                                       SoloRouteArm::SoloCond}) {
                     if ((eligible_mask & arm_bit(a)) != 0U) { return a; }
                 }
             }
-            for (SoloRouteArm a : {SoloRouteArm::TreeModeA, SoloRouteArm::TreeModeA32,
-                                   SoloRouteArm::TreeModeA8, SoloRouteArm::SoloCond,
-                                   SoloRouteArm::TreeSequoia, SoloRouteArm::TreeSequoia32}) {
+            for (SoloRouteArm a : {SoloRouteArm::TreeModeA, SoloRouteArm::TreeModeA24,
+                                   SoloRouteArm::TreeModeA32, SoloRouteArm::TreeModeA8,
+                                   SoloRouteArm::SoloCond, SoloRouteArm::TreeSequoia,
+                                   SoloRouteArm::TreeSequoia32}) {
                 if ((eligible_mask & arm_bit(a)) != 0U) { return a; }
             }
             return SoloRouteArm::SoloCond;
@@ -1439,7 +1443,11 @@ public:
             if (base_u > 0.0) {
                 double best_u = base_u;
                 for (SoloRouteArm cand : kAllArms) {
-                    if (cand == keep || (eligible_mask & arm_bit(cand)) == 0U) { continue; }
+                    if (cand == keep || cand == SoloRouteArm::TreeModeA24 ||
+                        cand == SoloRouteArm::TreeModeA32 ||
+                        (eligible_mask & arm_bit(cand)) == 0U) {
+                        continue;
+                    }
                     const auto& cb = band_stats_[band][sclass][static_cast<std::size_t>(cand)];
                     if (cb.samples >= kMinWarmSamples && cb.tpr_ema > 0.0 && cb.ms_ema > 0.0) {
                         const double cu = cb.tpr_ema / cb.ms_ema;
@@ -1496,22 +1504,66 @@ public:
                 return active_arm_;
             }
         }
+        // Keep free prose pinned on M=16 (~13.85ms/r) with zero M=16/24/32 thrash; promote to
+        // M=24 (tpr>=4.2) and M=32 (sclass==2, tpr>=4.8) only on high-acceptance turns (vision
+        // grounding, tool/JSON, structured code).
+        if (active_arm_ == SoloRouteArm::TreeModeA && frontier_u < 49152U && dwell_ >= 8U &&
+            probe_cooldown_ok && can_probe_unwarm &&
+            (eligible_mask & arm_bit(SoloRouteArm::TreeModeA24)) != 0U) {
+            const auto& cur_s = seq_stats_[static_cast<std::size_t>(active_arm_)];
+            const auto& a24_s = seq_stats_[static_cast<std::size_t>(SoloRouteArm::TreeModeA24)];
+            if (cur_s.tpr_obs >= 6U && cur_s.tpr_ema >= 4.2 && a24_s.samples < kMinWarmSamples) {
+                active_arm_    = SoloRouteArm::TreeModeA24;
+                probing_       = true;
+                probe_rounds_  = 0;
+                dwell_         = 0;
+                switch_streak_ = 0;
+                return active_arm_;
+            }
+        }
+        if ((active_arm_ == SoloRouteArm::TreeModeA24 || active_arm_ == SoloRouteArm::TreeModeA) &&
+            sclass == 2U && frontier_u < 49152U && dwell_ >= 8U &&
+            probe_cooldown_ok && can_probe_unwarm &&
+            (eligible_mask & arm_bit(SoloRouteArm::TreeModeA32)) != 0U) {
+            const auto& cur_s = seq_stats_[static_cast<std::size_t>(active_arm_)];
+            const auto& a32_s = seq_stats_[static_cast<std::size_t>(SoloRouteArm::TreeModeA32)];
+            if (cur_s.tpr_obs >= 6U && cur_s.tpr_ema >= 4.8 && a32_s.samples < kMinWarmSamples) {
+                active_arm_    = SoloRouteArm::TreeModeA32;
+                probing_       = true;
+                probe_rounds_  = 0;
+                dwell_         = 0;
+                switch_streak_ = 0;
+                return active_arm_;
+            }
+        }
         if (dwell_ >= kMinDwellRounds) {
             if (probe_cooldown_ok && can_probe_unwarm) {
                 const bool high_t_chat = (sclass == 2U && frontier_u < 49152U);
                 const std::array<SoloRouteArm, kArms> probe_order =
                     high_t_chat
                         ? std::array<SoloRouteArm, kArms>{
-                              SoloRouteArm::TreeModeA32, SoloRouteArm::TreeModeA,
-                              SoloRouteArm::TreeSequoia32, SoloRouteArm::TreeSequoia,
-                              SoloRouteArm::TreeModeA8, SoloRouteArm::SoloCond}
+                              SoloRouteArm::TreeModeA, SoloRouteArm::TreeModeA24,
+                              SoloRouteArm::TreeModeA32, SoloRouteArm::TreeSequoia32,
+                              SoloRouteArm::TreeSequoia, SoloRouteArm::TreeModeA8,
+                              SoloRouteArm::SoloCond}
                         : std::array<SoloRouteArm, kArms>{
-                              SoloRouteArm::TreeModeA, SoloRouteArm::TreeModeA32,
-                              SoloRouteArm::TreeModeA8, SoloRouteArm::SoloCond,
-                              SoloRouteArm::TreeSequoia, SoloRouteArm::TreeSequoia32};
+                              SoloRouteArm::TreeModeA, SoloRouteArm::TreeModeA24,
+                              SoloRouteArm::TreeModeA32, SoloRouteArm::TreeModeA8,
+                              SoloRouteArm::SoloCond, SoloRouteArm::TreeSequoia,
+                              SoloRouteArm::TreeSequoia32};
                 const auto& a16s = seq_stats_[static_cast<std::size_t>(SoloRouteArm::TreeModeA)];
+                const auto& cur_s = seq_stats_[static_cast<std::size_t>(active_arm_)];
                 for (SoloRouteArm cand : probe_order) {
                     if (cand == active_arm_ || (eligible_mask & arm_bit(cand)) == 0U) { continue; }
+                    if (cand == SoloRouteArm::TreeModeA24 &&
+                        !(frontier_u < 49152U && cur_s.tpr_obs >= 6U && cur_s.tpr_ema >= 4.2)) {
+                        continue;
+                    }
+                    if (cand == SoloRouteArm::TreeModeA32 &&
+                        !(sclass == 2U && frontier_u < 49152U &&
+                          cur_s.tpr_obs >= 6U && cur_s.tpr_ema >= 4.8)) {
+                        continue;
+                    }
                     const std::size_t ci = static_cast<std::size_t>(cand);
                     const auto& cb = band_stats_[band][sclass][ci];
                     const auto& ab = band_stats_[band][sclass][static_cast<std::size_t>(active_arm_)];
@@ -1527,6 +1579,7 @@ public:
                     const bool any_mode_a_eligible =
                         (eligible_mask & (arm_bit(SoloRouteArm::TreeModeA) |
                                           arm_bit(SoloRouteArm::TreeModeA8) |
+                                          arm_bit(SoloRouteArm::TreeModeA24) |
                                           arm_bit(SoloRouteArm::TreeModeA32))) != 0U;
                     if ((cand == SoloRouteArm::TreeSequoia ||
                          cand == SoloRouteArm::TreeSequoia32) &&

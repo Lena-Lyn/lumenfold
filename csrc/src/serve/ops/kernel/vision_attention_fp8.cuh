@@ -117,7 +117,7 @@ __launch_bounds__(kVisionFp8Threads, 4) __global__ void vision_attention_fp8_ker
     constexpr int PVNt      = kVisionFp8VColumns<D> / 8;
     constexpr int VColumns  = kVisionFp8VColumns<D>;
     constexpr unsigned FullMask = 0xffffffffu;
-    static_assert(kVisionAttentionInvSqrtD<D> > 0.0f, "vision_attention_fp8: head dim 64 or 72");
+    static_assert(kVisionAttentionInvSqrtD<D> > 0.0f, "vision_attention_fp8: head dim 64, 72 or 96");
     static_assert(QkChunks <= 8 && VChunks <= 8, "a staged row is eight 16-byte chunks");
     const float ScaleLog2E = (scale > 0 ? scale : kVisionAttentionInvSqrtD<D>) * 1.4426950408889634074f;
 

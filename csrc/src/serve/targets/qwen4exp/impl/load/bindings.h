@@ -230,6 +230,8 @@ struct SparseMoePayload {
     /// required); anything else is what the Weight says.
     family::BankPlanes gate_up_planes = family::BankPlanes::Native;
     family::BankPlanes down_planes    = family::BankPlanes::Native;
+    const void* next_preload_ptr      = nullptr;
+    std::size_t next_preload_bytes    = 0;
     std::int32_t layer = -1; // text layer index (the expert slot cache keys its tables by it)
     // Host virtual addresses of the routed expert objects (the Weights above hold the
     // device-mapped aliases); the CPU expert compute reads the planes through these.

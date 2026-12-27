@@ -126,6 +126,15 @@ void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, cons
                                 const Tensor& norm_weight, float rms_eps, std::int32_t stage,
                                 std::int32_t width, Tensor& residual, Tensor& norm_out,
                                 std::int32_t groups, cudaStream_t stream) {
+    dflash_conv_rmsnorm_launch(input, dynamic, base, norm_weight, rms_eps, stage, width,
+                               residual, norm_out, groups, stream, nullptr, 0.0F);
+}
+
+void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, const Tensor& base,
+                                const Tensor& norm_weight, float rms_eps, std::int32_t stage,
+                                std::int32_t width, Tensor& residual, Tensor& norm_out,
+                                std::int32_t groups, cudaStream_t stream,
+                                const Tensor* abl_vec, float abl_strength) {
     const std::int32_t hidden  = input.ne[0];
     const std::int32_t columns = input.ne[1];
     if (columns <= 0 || hidden <= 0) { return; }
@@ -133,14 +142,36 @@ void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, cons
         ((hidden / groups) & 7) != 0) {
         throw std::invalid_argument("dflash_conv_rmsnorm: invalid hidden/group alignment");
     }
-    CUDA_CHECK(pdl::launch_dependent(
-        {dim3(static_cast<unsigned>(columns)), dim3(256), 0, stream},
-        dflash_conv_rmsnorm_kernel, static_cast<const __nv_bfloat16*>(input.data),
-        static_cast<const __nv_bfloat16*>(dynamic.data),
-        static_cast<const __nv_bfloat16*>(base.data),
-        static_cast<const __nv_bfloat16*>(norm_weight.data), rms_eps,
-        static_cast<__nv_bfloat16*>(residual.data), static_cast<__nv_bfloat16*>(norm_out.data),
-        hidden, columns, groups, stage, width));
+    const float* abl_ptr = nullptr;
+    float eff_abl_str    = 0.0F;
+    if (abl_vec != nullptr && abl_strength != 0.0F) {
+        if (abl_vec->dtype != DType::FP32 || abl_vec->ne[0] != hidden ||
+            abl_vec->data == nullptr ||
+            (reinterpret_cast<std::uintptr_t>(abl_vec->data) & 15U) != 0U) {
+            throw std::invalid_argument("dflash_conv_rmsnorm: invalid ablation vector");
+        }
+        abl_ptr     = static_cast<const float*>(abl_vec->data);
+        eff_abl_str = abl_strength;
+    }
+    if (abl_ptr != nullptr) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(columns)), dim3(256), 0, stream},
+            dflash_conv_rmsnorm_kernel<true>, static_cast<const __nv_bfloat16*>(input.data),
+            static_cast<const __nv_bfloat16*>(dynamic.data),
+            static_cast<const __nv_bfloat16*>(base.data),
+            static_cast<const __nv_bfloat16*>(norm_weight.data), rms_eps,
+            static_cast<__nv_bfloat16*>(residual.data), static_cast<__nv_bfloat16*>(norm_out.data),
+            hidden, columns, groups, stage, width, abl_ptr, eff_abl_str));
+    } else {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(static_cast<unsigned>(columns)), dim3(256), 0, stream},
+            dflash_conv_rmsnorm_kernel<false>, static_cast<const __nv_bfloat16*>(input.data),
+            static_cast<const __nv_bfloat16*>(dynamic.data),
+            static_cast<const __nv_bfloat16*>(base.data),
+            static_cast<const __nv_bfloat16*>(norm_weight.data), rms_eps,
+            static_cast<__nv_bfloat16*>(residual.data), static_cast<__nv_bfloat16*>(norm_out.data),
+            hidden, columns, groups, stage, width, nullptr, 0.0F));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

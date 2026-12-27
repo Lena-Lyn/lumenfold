@@ -25,4 +25,8 @@ struct PreparedSparseMoeWeights : SparseMoeWeights {
     }
 };
 
+/// Hints L2 cache preload (`__ldcg`, zero writes, 0-ULP neutral) for the next layer's dense
+/// projection weights while routed MoE executes on the main stream.
+void l2_preload_launch(const void* data, std::size_t bytes, int blocks, cudaStream_t stream);
+
 } // namespace sinfer::ops::detail

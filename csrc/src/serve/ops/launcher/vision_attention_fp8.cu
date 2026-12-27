@@ -87,15 +87,19 @@ void launch_for(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor&
     }
     const std::int64_t rows = static_cast<std::int64_t>(heads) * patches;
     if (rope_positions != nullptr) {
-        const int tokens_per_block = std::max(1, 256 / (2 * heads));
-        const int threads          = tokens_per_block * 2 * heads;
-        if (threads > 1024) { throw std::invalid_argument("vision_attention_fp8: too many heads"); }
-        const std::size_t shared = static_cast<std::size_t>(tokens_per_block) * D * sizeof(float);
-        vision_fp8_rope_qk_kernel<D><<<static_cast<unsigned>((patches + tokens_per_block - 1) / tokens_per_block),
-                                       static_cast<unsigned>(threads), shared, stream>>>(
-            static_cast<const std::int32_t*>(rope_positions->data),
-            static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
-            elements(q, 1), elements(q, 2), heads, patches, tokens_per_block, s.q8, s.k8, s.sq, s.sk);
+        if constexpr (D == 64 || D == 72) {
+            const int tokens_per_block = std::max(1, 256 / (2 * heads));
+            const int threads          = tokens_per_block * 2 * heads;
+            if (threads > 1024) { throw std::invalid_argument("vision_attention_fp8: too many heads"); }
+            const std::size_t shared = static_cast<std::size_t>(tokens_per_block) * D * sizeof(float);
+            vision_fp8_rope_qk_kernel<D><<<static_cast<unsigned>((patches + tokens_per_block - 1) / tokens_per_block),
+                                           static_cast<unsigned>(threads), shared, stream>>>(
+                static_cast<const std::int32_t*>(rope_positions->data),
+                static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
+                elements(q, 1), elements(q, 2), heads, patches, tokens_per_block, s.q8, s.k8, s.sq, s.sk);
+        } else {
+            throw std::invalid_argument("vision_attention_fp8: fused rope only supports head dim 64 or 72");
+        }
     } else {
         vision_fp8_prepare_qk_kernel<D><<<static_cast<unsigned>((2 * rows + 255) / 256), 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
@@ -129,12 +133,13 @@ void launch_for(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor&
 } // namespace
 
 bool vision_attention_fp8_supported(std::int32_t head_dim) {
-    return (head_dim == 64 || head_dim == 72) && device_is_sm12x();
+    return (head_dim == 64 || head_dim == 72 || head_dim == 96) && device_is_sm12x();
 }
 
 std::size_t vision_attention_fp8_scratch_bytes(std::int32_t head_dim, std::int32_t heads,
                                                std::int32_t patches) {
     switch (head_dim) {
+    case 96: return scratch_bytes_for<96>(heads, patches);
     case 72: return scratch_bytes_for<72>(heads, patches);
     case 64: return scratch_bytes_for<64>(heads, patches);
     default: return 0;
@@ -152,9 +157,10 @@ void vision_attention_fp8_launch(const Tensor& q, const Tensor& k, const Tensor&
                                  Tensor& out, cudaStream_t stream, float scale,
                                  const Tensor* rope_positions) {
     switch (q.ne[0]) {
+    case 96: launch_for<96>(q, k, v, cu_seqlens, tiles, scratch, out, stream, scale, rope_positions); return;
     case 72: launch_for<72>(q, k, v, cu_seqlens, tiles, scratch, out, stream, scale, rope_positions); return;
     case 64: launch_for<64>(q, k, v, cu_seqlens, tiles, scratch, out, stream, scale, rope_positions); return;
-    default: throw std::invalid_argument("vision_attention_fp8: head dim must be 64 or 72");
+    default: throw std::invalid_argument("vision_attention_fp8: head dim must be 64, 72 or 96");
     }
 }
 

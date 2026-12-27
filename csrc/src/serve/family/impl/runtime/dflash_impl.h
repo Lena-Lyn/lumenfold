@@ -10,6 +10,7 @@
 #include "api/ops/attn_input_proj.h"
 #include "api/ops/bidirectional_gqa_attention.h"
 #include "api/ops/dflash2.h"
+#include "api/ops/directional_ablate.h"
 #include "ops/launcher/dflash2.h"
 #include "api/ops/embedding.h"
 #include <algorithm>
@@ -76,6 +77,12 @@ void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, cons
                                 std::int32_t width, Tensor& residual, Tensor& norm_out,
                                 std::int32_t groups, cudaStream_t stream);
 
+void dflash_conv_rmsnorm_launch(const Tensor& input, const Tensor& dynamic, const Tensor& base,
+                                const Tensor& norm_weight, float rms_eps, std::int32_t stage,
+                                std::int32_t width, Tensor& residual, Tensor& norm_out,
+                                std::int32_t groups, cudaStream_t stream,
+                                const Tensor* abl_vec, float abl_strength);
+
 void dflash_apply_suffix_overrides_launch(std::int32_t* drafts, float* draft_chosen_prob,
                                           const std::int32_t* override_tokens,
                                           const std::uint8_t* override_valid,
@@ -110,6 +117,34 @@ bool dflash_causal_local() {
 
 /// A DFlash 2 drafter's candidate selector. `LUMENFOLD_DFLASH_SELECTOR=0` takes each
 /// position's argmax instead, so the selector's share of acceptance can be measured.
+inline int dflash_ablation_align_mode() noexcept {
+    static const int mode = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_ABLATION_ALIGN");
+        if (raw == nullptr || *raw == '\0') { return 1; }
+        return std::atoi(raw);
+    }();
+    return mode;
+}
+
+template <class ModelT>
+inline const Tensor* dflash_target_ablation_vec(const ModelT& model, std::size_t layer_idx,
+                                                float& out_strength) noexcept {
+    out_strength = 0.0F;
+    if constexpr (requires {
+                      model.full_layers.back().post_mixer.ablation_vector;
+                      model.full_layers.back().post_mixer.ablation_strength;
+                  }) {
+        if (model.full_layers.empty()) { return nullptr; }
+        const std::size_t idx = std::min(layer_idx, model.full_layers.size() - 1);
+        const auto& pm        = model.full_layers[idx].post_mixer;
+        if (pm.ablation_vector.data != nullptr && pm.ablation_strength != 0.0F) {
+            out_strength = pm.ablation_strength;
+            return &pm.ablation_vector;
+        }
+    }
+    return nullptr;
+}
+
 bool dflash_selector_enabled() {
     static const bool value = [] {
         const char* raw = std::getenv("LUMENFOLD_DFLASH_SELECTOR");
@@ -702,7 +737,16 @@ DFlashCommitDevice* ensure_dflash_commit_device(DFlashBatchContext& state,
                 auto built                  = std::make_unique<DFlashCommitDevice>();
                 built->device_id            = dev_id;
                 built->key                  = key;
-                CUDA_CHECK(cudaStreamCreateWithFlags(&built->stream, cudaStreamNonBlocking));
+                {
+                    int prio_lo = 0, prio_hi = 0;
+                    const bool has_prio =
+                        (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) &&
+                        (prio_lo != prio_hi);
+                    if (!has_prio) { (void)cudaGetLastError(); }
+                    CUDA_CHECK(has_prio
+                                   ? cudaStreamCreateWithPriority(&built->stream, cudaStreamNonBlocking, prio_hi)
+                                   : cudaStreamCreateWithFlags(&built->stream, cudaStreamNonBlocking));
+                }
                 CUDA_CHECK(cudaEventCreateWithFlags(&built->taps_ready, cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventCreateWithFlags(&built->accept_done, cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventCreateWithFlags(&built->commit_done, cudaEventDisableTiming));
@@ -1271,9 +1315,16 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             (config.has_conv() && config.conv_group > 0 && (config.hidden % config.conv_group) == 0)
                 ? (config.hidden / config.conv_group)
                 : 0;
+        float final_abl_strength   = 0.0F;
+        const Tensor* final_abl_vec = dflash_target_ablation_vec(
+            state.execution.model, state.execution.model.full_layers.size(), final_abl_strength);
+        const int abl_align_mode =
+            (final_abl_vec != nullptr && final_abl_vec->ne[0] == config.hidden)
+                ? dflash_ablation_align_mode()
+                : 0;
         const bool use_fused_conv_norm =
             config.has_conv() && (config.hidden & 7) == 0 && conv_groups > 0 &&
-            (config.conv_group & 7) == 0;
+            (config.conv_group & 7) == 0 && abl_align_mode != 2;
         Tensor conv_layer_hidden;
         if (use_fused_conv_norm) {
             conv_layer_hidden = state.execution.work.alloc(DType::BF16, {config.hidden, columns});
@@ -1441,16 +1492,26 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                         dflash_q4_linear(roots.intermediate, weight.down, conv.projected,
                                          state.execution.device.stream);
                     }
-                    const Tensor& next_norm =
-                        (layer + 1 < config.layers)
-                            ? state.execution.model.dflash->layers
-                                  .at(static_cast<std::size_t>(layer + 1))
-                                  .input_norm
-                            : state.execution.model.dflash->final_norm;
-                    ops::detail::dflash_conv_rmsnorm_launch(
-                        conv.projected, conv.dynamic, weight.mlp_conv_base, next_norm,
-                        config.rms_epsilon, 1, width, residual, conv_layer_hidden,
-                        conv_groups, state.execution.device.stream);
+                    if (layer + 1 < config.layers || abl_align_mode == 0 || abl_align_mode == 1) {
+                        const bool fuse_final_abl =
+                            (layer + 1 == config.layers && abl_align_mode == 1 &&
+                             final_abl_vec != nullptr);
+                        const Tensor& next_norm =
+                            (layer + 1 < config.layers)
+                                ? state.execution.model.dflash->layers
+                                      .at(static_cast<std::size_t>(layer + 1))
+                                      .input_norm
+                                : state.execution.model.dflash->final_norm;
+                        ops::detail::dflash_conv_rmsnorm_launch(
+                            conv.projected, conv.dynamic, weight.mlp_conv_base, next_norm,
+                            config.rms_epsilon, 1, width, residual, conv_layer_hidden,
+                            conv_groups, state.execution.device.stream,
+                            fuse_final_abl ? final_abl_vec : nullptr,
+                            fuse_final_abl ? final_abl_strength : 0.0F);
+                    } else {
+                        ops::dflash_conv(conv.projected, conv.dynamic, weight.mlp_conv_base, 1,
+                                         width, &residual, residual, state.execution.device.stream);
+                    }
                 } else if (config.has_conv()) {
                     dflash_q4_linear(roots.hidden, weight.mlp_conv_projection, conv.dynamic,
                                      state.execution.device.stream);
@@ -1478,6 +1539,25 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                     }
                     ops::dflash_conv(conv.projected, conv.dynamic, weight.mlp_conv_base, 1, width,
                                      &residual, residual, state.execution.device.stream);
+                    if (abl_align_mode == 2) {
+                        float layer_abl_str = 0.0F;
+                        std::size_t tgt_idx = state.execution.model.full_layers.size();
+                        if (layer < static_cast<int>(config.target_layers().size()) &&
+                            config.target_layers()[static_cast<std::size_t>(layer)] >= 0) {
+                            tgt_idx = static_cast<std::size_t>(
+                                config.target_layers()[static_cast<std::size_t>(layer)]);
+                        }
+                        const Tensor* layer_abl_vec =
+                            dflash_target_ablation_vec(state.execution.model, tgt_idx, layer_abl_str);
+                        if (layer_abl_vec == nullptr || layer_abl_vec->ne[0] != config.hidden) {
+                            layer_abl_vec = final_abl_vec;
+                            layer_abl_str = final_abl_strength;
+                        }
+                        if (layer_abl_vec != nullptr) {
+                            ops::directional_ablate_inplace(residual, *layer_abl_vec, layer_abl_str,
+                                                            state.execution.device.stream);
+                        }
+                    }
                 } else {
                     if (weight.gate.qdata != nullptr) {
                         auto gu_scope = state.execution.work.scope();
@@ -1497,7 +1577,7 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
         }
 
         Tensor proposal_hidden;
-        if (use_fused_conv_norm) {
+        if (use_fused_conv_norm && (abl_align_mode == 0 || abl_align_mode == 1)) {
             if (batch_size == 1 && (config.hidden & 7) == 0) {
                 proposal_hidden = conv_layer_hidden.view({config.hidden, width})
                                       .slice(1, 1, static_cast<std::int32_t>(k));
@@ -1518,6 +1598,10 @@ bool propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
                 ops::detail::dflash_pack_proposal_cols_launch(
                     packed.data, residual.data, config.hidden, static_cast<std::int32_t>(k),
                     batch_size, state.execution.device.stream);
+            }
+            if (abl_align_mode == 1 && final_abl_vec != nullptr) {
+                ops::directional_ablate_inplace(packed, *final_abl_vec, final_abl_strength,
+                                                state.execution.device.stream);
             }
             proposal_hidden = state.execution.work.alloc(
                 DType::BF16, {config.hidden, static_cast<std::int32_t>(k) * batch_size});
@@ -4371,8 +4455,16 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     const bool suffix_skip_trusted =
         (sfx_r0.empirical_obs >= 1.0F && sfx_r0.empirical_accept_rate >= 0.92F) ||
         (sfx_r0.match_len >= eff_first_hit_match && sfx_r0.empirical_obs < 1.0F);
+    static const bool keep_tree_on_diverge = [] {
+        const char* raw = std::getenv("LUMENFOLD_DFLASH_KEEP_TREE_ON_DIVERGE");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    const bool keep_winning_tree =
+        keep_tree_on_diverge && mode_a_ok && solo->full_accept_streak >= 1 &&
+        sfx_r0.empirical_accept_rate < 0.96F;
     const bool suffix_skip_drafter =
         use_suffix && family::detail::dflash_suffix_skip_enabled() &&
+        !keep_winning_tree &&
         sfx_r0.match_len >= eff_skip_min_match &&
         full_k_req >= 1 && sfx_r0.proposed_count >= full_k_req &&
         suffix_skip_trusted &&
@@ -4383,25 +4475,35 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     const std::size_t route_band   = family::SoloRoutePolicy::ctx_band(frontier_u);
     const std::size_t route_sclass = family::SoloRoutePolicy::sampling_class(scfg.temperature, scfg.top_k);
     const std::int32_t tree_m_override = dflash_tree_verify_max_nodes_override();
-    const std::int32_t m32_cap =
+    const std::int32_t m24_cap =
         (tree_m_override >= 4) ? tree_m_override : std::int32_t{24};
+    const std::int32_t m32_cap =
+        (tree_m_override >= 4) ? tree_m_override : std::int32_t{32};
     // Do NOT gate on `mapped_room_u >= 17U`: at `frontier % 64 == 48` (every 64 tokens),
-    // `mapped_room_u == 16` caused TreeModeA32 (M=24) to be evicted from `route_mask`, resetting
+    // `mapped_room_u == 16` caused TreeModeA24 (M=24) to be evicted from `route_mask`, resetting
     // SoloRoutePolicy dwell and thrashing back to M=16. `h_tree_cap` dynamically clamps emitted
-    // tree nodes to `mapped_room_u` inside the same M=24 graph with zero OOB KV writes.
+    // tree nodes to `mapped_room_u` inside the same M=24/32 graph with zero OOB KV writes.
+    const bool tree24_geom_ok =
+        is_dense_global_kv && model_geom.head_dim == 128 && model_geom.query_heads == 32 &&
+        model_geom.kv_heads == 2 && m24_cap >= 24 && m24_cap > tree_max_nodes_cfg &&
+        frontier_u < 49152U &&
+        target_envelope.max_visible_keys + static_cast<std::uint32_t>(m24_cap) <=
+            ops::kGqaAttentionMaximumVisibleKeys;
     const bool tree32_geom_ok =
         is_dense_global_kv && model_geom.head_dim == 128 && model_geom.query_heads == 32 &&
-        model_geom.kv_heads == 2 && m32_cap >= 24 && m32_cap > tree_max_nodes_cfg &&
-        frontier_u < 49152U &&
+        model_geom.kv_heads == 2 && m32_cap > m24_cap &&
+        m32_cap <= ops::kSpeculativeTreeMaxNodes && frontier_u < 49152U &&
         target_envelope.max_visible_keys + static_cast<std::uint32_t>(m32_cap) <=
             ops::kGqaAttentionMaximumVisibleKeys;
     const bool mode_a8_ok =
         mode_a_ok && is_dense_global_kv && frontier_u >= 49152U && tree_max_nodes_cfg >= 8;
+    const bool mode_a24_ok  = mode_a_ok && tree24_geom_ok;
     const bool mode_a32_ok  = mode_a_ok && tree32_geom_ok;
-    const bool sequoia32_ok = sequoia_ok && tree32_geom_ok;
+    const bool sequoia32_ok = sequoia_ok && tree24_geom_ok;
     std::uint32_t route_mask       = family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::SoloCond);
     if (mode_a_ok)    { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeModeA); }
     if (mode_a8_ok)   { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeModeA8); }
+    if (mode_a24_ok)  { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeModeA24); }
     if (sequoia_ok)   { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeSequoia); }
     if (mode_a32_ok)  { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeModeA32); }
     if (sequoia32_ok) { route_mask |= family::SoloRoutePolicy::arm_bit(family::SoloRouteArm::TreeSequoia32); }
@@ -4422,10 +4524,12 @@ bool run_dflash_solo_adaptive(DFlashBatchContext& state, std::uint32_t k,
     const std::int32_t eff_tree_m =
         (route_arm == family::SoloRouteArm::TreeModeA8)
             ? std::min<std::int32_t>(8, tree_max_nodes_cfg)
-            : ((route_arm == family::SoloRouteArm::TreeModeA32 ||
-                route_arm == family::SoloRouteArm::TreeSequoia32)
+            : (route_arm == family::SoloRouteArm::TreeModeA32
                    ? m32_cap
-                   : tree_max_nodes_cfg);
+                   : ((route_arm == family::SoloRouteArm::TreeModeA24 ||
+                       route_arm == family::SoloRouteArm::TreeSequoia32)
+                          ? m24_cap
+                          : tree_max_nodes_cfg));
     const std::int32_t eff_tree_cap_arm =
         std::min<std::int32_t>(eff_tree_m, static_cast<std::int32_t>(mapped_room_u));
     solo->tree_mode_active = use_tree_verify;
