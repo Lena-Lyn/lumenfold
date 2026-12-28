@@ -3,6 +3,7 @@
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
+#include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_output.cuh"
 
 #include <cuda_bf16.h>
@@ -419,6 +420,88 @@ __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_w4a4_quantize_ke
             quantized.scale;
     } else {
         scales[static_cast<std::int64_t>(token) * kGroupsPerRow + group] = quantized.scale;
+    }
+}
+
+// Single-pass coalesced SM120 NVFP4 activation quantizer (2 adjacent lanes per 16-element group):
+// - 100% coalesced 16-byte BF16 loads (one uint4 per lane) and 4-byte code stores (128 B/warp)
+// - 1 __fdiv_rn reciprocal per 16 elements (instead of 17) with finite guard + pack_nvfp4_e2m1x8
+// - 4-group packed uint32_t scale stores (4x fewer L2 write transactions)
+// - Zero shared memory, zero __syncthreads(), blockIdx.x = token (no 65535 grid-Y cap).
+template <class Geometry, int Warps = 4, bool TiledScales = false>
+__global__ __launch_bounds__(Warps * 32, 4) void nvfp4_w4a4_quantize_1pass_kernel(
+    const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
+    std::uint8_t* __restrict__ scales, std::int32_t tokens, float input_scale_divisor) {
+    static_assert(Warps >= 1 && Warps <= 8);
+    constexpr int kGroupsPerRow = Geometry::kInputRows / 16;
+    static_assert((kGroupsPerRow % 4) == 0);
+    constexpr int kScaleTilesPerRow = Geometry::kInputRows / 64;
+    constexpr int kGroupsPerBlock   = Warps * 16;
+
+    const int token = static_cast<int>(blockIdx.x);
+    if (token >= tokens) { return; }
+    const int lane       = static_cast<int>(threadIdx.x) & 31;
+    const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    const int group_base = static_cast<int>(blockIdx.y) * kGroupsPerBlock + warp * 16;
+    const int group      = group_base + (lane >> 1);
+    const int half       = lane & 1;
+    const bool valid     = group < kGroupsPerRow;
+
+    float2 vals[4];
+    float local_max = 0.0F;
+    if (valid) {
+        const auto* src = input + static_cast<std::int64_t>(token) * Geometry::kInputRows +
+                          group * 16 + half * 8;
+        const uint4 raw              = load_vec<uint4>(src);
+        const std::uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            vals[p]   = bf16x2_bits_to_float2(words[p]);
+            local_max = fmaxf(local_max, fmaxf(fabsf(vals[p].x), fabsf(vals[p].y)));
+        }
+    }
+    const float max_abs = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+
+    std::uint32_t q_scale = 0U;
+    if (valid) {
+        const float scale_unencoded = __fdiv_rn(input_scale_divisor * max_abs, 6.0F);
+        std::uint8_t s_byte =
+            __nv_cvt_float_to_fp8(scale_unencoded, __NV_SATFINITE, __NV_E4M3);
+        if ((s_byte & 0x7Fu) == 0x7Fu) { s_byte = 0x7Eu; }
+        q_scale = static_cast<std::uint32_t>(s_byte);
+
+        std::uint32_t packed_codes = 0U;
+        if (s_byte != 0U) {
+            const float decoded_scale = decode_nvfp4_e4m3(s_byte);
+            const float raw_inv =
+                decoded_scale > 0.0F ? __fdiv_rn(input_scale_divisor, decoded_scale) : 0.0F;
+            const float inv = ::isfinite(raw_inv) ? raw_inv : 0.0F;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                vals[p].x *= inv;
+                vals[p].y *= inv;
+            }
+            packed_codes = pack_nvfp4_e2m1x8(vals);
+        }
+        auto* code_dst = codes + static_cast<std::int64_t>(token) * Geometry::kCodeBytesPerRow +
+                         group * 8 + half * 4;
+        *reinterpret_cast<std::uint32_t*>(code_dst) = packed_codes;
+    }
+
+    const std::uint32_t s1 = __shfl_down_sync(0xffffffffu, q_scale, 2);
+    const std::uint32_t s2 = __shfl_down_sync(0xffffffffu, q_scale, 4);
+    const std::uint32_t s3 = __shfl_down_sync(0xffffffffu, q_scale, 6);
+    if (valid && (lane & 7) == 0) {
+        const std::uint32_t packed_scales = q_scale | (s1 << 8) | (s2 << 16) | (s3 << 24);
+        if constexpr (TiledScales) {
+            *reinterpret_cast<std::uint32_t*>(
+                scales + nvfp4_tiled_scale_offset(token, group, kScaleTilesPerRow)) =
+                packed_scales;
+        } else {
+            *reinterpret_cast<std::uint32_t*>(
+                scales + static_cast<std::int64_t>(token) * kGroupsPerRow + group) =
+                packed_scales;
+        }
     }
 }
 

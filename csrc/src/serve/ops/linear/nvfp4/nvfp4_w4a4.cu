@@ -10,6 +10,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 
@@ -36,14 +37,45 @@ void launch_gemm(const Weight& weight, Nvfp4ContiguousOutput output,
     CUDA_CHECK(cudaGetLastError());
 }
 
+bool w4a4_1pass_quantize_enabled() noexcept {
+    static const bool enabled = [] {
+        // 0: baseline off, 1 (default): fused norm+quantize + 1pass quantize, 2: 1pass quantize only.
+        const char* raw = std::getenv("LUMENFOLD_GLIMMER_FUSED_FP4_PREFILL");
+        if (raw == nullptr || raw[0] == '\0') { return true; }
+        if (raw[0] == '0' && raw[1] == '\0') { return false; }
+        return true;
+    }();
+    return enabled;
+}
+
 template <class ActivationGeometry>
 void launch_quantize_exact(const Tensor& x, const Weight& weight, Nvfp4W4a4Workspace workspace,
                            cudaStream_t stream, Nvfp4ScaleLayout layout) {
     const std::int32_t tokens = x.ne[1];
+    const auto* input         = static_cast<const __nv_bfloat16*>(x.data);
+    if (w4a4_1pass_quantize_enabled() && tokens > 16) {
+        constexpr int kWarps = ActivationGeometry::kGroupsPerRow >= 64
+                                   ? 4
+                                   : (ActivationGeometry::kGroupsPerRow >= 32 ? 2 : 1);
+        constexpr int kGroupsPerBlock = kWarps * 16;
+        const std::int32_t tiles =
+            (ActivationGeometry::kGroupsPerRow + kGroupsPerBlock - 1) / kGroupsPerBlock;
+        const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(tiles));
+        if (layout == Nvfp4ScaleLayout::Tiled) {
+            nvfp4_w4a4_quantize_1pass_kernel<ActivationGeometry, kWarps, true>
+                <<<grid, kWarps * 32, 0, stream>>>(input, workspace.codes, workspace.scales, tokens,
+                                                   weight.input_scale_divisor);
+        } else {
+            nvfp4_w4a4_quantize_1pass_kernel<ActivationGeometry, kWarps, false>
+                <<<grid, kWarps * 32, 0, stream>>>(input, workspace.codes, workspace.scales, tokens,
+                                                   weight.input_scale_divisor);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     constexpr int kThreads    = 256;
     const std::int32_t tasks  = tokens * ActivationGeometry::kGroupsPerRow;
     const dim3 grid((tasks + kThreads - 1) / kThreads);
-    const auto* input = static_cast<const __nv_bfloat16*>(x.data);
     if (layout == Nvfp4ScaleLayout::Tiled) {
         nvfp4_w4a4_quantize_kernel<ActivationGeometry, kThreads, true><<<grid, kThreads, 0, stream>>>(
             input, workspace.codes, workspace.scales, tokens, weight.input_scale_divisor);
