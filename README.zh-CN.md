@@ -69,6 +69,7 @@ Lumenfold 将 GPU 显存、按 `MemAvailable` 自适应钳制的锁页 DDR5 与�
 - **移植 Basalt `714ed48fb6` SM120 路由 W4A16 `L2::evict_first`**（`tma_w4a16_moe.{cuh,_body.inc}`）：为 Qwen4 路由专家权重流式加载接入 `createpolicy.fractional.L2::evict_first.b64` + `cp.async.cg.shared.global.L2::cache_hint`，避免流式专家权重冲刷 96 MiB L2 中的热 KV 与激活。
 - **`capy-flash v0.21.0` 长上下文短消息 Split-KV 路由**（`ops/wrapper/gqa_attention.cpp`，`LUMENFOLD_GQA_NVFP4_LONG_SPLIT_MAX_WIDTH=320`）：将 `>=32K` 缓存上下文下 `width=33..320` 的 Muse-Glimmer `NVFP4` 全局层路由至 Split-KV tile，替代仅占 32–128/170 SM 的 Flash-NVFP4 —— 热态 `T=0.0` `match=True`，`53K` 提速 **`2.43–2.53×`**、`101K` 提速 **`1.42–2.54×`**。
 - **Basalt `dab75a331d` CUDA 流优先级**（`core/device.cu`、`dflash_impl.h`、`sparse_moe.cpp`、`qwen4exp/variant.cpp`、`host_tier_impl.h`）：计算/DFlash/MoE 侧流设为高优先级，`load_stream` 与 `copy_stream` 设为低优先级，消除后台 KV/加载传输引发的 ITL 尖峰。
+- **Wave 6 SM80+/SM120 `redux.sync` Top-K MoE 路由与 CUDA 13.5 升级**（`91e1f43`, `sparse_moe_route.cuh`, `tma_w4a16_moe.{cuh,_body.inc}`, `LUMENFOLD_MOE_FAST_TOPK=0` 可关闭）：移植 Basalt `4e57c772e` 硬件 `__reduce_max_sync`/`__reduce_min_sync` 存活位图 top-k 路由至 Qwen4 W4A16 MoE（默认开启），并将 WSL 运行时与编译器升级至 **CUDA 13.5**（`nvcc`/`ptxas V13.5.79`、`libcublasLt.so.13.11.0.59`、`libcudart.so.13.5.76`），重编热路径 `sinfer_ops` CUDA 对象。Qwen4 单路 `ms/r` 较 `Q_base` 全降 **`-5.6% ~ -8.8%`**（`prose 5.21→4.92`、`zh 5.14→4.69`、`conv 5.17→4.79`、`struct 5.82→5.45`），`B=8` 升至 **`1,095.5`（`+14.8%`）**；Glimmer `B=4/B=8` `sum_dec` 升至 **`1,293.3`（`+20.5%`）/ `2,167.3 tok/s`（`+19.6%`）**、`agent_t1` `211.4→198.4 ms`、`4K` 预填充 `415→391 ms`（`16,046 tok/s`），`T=0.0` SHA-256 全一致且零额外显存（`kv_cap=2,064,384` / `1,179,648`）。*（Wave 6 实测并淘汰：`MOE_ROUTER_PLAN_FUSED` 触发 `cudaErrorIllegalAddress` 崩溃；`PROMPT_ATTENTION_FP8_D128_W12` 导致 Glimmer 5/6 档预填充回退，`65K +163.5 ms`；`VISION_ATTN_PIPELINED` 1080p 回退且 `seed=11` bbox 漂移；`SAMPLING_SORT64` 两次压低 Glimmer `B=8` `sum_dec` [`1858.5→1776.3`, `1875.5→1799.6`]；`GDN_MID_CHAIN_PIPELINED` 在 Qwen4 单路持平/略慢。外部对照 Windows `D:\Basalt` `NemoChonk-Nano-95B` 已同步升级 `4e57c772e` + CUDA 13.5 `k=3` [`4f61b662f`]。）*
 - **Wave 5 单遍合并访存 SM120 NVFP4 激活量化器**（`4ff2c97`, `ops/linear/nvfp4/nvfp4_w4a4{,_mma.cuh}`, `LUMENFOLD_GLIMMER_FUSED_FP4_PREFILL=0` 可关闭）：以零共享内存、零同步的 warp-shuffle 单遍核（`27–29 regs`、`0 spills`、16 B `uint4` 合并读、每 16 元素 1 次 `__fdiv_rn`、4 字节打包 scale 写）替换 `T>16` 旧版逐组量化，**`6/6`** 预填充档位全线提速（**`-2.3% ~ -9.3%`**：`512: 70.0→66.5 ms`、`4K: 399.5→397.0 ms`、`16K: 1,859→1,814 ms`、`32K: 4,033.5→3,923 ms`、`64K: 9,420→9,142.5 ms` / `-277.5 ms`），`12/12` 捞针命中、`T=0.0` 逐字节一致且零额外显存。*（Wave 5 实测并淘汰：融合 prefill `ablate+norm+quantize` 在 `T>1K` 仍出现死循环；2-bit LM/draft head 对已是 NVFP4 的 `0.56 B/w` 头仅 `1.80×` 压缩，实测慢 `+5.25–6.77 ms/r` 且掉 `114K` KV；Qwen4 图内 `gdn_replay_stash`/`ple` + `SoloCond While` 实测比基线 `660be42` 慢 `+0.24–0.43 ms/r`。）*
 - **Basalt `fb960fa5ed` 分歧保留树（`keep_tree`）**（`dflash_impl.h`，`LUMENFOLD_DFLASH_KEEP_TREE_ON_DIVERGE=1`）：提示词后缀拷贝出现分歧（`empirical_accept_rate < 0.96`）时保留全接受胜出 DFlash-2 树。*（注：`LUMENFOLD_QWEN4_L2_PRELOAD` 默认 `0`，单卡 5090 实测 `__ldcg` 与 MoE 显存读取争抢带宽。）*
 - **惰性零保底显存与跨重启 NVMe `prefix_index.v1.bin`**（`0b16c18`、`3e38b82`、`host_tier_impl.h`）：惰性零保底 `GpuPrefixStorage` 与基于真实空闲显存动态增长/驱逐的 `PrefillGraphFamily`；DDR5 主机缓存按实时 `MemAvailable` 自动钳制（35 GiB WSL2 为 **`8.60 GiB`**）；L3 NVMe 持久化 **`prefix_index.v1.bin`** 清单并校验模型签名，冷重启自动恢复 Glimmer **`29` 条（`4.14 GiB`）**与 Qwen4 **`14` 条（`1.37 GiB`）**前缀（`0 skipped`）。
@@ -119,6 +120,7 @@ Lumenfold 将 GPU 显存、按 `MemAvailable` 自适应钳制的锁页 DDR5 与�
 | 去审查 / 消融校验（104 FP32 向量 ON） | **PASS** | Wave 4: `refused=False, completion_tokens=2048`（Wave 3: `1767`） |
 | 门铃边界（`+1` 前瞻 KV 页） | **`0` 次 `disarm(trim_kv)`** | `818` 轮活跃解码全过程 |
 | 冷预填充（`4ff2c97`, 单遍 FP4 量化 `T>16`） | **`6/6` 全提速（`-2.3% ~ -9.3%`）** | `512: 70.0→66.5 ms`、`2K: 242.0→239.5 ms`、`4K: 399.5→397.0 ms`、`16K: 1,859.0→1,814.0 ms`、`32K: 4,033.5→3,923.0 ms`、`64K: 9,420.0→9,142.5 ms`（`-277.5 ms`，`12/12` 捞针命中，`T=0.0` 一致） |
+| **Wave 6 CUDA 13.5 重编（`91e1f43`, 全默认 env）** | **`B=8` `1,370.3 agg` / `2,167.3 sum_dec`** | vs `cu130_rt`：`B=4` `861.1→939.0`（`sum 1,072.9→1,293.3`, `+20.5%`）、`B=8` `1,241.4→1,370.3`（`sum 1,811.4→2,167.3`, `+19.6%`）、`agent_t1` `211.4→198.4 ms`、`chat_zh` `14.37→14.01 ms/r`、`cu_img` `14.78→14.11 ms/r`、`struct_t0` `14.17→13.65 ms/r`（`413.1 tok/s`）、`_MEAN` `14.37→13.98 ms/r`；预填充 `512: 67→64`、`4K: 415→391`、`16K: 1,594→1,546`、`32K: 4,028→3,985 ms`、`65K: 9,325→9,342 ms`；`720p` 热 `104 ms`、`1080p` 热 `203 ms`；`kv_cap=2,064,384`、`5/5` parity + `lp=(167,20,True)` + `5/5` 捞针命中 |
 
 #### Qwen4-35B-A3B-UNCENSORED-NVFP4（`kv_cap=1,179,648`，`vram_free=5.87 GB`，`host_cache=8.60 GiB` 自动钳制）
 
@@ -131,6 +133,7 @@ Lumenfold 将 GPU 显存、按 `MemAvailable` 自适应钳制的锁页 DDR5 与�
 | 视觉 `1280×720`（`VisionTowerGridCache`, `-28 H2D`） | `214.3 ms` 新图 | **`121.0 ms` 新图** | **`-43.5%`**（冷 `445 → 163 ms`，稳态 `99–101 ms`，热 `12 ms`） |
 | 共享前缀 `B=8` | `1,062.7 tok/s` | `1,175.5` / **`1,123.5 tok/s`** | **`+5.7–10.6%`**（Wave 4: `sum_dec=1,503.0`） |
 | 跨重启 NVMe `prefix_index.v1.bin` | — | **`14` 条（`1.37 GiB`, `0 skipped`）** | 冷重启自动恢复；`yarn_enabled=false` |
+| **Wave 6 `MOE_FAST_TOPK` + CUDA 13.5（`91e1f43`）** | `Q_base` (`cu130`): `5.21/5.14/5.17/5.82 ms/r` | **`4.92/4.69/4.79/5.45 ms/r`** | **`-5.6% / -8.8% / -7.4% / -6.4%`**（`zh 421.7`, `conv 460.8`, `struct 653.4 tok/s`）；`720p` 均值 **`128.3 ms`**（`[187,99,99]`）；`B=4` `639.0→670.1`（`sum 814.8`）、**`B=8` `954.0→1,095.5`（`+14.8%`, `sum 1,321.4`）**；`kv_cap=1,179,648`、`5/5` parity |
 
 ### 5.2 历史标注基线（`v5` `43f08f09` / `v7` `dd490e39` · `22c2a3e`，当时 Glimmer 使用 `--offload-vision`）
 
@@ -310,6 +313,7 @@ curl -sS -X POST http://127.0.0.1:5095/v1/control/qos -H "Content-Type: applicat
 | `LUMENFOLD_DFLASH_Q4` | `1` *（Qwen4 启动器）* | 在 `qwen4exp` 上启用 4-bit 量化 DFlash-2 路径 |
 | `LUMENFOLD_QWEN4_DFLASH_TAP` | `next` *（Qwen4 启动器）* | 在 Qwen4 DFlash-2 特征层复用 `next` tap（第 1 层 PLE 不受影响） |
 | `LUMENFOLD_DFLASH_FUSEDBLOCK` | `0`（关） | Qwen4 务必保持 `0`（开启会因 `32× disarm(resolve)` 回退 `-15%`） |
+| `LUMENFOLD_MOE_FAST_TOPK` | `1` *（未设即开）* | 启用 SM80+/SM120 `redux.sync` 存活位图 top-k MoE 路由（`91e1f43`，Qwen4 `-5.6% ~ -8.8%` `ms/r`；设 `0` 退回） |
 | `LUMENFOLD_GLIMMER_FUSED_FP4_PREFILL` | `1` *（未设即开）* | 启用 `T>16` SM120 单遍合并访存 W4A4 激活量化器（`4ff2c97`；设 `0` 退回旧版逐组核） |
 | `LUMENFOLD_GQA_NVFP4_LONG_SPLIT_MAX_WIDTH` | `320` | 将 `>=32K` 上下文下 `width=33..320` Glimmer `NVFP4` 全局层路由至 Split-KV（`capy-flash v0.21.0`, `1.42–2.54×` TTFT） |
 | `LUMENFOLD_DFLASH_KEEP_TREE_ON_DIVERGE` | `1`（开） | 后缀拷贝分歧（`accept < 0.96`）时保留全接受胜出 DFlash-2 树（Basalt `fb960fa5ed`） |
