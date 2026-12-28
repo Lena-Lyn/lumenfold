@@ -170,6 +170,15 @@ __device__ __forceinline__ void fence_reads() {
 #endif
 }
 
+/// Runtime gate for SM80+/SM120 redux.sync alive-bitmask top-k routing (default ON; `=0` reverts).
+inline bool fast_topk_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("LUMENFOLD_MOE_FAST_TOPK");
+        return raw == nullptr || *raw == '\0' || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
 /// Runtime gate for fused T=1 shared-expert + inline-select routing (`LUMENFOLD_MOE_T1_FUSED=0`
 /// disables for A/B profiling).
 inline bool t1_fused_enabled() noexcept {

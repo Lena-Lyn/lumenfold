@@ -646,19 +646,39 @@ __global__ void router_mma_kernel(const __nv_bfloat16* __restrict__ x,
 
 // --- Top-K Select & Parallel Expert Plan -------------------------------------------------------
 
+template <bool FastTopK, bool LoadL2 = false>
+__device__ __forceinline__ void select_top_k_dispatch(
+    const float* __restrict__ scores, int* __restrict__ ids, float* __restrict__ alpha,
+    float* __restrict__ shared_scale, float* __restrict__ selected_logits,
+    const float* __restrict__ router_bias, float routed_scale,
+    const float* __restrict__ per_expert_scale) {
+    if constexpr (FastTopK) {
+        sparse_moe_select_top_k_warp_fast<kExperts, kTopK, kHasShared, kGating, kSharedGated,
+                                          kPerExpertScaled, LoadL2>(
+            scores, ids, alpha, shared_scale, selected_logits, router_bias, routed_scale,
+            per_expert_scale);
+    } else {
+        sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
+                                     kPerExpertScaled>(
+            scores, ids, alpha, shared_scale, selected_logits, router_bias, routed_scale,
+            per_expert_scale);
+    }
+}
+
+template <bool FastTopK = false>
 __global__ void select_t1_kernel(const float* __restrict__ scores, int* __restrict__ ids,
                                  float* __restrict__ alpha, float* __restrict__ shared_scale,
                                  const float* __restrict__ router_bias,
                                  const float* __restrict__ per_expert_scale) {
     __shared__ float selected_logits[kTopK];
     pdl::wait_for_dependencies();
-    sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
-                                 kPerExpertScaled>(scores, ids, alpha, shared_scale,
+    select_top_k_dispatch<FastTopK>(scores, ids, alpha, shared_scale,
                                                    selected_logits, router_bias, kRoutedScale,
                                                    per_expert_scale);
     pdl::trigger_dependents();
 }
 
+template <bool FastTopK = false>
 __global__ void select_multi_kernel(const float* __restrict__ scores, int* __restrict__ ids,
                                     float* __restrict__ alpha, float* __restrict__ shared_scale,
                                     const float* __restrict__ router_bias,
@@ -668,8 +688,7 @@ __global__ void select_multi_kernel(const float* __restrict__ scores, int* __res
     const int token = static_cast<int>(blockIdx.x) * 8 + warp;
     pdl::wait_for_dependencies();
     if (token < tokens) {
-        sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
-                                     kPerExpertScaled>(
+        select_top_k_dispatch<FastTopK>(
             scores + static_cast<std::int64_t>(token) * kRouterRows, ids + token * kTopK,
             alpha + token * kTopK, kHasShared ? (shared_scale + token) : nullptr,
             selected_logits[warp], router_bias, kRoutedScale, per_expert_scale);
@@ -799,7 +818,7 @@ __device__ __forceinline__ void moe_plan_device(const int* __restrict__ ids,
     }
 }
 
-template <int TT>
+template <int TT, bool FastTopK = false>
 __global__ void select_and_plan_t8_kernel(
     const float* __restrict__ scores, int* __restrict__ ids, float* __restrict__ alpha,
     float* __restrict__ shared_scale, const float* __restrict__ router_bias,
@@ -825,8 +844,7 @@ __global__ void select_and_plan_t8_kernel(
     pdl::wait_for_dependencies();
 
     if (warp < tokens) {
-        sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
-                                     kPerExpertScaled>(
+        select_top_k_dispatch<FastTopK>(
             scores + static_cast<std::int64_t>(warp) * kRouterRows, s_ids[warp],
             alpha + warp * kTopK, kHasShared ? (shared_scale + warp) : nullptr,
             selected_logits[warp], router_bias, kRoutedScale, per_expert_scale);
@@ -937,7 +955,7 @@ __global__ void select_and_plan_t8_kernel(
     pdl::trigger_dependents();
 }
 
-template <int TT>
+template <int TT, bool FastTopK = false>
 __global__ void select_and_plan_kernel(const float* __restrict__ scores, int* __restrict__ ids,
                                        float* __restrict__ alpha, float* __restrict__ shared_scale,
                                        const float* __restrict__ router_bias,
@@ -957,8 +975,7 @@ __global__ void select_and_plan_kernel(const float* __restrict__ scores, int* __
 
     if (tokens <= 8) {
         if (warp < tokens) {
-            sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
-                                         kPerExpertScaled>(
+            select_top_k_dispatch<FastTopK>(
                 scores + static_cast<std::int64_t>(warp) * kRouterRows, ids + warp * kTopK,
                 alpha + warp * kTopK, kHasShared ? (shared_scale + warp) : nullptr,
                 selected_logits[warp], router_bias, kRoutedScale, per_expert_scale);
@@ -973,8 +990,7 @@ __global__ void select_and_plan_kernel(const float* __restrict__ scores, int* __
         __syncthreads();
     } else {
         for (int token = warp; token < tokens; token += 16) {
-            sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
-                                         kPerExpertScaled>(
+            select_top_k_dispatch<FastTopK>(
                 scores + static_cast<std::int64_t>(token) * kRouterRows, ids + token * kTopK,
                 alpha + token * kTopK, kHasShared ? (shared_scale + token) : nullptr,
                 selected_logits[warp], router_bias, kRoutedScale, per_expert_scale);
@@ -1062,7 +1078,7 @@ __device__ __forceinline__ float dot8_f16x2_f32(std::uint32_t d0, std::uint32_t 
     return s;
 }
 
-template <bool InlineSelect, int Rows>
+template <bool InlineSelect, int Rows, bool FastTopK = false>
 __global__ void t1_gate_up_kernel(const __nv_bfloat16* __restrict__ x, int* __restrict__ ids,
                                   const int* __restrict__ slot_of_expert,
                                   const std::uint8_t* __restrict__ codes,
@@ -1149,8 +1165,7 @@ __global__ void t1_gate_up_kernel(const __nv_bfloat16* __restrict__ x, int* __re
     }
     if constexpr (InlineSelect) {
         if (warp == 0) {
-            sparse_moe_select_top_k_warp<kExperts, kTopK, kHasShared, kGating, kSharedGated,
-                                         kPerExpertScaled>(
+            select_top_k_dispatch<FastTopK>(
                 scores, s_ids, s_alpha, &s_shared_scale, s_sel_logits, router_bias, kRoutedScale,
                 per_expert_scale);
             __syncwarp();
@@ -3431,6 +3446,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         const bool rtr_conv_x  = !hook_resolves && (tokens >= 2) && (tokens <= 16) && !use_nvfp4_mma;
         const auto* rtr_x_conv = rtr_conv_x ? x_ptr : nullptr;
         __half* rtr_x_f16      = rtr_conv_x ? x_f16 : nullptr;
+        const bool fast_topk   = tma_w4a16::fast_topk_enabled();
 
         // 1. Router logits (+ fused shared W8 GateUp on T == 1 and T == 2..8)
         if (tokens == 1) {
@@ -3497,7 +3513,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             const dim3 gu_grid((kIntermediate + kT1GuRows - 1) / kT1GuRows, kTopK);
             if (use_inline_select) {
                 CUDA_CHECK(pdl::launch_dependent(
-                    {gu_grid, dim3(128), 0, stream}, t1_gate_up_kernel<true, kT1GuRows>, x_ptr,
+                    {gu_grid, dim3(128), 0, stream}, fast_topk ? t1_gate_up_kernel<true, kT1GuRows, true> : t1_gate_up_kernel<true, kT1GuRows, false>, x_ptr,
                     ids, weights.slot_of_expert,
                     static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
                     static_cast<const std::uint8_t*>(weights.routed_gate_up.scales),
@@ -3505,7 +3521,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
                     weights.router_bias, weights.per_expert_scale));
             } else {
                 CUDA_CHECK(pdl::launch_dependent(
-                    {dim3(1), dim3(32), 0, stream}, select_t1_kernel, scores, ids, alpha,
+                    {dim3(1), dim3(32), 0, stream}, fast_topk ? select_t1_kernel<true> : select_t1_kernel<false>, scores, ids, alpha,
                     shared_scale, weights.router_bias, weights.per_expert_scale));
 
                 if (hook_resolves) {
@@ -3517,7 +3533,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
                 }
 
                 CUDA_CHECK(pdl::launch_dependent(
-                    {gu_grid, dim3(128), 0, stream}, t1_gate_up_kernel<false, kT1GuRows>, x_ptr,
+                    {gu_grid, dim3(128), 0, stream}, t1_gate_up_kernel<false, kT1GuRows, false>, x_ptr,
                     ids, weights.slot_of_expert,
                     static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata),
                     static_cast<const std::uint8_t*>(weights.routed_gate_up.scales),
@@ -3595,7 +3611,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
         if (!hook_resolves && tokens <= 8) {
             const int clear_rblks = use_fused_combine ? max_rblks : 0;
             CUDA_CHECK(pdl::launch_dependent(
-                {dim3(1), dim3(256), 0, stream}, select_and_plan_t8_kernel<8>, scores, ids, alpha,
+                {dim3(1), dim3(256), 0, stream}, fast_topk ? select_and_plan_t8_kernel<8, true> : select_and_plan_t8_kernel<8, false>, scores, ids, alpha,
                 shared_scale, weights.router_bias, weights.per_expert_scale, weights.slot_of_expert,
                 tokens, n_groups, n_tiles, group_expert, group_start, dst_slot, tok_of,
                 tile_meta, nullptr, 0, use_fused_combine ? rblk_done : nullptr, clear_rblks));
@@ -3606,7 +3622,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             convert_x = false;
         } else if (!hook_resolves && tokens <= 32) {
             CUDA_CHECK(pdl::launch_dependent(
-                {dim3(1), dim3(512), 0, stream}, select_and_plan_kernel<8>, scores, ids, alpha,
+                {dim3(1), dim3(512), 0, stream}, fast_topk ? select_and_plan_kernel<8, true> : select_and_plan_kernel<8, false>, scores, ids, alpha,
                 shared_scale, weights.router_bias, weights.per_expert_scale, weights.slot_of_expert,
                 (use_nvfp4_mma || rtr_conv_x) ? nullptr : x_ptr,
                 (use_nvfp4_mma || rtr_conv_x) ? nullptr : x_f16, tokens, n_groups, n_tiles,
@@ -3618,7 +3634,7 @@ void tma_w4a16_launch(const Tensor& x, const Tensor& router_x,
             convert_x = false;
         } else {
             CUDA_CHECK(pdl::launch_dependent(
-                {dim3((tokens + 7) / 8), dim3(256), 0, stream}, select_multi_kernel, scores, ids,
+                {dim3((tokens + 7) / 8), dim3(256), 0, stream}, fast_topk ? select_multi_kernel<true> : select_multi_kernel<false>, scores, ids,
                 alpha, shared_scale, weights.router_bias, weights.per_expert_scale, tokens));
             if (hook_resolves) {
                 hook->resolve(hook->context, ids_t, alpha_t, x_slice, dst_slice, stream);

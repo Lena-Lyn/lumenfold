@@ -137,4 +137,114 @@ __device__ __forceinline__ void sparse_moe_select_top_k_warp(const float* scores
     }
 }
 
+__device__ __forceinline__ std::uint32_t sparse_moe_ordered_bits(float v) {
+    const std::uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+__device__ __forceinline__ float sparse_moe_ordered_float(std::uint32_t o) {
+    return __uint_as_float((o & 0x80000000u) ? (o ^ 0x80000000u) : ~o);
+}
+
+// Register-light, bit-identical top-k selector using SM80+ hardware redux.sync.max/min on
+// order-preserving IEEE-754 bits and an alive bitmask instead of a 24 B/item insertion sort and
+// 3-way warp shuffle butterfly. Preserves exact lowest-id tie-break (including -0.0f vs +0.0f),
+// NaN -> -inf ranking, and SoftmaxTopK winner-only expf/warp_reduce_sum association.
+template <int Experts, int TopK, bool HasShared = true,
+          SparseMoeGating Gating = SparseMoeGating::SoftmaxTopK, bool SharedGated = true,
+          bool PerExpertScaled = false, bool LoadL2 = false>
+__device__ __forceinline__ void sparse_moe_select_top_k_warp_fast(
+    const float* scores, int* ids, float* alpha, float* shared_scale,
+    float* selected_logits = nullptr, const float* router_bias = nullptr,
+    float routed_scale = 1.0f, const float* per_expert_scale = nullptr,
+    int* s_ids_row = nullptr) {
+    static_assert(Experts % 32 == 0 && TopK >= 1 && TopK <= 32);
+    constexpr int kPerLane = Experts / 32;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (kPerLane <= 31) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        auto load_f    = [](const float* ptr) -> float { return LoadL2 ? __ldcg(ptr) : *ptr; };
+
+        float values[kPerLane];
+#pragma unroll
+        for (int item = 0; item < kPerLane; ++item) {
+            const int id      = lane + item * 32;
+            const float raw   = load_f(scores + id);
+            const float score = Gating == SparseMoeGating::SigmoidBiasTopK
+                                    ? sigmoid(raw) + router_bias[id]
+                                    : raw;
+            // Map NaN to -inf and canonicalize -0.0f -> +0.0f so equal-zero ties pick lowest id.
+            values[item] = isnan(score) ? -CUDART_INF_F : (score + 0.0f);
+        }
+
+        std::uint32_t alive = (1u << kPerLane) - 1u;
+        float selected      = 0.0f;
+        float max_selected  = -CUDART_INF_F;
+        int mine            = 0;
+
+#pragma unroll
+        for (int rank = 0; rank < TopK; ++rank) {
+            std::uint32_t lbest = 0u;
+            int lidx            = kPerLane;
+#pragma unroll
+            for (int item = 0; item < kPerLane; ++item) {
+                if ((alive >> item) & 1u) {
+                    const std::uint32_t k = sparse_moe_ordered_bits(values[item]);
+                    if (k > lbest) {
+                        lbest = k;
+                        lidx  = item;
+                    }
+                }
+            }
+            const std::uint32_t top = __reduce_max_sync(kFullWarpMask, lbest);
+            const int cand_id =
+                (lbest == top && lidx < kPerLane) ? (lane + lidx * 32) : 0x7fffffff;
+            const int expert = __reduce_min_sync(kFullWarpMask, cand_id);
+            const float best = sparse_moe_ordered_float(top);
+            if (rank == 0) { max_selected = best; }
+            if ((expert & 31) == lane) { alive &= ~(1u << (expert >> 5)); }
+            if (rank == lane) {
+                selected = best;
+                mine     = expert;
+            }
+        }
+
+        if (lane < TopK) {
+            ids[lane] = mine;
+            if (s_ids_row != nullptr) { s_ids_row[lane] = mine; }
+            if (selected_logits != nullptr) { selected_logits[lane] = selected; }
+        }
+
+        if constexpr (Gating == SparseMoeGating::SigmoidBiasTopK) {
+            float weight = 0.0f;
+            if (lane < TopK) { weight = sigmoid(load_f(scores + mine)); }
+            float denominator = warp_reduce_sum(weight);
+            denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
+            if (lane < TopK) { alpha[lane] = routed_scale * weight / denominator; }
+        } else {
+            float exponential = 0.0f;
+            if (lane < TopK) { exponential = expf(selected - max_selected); }
+            float denominator = warp_reduce_sum(exponential);
+            denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
+            if (lane < TopK) { alpha[lane] = exponential / denominator; }
+        }
+        if constexpr (PerExpertScaled) {
+            if (lane < TopK) { alpha[lane] *= per_expert_scale[mine]; }
+        }
+        if constexpr (HasShared) {
+            if (lane == 0) {
+                *shared_scale = SharedGated ? sigmoid(load_f(scores + Experts)) : 1.0f;
+            }
+        }
+        return;
+    }
+#endif
+    float fallback_sel[TopK];
+    float* sel_ptr = selected_logits != nullptr ? selected_logits : fallback_sel;
+    sparse_moe_select_top_k_warp<Experts, TopK, HasShared, Gating, SharedGated, PerExpertScaled>(
+        scores, ids, alpha, shared_scale, sel_ptr, router_bias, routed_scale, per_expert_scale);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (s_ids_row != nullptr && lane < TopK) { s_ids_row[lane] = ids[lane]; }
+}
+
 } // namespace sinfer::ops::detail
