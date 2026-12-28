@@ -75,6 +75,10 @@ struct MoePlan {
     std::optional<artifact::ObjectHandle> routed_down_scale;
     std::optional<artifact::ObjectHandle> routed_down_act_scale;
     std::optional<artifact::ObjectHandle> routed_down_alpha;
+    /// Optional bundled directional ablation vector (FP32 [hidden]) and scalar strength.
+    std::optional<artifact::ObjectHandle> ablation_vector;
+    std::optional<artifact::ObjectHandle> ablation_strength;
+    float ablation_strength_value = 0.0F;
 };
 
 struct IndexerPlan {
@@ -175,6 +179,9 @@ struct BindingPlan {
     MtpPlan mtp;
     DFlashPlan dflash;
     bool has_dflash = false;
+    std::string ablation_file;
+    float ablation_scale = 1.0F;
+    bool no_ablation     = false;
     // Host-resident objects are copied out of the artifact mapping while the reader lives.
     HostBankPlan host_bank;
 };
@@ -191,7 +198,10 @@ family::TextGeometry resolved_geometry(const artifact::Reader& reader);
 ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures features,
                                int stage_first = 0, int stage_last = 0,
                                family::BankPlanes bank_planes = family::BankPlanes::Auto,
-                               LoadProgress progress = {});
+                               LoadProgress progress = {},
+                               const std::string& ablation_file = {},
+                               float ablation_scale = 1.0F,
+                               bool no_ablation = false);
 
 /// Per-block hyper-connection weights ride on the projection payloads the family hands to the
 /// Variant at the norm hooks, so the Variant can mix before its projection.
@@ -237,6 +247,10 @@ struct SparseMoePayload {
     // device-mapped aliases); the CPU expert compute reads the planes through these.
     const std::byte* host_gate_up = nullptr;
     const std::byte* host_down    = nullptr;
+    /// Optional FP32 [hidden] unit direction vector projected out of the 4-stream residual
+    /// right after MLP hyper-connection combine. Zero-cost when `data == nullptr || strength == 0`.
+    Tensor ablation_vector;
+    float ablation_strength = 0.0F;
 };
 
 struct PleWeights {
@@ -294,6 +308,7 @@ public:
     artifact::MaterializedArtifact backing;
     std::shared_ptr<HostBank> host_bank; // shared by the pipeline stages of one process
     family::FrontendResources frontend;
+    std::vector<std::shared_ptr<void>> owned_ablation_storage;
     RuntimeModelView runtime;
 };
 

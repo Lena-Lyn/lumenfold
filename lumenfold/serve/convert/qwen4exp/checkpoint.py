@@ -116,36 +116,63 @@ def mtp_expert_quantization(config: Mapping) -> str | None:
                      "converter reads")
 
 
-def validate_quantization(config: Mapping, layers: int) -> int:
-    """Refuse anything but the ModelOpt layout this converter reads; return the PLE layer.
+_COMPRESSED_TENSORS_ACT_SCALE = 32.0
+_GGUF_MAGIC = b"GGUF"
+_GGUF_TYPE_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GGML_TYPE_F32 = 0
 
-    `quantization_config` is the authority, not the tensor names: ModelOpt's `weight_scale_2`
-    and `input_scale` multiply where compressed-tensors' global scales divide, so a checkpoint
-    that merely looks similar would mis-scale every expert.
-    """
+
+def validate_quantization(config: Mapping, layers: int) -> tuple[int, str]:
+    """Validate ModelOpt or compressed-tensors NVFP4 layout; return (ple_layer, quant_format)."""
     quant = config.get("quantization_config")
-    if not isinstance(quant, Mapping) or quant.get("quant_method") != "modelopt":
-        raise ValueError("expected a ModelOpt export (quantization_config.quant_method 'modelopt')")
-    quantized = quant.get("quantized_layers")
-    if not isinstance(quantized, Mapping):
-        raise ValueError("ModelOpt quantization_config has no quantized_layers")
-    experts: set[int] = set()
-    tables: set[int] = set()
-    for name, entry in quantized.items():
-        algo = entry.get("quant_algo") if isinstance(entry, Mapping) else None
-        if name.startswith("mtp."):
-            continue  # the NextN head's experts: `mtp_expert_quantization`
-        if (match := _EXPERTS.fullmatch(name)) and algo == "NVFP4" and entry.get("group_size") == 16:
-            experts.add(int(match[1]))
-        elif (match := _NGRAM_TABLE.fullmatch(name)) and algo == "FP8":
-            tables.add(int(match[1]))
-        else:
-            raise ValueError(f"{name}: quant_algo {algo!r} is not one this converter reads")
-    if experts != set(range(layers)):
-        raise ValueError("every text layer's routed experts must be NVFP4 with 16-value groups")
-    if len(tables) > 1:
-        raise ValueError("expected at most one FP8 n-gram table")
-    return next(iter(tables), -1)
+    if not isinstance(quant, Mapping):
+        raise ValueError("missing quantization_config")
+    method = quant.get("quant_method")
+    if method == "modelopt":
+        quantized = quant.get("quantized_layers")
+        if not isinstance(quantized, Mapping):
+            raise ValueError("ModelOpt quantization_config has no quantized_layers")
+        experts: set[int] = set()
+        tables: set[int] = set()
+        for name, entry in quantized.items():
+            algo = entry.get("quant_algo") if isinstance(entry, Mapping) else None
+            if name.startswith("mtp."):
+                continue  # the NextN head's experts: `mtp_expert_quantization`
+            if (match := _EXPERTS.fullmatch(name)) and algo == "NVFP4" and entry.get("group_size") == 16:
+                experts.add(int(match[1]))
+            elif (match := _NGRAM_TABLE.fullmatch(name)) and algo == "FP8":
+                tables.add(int(match[1]))
+            else:
+                raise ValueError(f"{name}: quant_algo {algo!r} is not one this converter reads")
+        if experts != set(range(layers)):
+            raise ValueError("every text layer's routed experts must be NVFP4 with 16-value groups")
+        if len(tables) > 1:
+            raise ValueError("expected at most one FP8 n-gram table")
+        return next(iter(tables), -1), "modelopt"
+    if method == "compressed-tensors":
+        groups = quant.get("config_groups")
+        group0 = groups.get("group_0") if isinstance(groups, Mapping) else None
+        if not isinstance(group0, Mapping) or group0.get("format") != "nvfp4-pack-quantized":
+            raise ValueError("compressed-tensors requires config_groups.group_0 format 'nvfp4-pack-quantized'")
+        targets = group0.get("targets") or []
+        if "FusedMoE" not in targets:
+            raise ValueError(f"compressed-tensors group_0 targets must include 'FusedMoE', got {targets!r}")
+        weights = group0.get("weights") or {}
+        if (weights.get("num_bits") != 4 or weights.get("group_size") != _NVFP4_BLOCK or
+                weights.get("scale_dtype") != "torch.float8_e4m3fn"):
+            raise ValueError(f"compressed-tensors NVFP4 weights mismatch: {weights!r}")
+        text = config.get("text_config", config)
+        ple_ids = text.get("ple_layer_ids") or []
+        if len(ple_ids) > 1:
+            raise ValueError(f"expected at most one PLE layer, got {ple_ids!r}")
+        table_layer = -1
+        if ple_ids:
+            if text.get("ple_embedding_dtype") != "float8_e4m3fn":
+                raise ValueError(
+                    f"compressed-tensors PLE requires float8_e4m3fn, got {text.get('ple_embedding_dtype')!r}")
+            table_layer = int(ple_ids[0]) - 1
+        return table_layer, "compressed_tensors"
+    raise ValueError(f"unsupported quant_method {method!r}; expected 'modelopt' or 'compressed-tensors'")
 
 
 # --------------------------------------------------------------------------------------------
@@ -632,11 +659,230 @@ def with_fp8_ple_table(specs, g: inv.Geometry):
     return tuple(fp8 if getattr(spec, "name", None) == inv.PLE_TABLE_RESOURCE else spec for spec in specs)
 
 
+def preflight_fused_experts(reader: ShardReader, g: inv.Geometry) -> None:
+    for layer in range(g.layers):
+        base = f"model.layers.{layer}.mlp.experts."
+        keys = (
+            base + "gate_up_proj.weight_packed",
+            base + "gate_up_proj.weight_scale",
+            base + "gate_up_proj.weight_global_scale",
+            base + "down_proj.weight_packed",
+            base + "down_proj.weight_scale",
+            base + "down_proj.weight_global_scale",
+        )
+        metadata = reader.metadata(keys)
+        expected = (
+            (keys[0], (g.experts, 2 * g.intermediate, g.hidden // 2), ("U8",)),
+            (keys[1], (g.experts, 2 * g.intermediate, g.hidden // _NVFP4_BLOCK), ("F8_E4M3",)),
+            (keys[3], (g.experts, g.hidden, g.intermediate // 2), ("U8",)),
+            (keys[4], (g.experts, g.hidden, g.intermediate // _NVFP4_BLOCK), ("F8_E4M3",)),
+        )
+        for name, shape, dtypes in expected:
+            actual = metadata[name]
+            if actual.shape != shape or actual.dtype not in dtypes:
+                raise ValueError(f"{name}: stored {actual.dtype} {actual.shape}, expected {dtypes} {shape}")
+        gu_gs = metadata[keys[2]]
+        if gu_gs.shape not in ((g.experts, 2), (g.experts,)) or gu_gs.dtype not in ("F32", "BF16", "F16"):
+            raise ValueError(f"{keys[2]}: unexpected global scale {gu_gs.dtype} {gu_gs.shape}")
+        dn_gs = metadata[keys[5]]
+        if dn_gs.shape != (g.experts,) or dn_gs.dtype not in ("F32", "BF16", "F16"):
+            raise ValueError(f"{keys[5]}: unexpected global scale {dn_gs.dtype} {dn_gs.shape}")
+
+
+def _positive_tensor(tensor: torch.Tensor, what: str) -> torch.Tensor:
+    out = tensor.to(torch.float32)
+    if not bool((torch.isfinite(out) & (out > 0.0)).all()):
+        raise ValueError(f"{what}: contains non-positive or non-finite global scale")
+    return out
+
+
+def build_fused_gate_up(reader: ShardReader, layer: int, g: inv.Geometry):
+    """Repack compressed-tensors `[gate; up]` fused experts into Lumenfold `[up; gate]` weights
+    and `[gate, up]` second-level scales (`weight_scale_2 = 1 / weight_global_scale`)."""
+    base = f"model.layers.{layer}.mlp.experts.gate_up_proj."
+    packed = reader.get(base + "weight_packed")
+    scales = reader.get(base + "weight_scale")
+    global_scale = _positive_tensor(reader.get(base + "weight_global_scale"), base + "weight_global_scale")
+    if packed.dtype != torch.uint8 or scales.dtype != torch.float8_e4m3fn:
+        raise TypeError(f"{base}: expected uint8 codes and float8_e4m3fn scales")
+    # Source stores [gate (0..I); up (I..2I)]. SM120 kernels expect weight rows [up; gate]
+    # and routed_gate_up_scale [2*e+0 = gate_scale_2, 2*e+1 = up_scale_2].
+    codes_ug = torch.cat((packed[:, g.intermediate:, :], packed[:, :g.intermediate, :]), dim=1).contiguous()
+    scales_ug = torch.cat((scales.view(torch.uint8)[:, g.intermediate:, :],
+                           scales.view(torch.uint8)[:, :g.intermediate, :]), dim=1).contiguous()
+    rows = g.experts * 2 * g.intermediate
+    codes = codes_ug.reshape(rows, g.hidden // 2)
+    scales_2d = scales_ug.reshape(rows, g.hidden // _NVFP4_BLOCK)
+    second = torch.empty(2 * g.experts, dtype=torch.float32)
+    if global_scale.ndim == 2 and global_scale.shape == (g.experts, 2):
+        gs_gate = global_scale[:, 0]
+        gs_up = global_scale[:, 1]
+    elif global_scale.ndim == 1 and global_scale.shape == (g.experts,):
+        gs_gate = global_scale
+        gs_up = global_scale
+    else:
+        raise ValueError(f"{base}weight_global_scale: unexpected shape {tuple(global_scale.shape)}")
+    second[0::2] = 1.0 / gs_gate
+    second[1::2] = 1.0 / gs_up
+    act_scale = torch.full((g.experts,), _COMPRESSED_TENSORS_ACT_SCALE, dtype=torch.float32)
+    alpha = 0.5 * (second[0::2] + second[1::2]) / _COMPRESSED_TENSORS_ACT_SCALE
+    payload = encode_nvfp4(codes, scales_2d, torch.tensor(1.0), (rows, g.hidden))
+    return payload, second, act_scale, alpha
+
+
+def build_fused_down(reader: ShardReader, layer: int, g: inv.Geometry):
+    """Repack compressed-tensors fused down experts (`weight_scale_2 = 1 / weight_global_scale`).
+    Uses synthetic down_act_scale=32.0 and alpha=weight_scale_2/32.0 so act_scale * alpha cancels exactly."""
+    base = f"model.layers.{layer}.mlp.experts.down_proj."
+    packed = reader.get(base + "weight_packed")
+    scales = reader.get(base + "weight_scale")
+    global_scale = _positive_tensor(reader.get(base + "weight_global_scale"), base + "weight_global_scale")
+    if packed.dtype != torch.uint8 or scales.dtype != torch.float8_e4m3fn:
+        raise TypeError(f"{base}: expected uint8 codes and float8_e4m3fn scales")
+    rows = g.experts * g.hidden
+    codes = packed.contiguous().reshape(rows, g.intermediate // 2)
+    scales_2d = scales.view(torch.uint8).contiguous().reshape(rows, g.intermediate // _NVFP4_BLOCK)
+    second = (1.0 / global_scale.reshape(g.experts)).contiguous()
+    act_scale = torch.full((g.experts,), _COMPRESSED_TENSORS_ACT_SCALE, dtype=torch.float32)
+    alpha = (second / _COMPRESSED_TENSORS_ACT_SCALE).contiguous()
+    payload = encode_nvfp4(codes, scales_2d, torch.tensor(1.0), (rows, g.intermediate))
+    return payload, second, act_scale, alpha
+
+
+def _parse_layer_range(spec: str | None, num_layers: int) -> tuple[int, int] | None:
+    if not spec:
+        return None
+    parts = spec.strip().split("-", 1)
+    if len(parts) != 2:
+        raise ValueError(f"--ablation-layers must be START-END, got {spec!r}")
+    lo, hi = int(parts[0]), int(parts[1])
+    if lo < 0 or hi < lo or hi >= num_layers:
+        raise ValueError(f"--ablation-layers {spec!r} out of range 0..{num_layers - 1}")
+    return lo, hi
+
+
+def _read_gguf_str(f) -> str:
+    n = struct.unpack("<Q", f.read(8))[0]
+    return f.read(n).decode("utf-8")
+
+
+def _skip_gguf_value(f, vtype: int) -> None:
+    if vtype == 8:
+        n = struct.unpack("<Q", f.read(8))[0]
+        f.seek(n, 1)
+    elif vtype == 9:
+        etype, count = struct.unpack("<IQ", f.read(12))
+        if etype in _GGUF_TYPE_SIZES:
+            f.seek(_GGUF_TYPE_SIZES[etype] * count, 1)
+        else:
+            for _ in range(count):
+                _skip_gguf_value(f, etype)
+    elif vtype in _GGUF_TYPE_SIZES:
+        f.seek(_GGUF_TYPE_SIZES[vtype], 1)
+    else:
+        raise ValueError(f"unsupported GGUF metadata value type {vtype}")
+
+
+def _load_gguf_cvec(path: Path, hidden: int, num_layers: int,
+                    default_strength: float) -> dict[int, tuple[torch.Tensor, float]]:
+    import numpy as np
+    with path.open("rb") as f:
+        if f.read(4) != _GGUF_MAGIC:
+            raise ValueError(f"{path}: not a GGUF file")
+        version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+        if version not in (2, 3):
+            raise ValueError(f"{path}: unsupported GGUF version {version}")
+        alignment = 32
+        for _ in range(n_kv):
+            key = _read_gguf_str(f)
+            vtype = struct.unpack("<I", f.read(4))[0]
+            if key == "general.alignment" and vtype == 4:
+                alignment = struct.unpack("<I", f.read(4))[0]
+            else:
+                _skip_gguf_value(f, vtype)
+        infos: list[tuple[str, list[int], int, int]] = []
+        for _ in range(n_tensors):
+            name = _read_gguf_str(f)
+            ndims = struct.unpack("<I", f.read(4))[0]
+            dims = list(struct.unpack(f"<{ndims}Q", f.read(8 * ndims)))
+            ttype, offset = struct.unpack("<IQ", f.read(12))
+            infos.append((name, dims, ttype, offset))
+        pos = f.tell()
+        data_base = ((pos + alignment - 1) // alignment) * alignment
+        out: dict[int, tuple[torch.Tensor, float]] = {}
+        for name, dims, ttype, offset in infos:
+            if not name.startswith("direction."):
+                continue
+            layer = int(name.split(".", 1)[1])
+            if layer < 0 or layer >= num_layers:
+                continue
+            if ttype != _GGML_TYPE_F32 or dims != [hidden]:
+                raise ValueError(f"{path}: {name} expected F32 [{hidden}], got type={ttype} dims={dims}")
+            f.seek(data_base + offset)
+            arr = np.frombuffer(f.read(hidden * 4), dtype=np.float32).copy()
+            out[layer] = (torch.from_numpy(arr), default_strength)
+    return out
+
+
+def load_ablation_vectors(
+    path: Path,
+    *,
+    hidden: int,
+    num_layers: int,
+    strength_override: float | None = None,
+    layer_range: tuple[int, int] | None = None,
+) -> dict[int, tuple[torch.Tensor, float]]:
+    if strength_override is not None and (not math.isfinite(strength_override) or strength_override < 0.0):
+        raise ValueError(f"--ablation-strength must be finite and >= 0, got {strength_override}")
+    default_s = float(strength_override) if strength_override is not None else 1.0
+    raw: dict[int, tuple[torch.Tensor, float]] = {}
+    if path.suffix.lower() == ".gguf":
+        raw = _load_gguf_cvec(path, hidden, num_layers, default_s)
+    else:
+        from safetensors import safe_open
+        with safe_open(str(path), framework="pt", device="cpu") as fh:
+            keys = set(fh.keys())
+            for layer in range(num_layers):
+                candidates = (
+                    (f"ablation/layers/{layer}/mlp/vector", f"ablation/layers/{layer}/mlp/strength"),
+                    (f"layers.{layer}.mlp.ablation_vector", f"layers.{layer}.mlp.ablation_strength"),
+                    (f"V.layers.{layer}.mlp.V", f"V.layers.{layer}.mlp.s"),
+                )
+                for vk, sk in candidates:
+                    if vk in keys:
+                        vec = fh.get_tensor(vk).to(torch.float32).reshape(-1)
+                        if strength_override is not None:
+                            strength = float(strength_override)
+                        elif sk in keys:
+                            strength = float(fh.get_tensor(sk).to(torch.float32).reshape(()))
+                        else:
+                            strength = 1.0
+                        raw[layer] = (vec, strength)
+                        break
+    cleaned: dict[int, tuple[torch.Tensor, float]] = {}
+    for layer, (vec, strength) in sorted(raw.items()):
+        if layer_range is not None and not (layer_range[0] <= layer <= layer_range[1]):
+            continue
+        if vec.numel() != hidden:
+            raise ValueError(f"ablation layer {layer}: expected {hidden} elements, got {vec.numel()}")
+        if not bool(torch.isfinite(vec).all()):
+            raise ValueError(f"ablation layer {layer}: non-finite values")
+        norm = float(torch.linalg.vector_norm(vec))
+        if not (norm > 1e-6 and math.isfinite(norm)):
+            raise ValueError(f"ablation layer {layer}: degenerate norm={norm}")
+        if not math.isfinite(strength) or strength < 0.0:
+            raise ValueError(f"ablation layer {layer}: invalid strength {strength}")
+        cleaned[layer] = ((vec / norm).contiguous(), float(strength))
+    if not cleaned:
+        raise ValueError(f"no usable ablation vectors loaded from {path}")
+    return cleaned
+
+
 class RoutedLayers:
     """Builds a layer's eight routed objects once and hands them out in inventory order."""
 
-    def __init__(self, reader: ShardReader, g: inv.Geometry) -> None:
-        self.reader, self.g = reader, g
+    def __init__(self, reader: ShardReader, g: inv.Geometry, quant_format: str = "modelopt") -> None:
+        self.reader, self.g, self.quant_format = reader, g, quant_format
         self.layer: int | None = None
         self.objects: dict[str, object] = {}
 
@@ -645,7 +891,12 @@ class RoutedLayers:
         if layer != self.layer:
             prefix = f"text/layers/{layer}"
             self.objects = {}
-            for suffix, build in ((GATE_UP_SUFFIX, build_gate_up), (DOWN_SUFFIX, build_down)):
+            builders = (
+                ((GATE_UP_SUFFIX, build_fused_gate_up), (DOWN_SUFFIX, build_fused_down))
+                if self.quant_format == "compressed_tensors"
+                else ((GATE_UP_SUFFIX, build_gate_up), (DOWN_SUFFIX, build_down))
+            )
+            for suffix, build in builders:
                 payload, second, act_scale, alpha = build(self.reader, layer, self.g)
                 self.objects.update({prefix + suffix: payload, prefix + suffix + "_scale": second,
                                      prefix + suffix + "_act_scale": act_scale,
@@ -758,9 +1009,72 @@ def encode(tensor: torch.Tensor, spec, device: torch.device) -> bytes:
     raise ValueError(f"{spec.name}: nothing here encodes {spec.format}")
 
 
+
+def _resolve_geometry(config: Mapping, *, ple_table_rows: int, token_domain: int) -> inv.Geometry:
+    try:
+        return inv.geometry_from_config(config, ple_table_rows=ple_table_rows, token_domain=token_domain)
+    except ModuleNotFoundError as exc:
+        if exc.name != "lumenfold.dsl":
+            raise
+    from copy import deepcopy
+    from types import SimpleNamespace
+    source = deepcopy(dict(config))
+    text = source.get("text_config", source)
+    schedule = tuple(text["layer_types"])
+    rope = text.get("rope_parameters") or {}
+    rotary = int(round(int(text["head_dim"]) * float(rope.get("partial_rotary_factor", text.get("partial_rotary_factor", 1.0)))))
+    ple_ids = text.get("ple_layer_ids") or []
+    heads = ((int(text["ngram_size"]) - 1) * int(text["heads_per_ngram"])) if ple_ids else 0
+    head_dim = (int(text["ple_embed_dim"]) // heads) if heads else 0
+    g = inv.Geometry(
+        declared=SimpleNamespace(hf_config=source),
+        layers=int(text["num_hidden_layers"]),
+        hidden=int(text["hidden_size"]),
+        intermediate=int(text["moe_intermediate_size"]),
+        vocab=int(text["vocab_size"]),
+        query_heads=int(text["num_attention_heads"]),
+        kv_heads=int(text["num_key_value_heads"]),
+        head_dim=int(text["head_dim"]),
+        gdn_key_heads=int(text["linear_num_key_heads"]),
+        gdn_key_head_dim=int(text["linear_key_head_dim"]),
+        gdn_value_heads=int(text["linear_num_value_heads"]),
+        gdn_value_head_dim=int(text["linear_value_head_dim"]),
+        gdn_conv_kernel=int(text["linear_conv_kernel_dim"]),
+        layer_types=schedule,
+        rotary_dim=rotary,
+        rms_epsilon=float(text["rms_norm_eps"]),
+        rope_theta=float(rope.get("rope_theta", text.get("rope_theta", 10000000.0))),
+        max_context=int(text["max_position_embeddings"]),
+        mtp_layers=int(text.get("mtp_num_hidden_layers") or 0),
+        token_domain=int(token_domain),
+        experts=int(text["num_experts"]),
+        experts_per_token=int(text["num_experts_per_tok"]),
+        shared_intermediate=int(text["shared_expert_intermediate_size"]),
+        hc_streams=int(text["hc_count"]),
+        hc_low_rank=int(text["hc_lowrank"]),
+        indexer_heads=int(text["indexer_n_heads"]),
+        indexer_head_dim=int(text["indexer_head_dim"]),
+        indexer_top_k=int(text["indexer_budget"]),
+        indexer_block=int(text["indexer_compress_ratio"]),
+        ple_layer=int(ple_ids[0]) - 1 if ple_ids else 0,
+        ple_ngram=int(text["ngram_size"]) if ple_ids else 0,
+        ple_heads_per_ngram=int(text["heads_per_ngram"]) if ple_ids else 0,
+        ple_head_dim=head_dim,
+        ple_conv_kernel=int(text["ple_conv_kernel_size"]) if ple_ids else 0,
+        ple_table_rows=int(ple_table_rows) if ple_ids else 0,
+        ple_eos_token=int(text.get("eos_token_id", 0)) if ple_ids else 0,
+        ple_image_token=int(source.get("image_token_id", text.get("image_token_id", 0))) if ple_ids else 0,
+    )
+    geometry_block(g)
+    return g
+
 def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None = None,
             mtp: bool = True, draft_head: bool = True,
-            dflash_model: str | Path | None = None) -> Path:
+            dflash_model: str | Path | None = None,
+            ablation: str | Path | None = None,
+            ablation_strength: float | None = None,
+            ablation_layers: str | None = None,
+            draft_head_ids: str | Path | None = None) -> Path:
     started = time.perf_counter()
     model_dir = Path(model_dir)
     output = Path(out_path)
@@ -770,7 +1084,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
     mtp = mtp and int(text_config(config, mtp=True).get("mtp_num_hidden_layers") or 0) > 0
     text = text_config(config, mtp=mtp)
     layers = int(text.get("num_hidden_layers", 0))
-    table_layer = validate_quantization(config, layers)
+    table_layer, quant_format = validate_quantization(config, layers)
     if mtp:
         validate_mtp(text)
 
@@ -787,8 +1101,8 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             table = NgramTable(reader, ple_layers[0], parts, text["ple_embed_dim"] // heads)
         if isinstance(config.get("vision_config"), dict) and "vision_config" not in text:
             text = {**text, "vision_config": config["vision_config"]}
-        g = inv.geometry_from_config(text, ple_table_rows=table.rows if table else 0,
-                                     token_domain=tokenizer_domain(model_dir))
+        g = _resolve_geometry(text, ple_table_rows=table.rows if table else 0,
+                              token_domain=tokenizer_domain(model_dir))
         if g.hidden % _NVFP4_BLOCK or g.intermediate % _NVFP4_BLOCK:
             raise ValueError("routed NVFP4 requires hidden and expert widths divisible by 16")
         dflash_plan = q4_dflash.prepare(dflash_model, g) if dflash_model is not None else None
@@ -799,11 +1113,41 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             tensor_specs += dflash_plan.specs
             object_specs += dflash_plan.specs
         # The shortlist serves speculation (both MTP and DFlash with --lm-head-draft).
-        draft = shortlist.compute_shortlist(shortlist.DEFAULT_RANKING, model_dir, geometry=g) \
-            if (mtp or dflash_plan is not None) and draft_head else None
+        if (mtp or dflash_plan is not None) and draft_head and draft_head_ids is not None:
+            import numpy as _np
+            from types import SimpleNamespace as _NS
+            _ids = _np.fromfile(str(draft_head_ids), dtype="<i4")
+            if _ids.size != g.draft_vocab or len(set(_ids.tolist())) != g.draft_vocab:
+                raise ValueError(f"--draft-head-ids expected {g.draft_vocab} unique int32 ids, got {_ids.size}")
+            if int(_ids.min()) < 0 or int(_ids.max()) >= g.token_domain:
+                raise ValueError(f"--draft-head-ids out of token_domain 0..{g.token_domain-1}")
+            draft = shortlist.DraftHeadContext(n=g.draft_vocab, selected=_ids, ranking=Path(draft_head_ids), tokenizer=model_dir, force_include=())
+        else:
+            draft = shortlist.compute_shortlist(shortlist.DEFAULT_RANKING, model_dir, geometry=g) \
+                if (mtp or dflash_plan is not None) and draft_head else None
         if draft is not None:
             tensor_specs += draft_head_specs(g)
             object_specs += draft_head_specs(g)
+        ablation_map: dict[int, tuple[torch.Tensor, float]] = {}
+        ablation_range = _parse_layer_range(ablation_layers, g.layers)
+        if ablation is not None:
+            ablation_map = load_ablation_vectors(
+                Path(ablation),
+                hidden=g.hidden,
+                num_layers=g.layers,
+                strength_override=ablation_strength,
+                layer_range=ablation_range,
+            )
+            ablation_specs = []
+            for alayer in sorted(ablation_map):
+                ablation_specs.append(
+                    TensorSpec(f"ablation/layers/{alayer}/mlp/vector", (g.hidden,), inv.FP32, inv.CONTIGUOUS_LAYOUT)
+                )
+                ablation_specs.append(
+                    TensorSpec(f"ablation/layers/{alayer}/mlp/strength", (), inv.FP32, inv.CONTIGUOUS_LAYOUT)
+                )
+            tensor_specs += tuple(ablation_specs)
+            object_specs += tuple(ablation_specs)
         object_specs = with_fp8_ple_table(object_specs, g)
         draft_vocab = g.draft_vocab if draft is not None else 0
 
@@ -817,11 +1161,18 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             planned |= set(dflash_plan.recipes)
         if draft is not None:
             planned |= {spec.name for spec in draft_head_specs(g)}
+        if ablation_map:
+            for alayer in ablation_map:
+                planned.add(f"ablation/layers/{alayer}/mlp/vector")
+                planned.add(f"ablation/layers/{alayer}/mlp/strength")
         stray = [s.name for s in tensor_specs if s.name not in planned and not is_routed_object(s.name)]
         if stray or not unit_offset <= set(recipes):
             raise ValueError(f"objects with no source: {stray[:8]}")
         preflight = preflight_source_reader(reader, tuple(recipes.values()))
-        preflight_experts(reader, g)
+        if quant_format == "compressed_tensors":
+            preflight_fused_experts(reader, g)
+        else:
+            preflight_experts(reader, g)
         if draft_experts:
             draft_experts.preflight()
         print(f"preflight: {preflight.source_tensor_count} dense sources, "
@@ -839,7 +1190,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         resources = {item.name: item.data for item in frontend
                      if keep_pixels or not item.name.endswith("preprocessor_config.json")}
         plan = family_conversion.build_object_plan(object_specs, resources)
-        routed = RoutedLayers(reader, g)
+        routed = RoutedLayers(reader, g, quant_format=quant_format)
         specs = list(plan.specs)
         print(f"converting {len(specs)} objects to {output}", flush=True)
         from lumenfold.serve.convert.common.qwen3_5 import vision_geometry_block
@@ -868,6 +1219,14 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
                         payload = table.payload(target)
                     elif spec.name in hashes:
                         payload = hashes[spec.name]
+                    elif spec.name.startswith("ablation/layers/"):
+                        parts = spec.name.split("/")
+                        alayer = int(parts[2])
+                        avec, astr = ablation_map[alayer]
+                        if parts[4] == "vector":
+                            payload = encode_direct(avec, inv.FP32)
+                        else:
+                            payload = encode_direct(torch.tensor(astr, dtype=torch.float32), inv.FP32)
                     elif is_routed_object(spec.name):
                         payload = routed.payload(spec.name)
                     elif spec.name in MTP_ROUTED:
@@ -898,8 +1257,14 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             if dflash_ctx is not None:
                 dflash_ctx.__exit__(None, None, None)
 
+    recipe_id = (
+        "qwen4exp-compressed-tensors-nvfp4-v1"
+        if quant_format == "compressed_tensors"
+        else RECIPE_ID
+    )
     report = {
-        "recipe_id": RECIPE_ID,
+        "recipe_id": recipe_id,
+        "quant_format": quant_format,
         "model_id": inv.MODEL_ID,
         "weights_id": WEIGHTS_ID,
         "geometry": geometry_block(g, draft_vocab=draft_vocab),
@@ -914,6 +1279,12 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         "bytes": output.stat().st_size,
         "objects": len(specs),
     }
+    if ablation_map:
+        report["ablation"] = {
+            "source": str(ablation),
+            "layers": sorted(ablation_map),
+            "strength_override": ablation_strength,
+        }
     if dflash_plan is not None:
         report["dflash"] = {
             "model": str(dflash_model),
@@ -938,9 +1309,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="leave the shortlist head for --lm-head-draft out")
     parser.add_argument("--dflash-model", type=Path, default=None,
                         help="matching DFlash / DFlash 2 drafter checkpoint")
+    parser.add_argument("--ablation", type=Path, default=None,
+                        help="optional FP32 control vector (.gguf or .safetensors)")
+    parser.add_argument("--ablation-strength", type=float, default=None,
+                        help="override ablation strength s for all embedded layers")
+    parser.add_argument("--ablation-layers", default=None,
+                        help="optional inclusive layer range START-END (e.g. 10-34)")
+    parser.add_argument("--draft-head-ids", type=Path, default=None,
+                        help="optional precomputed int32[draft_vocab] frequency-ranked token IDs")
     args = parser.parse_args(argv)
     convert(args.model, args.out, device=args.device, mtp=not args.no_mtp,
-            draft_head=not args.no_draft_head, dflash_model=args.dflash_model)
+            draft_head=not args.no_draft_head, dflash_model=args.dflash_model,
+            ablation=args.ablation, ablation_strength=args.ablation_strength,
+            ablation_layers=args.ablation_layers, draft_head_ids=args.draft_head_ids)
     return 0
 
 

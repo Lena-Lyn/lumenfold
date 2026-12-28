@@ -171,7 +171,9 @@ Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptio
         : options.host_expert_bank == EngineOptions::HostExpertBank::W8 ? family::BankPlanes::W8
                                                                         : family::BankPlanes::Auto;
     auto plan = detail::bind_artifact(binder, features, options.pipeline_stage_first,
-                                      options.pipeline_stage_last, planes, options.load_progress);
+                                      options.pipeline_stage_last, planes, options.load_progress,
+                                      options.ablation_file, options.ablation_scale,
+                                      options.no_ablation);
     // --rope-scaling reaches every rotation of the model -- its layers, its draft head and its
     // QSA indexer's queries and block keys -- through the bound geometry (ModelConfig::rope_yarn),
     // as it reaches the planner through the registry's.

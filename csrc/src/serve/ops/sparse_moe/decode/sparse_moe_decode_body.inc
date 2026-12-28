@@ -868,12 +868,11 @@ __global__ void sparse_moe_d3_nine_warp_kernel(
             dot_two_rows<RoutedCodec, kHidden>(routed_codes, routed_high, routed_scales,
                                                row_base + j, row_base + kIntermediate + j, x_shared,
                                                0, kHidden, first, second);
-            // NVFP4's second level, one multiply per path instead of one per weight. It lands
-            // before SwiGLU, which is where a gate/up scale has to be. The array is indexed by
-            // row half, so it follows the codec's order rather than the names.
+            // NVFP4's second level, aligned with SM120 TMA/MMA kernels: weight rows are
+            // [up; gate], while routed_gate_up_scale is [2*e+0 = gate, 2*e+1 = up].
             if (routed_gate_up_scale != nullptr) {
-                first *= routed_gate_up_scale[block * 2];
-                second *= routed_gate_up_scale[block * 2 + 1];
+                gate *= routed_gate_up_scale[block * 2];
+                up *= routed_gate_up_scale[block * 2 + 1];
             }
         }
     } else if constexpr (kHasShared) {
@@ -950,8 +949,8 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
                                                    row_base + j, row_base + kIntermediate + j,
                                                    x_shared, 0, kHidden, first, second);
                 if (routed_gate_up_scale != nullptr) {
-                    first *= routed_gate_up_scale[block * 2];
-                    second *= routed_gate_up_scale[block * 2 + 1];
+                    gate *= routed_gate_up_scale[block * 2];
+                    up *= routed_gate_up_scale[block * 2 + 1];
                 }
             }
         } else if constexpr (kHasShared) {
@@ -1355,11 +1354,9 @@ __global__ void __launch_bounds__(256) sparse_moe_d3_expert_kernel(
                 float gate = 0.0f, up = 0.0f;
                 (RoutedCodec::kGateRowsFirst ? gate : up)  = first[c];
                 (RoutedCodec::kGateRowsFirst ? up : gate)  = second[c];
-                float& f = RoutedCodec::kGateRowsFirst ? gate : up;
-                float& sc = RoutedCodec::kGateRowsFirst ? up : gate;
                 if (routed_gate_up_scale != nullptr) {
-                    f *= routed_gate_up_scale[expert * 2];
-                    sc *= routed_gate_up_scale[expert * 2 + 1];
+                    gate *= routed_gate_up_scale[expert * 2];
+                    up *= routed_gate_up_scale[expert * 2 + 1];
                 }
                 if (lane == 0) {
                     const int path = entries[c0 + c], token = path / kTopK, slot = path - token * kTopK;
@@ -1555,12 +1552,12 @@ __global__ void __launch_bounds__(kAdapterWarps * 32, Shared ? 1 : 2) sparse_moe
                 gate = row0;
                 up   = row1;
             } else {
-                if (gate_up_scale != nullptr) {
-                    row0 *= gate_up_scale[expert * 2];
-                    row1 *= gate_up_scale[expert * 2 + 1];
-                }
                 gate = Codec::kGateRowsFirst ? row0 : row1;
                 up   = Codec::kGateRowsFirst ? row1 : row0;
+                if (gate_up_scale != nullptr) {
+                    gate *= gate_up_scale[expert * 2];
+                    up *= gate_up_scale[expert * 2 + 1];
+                }
             }
             const int* slot = adapter_slot + token * slot_stride;
             const int bank  = 2 + half + 3 * expert;
@@ -2182,12 +2179,14 @@ __global__ void __launch_bounds__(256, 2) sparse_moe_d3_routed_nvfp4_kernel(
             }
         }
         if (lane < count) {
-            if (routed_gate_up_scale != nullptr) {
-                first *= routed_gate_up_scale[expert * 2];
-                second *= routed_gate_up_scale[expert * 2 + 1];
-            }
-            const float gate = Codec::kGateRowsFirst ? first : second;
-            const float up   = Codec::kGateRowsFirst ? second : first;
+            const float gate_raw = Codec::kGateRowsFirst ? first : second;
+            const float up_raw   = Codec::kGateRowsFirst ? second : first;
+            const float gate     = routed_gate_up_scale != nullptr
+                                       ? gate_raw * routed_gate_up_scale[expert * 2]
+                                       : gate_raw;
+            const float up       = routed_gate_up_scale != nullptr
+                                       ? up_raw * routed_gate_up_scale[expert * 2 + 1]
+                                       : up_raw;
             const int path   = entries[c0 + lane];
             const int token  = path / kTopK;
             const int slot   = path - token * kTopK;

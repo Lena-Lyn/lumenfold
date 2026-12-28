@@ -10,6 +10,7 @@
 #include "api/ops/attn_input_proj.h"
 #include "api/ops/causal_conv1d_silu.h"
 #include "api/ops/dflash2.h"
+#include "api/ops/directional_ablate.h"
 #include "api/ops/embedding.h"
 #include "api/ops/gdn_gating.h"
 #include "api/ops/gdn_gating_proj.h"
@@ -1213,6 +1214,55 @@ void Variant::gdn_norm_control_projection(const Tensor& residual, const Tensor&,
     maybe_dump_block("gdn_beta", beta, stream);
 }
 
+
+const char* cvec_dump_dir() noexcept {
+    static const char* const dir = []() -> const char* {
+        const char* raw = std::getenv("LUMENFOLD_QWEN4_CVEC_DUMP_DIR");
+        return (raw != nullptr && raw[0] != '\0') ? raw : nullptr;
+    }();
+    return dir;
+}
+
+void maybe_dump_cvec_residual(int layer, int hc_streams, int hidden, const Tensor& residual,
+                              cudaStream_t stream) {
+    const char* dir = cvec_dump_dir();
+    if (dir == nullptr || layer < 0 || layer >= 40 || residual.ne[1] <= 1) { return; }
+    static std::mutex dump_mutex;
+    static int req_idx = -1;
+    static int last_layer = 999999;
+    std::lock_guard<std::mutex> lock(dump_mutex);
+    if (layer <= last_layer) { ++req_idx; }
+    last_layer = layer;
+    const std::int32_t tokens = residual.ne[1];
+    const std::size_t col_elems = static_cast<std::size_t>(hc_streams) * static_cast<std::size_t>(hidden);
+    const std::size_t col_bytes = col_elems * sizeof(std::uint16_t);
+    std::vector<std::uint16_t> host_bf16(col_elems);
+    const std::byte* src = static_cast<const std::byte*>(residual.data) +
+                           static_cast<std::size_t>(tokens - 1) * static_cast<std::size_t>(residual.nb[1]);
+    CUDA_CHECK(cudaMemcpyAsync(host_bf16.data(), src, col_bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<float> avg(static_cast<std::size_t>(hidden), 0.0F);
+    const float inv_hc = 1.0F / static_cast<float>(hc_streams);
+    for (int s = 0; s < hc_streams; ++s) {
+        for (int j = 0; j < hidden; ++j) {
+            const std::uint32_t bits = static_cast<std::uint32_t>(
+                host_bf16[static_cast<std::size_t>(s) * static_cast<std::size_t>(hidden) + static_cast<std::size_t>(j)]) << 16U;
+            float val = 0.0F;
+            std::memcpy(&val, &bits, sizeof(val));
+            avg[static_cast<std::size_t>(j)] += val;
+        }
+    }
+    for (float& x : avg) { x *= inv_hc; }
+    char fn[512];
+    std::snprintf(fn, sizeof(fn), "%s/req_%04d.f32", dir, req_idx);
+    std::FILE* fp = std::fopen(fn, layer == 0 ? "wb" : "r+b");
+    if (fp != nullptr) {
+        std::fseek(fp, static_cast<long>(static_cast<std::size_t>(layer) * static_cast<std::size_t>(hidden) * sizeof(float)), SEEK_SET);
+        std::fwrite(avg.data(), sizeof(float), static_cast<std::size_t>(hidden), fp);
+        std::fclose(fp);
+    }
+}
+
 void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                          family::TextPhase phase, WorkspaceArena& workspace, cudaStream_t stream) {
     const auto& g = weights.geometry;
@@ -1220,8 +1270,11 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
     const std::int32_t tokens = hidden.ne[1];
     // Device-resident MoE overwrites `output` via SparseMoeEpilogue::Overwrite; only offloaded
     // ExpertCache still accumulates into a zeroed scratch buffer.
+    const bool has_ablation =
+        (weights.ablation_vector.data != nullptr && weights.ablation_strength != 0.0F);
+    const bool want_cvec_dump = (cvec_dump_dir() != nullptr && phase == family::TextPhase::Prefill && tokens > 1);
     bool deferred = false;
-    Tensor output = weights.host_gate_up != nullptr
+    Tensor output = (weights.host_gate_up != nullptr || has_ablation || want_cvec_dump)
                         ? workspace.alloc(DType::BF16, {g.hidden, tokens})
                         : alloc_combine_output(g, g.hidden, tokens, workspace, deferred);
     if (weights.host_gate_up != nullptr) {
@@ -1269,6 +1322,14 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
         }
     }
     combine_into(output, residual, stream, deferred);
+    if (want_cvec_dump) {
+        maybe_dump_cvec_residual(weights.layer, g.hc_streams, g.hidden, residual, stream);
+    }
+    if (has_ablation) {
+        Tensor flat_res = residual.view({g.hidden, g.hc_streams * tokens});
+        ops::directional_ablate_inplace(flat_res, weights.ablation_vector,
+                                        weights.ablation_strength, stream);
+    }
 }
 
 void Variant::mtp_post_mixer(const Tensor&, const MtpPostMixerWeights&, Tensor&, WorkspaceArena&,
