@@ -339,7 +339,7 @@ Licensed under **Apache-2.0** ([`LICENSE`](LICENSE)). Independent community deri
 
 ## 2026-12-29 SM120 Kernel Verification
 
-Three disjoint SM120 CUDA kernels (`vision_attention_fp8.cuh`, `nvfp4_window_gemm.cuh`, and `gqa_attention_decode_d128_g16_w24.cuh`) were optimized with locked-clock CUPTI measurement, strict numerical parity, and independent verification (`kf verify --require-e2e`), then merged and rebuilt (`sinfer_shared`, `sinfer-serve`) on top of `55eaf18`.
+Three disjoint SM120 CUDA kernels (`vision_attention_fp8.cuh`, `nvfp4_window_gemm.cuh`, and `gqa_attention_decode_d128_g16_w24.cuh`) were optimized with locked-clock CUPTI measurement, strict numerical parity, and independent verification (`kf verify --require-e2e`), then merged and rebuilt (`liblumenfold.so`, `lumenfold-engine`) on top of `55eaf18`.
 
 ### Microbenchmarks (RTX 5090, locked clocks, 3-repeat interleaved A/B)
 
@@ -349,28 +349,30 @@ Three disjoint SM120 CUDA kernels (`vision_attention_fp8.cuh`, `nvfp4_window_gem
 | NVFP4 Window GEMM | `nvfp4_window_gemm.cuh` | 80.70 | 66.94 | 1.206x | `sinfer_linear_nvfp4_a16_test` PASS |
 | W24 GQA Decode | `gqa_attention_decode_d128_g16_w24.cuh` | 47.74 | 31.32 | 1.524x | `sinfer_gqa_attention_test` PASS |
 
-### End-to-End Serving A/B (Muse-Glimmer-1.5-30B-Uncensored-NVFP4, full thinking, zero truncation)
+### Controlled End-to-End Serving A/B (Muse-Glimmer-1.5-30B-Uncensored-NVFP4, 3-repeat, `T=0.0`, full thinking, zero truncation)
 
-| Metric | Stock `55eaf18` | Combined `3ce8d58` | Change |
+An earlier single-shot run (which included sampling and cold-start variance such as `+18.8%` `prose_en` and `+34.8%` `16K` prefill) has been replaced by this controlled 3-repeat `T=0.0` comparison. Medians are shown alongside all 3 raw samples.
+
+| Metric | Stock `55eaf18` median [3 samples] | Combined `3ce8d58` median [3 samples] | Median Change |
 | --- | ---: | ---: | ---: |
-| `prose_en` decode (tok/s) | 492.7 | 585.3 | +18.8% |
-| `prose_en` TTFT (ms) | 43.36 | 40.50 | -6.6% |
-| `chat_zh` decode / TTFT | 340.5 / 43.30 ms | 341.9 / 40.35 ms | +0.4% / -6.8% |
-| `conv_t0` decode / TTFT | 338.9 / 48.13 ms | 353.1 / 41.30 ms | +4.2% / -14.2% |
-| `struct_t0` decode / TTFT | 440.8 / 44.55 ms | 460.1 / 40.11 ms | +4.4% / -10.0% |
-| `agent_t1` tool call decode (tok/s) | 558.4 | 632.6 | +13.3% (identical SHA `0822e8a43dff6642`) |
-| `512` needle tg (tok/s) | 937.1 | 1265.2 | +35.0% (hit=True) |
-| `4K` needle tg (tok/s) | 462.3 | 624.4 | +35.1% (hit=True) |
-| `16K` prefill pp (tok/s) | 10949.9 | 14761.6 | +34.8% (hit=True) |
-| `32K` needle tg (tok/s) | 390.3 | 441.4 | +13.1% (hit=True) |
-| `64K` needle tg (tok/s) | 396.7 | 411.7 | +3.8% (hit=True) |
-| `131K` (201K tok) pp / tg | 7136.6 / 332.7 | 7161.9 / 292.4 | +0.4% / len variance (hit=True) |
-| Concurrency `B=1` TTFT p50 (ms) | 284.78 | 230.55 | -19.0% |
-| Concurrency `B=4` TTFT p50 (ms) | 260.71 | 213.23 | -18.2% |
-| Concurrency `B=8` agg / TTFT p50 | 1469.6 / 377.00 ms | 1548.8 / 332.29 ms | +5.4% / -11.9% |
-| Vision 720p fresh / warm TTFT (ms) | 309.49 / 137.66 | 274.51 / 116.36 | -11.3% / -15.5% (err=3px) |
-| Vision 1080p fresh TTFT (ms) | 470.55 (err=2px) | 442.80 (err=1px) | -5.9% (tighter box) |
+| `conv_t0` decode (tok/s) | 320.3 [344.2, 320.3, 318.9] | 349.0 [334.9, 349.2, 349.0] | +9.0% |
+| `conv_t0` TTFT (ms) | 29.09 [113.74, 28.42, 29.09] | 28.09 [37.80, 28.08, 28.09] | -3.4% |
+| `struct_t0` decode (tok/s) | 420.0 [420.9, 419.5, 420.0] | 455.4 [455.4, 455.6, 454.5] | +8.4% |
+| `struct_t0` TTFT (ms) | 24.91 [43.07, 24.91, 24.42] | 29.47 [41.73, 24.03, 29.47] | +18.3% (cold R1/noise) |
+| `agent_t1` tool call decode (tok/s) | 837.6 [837.6, 860.6, 815.9] | 896.4 [896.4, 872.4, 917.0] | +7.0% (identical SHA `0822e8a43dff6642`) |
+| `agent_t1` TTFT (ms) | 25.18 [80.06, 23.43, 25.18] | 24.86 [75.54, 24.86, 23.30] | -1.3% |
+| `32K` (~48K–51K tok) prefill pp (tok/s) | 11603.8 [13197.1, 11603.8, 11552.3] | 11672.0 [13054.9, 11672.0, 11555.5] | +0.6% (needle 3/3) |
+| `32K` (~48K–51K tok) needle tg (tok/s) | 484.9 [502.2, 447.0, 484.9] | 577.9 [463.1, 609.7, 577.9] | +19.2% |
+| `64K` (~97K–106K tok) prefill pp (tok/s) | 9901.7 [9901.7, 9833.2, 9937.7] | 10006.6 [10015.0, 10006.6, 9662.7] | +1.1% (needle 3/3) |
+| `64K` (~97K–106K tok) needle tg (tok/s) | 452.2 [448.4, 455.4, 452.2] | 392.7 [482.1, 392.7, 350.7] | -13.2% (high variance, 44 disk spills) |
+| Concurrency `B=4` `agg_e2e` (tok/s) | 687.0 [789.0, 687.0, 644.8] | 629.7 [629.7, 668.7, 598.7] | -8.3% (total_out 13.3K–15.5K vs 12.9K–13.8K) |
+| Concurrency `B=4` `sum_decode` (tok/s) | 754.7 [824.0, 739.9, 754.7] | 795.6 [795.6, 766.2, 803.6] | +5.4% |
+| Concurrency `B=4` TTFT p50 (ms) | 79.40 [189.87, 79.40, 73.12] | 73.41 [167.24, 73.41, 67.34] | -7.5% |
+| Vision 720p fresh TTFT (ms) | 272.79 [317.13, 272.79, 265.29] | 306.46 [318.64, 306.46, 261.07] | +12.3% (overlapping ranges; err 1px) |
+| Vision 720p fresh decode (tok/s) | 325.9 [331.9, 311.2, 325.9] | 326.1 [326.1, 350.3, 324.6] | +0.1% |
+| Vision 1080p fresh TTFT (ms) | 461.27 [465.41, 461.27, 449.97] | 449.36 [449.36, 453.68, 448.02] | -2.6% (err max 2px vs 3px) |
+| Vision 1080p fresh decode (tok/s) | 335.9 [335.9, 328.0, 356.2] | 352.7 [346.2, 352.7, 355.3] | +5.0% |
 | KV pool / graph capture failures | 2,064,384 / 0 | 2,064,384 / 0 | Unchanged |
 | Live `mf verify` (math/det/JSON/needle) | PASS (`a0dccbfdd7f3993f`) | PASS (`a0dccbfdd7f3993f`) | Exact math hash match; 79.8 -> 85.1 tok/s |
 
-Notes: Long greedy prose (`conv_t0`, `struct_t0`) produces non-bitwise BF16 accumulation wording differences (e.g. markdown bolding or `"note"` phrasing); exact math (`a0dccbfdd7f3993f`), tool-call JSON (`0822e8a43dff6642`), refusal (`False`), and 6/6 needle recall match stock. `Agent-Venus-35BA3B-Uncensored-NVFP4` also passed live `mf verify` (`kv_capacity_tokens=1,179,648`, `prefill_graph_capture_failures=0`, `needle=2/2`, `math=PASS`, `decode_tok_s=144.6`).
+Notes: Long greedy outputs (`conv_t0`, `struct_t0`) exhibit non-bitwise BF16 accumulation wording differences (producing `600` vs `695` tokens on `struct_t0`, both valid JSON); exact math (`a0dccbfdd7f3993f`), tool-call JSON (`0822e8a43dff6642`), refusal (`False`), and 6/6 needle recall match stock. `Agent-Venus-35BA3B-Uncensored-NVFP4` also passed live `mf verify` (`kv_capacity_tokens=1,179,648`, `prefill_graph_capture_failures=0`, `needle=2/2`, `math=PASS`, `decode_tok_s=144.6`). The `64K` decode regression (`-13.2%`) and `B=4` `agg_e2e` variance (`-8.3%`) remain open for follow-up under zero-spill isolated prompt lengths.
