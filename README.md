@@ -336,3 +336,41 @@ curl -sS -X POST http://127.0.0.1:5095/v1/control/qos -H "Content-Type: applicat
 ## 9. License & Upstream Attribution
 
 Licensed under **Apache-2.0** ([`LICENSE`](LICENSE)). Independent community derivative of [`invergent-ai/surogate`](https://github.com/invergent-ai/surogate) (Apache-2.0, derived from [`Neroued/ninfer`](https://github.com/Neroued/ninfer)), incorporating Apache-2.0 extensions adapted from [`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all), MIT kernels/utilities from [`jesdga95/basalt`](https://github.com/jesdga95/basalt) and [`gpillon/ignis`](https://github.com/gpillon/ignis), and Apache-2.0 prefix-cache logic from SGLang. Not affiliated with or endorsed by any upstream organization; see [`NOTICE`](NOTICE).
+
+## 2026-12-29 SM120 Kernel Verification
+
+Three disjoint SM120 CUDA kernels (`vision_attention_fp8.cuh`, `nvfp4_window_gemm.cuh`, and `gqa_attention_decode_d128_g16_w24.cuh`) were optimized with locked-clock CUPTI measurement, strict numerical parity, and independent verification (`kf verify --require-e2e`), then merged and rebuilt (`sinfer_shared`, `sinfer-serve`) on top of `55eaf18`.
+
+### Microbenchmarks (RTX 5090, locked clocks, 3-repeat interleaved A/B)
+
+| Kernel | File | Baseline (us) | Candidate (us) | Speedup | Unit Test |
+| --- | --- | ---: | ---: | ---: | --- |
+| FP8 Vision Attention | `vision_attention_fp8.cuh` | 522.16 | 416.41 | 1.254x | `sinfer_vision_attention_fp8_test` PASS (14/14) |
+| NVFP4 Window GEMM | `nvfp4_window_gemm.cuh` | 80.70 | 66.94 | 1.206x | `sinfer_linear_nvfp4_a16_test` PASS |
+| W24 GQA Decode | `gqa_attention_decode_d128_g16_w24.cuh` | 47.74 | 31.32 | 1.524x | `sinfer_gqa_attention_test` PASS |
+
+### End-to-End Serving A/B (Muse-Glimmer-1.5-30B-Uncensored-NVFP4, full thinking, zero truncation)
+
+| Metric | Stock `55eaf18` | Combined `3ce8d58` | Change |
+| --- | ---: | ---: | ---: |
+| `prose_en` decode (tok/s) | 492.7 | 585.3 | +18.8% |
+| `prose_en` TTFT (ms) | 43.36 | 40.50 | -6.6% |
+| `chat_zh` decode / TTFT | 340.5 / 43.30 ms | 341.9 / 40.35 ms | +0.4% / -6.8% |
+| `conv_t0` decode / TTFT | 338.9 / 48.13 ms | 353.1 / 41.30 ms | +4.2% / -14.2% |
+| `struct_t0` decode / TTFT | 440.8 / 44.55 ms | 460.1 / 40.11 ms | +4.4% / -10.0% |
+| `agent_t1` tool call decode (tok/s) | 558.4 | 632.6 | +13.3% (identical SHA `0822e8a43dff6642`) |
+| `512` needle tg (tok/s) | 937.1 | 1265.2 | +35.0% (hit=True) |
+| `4K` needle tg (tok/s) | 462.3 | 624.4 | +35.1% (hit=True) |
+| `16K` prefill pp (tok/s) | 10949.9 | 14761.6 | +34.8% (hit=True) |
+| `32K` needle tg (tok/s) | 390.3 | 441.4 | +13.1% (hit=True) |
+| `64K` needle tg (tok/s) | 396.7 | 411.7 | +3.8% (hit=True) |
+| `131K` (201K tok) pp / tg | 7136.6 / 332.7 | 7161.9 / 292.4 | +0.4% / len variance (hit=True) |
+| Concurrency `B=1` TTFT p50 (ms) | 284.78 | 230.55 | -19.0% |
+| Concurrency `B=4` TTFT p50 (ms) | 260.71 | 213.23 | -18.2% |
+| Concurrency `B=8` agg / TTFT p50 | 1469.6 / 377.00 ms | 1548.8 / 332.29 ms | +5.4% / -11.9% |
+| Vision 720p fresh / warm TTFT (ms) | 309.49 / 137.66 | 274.51 / 116.36 | -11.3% / -15.5% (err=3px) |
+| Vision 1080p fresh TTFT (ms) | 470.55 (err=2px) | 442.80 (err=1px) | -5.9% (tighter box) |
+| KV pool / graph capture failures | 2,064,384 / 0 | 2,064,384 / 0 | Unchanged |
+| Live `mf verify` (math/det/JSON/needle) | PASS (`a0dccbfdd7f3993f`) | PASS (`a0dccbfdd7f3993f`) | Exact math hash match; 79.8 -> 85.1 tok/s |
+
+Notes: Long greedy prose (`conv_t0`, `struct_t0`) produces non-bitwise BF16 accumulation wording differences (e.g. markdown bolding or `"note"` phrasing); exact math (`a0dccbfdd7f3993f`), tool-call JSON (`0822e8a43dff6642`), refusal (`False`), and 6/6 needle recall match stock. `Agent-Venus-35BA3B-Uncensored-NVFP4` also passed live `mf verify` (`kv_capacity_tokens=1,179,648`, `prefill_graph_capture_failures=0`, `needle=2/2`, `math=PASS`, `decode_tok_s=144.6`).
