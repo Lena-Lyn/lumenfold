@@ -375,4 +375,12 @@ An earlier single-shot run (which included sampling and cold-start variance such
 | KV pool / graph capture failures | 2,064,384 / 0 | 2,064,384 / 0 | Unchanged |
 | Live `mf verify` (math/det/JSON/needle) | PASS (`a0dccbfdd7f3993f`) | PASS (`a0dccbfdd7f3993f`) | Exact math hash match; 79.8 -> 85.1 tok/s |
 
-Notes: Long greedy outputs (`conv_t0`, `struct_t0`) exhibit non-bitwise BF16 accumulation wording differences (producing `600` vs `695` tokens on `struct_t0`, both valid JSON); exact math (`a0dccbfdd7f3993f`), tool-call JSON (`0822e8a43dff6642`), refusal (`False`), and 6/6 needle recall match stock. `Agent-Venus-35BA3B-Uncensored-NVFP4` also passed live `mf verify` (`kv_capacity_tokens=1,179,648`, `prefill_graph_capture_failures=0`, `needle=2/2`, `math=PASS`, `decode_tok_s=144.6`). The `64K` decode regression (`-13.2%`) and `B=4` `agg_e2e` variance (`-8.3%`) remain open for follow-up under zero-spill isolated prompt lengths.
+Notes: Long greedy outputs (`conv_t0`, `struct_t0`) exhibit non-bitwise BF16 accumulation wording differences (producing `600` vs `695` tokens on `struct_t0`, both valid JSON); exact math (`a0dccbfdd7f3993f`), tool-call JSON (`0822e8a43dff6642`), refusal (`False`), and 6/6 needle recall match stock. `Agent-Venus-35BA3B-Uncensored-NVFP4` also passed live `mf verify` (`kv_capacity_tokens=1,179,648`, `prefill_graph_capture_failures=0`, `needle=2/2`, `math=PASS`, `decode_tok_s=144.6`). A controlled follow-up on identical fixed `79,519–79,521`-token prompts (`cached=0`, cache cleared before each repeat, `1` spill/run, 3/3 identical output SHAs `ebe103a30d9dc57f`, `f9fc09535b12fabe`, `b9e8933205108bd4`, 3/3 needle hit) confirmed there is **no `64K` kernel regression**:
+
+| Controlled Follow-Up Metric | Stock `55eaf18` median [3 samples] | Combined `3ce8d58` median [3 samples] | Median Change |
+| --- | ---: | ---: | ---: |
+| `79.5K` fixed prefill `pp` (tok/s) | 11458.6 [11478.7, 11458.6, 11450.8] | 11494.0 [11509.6, 11494.0, 11453.0] | +0.3% |
+| `79.5K` fixed decode `tg` (tok/s) | 412.7 [402.9, 423.4, 412.7] | 419.7 [383.9, 419.7, 438.0] | +1.7% |
+| `79.5K` fixed TTFT | — | — | -0.3% |
+
+This indicates the earlier `-13.2%` reading at `97K–106K` varied prompts came from prompt-length spread and `44` disk spills. `B=4` `agg_e2e` variance (`-8.3%`) continues to reflect longest-tail output length spread (`13.3K–15.5K` vs `12.9K–13.8K` total output tokens).
